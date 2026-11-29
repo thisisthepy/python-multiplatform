@@ -468,6 +468,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
                   for m in c.body if isinstance(m, ast.FunctionDef)]
         # tier S2c: a comprehension bound to a name or returned is the loop it means (typedpython/comprehensions.py),
         # its variables typed at a probe; rewritten before the tuples are split (a loop over a list of tuples)
+        comprehensions.hoist_inline(every)   # (a comprehension inside an expression: bound to a hidden name first)
         comp_sites = comprehensions.sites(every)
         comp_types: dict[tuple[int, str], str] = {}
         loop_types: dict[int, str] = {}

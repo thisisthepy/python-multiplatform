@@ -734,6 +734,9 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if isinstance(f, ast.Attribute) and f.attr == "join" and len(c.args) == 1 and not c.keywords \
+                and isinstance(c.args[0], ast.GeneratorExp):
+            self.reduced_generators.add(id(c.args[0]))  # tier S2c: `sep.join(gen)`, the list it joins
         str_kw = frontend.STR_METHOD_KEYWORDS.get(f.attr, ()) if isinstance(f, ast.Attribute) else ()
         for k in c.keywords:
             if k.arg in str_kw:             # tier S1b: split(sep=, maxsplit=), replace(count=)
