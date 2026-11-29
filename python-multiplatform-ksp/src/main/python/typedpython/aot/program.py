@@ -240,6 +240,8 @@ class _Checker:
                            "not carry yet (a program has it: tier S2c)")
         elif _is_list_annotation(ann) or _is_str_list_annotation(ann) or _is_optional_str_annotation(ann):
             return
+        elif not self.library and _is_list_list_annotation(ann):
+            return                          # tier S2c: list[list[int]] (a library's C ABI does not carry it yet)
         elif _is_class_list_annotation(ann, self.class_names):
             return                          # tier S2a: list[C] of a compiled class
         elif _is_class_annotation(ann, self.class_names):
@@ -353,6 +355,7 @@ class _Checker:
                                                  or _is_tuple_list_annotation(s.annotation)
                                                  or _is_list_annotation(s.annotation)
                                                  or _is_dict_list_annotation(s.annotation)
+                                                 or _is_list_list_annotation(s.annotation)
                                                  or _list_class_name(s.annotation, self.class_names))):
                 self.expr(s.value)          # (`x: list[str] = []`: an empty list of str, tier S1b; of int, float and
                 #                             tuples, tier S2a)
@@ -1083,6 +1086,13 @@ def _is_view_annotation(ann: ast.expr) -> bool:
     else:
         pair = ast.Tuple(elts=[ast.Name(id="int"), ann.slice])
     return _is_dict_annotation(ast.Subscript(value=ast.Name(id="dict"), slice=pair))
+
+
+def _is_list_list_annotation(ann: ast.expr) -> bool:
+    """`list[list[int]]` (tier S2c)."""
+    return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
+            and isinstance(ann.slice, ast.Subscript) and isinstance(ann.slice.value, ast.Name)
+            and ann.slice.value.id == "list" and isinstance(ann.slice.slice, ast.Name) and ann.slice.slice.id == "int")
 
 
 def _is_dict_list_annotation(ann: ast.expr) -> bool:

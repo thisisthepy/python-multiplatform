@@ -365,7 +365,7 @@ from .ir import (
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
 from .ir import (
-    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt,
+    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
@@ -447,7 +447,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
-                        StrChr, ArgvStr, StrParseInt, StrWrite, FString,
+                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
                         BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
@@ -468,7 +468,7 @@ _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local m
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)    # AOT mode, tier S1/S2a: what a local
 #                                                                                   may also hold
 _STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)   # the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
-_AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST,     # ... and a list[C] (tier S2a), a
+_AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST, Type.LIST_LIST,     # ... and a list[C] (tier S2a), a
                     Type.BYTES)                                                     # dict and a list of dicts (S2b),
 #                                                                                     a bytes (S2c)
 _LOCAL_TYPES = _VALUE_TYPES + (Type.INT,)       # an INT lives only in a local or a temporary (SPEC N-13)
@@ -481,7 +481,7 @@ _INT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLO
 _BITWISE_OPS = frozenset({BinOpKind.AND, BinOpKind.OR, BinOpKind.XOR})   # SPEC N-16
 _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY: Type.BOOL,
             Type.STR_LIST: Type.STR, Type.OBJ_LIST: Type.OBJ,     # (STR_LIST: tier S2a, the items of a list[str] method)
-            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT}
+            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.LIST_LIST: Type.I64_ARRAY}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
 }            # every other MathFunc: 1
@@ -2285,6 +2285,11 @@ class _Checker:
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
 
+    def e_StrParseFloat(self, e: StrParseFloat, state: _State) -> ir.Expr:
+        value = self.str_operand(e.value, state, "argument of float()")
+        self.result(e, Type.F64)
+        return dataclasses.replace(e, value=value)
+
     def e_StrWrite(self, e: StrWrite, state: _State) -> ir.Expr:
         if type(e.err) is not bool:
             self.error(TYPE, "StrWrite `err` is not a bool")
@@ -2470,6 +2475,26 @@ class _Checker:
 
     # --- AOT mode, tier S2b: lists of dicts (DICT_LIST) ---
 
+    def e_ListListDisplay(self, e: ListListDisplay, state: _State) -> ir.Expr:
+        if not isinstance(e.rows, tuple):
+            self.error(STRUCTURE, "ListListDisplay has a tuple of rows")
+            return e
+        for r in e.rows:
+            if self.list_of(r, "a row of a list[list[int]] display", state) is not Type.I64_ARRAY:
+                self.error(TYPE, f"row '{r}' of a list[list[int]] display is not a list[int]")
+        self.result(e, Type.LIST_LIST)
+        return e
+
+    def e_ListRow(self, e: ListRow, state: _State) -> ir.Expr:
+        if not self.arr_here:
+            self.error(ESCAPE, f"the row of '{e.array}' is used other than as the value bound to a list[int] name")
+        if self.list_of(e.array, "a row read", state) is not Type.LIST_LIST:
+            self.error(TYPE, f"a row read of '{e.array}', which is not a list[list[int]]")
+        index = self.expr(e.index, state)
+        self.slot(index, Type.I64, f"index of a row of '{e.array}'")
+        self.result(e, Type.I64_ARRAY)
+        return dataclasses.replace(e, index=index)
+
     def e_DictListDisplay(self, e: DictListDisplay, state: _State) -> ir.Expr:
         if not isinstance(e.elements, tuple):
             self.error(STRUCTURE, "DictListDisplay has a tuple of elements")
@@ -2487,7 +2512,8 @@ class _Checker:
 
     def e_DictListLen(self, e: DictListLen, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
-        self.slot(value, Type.DICT_LIST, "argument of len()")
+        if getattr(value, "type", None) is not Type.LIST_LIST:     # (tier S2c: the same count of a list of lists)
+            self.slot(value, Type.DICT_LIST, "argument of len()")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
 
@@ -2890,7 +2916,7 @@ class _Checker:
             # AOT mode: also another list's name (both names then mean the one list) or a call that
             # returns a list
             value = self.array_value(s.value, state)
-            if type(value) not in (Local, Call, FieldGet):
+            if type(value) not in (Local, Call, FieldGet, ListRow):
                 self.error(ESCAPE, f"local array '{target}' may be assigned a creation, a list name, a call or a field, "
                                    f"not {type(value).__name__}")
             elif getattr(value, "type", None) is not self.larrays[target]:
@@ -2956,7 +2982,7 @@ class _Checker:
         """The list type of `array`: an array (list[float] / list[int]) or a list[str] local or parameter."""
         if array in self.arrays or array in self.larrays:
             return self.array(array, node, state)
-        if self.scalars.get(array) in (*_STR_LISTS, Type.OBJ_LIST, Type.DICT_LIST):
+        if self.scalars.get(array) in (*_STR_LISTS, Type.OBJ_LIST, Type.DICT_LIST, Type.LIST_LIST):
             if state is not None and array not in state:
                 self.error(DA, f"list '{array}' may be used ({node}) before it is assigned")
             return self.scalars[array]
@@ -2974,6 +3000,11 @@ class _Checker:
         return at
 
     def list_item(self, value: object, at: Type | None, node: str, array: str, state: _State) -> ir.Expr:
+        if at is Type.LIST_LIST:                    # tier S2c: a row is a list[int] name, shared by the list
+            v = self.array_value(value, state)
+            if type(v) is not Local or v.type is not Type.I64_ARRAY:
+                self.error(TYPE, f"item given to {node} of '{array}' is not a list[int] name")
+            return v
         v = self.expr(value, state)
         if at is not None:
             self.slot(v, _ELEMENT[at], f"item given to {node} of '{array}'")
@@ -3129,7 +3160,10 @@ class _Checker:
     def e_ListStr(self, e: ListStr, state: _State) -> ir.Expr:
         if not self.aot:
             self.error(UNKNOWN, "ListStr is an AOT-mode node")
-        self.array(e.array, "str", state)
+        if self.scalars.get(e.array) is Type.LIST_LIST:
+            self.list_of(e.array, "str", state)            # tier S2c: a list[list[int]]
+        else:
+            self.array(e.array, "str", state)
         if e.type is not Type.STR:
             self.error(TYPE, f"str of a list gives str, node says {getattr(e.type, 'value', e.type)}")
         return e

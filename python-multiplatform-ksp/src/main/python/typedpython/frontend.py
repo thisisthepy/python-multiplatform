@@ -134,6 +134,7 @@ TYPE_NAME = {
     Type.INT: "int", Type.STR: "str", Type.STR_LIST: "list[str]", Type.STR_OPT: "str | None",
     Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes",
     Type.OBJ_LIST: "list of a compiled class", Type.DICT: "dict", Type.DICT_LIST: "list of dicts",
+    Type.LIST_LIST: "list[list[int]]",
     Type.F64_ARRAY: "list[float]", Type.I64_ARRAY: "list[int]", Type.BOOL_ARRAY: "NDArray[np.bool_]",
 }
 SCALAR_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL}
@@ -303,6 +304,7 @@ ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
 # AOT mode, tier S2c: a list[bool] is a native list too (BOOL_ARRAY: 0 and 1 in an int64 list, read as bools); outside
 # the AOT mode BOOL_ARRAY is only a numpy bool buffer parameter
 AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
+LIST_LIST_KIND = "list[list[int]]"      # AOT mode, tier S2c: Type.LIST_LIST
 
 
 def _array_elem(t: Type) -> Type:
@@ -494,6 +496,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         # ... and a loop over enumerate() / zip() is the loop it means (typedpython/loops.py), comprehensions' included
         loop_types.update(rewritten.held)    # (the hidden name an inner comprehension was bound to)
         rewritten.kinds, loop_problems = loops.rewrite(every, rewritten.kinds, loop_types)
+        loop_problems.update(loops.row_loops(every, rewritten.kinds))   # ... and `for row in m` of a list of lists
         # ... and a range object held in a name is its bounds (typedpython/ranges.py), after the loops that read it
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
         split = tuples.split(tree, rewritten.kinds)
@@ -1288,6 +1291,8 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
             params.append(ir.Param(a.arg, Type.DICT, kinds=dk))             # tier S2b: dict[K, V], set[T]
         elif info is not None and info.aot and (dk := _dict_list_kinds(kind)) is not None:
             params.append(ir.Param(a.arg, Type.DICT_LIST, kinds=dk))        # tier S2b: list[dict[K, V]]
+        elif info is not None and info.aot and _aot_kind(kind) == LIST_LIST_KIND:
+            params.append(ir.Param(a.arg, Type.LIST_LIST))                  # tier S2c: list[list[int]]
         elif info is not None and info.aot and (vk := _view_kinds(kind)) is not None:
             params.append(ir.Param(a.arg, Type.DICT, kinds=vk[1], view=vk[0]))  # tier S2b: a view holds its dict
         else:
@@ -1315,6 +1320,8 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
             returns = Type.DICT                                             # tier S2b: dict[K, V]
         elif (ret_kinds := _dict_list_kinds(_annotation_kind(fn.returns))) is not None:
             returns = Type.DICT_LIST                                        # tier S2b: list[dict[K, V]]
+        elif _aot_kind(_annotation_kind(fn.returns)) == LIST_LIST_KIND:
+            returns = Type.LIST_LIST                                        # tier S2c: list[list[int]]
         elif (vk := _view_kinds(_annotation_kind(fn.returns))) is not None:
             returns = Type.DICT                                             # tier S2b: a view, its dict returned
             ret_view, ret_kinds = vk
@@ -1843,6 +1850,8 @@ class _Lowerer:
                 continue        # tier S2a: a list of class instances is an OBJ_LIST value, not a native array
             if self.info.aot and all(_dict_list_kinds(k) is not None for _, k in kinds):
                 continue        # tier S2b: a list of dicts is a DICT_LIST value
+            if self.info.aot and all(_aot_kind(k) == LIST_LIST_KIND for _, k in kinds):
+                continue        # tier S2c: a list of lists of int is a LIST_LIST value
             if all((_aot_kind(k) if self.info.aot else k) == "list[str]" for _, k in kinds):
                 continue        # tier S1b: a list of str is a STR_LIST value, not a native array
             if self.info.aot and all(_aot_kind(k) == "list[str | None]" for _, k in kinds):
@@ -1936,6 +1945,8 @@ class _Lowerer:
         elif self.info.aot and (dk := _dict_list_kinds(kind)) is not None:
             t = Type.DICT_LIST                      # tier S2b: list[dict[K, V]]
             self.dict_locals[name] = dk
+        elif self.info.aot and _aot_kind(kind) == LIST_LIST_KIND:
+            t = Type.LIST_LIST                      # tier S2c: list[list[int]]
         elif self.info.aot and (vk := _view_kinds(kind)) is not None:
             t = Type.DICT                           # tier S2b: a view bound to a name holds its dict
             self.view_locals[name], self.dict_locals[name] = vk
@@ -2182,6 +2193,10 @@ class _Lowerer:
                 cls = self.obj_list_cls(name)                           # tier S2a: `xs: list[C] = []`
                 self.note_assign(name, ir.ObjListDisplay(Type.OBJ_LIST, cls, ()))
                 return self.take() + [ir.Assign(name, ir.ObjListDisplay(Type.OBJ_LIST, cls, ()))]
+            if self.info.aot and self.local_type(name, line) is Type.LIST_LIST:
+                value = self.list_list_value(value_node, f"local `{name}`")     # tier S2c: list[list[int]]
+                self.note_assign(name, value)
+                return self.take() + [ir.Assign(name, value)]
             if self.info.aot and self.local_type(name, line) is Type.DICT_LIST:
                 kinds = self.name_kinds(name)                           # tier S2b: a list of dicts
                 value = self.dict_list_value(value_node, kinds, f"local `{name}`")
@@ -2216,6 +2231,15 @@ class _Lowerer:
             key = self.dict_key(self.key_value(target.slice, kt), kt, target.slice, insert=True)
             self.impure = True
             return self.take() + [ir.DictStore(d, key, value)]
+        if self.info.aot and isinstance(target, ast.Subscript) and self.row_of(target.value) is not None:
+            # tier S2c: `m[i][j] = v` (and `m[i][a:b] = ...`): the row `m[i]` held in a hidden name, then the store
+            # into it (CPython evaluates v, then m[i], then j: m and i are names or constants here)
+            row = self.held_row(target.value)                   # type: ignore[arg-type]
+            pre = self.take()
+            store = ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Subscript(
+                value=ast.copy_location(ast.Name(id=row, ctx=ast.Load()), target.value), slice=target.slice,
+                ctx=ast.Store()), target)], value=value_node), node)
+            return pre + self.stmt(store)
         if self.info.aot and isinstance(target, ast.Subscript) and not isinstance(target.slice, ast.Slice) \
                 and isinstance(target.value, ast.Name) and self.is_local(target.value.id) \
                 and target.value.id not in self.arrays and self.local_type(target.value.id, line) is Type.DICT_LIST:
@@ -2321,6 +2345,9 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}` is {TYPE_NAME[self.arrays[node.id]]}, but {what} is "
                                  f"{TYPE_NAME[want]}")
             return ir.Local(want, node.id)
+        if self.info.aot and want is Type.I64_ARRAY and self.row_of(node) is not None:
+            m, i = self.row_of(node)                                    # type: ignore[misc]
+            return ir.ListRow(Type.I64_ARRAY, m, self.list_index_arg(i, "the index of a row"))  # tier S2c: shared
         if self.info.aot and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id == ranges.RANGE_LIST and len(node.args) == 3:
             # tier S2c: `list(r)` of a range object (typedpython/ranges.py): its n items, start + i * step
@@ -2748,8 +2775,8 @@ class _Lowerer:
                 return ir.ObjListLen(Type.I64, x)                      # tier S2a
             if x.type is Type.DICT:
                 return ir.DictLen(Type.I64, x)                         # tier S2b
-            if x.type is Type.DICT_LIST:
-                return ir.DictListLen(Type.I64, x)                     # tier S2b
+            if x.type in (Type.DICT_LIST, Type.LIST_LIST):
+                return ir.DictListLen(Type.I64, x)                     # tier S2b (S2c: a list of lists too)
             if x.type is Type.STR_OPT:                                 # tier S2a
                 raise _optional(line, args[0])
             raise Skip(line, f"len() of a {TYPE_NAME.get(x.type, x.type.value)} is not supported in an AOT program")
@@ -2930,6 +2957,58 @@ class _Lowerer:
             return self.env[e.function].return_kinds                   # type: ignore[return-value]
         raise Skip(getattr(node, "lineno", 0), f"`{_src(node)}` is a list of dicts whose key and value types are not "
                                                "known here")
+
+    def list_list_value(self, node: ast.expr, what: str) -> ir.Expr:
+        """AOT mode, tier S2c: the list[list[int]] `node`: a display (`[]` too) of rows, each a list[int] name or a
+        list the AOT mode makes (held in a hidden name, left to right); anything else must be a list[list[int]]."""
+        if isinstance(node, ast.List) and not any(isinstance(e, ast.Starred) for e in node.elts):
+            return ir.ListListDisplay(Type.LIST_LIST, tuple(self.row_name(e) for e in node.elts))
+        v = self.value(node)
+        if v.type is not Type.LIST_LIST:
+            raise Skip(getattr(node, "lineno", 0), f"`{_src(node)}` is {TYPE_NAME.get(v.type, v.type.value)}, but "
+                                                   f"{what} is a list[list[int]]")
+        return v
+
+    def row_name(self, node: ast.expr) -> str:
+        """A row given to a list[list[int]]: a list[int] name, or the list `node` makes, held in a hidden name."""
+        if isinstance(node, ast.Name) and node.id in self.arrays and self.arrays[node.id] is Type.I64_ARRAY:
+            return node.id
+        held = self.temp(self.array_expr(node, Type.I64_ARRAY, "a row of a list[list[int]]"))
+        self.arrays[held.name] = Type.I64_ARRAY
+        return held.name
+
+    def unrowed(self, node: ast.expr) -> ast.expr:
+        """Tier S2c: `m[i]` of a list[list[int]] read where a list[int] name is read (`m[i][j]`, `len(m[i])`,
+        `print(m[i])`, `m[i].append(v)`) is a hidden name holding the row, bound first."""
+        def held(x: ast.expr) -> ast.expr:
+            return ast.copy_location(ast.Name(id=self.held_row(x), ctx=ast.Load()), x)  # type: ignore[arg-type]
+        if self.row_of(node) is not None:
+            return held(node)
+        if isinstance(node, ast.Subscript) and self.row_of(node.value) is not None:
+            return ast.copy_location(ast.Subscript(value=held(node.value), slice=node.slice, ctx=node.ctx), node)
+        if isinstance(node, ast.Call) and (any(self.row_of(a) is not None for a in node.args) or (
+                isinstance(node.func, ast.Attribute) and self.row_of(node.func.value) is not None)):
+            func = node.func
+            if isinstance(func, ast.Attribute) and self.row_of(func.value) is not None:
+                func = ast.copy_location(ast.Attribute(value=held(func.value), attr=func.attr, ctx=func.ctx), func)
+            args = [held(a) if self.row_of(a) is not None else a for a in node.args]
+            return ast.copy_location(ast.Call(func=func, args=args, keywords=node.keywords), node)
+        return node
+
+    def row_of(self, node: ast.expr) -> tuple[str, ast.expr] | None:
+        """`m[i]` of a list[list[int]] name (not a slice): (m, i)."""
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice) \
+                and isinstance(node.value, ast.Name) and self.info.aot and self.is_local(node.value.id) \
+                and node.value.id not in self.arrays and self.local_type(node.value.id, 0) is Type.LIST_LIST:
+            return node.value.id, node.slice
+        return None
+
+    def held_row(self, node: ast.Subscript) -> str:
+        """`m[i]` held in a hidden list[int] name (the row itself, shared)."""
+        m, i = self.row_of(node)                                        # type: ignore[misc]
+        held = self.temp(ir.ListRow(Type.I64_ARRAY, m, self.list_index_arg(i, "the index of a row")))
+        self.arrays[held.name] = Type.I64_ARRAY
+        return held.name
 
     def dict_list_value(self, node: ast.expr, kinds: ir.DictKinds, what: str) -> ir.Expr:
         """The list of dicts `node` where a list of dicts of `kinds` is wanted: a display (`[]` too) is made of those
@@ -3584,6 +3663,11 @@ class _Lowerer:
         str and the repr of a list are the same text (tier S2a). None for anything else."""
         if self.info.aot and isinstance(node, ast.Name) and node.id in self.arrays:
             return ir.ListStr(Type.STR, node.id)
+        if self.info.aot and self.row_of(node) is not None:
+            return ir.ListStr(Type.STR, self.held_row(node))     # tier S2c: `print(m[i])`, the row
+        if self.info.aot and isinstance(node, ast.Name) and self.is_local(node.id) \
+                and self.local_type(node.id, 0) is Type.LIST_LIST:
+            return ir.ListStr(Type.STR, node.id)                # tier S2c: a list[list[int]]
         return None
 
     def is_list_name(self, name: str) -> bool:
@@ -3592,7 +3676,7 @@ class _Lowerer:
         if name in self.arrays:
             return True
         return self.info.aot and self.is_local(name) and self.local_type(name, 0) in (*STR_LISTS, Type.OBJ_LIST,
-                                                                                    Type.DICT_LIST)
+                                                                                    Type.DICT_LIST, Type.LIST_LIST)
 
     def list_type(self, array: str) -> Type:
         if array in self.arrays:
@@ -3602,7 +3686,8 @@ class _Lowerer:
     def list_elem(self, array: str) -> Type:
         t = self.list_type(array)
         return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT,
-                Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT, Type.BOOL_ARRAY: Type.BOOL}.get(t, Type.I64)
+                Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT, Type.BOOL_ARRAY: Type.BOOL,
+                Type.LIST_LIST: Type.I64_ARRAY}.get(t, Type.I64)
 
     def obj_list_cls(self, name: str) -> str | None:
         """The element class of the list[C] local or parameter `name`."""
@@ -3652,6 +3737,8 @@ class _Lowerer:
     def list_item(self, array: str, node: ast.expr, what: str) -> ir.Expr:
         """An item stored into `array`: its element type exactly (an int stored into a list of float stays an int in
         CPython, so it has no AOT form, as for `a[i] = v`); for a list[C], an instance of C."""
+        if self.list_type(array) is Type.LIST_LIST:
+            return ir.Local(Type.I64_ARRAY, self.row_name(node))   # tier S2c: a row, shared by the list
         if self.list_type(array) is Type.DICT_LIST:
             kinds = self.name_kinds(array)                  # tier S2b: a dict of the list's kinds exactly
             return self.dict_coerce(self.dict_operand(node, kinds), kinds, node, what)
@@ -4521,6 +4608,8 @@ class _Lowerer:
     def sub(self, node: ast.expr, cond: int = 0) -> ir.Expr:
         """Lower a subexpression in evaluation order; after a non-trivial one, nothing later in
         the statement may be hoisted in front of it."""
+        if self.info.aot:
+            node = self.unrowed(node)
         e = self.expr(node, cond)
         if not _trivial(e):
             self.hoist_ok = False
@@ -5099,6 +5188,10 @@ class _Lowerer:
                     return ir.ToFloat(Type.F64, arg)
                 if arg.type == Type.F64:
                     return arg  # float(x) of an exact float is x itself
+                if self.info.aot and arg.type is Type.STR:
+                    return ir.StrParseFloat(Type.F64, arg)      # tier S2c: CPython's float_from_string
+                if self.info.aot and arg.type is Type.BOOL:
+                    return ir.ToFloat(Type.F64, ir.BoolToInt(Type.I64, arg))
                 if self.info.aot:
                     # (an AOT program has no object to convert: before, a str reached the verifier as one)
                     raise Skip(node.lineno, f"`{_src(node)}`: float() of a {TYPE_NAME.get(arg.type, arg.type.value)} "

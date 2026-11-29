@@ -684,7 +684,7 @@ class _Gen:
         if isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls is not None:
             return p.name in assigned_names(f)
         if isinstance(p, ir.Param) and p.type in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST, Type.DICT,
-                                                  Type.DICT_LIST):
+                                                  Type.DICT_LIST, Type.LIST_LIST):
             return p.name in assigned_names(f)                                   # tier S1, S2a, S2b
         return False
 
@@ -716,7 +716,7 @@ class _Gen:
             elif isinstance(p, ir.Param) and p.type is Type.DICT:
                 self.uses_str = self.uses_dict = True
                 params.append(f"tpa_dict *{self.param_c(f, p)} TPA_UNUSED")          # tier S2b, borrowed
-            elif isinstance(p, ir.Param) and p.type is Type.DICT_LIST:
+            elif isinstance(p, ir.Param) and p.type in (Type.DICT_LIST, Type.LIST_LIST):
                 self.uses_str = self.uses_dict = True
                 params.append(f"tpa_obj_list *{self.param_c(f, p)} TPA_UNUSED")      # tier S2b, borrowed
             elif isinstance(p, ir.Param) and p.type in CTYPE:
@@ -740,7 +740,7 @@ class _Gen:
         elif f.returns is Type.DICT:
             self.uses_str = self.uses_dict = True
             params.append("tpa_dict **out")                                   # tier S2b, a new reference
-        elif f.returns is Type.DICT_LIST:
+        elif f.returns in (Type.DICT_LIST, Type.LIST_LIST):
             self.uses_str = self.uses_dict = True
             params.append("tpa_obj_list **out")                               # tier S2b, a new reference
         elif kinds is not None:
@@ -1777,6 +1777,10 @@ class _Fn:
         s = self.str_value(e.value, "the argument of int()")
         return self.fallible_int(f"tpa_str_to_int({s}, @)")
 
+    def ev_StrParseFloat(self, e: ir.StrParseFloat) -> str:
+        s = self.str_value(e.value, "the argument of float()")       # tier S2c
+        return self.fallible("double", f"tpa_str_to_f64({s}, @)")
+
     def ev_StrWrite(self, e: ir.StrWrite) -> str:
         s = self.str_value(e.value, "the argument of write()")
         if e.err:
@@ -1893,7 +1897,7 @@ class _Fn:
     def kinds_agree(self, e: ir.Expr, kind: str, what: str) -> bool:
         """A list name or a call result bound to a list of `kind` must be a list of that kind: the classification merges
         them, so a mismatch is a defect of the analysis, reported instead of generating a wrong access."""
-        got = self.value_kind(e)
+        got = "int" if isinstance(e, ir.ListRow) else self.value_kind(e)     # (tier S2c: a row is big-capable)
         if got is not None and got != kind:
             self.bad("aot/type", what, f"a list of kind {got} is used where one of kind {kind} is needed (the list "
                      "classification did not merge them)")
@@ -2157,7 +2161,8 @@ class _Fn:
 
     def ev_Local(self, e: ir.Local) -> str:
         if e.type not in CTYPE and e.type not in LIST and e.type not in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES,
-                                                                          Type.OBJ_LIST, Type.DICT, Type.DICT_LIST) \
+                                                                          Type.OBJ_LIST, Type.DICT, Type.DICT_LIST,
+                                                                          Type.LIST_LIST) \
                 and not (e.type is Type.OBJ and self._is_class_local(e.name)):
             self.ctype(e.type, e.name)
         return f"v_{mangle(e.name)}"
@@ -2642,7 +2647,7 @@ class _Fn:
             t = self.dslot()
             self.emit(f"if ({name}({', '.join(args + ['&' + t])})) {self.fail()}")
             return t
-        if callee.returns is Type.DICT_LIST:
+        if callee.returns in (Type.DICT_LIST, Type.LIST_LIST):
             t = self.olslot()
             self.emit(f"if ({name}({', '.join(args + ['&' + t])})) {self.fail()}")
             return t
@@ -2748,15 +2753,40 @@ class _Fn:
             return "NULL", True
         if isinstance(e, (ir.Local, ir.FieldGet)):
             return self.ev(e), False
+        if isinstance(e, ir.ListRow):
+            return self.ev(e), False                                # tier S2c: the row itself, borrowed
         return self.ev(e), True
+
+    def ev_ListRow(self, e: ir.ListRow) -> str:
+        """`m[i]` of a list[list[int]]: the row, borrowed from the list (the name it is bound to retains it)."""
+        lst = f"v_{mangle(e.array)}"
+        idx = self.index_c(e.index, "tpa_int_to_ssize") if self.rep(e.index) != TAGGED else None
+        if idx is None:
+            v, n = self.ev(e.index), self.tmp("int64_t")
+            self.emit(f"if (tpa_slot_int(({lst})->len, {v}, 0, &{n})) {self.fail()}")
+            idx = n
+        p = self.tmp("void *", "NULL")
+        self.emit(f"if (tpa_obj_list_get({lst}, {idx}, &{p})) {self.fail()}")
+        return f"((tpa_int_list *){p})"
+
+    def ev_ListListDisplay(self, e: ir.ListListDisplay) -> str:
+        self.g.uses_str = self.g.uses_dict = True
+        t = self.olslot()
+        self.emit(f"if (tpa_obj_list_alloc({len(e.rows)}, tpa_int_list__vret, tpa_int_list__vrel, &{t})) {self.fail()}")
+        for i, r in enumerate(e.rows):
+            if self.kind(r) != "int":
+                self.bad("aot/type", r, "a row of a list[list[int]] is not big-capable (the list classification did "
+                         "not mark it)")
+            self.emit(f"tpa_int_list_retain(v_{mangle(r)}); {t}->d[{i}] = v_{mangle(r)};")
+        return t
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
         if want is Type.STR_OPT:                       # tier S2a: a str, None or another `str | None`
             self.emit(f"tpa_str_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
             return
-        if want is Type.DICT_LIST:                      # tier S2b: a list of dicts, shared by the name
-            if s.value.type is not Type.DICT_LIST:
+        if want in (Type.DICT_LIST, Type.LIST_LIST):    # tier S2b / S2c: a list of dicts or of lists, shared
+            if s.value.type is not want:
                 self.bad("aot/type", s.target, f"`{s.target}` is a list of dicts but is assigned a {s.value.type.value}")
                 return
             self.emit(f"tpa_obj_list_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
@@ -3073,6 +3103,9 @@ class _Fn:
             return f"v_{mangle(name)}", "str"
         if self.types.get(name) is Type.OBJ_LIST:
             return f"v_{mangle(name)}", "obj"                    # tier S2a: a list of class instances
+        if self.types.get(name) is Type.LIST_LIST:
+            self.g.uses_str = self.g.uses_dict = True
+            return f"v_{mangle(name)}", "obj"                    # tier S2c: a list of int lists
         if self.types.get(name) is Type.DICT_LIST:
             self.g.uses_str = self.g.uses_dict = True
             return f"v_{mangle(name)}", "dict"                   # tier S2b: a list of dicts (a tpa_obj_list)
@@ -3097,7 +3130,12 @@ class _Fn:
         if self.types.get(name) is Type.STR_OPT_LIST:
             return self.opt_str_value(e, f"the item given to a method of `{name}`")
         if self.types.get(name) in (Type.OBJ_LIST, Type.DICT_LIST):
-            return self.ev(e)                                     # an instance or a dict, borrowed (the list retains it)
+            return self.ev(e)
+        if self.types.get(name) is Type.LIST_LIST:
+            if self.kind(e.name) != "int":                       # type: ignore[attr-defined]
+                self.bad("aot/type", name, "a row of a list[list[int]] is not big-capable (the list classification "
+                         "did not mark it)")
+            return self.ev(e)                                     # a row, borrowed (the list retains it)                                     # an instance or a dict, borrowed (the list retains it)
         if self.types.get(name) in LIST and self.kind(name) == "int":
             return self.tagged(e)
         if e.type is Type.I64 and self.rep(e) == TAGGED:
@@ -3347,6 +3385,9 @@ class _Fn:
 
     def ev_ListStr(self, e: ir.ListStr) -> str:
         """repr of a list[float] / list[int], a new str held by a slot (borrowed by the expression that reads it)."""
+        if self.types.get(e.array) is Type.LIST_LIST:                   # tier S2c: `[[1, 2], [3]]`
+            self.g.uses_str = self.g.uses_dict = True
+            return self.pstr(f"tpa_list_list_repr(v_{mangle(e.array)}, @)")
         found = self.list_of(e.array, "str()")
         if found is None:
             return "NULL"
@@ -3669,7 +3710,7 @@ class _Fn:
             self.emit(f"*out = {v};")
             self.leave()
             return
-        if returns is Type.DICT_LIST:
+        if returns in (Type.DICT_LIST, Type.LIST_LIST):
             v = self.ev(s.value)
             self.emit(f"tpa_obj_list_retain({v});")                    # the caller gets its own reference
             self.emit(f"*out = {v};")
@@ -3794,14 +3835,15 @@ class _Fn:
         for p in f.params:
             ok = ((isinstance(p, ir.Param) and p.type in CTYPE and p.cls is None)
                   or (isinstance(p, ir.Param) and p.type in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST,
-                                                             Type.DICT, Type.DICT_LIST))
+                                                             Type.DICT, Type.DICT_LIST, Type.LIST_LIST))
                   or (isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls is not None)
                   or (isinstance(p, ir.ArrayParam) and p.type in LIST and p.buffer is None))
             if not ok:
                 self.bad("aot/type", getattr(p, "name", "?"), f"the parameter `{getattr(p, 'name', '?')}` is not an "
                          "int, float, bool, list[float], list[int] or compiled class")
         if f.returns not in CTYPE and f.returns not in LIST and f.returns is not Type.NONE \
-                and f.returns not in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST) \
+                and f.returns not in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST,
+                                      Type.LIST_LIST) \
                 and not (f.returns is Type.OBJ and f.return_cls is not None) \
                 and self.g.tuple_kinds(f) is None:
             self.bad("aot/type", f.name, f"the return type {f.returns.value} is outside the AOT mode (int, float, "
@@ -3813,7 +3855,7 @@ class _Fn:
                 self.g.uses_str = True
             elif t is Type.OBJ_LIST:
                 pass                                                     # tier S2a
-            elif t in (Type.DICT, Type.DICT_LIST):
+            elif t in (Type.DICT, Type.DICT_LIST, Type.LIST_LIST):
                 self.g.uses_str = self.g.uses_dict = True                # tier S2b
             elif t not in LIST and not (t is Type.OBJ and name in f.local_classes):
                 self.ctype(t, name)
@@ -3827,7 +3869,7 @@ class _Fn:
                 self.emit(f"tpa_obj_list_set(&v_{mangle(p.name)}, pv_{mangle(p.name)});")
             elif isinstance(p, ir.Param) and p.type is Type.DICT:
                 self.emit(f"tpa_dict_set(&v_{mangle(p.name)}, pv_{mangle(p.name)});")
-            elif isinstance(p, ir.Param) and p.type is Type.DICT_LIST:
+            elif isinstance(p, ir.Param) and p.type in (Type.DICT_LIST, Type.LIST_LIST):
                 self.emit(f"tpa_obj_list_set(&v_{mangle(p.name)}, pv_{mangle(p.name)});")
             elif isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls is not None:
                 mc = mangle(p.cls)
@@ -3853,7 +3895,7 @@ class _Fn:
             elif isinstance(p, ir.Param) and p.type is Type.DICT:
                 decls.append(f"    tpa_dict *v_{mangle(p.name)} TPA_UNUSED = NULL;")
                 releases.append(f"    tpa_dict_release(v_{mangle(p.name)});")
-            elif isinstance(p, ir.Param) and p.type is Type.DICT_LIST:
+            elif isinstance(p, ir.Param) and p.type in (Type.DICT_LIST, Type.LIST_LIST):
                 decls.append(f"    tpa_obj_list *v_{mangle(p.name)} TPA_UNUSED = NULL;")
                 releases.append(f"    tpa_obj_list_release(v_{mangle(p.name)});")
             elif isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls is not None:
@@ -3880,7 +3922,7 @@ class _Fn:
                 decls.append(f"    tpa_dict *v_{mangle(name)} TPA_UNUSED = NULL;")
                 releases.append(f"    tpa_dict_release(v_{mangle(name)});")
                 continue
-            if t is Type.DICT_LIST:
+            if t in (Type.DICT_LIST, Type.LIST_LIST):
                 decls.append(f"    tpa_obj_list *v_{mangle(name)} TPA_UNUSED = NULL;")
                 releases.append(f"    tpa_obj_list_release(v_{mangle(name)});")
                 continue

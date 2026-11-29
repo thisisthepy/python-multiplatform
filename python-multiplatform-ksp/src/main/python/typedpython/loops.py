@@ -84,6 +84,55 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.expr]:
     return out
 
 
+def row_loops(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> dict[str, str]:
+    """Tier S2c: `for row in m` of a list[list[int]] name (a parameter so annotated, or a local Pyrefly types so):
+    the loop CPython's list iterator makes, reading the length at every step,
+
+        k__w1: int = 0
+        while k__w1 < len(m):
+            row = m[k__w1]
+            k__w1 = k__w1 + 1
+            body
+
+    `row` typed list[int] (the row itself, shared). The problems (IR function name -> "line N: ...")."""
+    problems: dict[str, str] = {}
+    for q, fn in functions:
+        mine = kinds.get(q, {})
+        nested = {a.arg for a in fn.args.args if a.annotation is not None
+                  and ast.unparse(a.annotation).replace(" ", "") == "list[list[int]]"}
+        nested |= {n for n, v in mine.items() if v and all(k.replace(" ", "") == "list[list[int]]" for _, k in v)}
+        if not nested:
+            continue
+        taken = comprehensions._names(fn)
+        k = 0
+        for f in [f for f in ast.walk(fn) if isinstance(f, ast.For) and isinstance(f.iter, ast.Name)
+                  and f.iter.id in nested]:
+            if not isinstance(f.target, ast.Name) or f.orelse:
+                problems.setdefault(q, f"line {f.lineno}: a loop over the list[list[int]] `{f.iter.id}` binds one name "
+                                       "and has no else in an AOT program")
+                continue
+            while True:
+                k += 1
+                c = f"k__w{k}"
+                if c not in taken:
+                    taken.add(c)
+                    break
+            m = f.iter.id
+            init = ast.AnnAssign(target=_name(c, ast.Store()), annotation=_name("int", ast.Load()),
+                                 value=ast.Constant(0), simple=1)
+            test = ast.Compare(left=_name(c, ast.Load()), ops=[ast.Lt()], comparators=[_len(_name(m, ast.Load()))])
+            read = ast.Assign(targets=[_name(f.target.id, ast.Store())],
+                              value=ast.Subscript(value=_name(m, ast.Load()), slice=_name(c, ast.Load()),
+                                                  ctx=ast.Load()))
+            loop = ast.While(test=test, body=[read, _add_one(c)] + f.body, orelse=[])
+            comprehensions._replace(fn, f, [comprehensions._located(x, f) for x in (init, loop)])  # type: ignore[misc]
+            entry = kinds.setdefault(q, {})
+            entry[c] = [(f.lineno, "int")]
+            if not any(ln == f.lineno for ln, _ in entry.get(f.target.id, [])):
+                entry.setdefault(f.target.id, []).append((f.lineno, "list[int]"))
+    return problems
+
+
 def _sliced(e: ast.expr) -> bool:
     return isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice) and isinstance(e.value, ast.Name)
 
