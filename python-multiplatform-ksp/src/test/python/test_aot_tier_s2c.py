@@ -432,17 +432,16 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    e = enumerate(xs)\n    print(e)\n", "enumerate"),
     ("    xs = [1, 2]\n    n = len(xs)\n    for i, x in enumerate(xs, n):\n        print(i, x)\n", "start"),
     ("    xs = [1, 2]\n    for a, b in zip(xs, xs, strict=True):\n        print(a, b)\n", "keyword"),
-    ("    xs = [1, 2]\n    for a, b in zip(xs, [3]):\n        print(a, b)\n", "names"),
     ("    xs = [1, 2]\n    for a in zip(xs, xs):\n        print(a)\n", "unpacked into"),
-    ("    xs = [1, 2]\n    ys = [3]\n    for a, b in zip(xs, ys):\n        xs = ys\n        print(a, b)\n", "rebinds"),
     ("    d = {1: 2}\n    xs = [1, 2]\n    for a, b in zip(d, xs):\n        print(a, b)\n", "a list or a str"),
     ("    d = {1: 2}\n    xs = [1, 2]\n    ys = [a + b for a, b in zip(d, xs)]\n    print(ys)\n", "a dict or a set"),
     # reversed() is the iterable of a loop, of a list or a str name the loop does not rebind
     ("    d = {1: 2}\n    for k in reversed(d):\n        print(k)\n", "a list or a str"),
     ("    d = {1: 2}\n    ks = [k for k in reversed(d)]\n    print(ks)\n", "a dict or a set"),
     ("    xs = [1, 2]\n    r = reversed(xs)\n    print(r)\n", "reversed"),
-    ("    xs = [1, 2]\n    for x in reversed(xs):\n        xs = [3]\n        print(x)\n", "rebinds"),
-    ("    xs = [1, 2]\n    for x in reversed(xs + xs):\n        print(x)\n", "names"),
+    # an operand of zip() / reversed() is a list or a str, also when it is an expression
+    ("    d = {1: 2}\n    xs = [1, 2]\n    for a, b in zip(xs, dict(d)):\n        print(a, b)\n", "a list or a str"),
+    ("    xs = [1, 2]\n    for a, b in zip(xs, [x for x in xs]):\n        print(a, b)\n", "bind it to a name"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(list(r))\n", "a range object"),
     ("    r = range(3)\n    print(r[0])\n", "a range object"),
@@ -790,6 +789,53 @@ def test_a_key_that_raises_leaves_the_list_as_it_was(tmp_path: Path):
 def test_what_a_key_cannot_do_yet_is_refused_with_the_reason(tmp_path: Path, body: str, reason: str):
     found = _rules(tmp_path, "def f() -> None:\n" + body + MAIN)
     assert any(reason in r or reason in m for r, m in found), found
+
+
+ZIP_EXPRS = """
+import sys
+
+
+def doubled(xs: list[int]) -> list[int]:
+    print("doubled", len(xs))
+    return [x * 2 for x in xs]
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    word = sys.argv[2]
+    for a, b in zip(xs, xs[1:]):
+        print(a, b)
+    for a, c, d in zip(doubled(xs), word.upper(), xs[::-1]):
+        print(a, c, d)
+    for x in reversed(xs[1:]):
+        print(x)
+    for c in reversed(word * 2):
+        print(c)
+    for i, x in enumerate(reversed(doubled(xs))):
+        print(i, x)
+    ys = [7, 8]
+    for a, b in zip(xs, ys):
+        ys = [a]
+        xs = xs[1:]
+        print(a, b, ys, len(xs))
+    for x in reversed(ys):
+        ys = [x, x]
+        print(x, ys)
+    pairs = [a * b for a, b in zip(xs, doubled(xs))]
+    print(pairs)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_zip_and_reversed_of_any_list_or_str_expression(tmp_path: Path):
+    """An operand of zip() or reversed() may be any expression whose value is a list or a str (a slice, a call, a
+    comprehension, a sum): the operands are evaluated left to right before the loop, as CPython evaluates zip()'s
+    arguments, and held in hidden locals; a name the loop rebinds is held the same way, since CPython's zip and
+    reversed keep the object they were given. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, ZIP_EXPRS, [["1", "a"], ["3,1,2", "xyz"], ["5,4,3,2,1", ""]])
 
 
 TUPLE_KEYS = """

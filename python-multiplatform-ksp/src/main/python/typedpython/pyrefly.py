@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Pyrefly error kinds that mean "an Any got in". Pyrefly leaves several of them off by default.
@@ -63,6 +63,9 @@ class Report:
     any_expressions: list[AnyExpression]
     # file -> (line, column) -> type, for every expression the type report records.
     expression_types: dict[str, dict[tuple[int, int], str]]
+    # file -> (line, column, stop line, stop column) -> type: the same records keyed by their whole span, which tells
+    # apart expressions that start at the same place (`ys` and `ys[1:]`).
+    expression_spans: dict[str, dict[tuple[int, int, int, int], str]] = field(default_factory=dict)
 
 
 # Directory holding `__builtins__.pyi`: names the interpreter provides without an import (`compiled`).
@@ -133,7 +136,7 @@ def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
         ]
         started = time.perf_counter()
         types = _expression_types(report_dir, set(files))
-        report = Report(errors, _any_expressions(types), _types_by_start(types))
+        report = Report(errors, _any_expressions(types), _types_by_start(types), _types_by_span(types))
         parsed = (time.perf_counter() - started) * 1000
         return report
     finally:
@@ -199,6 +202,13 @@ def _types_by_start(expressions: list[AnyExpression]) -> dict[str, dict[tuple[in
     table: dict[str, dict[tuple[int, int], str]] = {}
     for e in expressions:
         table.setdefault(e.path, {})[(e.line, e.column)] = e.type
+    return table
+
+
+def _types_by_span(expressions: list[AnyExpression]) -> dict[str, dict[tuple[int, int, int, int], str]]:
+    table: dict[str, dict[tuple[int, int, int, int], str]] = {}
+    for e in expressions:
+        table.setdefault(e.path, {})[(e.line, e.column, e.stop_line, e.stop_column)] = e.type
     return table
 
 

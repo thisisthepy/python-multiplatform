@@ -253,6 +253,13 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
             bound = f"(tp_key__p := {applied}), "
             head += bound + "tp_key__p, "
             offsets[KEY] = pos + len(bound.encode())
+            pos += len(bound.encode()) + len("tp_key__p, ".encode())
+        for label, op in operand_probes(site.comp):
+            # an expression operand of a zip() / reversed() the comprehension's loop reads, typed through a name
+            bound = f"(tp_op__p := {ast.unparse(op)}), "
+            head += bound + "tp_op__p, "
+            offsets[label] = pos + len(bound.encode())
+            pos += len(bound.encode()) + len("tp_op__p, ".encode())
         text = head + ") for "
         text += " for ".join(f"{ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in site.comp.generators)
         text += "]; "
@@ -265,6 +272,21 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
         for n in offsets:
             placed[(id(site.comp), n)] = (line_no, at + offsets[n] + 1)
     return "".join(lines), probes, placed
+
+
+def operand_probes(comp: ast.expr) -> list[tuple[str, ast.expr]]:
+    """The operands of the zip() / reversed() iterables of `comp`'s generators that are not names or str constants
+    (loops.py holds each in a hidden local of the operand's type), labelled for the probe."""
+    found: list[tuple[str, ast.expr]] = []
+    for g, gen in enumerate(getattr(comp, "generators", [])):
+        it = gen.iter
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "enumerate" and it.args:
+            it = it.args[0]
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "reversed"):
+            for a, op in enumerate(it.args):
+                if not (isinstance(op, ast.Name) or isinstance(op, ast.Constant) and isinstance(op.value, str)):
+                    found.append((f"<op{g}.{a}>", op))
+    return found
 
 
 def _names(fn: ast.FunctionDef) -> set[str]:

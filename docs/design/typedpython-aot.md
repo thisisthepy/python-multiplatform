@@ -541,7 +541,7 @@ comprehension, generator or lambda inside one. Second step in (agent proposal, n
 `zip` as the iterable of a `for` loop or of a comprehension clause (typedpython/loops.py), each unpacked into names.
 `for i, x in enumerate(it, start)` takes any iterable a loop takes and an int constant start; it is the loop over
 `it` with a hidden counter bound to `i` before the body, so a `continue` counts and `i` keeps its last value after
-the loop. `for a, b in zip(xs, ys)` takes names of lists or strs (or a str constant) that the loop does not rebind;
+the loop. `for a, b in zip(xs, ys)` takes lists or strs: a name, a str constant, or (2026-11-29, agent proposal, not owner-confirmed) any expression whose value is a list or a str, which, like a name the loop rebinds, is held in a hidden local bound before the loop, left to right, as CPython evaluates zip()'s arguments and keeps the objects (an operand holding a comprehension is refused: bind it to a name first);
 it reads each by index while the index is below every length, the lengths read at each step left to right, so a
 list that grows in the loop is seen growing as CPython's list iterator sees it. zip's names are typed as the
 elements of the operands, from the type Pyrefly gives each operand in the `for` header. A dict or a set operand
