@@ -36,7 +36,7 @@ MATH_FUNCTIONS = {
 MATH_CONSTANTS = frozenset({"pi", "e", "inf", "nan", "tau"})
 TIME_FUNCTIONS = {"perf_counter": 0, "monotonic": 0, "time": 0, "sleep": 1}
 SCALAR_NAMES = ("int", "float", "bool")
-LIST_ELEMENTS = ("int", "float")             # `list[int]` and `list[float]` are the native lists
+LIST_ELEMENTS = ("int", "float", "bool")     # `list[int]`, `list[float]` and (tier S2c) `list[bool]`: native lists
 # builtin names a program must not rebind: the AOT mode compiles a call of each of these as the builtin
 BUILTINS_USED = frozenset({"print", "float", "range", "len", "abs", "min", "max", "int", "bool", "list",
                            "str", "repr", "ord", "chr",        # (str ... chr: tier S1)
@@ -235,6 +235,9 @@ class _Checker:
             return                          # (str: tier S1; bytes: tier S2c)
         elif allow_none and isinstance(ann, ast.Constant) and ann.value is None:
             return
+        elif self.library and _is_list_annotation(ann) and ann.slice.id == "bool":      # type: ignore[attr-defined]
+            self.rep.error(node, "aot/type", "list[bool]", f"{what} is a `list[bool]`, which a library's C ABI does "
+                           "not carry yet (a program has it: tier S2c)")
         elif _is_list_annotation(ann) or _is_str_list_annotation(ann) or _is_optional_str_annotation(ann):
             return
         elif _is_class_list_annotation(ann, self.class_names):

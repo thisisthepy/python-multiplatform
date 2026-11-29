@@ -220,7 +220,11 @@ def _is_unknown(spelled: str) -> bool:
 
 
 def _base(spelled: str) -> str:
-    """`Literal[1]` -> `int`, `Literal['a']` -> `str`, `Literal[True]` -> `bool`."""
+    """`Literal[1]` -> `int`, `Literal['a']` -> `str`, `Literal[True]` -> `bool`; and inside any type, a union of
+    literals with their base type is the base type (`list[Literal[0] | int]` -> `list[int]`: Pyrefly's type of an int
+    sum(), whose overload for an empty iterable gives the start 0)."""
+    if "Literal[" in spelled and "|" in spelled:
+        spelled = _merged_literals(spelled)
     m = LITERAL.match(spelled)
     if not m:
         return spelled
@@ -232,6 +236,35 @@ def _base(spelled: str) -> str:
     if value[:1] in ("b",) and value[1:2] in ("'", '"'):
         return "bytes"
     return "int"
+
+
+def _merged_literals(spelled: str) -> str:
+    """Each union of `spelled` (at any depth) with its literal members replaced by their base type and repeats
+    dropped; one member left is the type itself."""
+    def union(text: str) -> str:
+        members = _split_top_level(text, "|")
+        if len(members) == 1:
+            return inner(text.strip())
+        out: list[str] = []
+        for m in members:
+            t = inner(m.strip())
+            if t.startswith("typing.Literal["):
+                t = t[len("typing."):]
+            t = _base(t) if LITERAL.match(t) else t
+            if t not in out:
+                out.append(t)
+        return out[0] if len(out) == 1 else " | ".join(out)
+
+    def inner(text: str) -> str:
+        if LITERAL.match(text) or text.startswith("typing.Literal["):
+            return text
+        i = text.find("[")
+        if i < 0 or not text.endswith("]"):
+            return text
+        args = _split_top_level(text[i + 1:-1])
+        return text[:i + 1] + ", ".join(union(a) for a in args) + "]"
+
+    return union(spelled)
 
 
 def _mixed_element(spelled: str) -> str | None:

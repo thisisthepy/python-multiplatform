@@ -208,7 +208,39 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[Site]:
                 gen = ast.GeneratorExp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
                     target=ast.Name(id=v, ctx=ast.Store()), iter=it, ifs=[], is_async=0)])
                 out.append(Site(q, s, ast.copy_location(gen, it), call))
+    for site in out:
+        _wrap_reducers(site.comp, _names(dict(functions)[site.qname]) | {
+            n for x in out for n in _variables(x.comp)})
     return out
+
+
+def _wrap_reducers(comp: ast.expr, taken: set[str]) -> None:
+    """A sum() / any() / all() / min() / max() / sorted() of an iterable that is not a generator, in `comp`'s element
+    or a later clause's iterable: the same call of `(v for v in it)` with a fresh `v` (the same items in the same
+    order, so the same result and the same error), which `_nested` builds at each pass."""
+    k = 0
+    parts = [g.iter for g in getattr(comp, "generators", [])[1:]]
+    parts += [comp.key, comp.value] if isinstance(comp, ast.DictComp) else [getattr(comp, "elt", None)]
+    for part in parts:
+        if part is None:
+            continue
+        for c in ast.walk(part):
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in REDUCERS \
+                    and len(c.args) == 1 and not c.keywords \
+                    and not isinstance(c.args[0], (ast.GeneratorExp, ast.Starred)):
+                while True:
+                    k += 1
+                    v = f"item__w{k}"
+                    if v not in taken:
+                        taken.add(v)
+                        break
+                it = c.args[0]
+                gen = ast.GeneratorExp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
+                    target=ast.Name(id=v, ctx=ast.Store()), iter=it, ifs=[], is_async=0)])
+                c.args = [ast.fix_missing_locations(ast.copy_location(gen, it))]
+                for n in ast.walk(c.args[0]):
+                    if not hasattr(n, "lineno") and "lineno" in n._attributes:
+                        ast.copy_location(n, it)
 
 
 def _variables(comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> list[str]:

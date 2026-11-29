@@ -65,7 +65,8 @@ from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 # a native list type -> (the runtime's name for it, its element's C type, its element type)
-LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64)}
+LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
+        Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
@@ -3350,6 +3351,8 @@ class _Fn:
         if found is None:
             return "NULL"
         self.g.uses_str = True
+        if self.types.get(e.array) is Type.BOOL_ARRAY:
+            return self.pstr(f"tpa_bool_list_repr({found[0]}, @)")     # tier S2c: True / False
         return self.pstr(f"{lfn(self.kind(e.array), 'list_repr') if self.kind(e.array) != 'int' else 'tpa_int_list_repr'}"
                          f"({found[0]}, @)")
 
