@@ -3296,6 +3296,10 @@ class _Fn:
         return None
 
     def st_ListRemove(self, s: ir.ListRemove) -> None:
+        if self.types.get(s.array) is Type.LIST_LIST:             # tier S2c: the first row equal by value
+            self.emit(f"if (tpa_list_list_remove(v_{mangle(s.array)}, {self.list_item_c(s.value, s.array)})) "
+                      f"{self.fail()}")
+            return
         found = self.grow_list(s.array, "a remove")
         if found is None:
             return
@@ -3393,6 +3397,9 @@ class _Fn:
                                    + (" | ".join(has) or "0") + ", @)")
 
     def ev_ListCompare(self, e: ir.ListCompare) -> str:
+        if self.types.get(e.left) is Type.LIST_LIST:              # tier S2c: rows compared by value, in turn
+            op = ["EQ", "NE", "LT", "LE", "GT", "GE"].index(e.op.name)
+            return f"tpa_list_list_cmp(v_{mangle(e.left)}, v_{mangle(e.right)}, {op})"
         a = self.grow_list(e.left, "a comparison")
         b = self.grow_list(e.right, "a comparison")
         if a is None or b is None:
@@ -3422,6 +3429,15 @@ class _Fn:
                          f"({found[0]}, @)")
 
     def ev_ListSearch(self, e: ir.ListSearch) -> str:
+        if self.types.get(e.array) is Type.LIST_LIST:             # tier S2c: rows compared by value
+            lst, row = f"v_{mangle(e.array)}", self.list_item_c(e.value, e.array)
+            if e.op == "count":
+                return f"tpa_list_list_count({lst}, {row})"
+            if e.op == "in":
+                return f"tpa_list_list_contains({lst}, {row})"
+            t = self.tmp("int64_t")
+            self.emit(f"if (tpa_list_list_index({lst}, {row}, &{t})) {self.fail()}")
+            return t
         found = self.grow_list(e.array, f"list.{e.op}")
         if found is None:
             return "0"

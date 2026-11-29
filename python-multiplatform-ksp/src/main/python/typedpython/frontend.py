@@ -3878,6 +3878,8 @@ class _Lowerer:
             self.impure = True              # a list[str] changed through a name: an effect, as a store is
 
     def list_search_value(self, array: str, node: ast.expr, call: ast.AST) -> ir.Expr:
+        if self.list_type(array) == Type.LIST_LIST:      # tier S2c: a row, compared by value
+            return ir.Local(Type.I64_ARRAY, self.row_name(node))
         if self.list_type(array) == Type.DICT_LIST:
             raise Skip(call.lineno, f"`{_src(call)}`: searching a list of dicts compares dicts by value (identity first), "
                                     "which an AOT program does not do yet")
