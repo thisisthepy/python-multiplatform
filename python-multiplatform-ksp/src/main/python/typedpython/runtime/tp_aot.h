@@ -2898,6 +2898,20 @@ static inline TPA_UNUSED int tpa_i64_remove(tpa_i64_list *l, int64_t v)
 #endif
 
 /* `list(range(n))`: 0 .. n-1 (an empty list for n <= 0) */
+/* `list(r)` of a range (tier S2c): n elements, element i being start + i * step; each lies inside the range's
+ * bounds, so no step overflows. MemoryError on failure. */
+static inline int tpa_i64_range_list(int64_t start, int64_t n, int64_t step, tpa_i64_list **out)
+{
+    int64_t i;
+    if (tpa_i64_alloc(n, out)) {
+        return -1;
+    }
+    for (i = 0; i < (*out)->len; i++) {
+        (*out)->d[i] = (int64_t)((uint64_t)start + (uint64_t)i * (uint64_t)step);
+    }
+    return 0;
+}
+
 static inline int tpa_i64_iota(int64_t n, tpa_i64_list **out)
 {
     int64_t i;

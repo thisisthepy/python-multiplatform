@@ -2832,7 +2832,14 @@ class _Checker:
             fill = self.expr(fill, state)
             if element is not None:
                 self.slot(fill, element, "fill of NewArray")
-        return dataclasses.replace(e, length=length, fill=fill)
+        start, step = e.start, e.step
+        if (start is None) != (step is None) or (start is not None and not e.iota):
+            self.error(TYPE, "NewArray start and step come together, and only with iota")
+        if start is not None:
+            start, step = self.expr(start, state), self.expr(step, state)
+            self.slot(start, Type.I64, "start of NewArray")
+            self.slot(step, Type.I64, "step of NewArray")
+        return dataclasses.replace(e, length=length, fill=fill, start=start, step=step)
 
     def length_of(self, e: NewArray | CopyArray) -> tuple[int, int]:
         """The interval of the length of the array `e` creates (the operands are checked)."""

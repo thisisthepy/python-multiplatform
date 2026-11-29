@@ -499,6 +499,9 @@ class NewArray(Expr):
     length: Expr                   # I64
     fill: Expr | None = None       # element-typed; None when iota
     iota: bool = False
+    # tier S2c, AOT only: `list(r)` of a range, an iota whose element i is `start + i * step` (both I64; None: 0, 1)
+    start: Expr | None = None
+    step: Expr | None = None
 
 
 @dataclass(frozen=True)

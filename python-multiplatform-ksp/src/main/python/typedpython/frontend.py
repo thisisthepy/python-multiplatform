@@ -2289,6 +2289,13 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}` is {TYPE_NAME[self.arrays[node.id]]}, but {what} is "
                                  f"{TYPE_NAME[want]}")
             return ir.Local(want, node.id)
+        if self.info.aot and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == ranges.RANGE_LIST and len(node.args) == 3:
+            # tier S2c: `list(r)` of a range object (typedpython/ranges.py): its n items, start + i * step
+            if want != Type.I64_ARRAY:
+                raise Skip(line, f"`list()` of a range is a list of int, but {what} is {TYPE_NAME[want]}")
+            start, n, step = (self.value(a) for a in node.args)
+            return ir.NewArray(want, n, None, True, start, step)
         kind = _creation_kind(node)
         if kind == "iota":
             if not (self.builtin("list") and self.builtin("range")):

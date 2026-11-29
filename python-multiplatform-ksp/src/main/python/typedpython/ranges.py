@@ -14,12 +14,13 @@ AST the lowering reads, into what CPython computes for a range object:
     zip(r, ...), reversed(r)    the read loops.py makes at a position k below the length: r__lo1 + k * 3 (so a range
                                 is an operand of zip() / reversed(); `range(...)` there is held in a hidden name first)
     if r: / not r / bool(r)     r__lo1 < r__hi1 (a negative step: r__hi1 < r__lo1)
+    list(r)                     RANGE_LIST(r__lo1, r__n3, 3) (ir.NewArray with a start and a step: a new list of the
+                                items; `x = list(range(a, b, c))` holds the range in a hidden name first)
     print(r), str(r), repr(r)   f"range({r__lo1}, {r__hi1}, 3)" (`range(a, b)` for a step of 1); in an f-string the same
                                 parts, spliced in
 
 The loop a comprehension or an enumerate() makes over `r` is rewritten too (this pass runs after theirs). Anything
-else is refused naming the reason: a range object returned, sliced, in a list, compared, or given to
-list(); a name bound to a range and to anything else; a step that is not an int constant (the
+else is refused naming the reason: a range object returned, sliced, in a list or compared; a name bound to a range and to anything else; a step that is not an int constant (the
 lowering of a `for` over a range needs a constant step) or is 0 (CPython raises ValueError at run time; refused at
 compile time here); a binding whose arguments read the name itself; `x in r` of an `x` that is not a name or a
 constant (it is read twice).
@@ -33,6 +34,7 @@ from typedpython import comprehensions
 
 Kinds = comprehensions.Kinds
 RANGE_INDEX = "__tp_rangeindex"     # `RANGE_INDEX(i, n)`: the position i of a range of length n (ir.RangeIndex)
+RANGE_LIST = "__tp_rangelist"       # `RANGE_LIST(start, n, step)`: `list(r)`, a new list of the range's n items
 
 _USES = ("an AOT program uses a range object by a `for` loop, len(), `in`, an index, zip() / reversed(), its truth and "
          "print / str / repr / an f-string")
@@ -60,6 +62,10 @@ def _int_constant(e: ast.expr) -> int | None:
 
 def _load(n: str) -> ast.Name:
     return ast.Name(id=n, ctx=ast.Load())
+
+
+def _store(n: str) -> ast.Name:
+    return ast.Name(id=n, ctx=ast.Store())
 
 
 class _Range:
@@ -232,6 +238,9 @@ class _Uses(ast.NodeTransformer):
             made = {"len": self.r.length, "bool": self.r.truth, "str": self.r.text, "repr": self.r.text}.get(f.id)
             if made is not None:
                 return ast.copy_location(made(), node)
+            if f.id == "list":
+                return ast.copy_location(ast.Call(func=_load(RANGE_LIST), args=[
+                    _load(self.r.lo), self.r.length(), self.r.step_expr()], keywords=[]), node)
         if isinstance(f, ast.Name) and f.id == "print":
             node.args = [ast.copy_location(self.r.text(), a) if self.r.is_me(a) else a for a in node.args]
         return self.generic_visit(node)
@@ -412,6 +421,27 @@ def _fresh(base: str, taken: set[str], counter: dict[str, int], q: str) -> str:
             return name
 
 
+def _held_lists(fn: ast.FunctionDef) -> None:
+    """`x = list(range(a, b[, c]))` (more than one argument; `list(range(n))` is a list creation of its own): the
+    range held in a hidden name bound just before, `x = list(h)`, which is then rewritten as any range name is."""
+    taken = comprehensions._names(fn)
+    k = 0
+    for s in [s for s in ast.walk(fn) if isinstance(s, ast.Assign)]:
+        v = s.value
+        if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "list" and len(v.args) == 1
+                and not v.keywords and _is_range(v.args[0]) and len(v.args[0].args) > 1):  # type: ignore[attr-defined]
+            continue
+        while True:
+            k += 1
+            h = f"h__l{k}"
+            if h not in taken:
+                taken.add(h)
+                break
+        bind = comprehensions._located(ast.Assign(targets=[_store(h)], value=v.args[0]), s)
+        v.args = [ast.copy_location(_load(h), v.args[0])]
+        comprehensions._replace(fn, s, [bind, s])               # type: ignore[list-item]
+
+
 def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple[Kinds, dict[str, str]]:
     """Rewrite every range object of the functions in place (see the module docstring): the kinds with the hidden
     bounds added, and the problems (IR function name -> "line N: ...")."""
@@ -419,6 +449,7 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
     problems: dict[str, str] = {}
     params = _range_params(functions)
     for q, fn in functions:
+        _held_lists(fn)
         names = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign) and len(s.targets) == 1
                         and isinstance(s.targets[0], ast.Name) and _is_range(s.value)})
         mine = sorted(params.get(fn.name, set()) if "." not in q else set(), reverse=True)

@@ -2682,6 +2682,28 @@ static TPA_UNUSED int tpa_int_list_remove(tpa_int_list *l, tpa_int v)
 #endif
 
 /* `list(range(n))` as a big-capable list: 0 .. n-1 (an empty list for n <= 0). */
+/* `list(r)` of a range with a big-capable bound (tier S2c): element i is start + i * step, each its own reference
+ * (start and step are borrowed). MemoryError on failure. */
+static inline int tpa_int_list_range_list(tpa_int start, int64_t n, tpa_int step, tpa_int_list **out)
+{
+    int64_t i;
+    tpa_int cur = start;
+    if (tpa_int_list_alloc(n, out)) {
+        return -1;
+    }
+    for (i = 0; i < (*out)->len; i++) {
+        if (i == 0) {
+            tpa_int_retain(start);
+        } else if (tpa_int_add(cur, step, &cur) != 0) {
+            tpa_int_list_release(*out);
+            *out = NULL;
+            return -1;
+        }
+        (*out)->d[i] = cur;
+    }
+    return 0;
+}
+
 static inline int tpa_int_list_iota(int64_t n, tpa_int_list **out)
 {
     int64_t i;

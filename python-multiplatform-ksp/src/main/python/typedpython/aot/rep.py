@@ -609,6 +609,9 @@ class Representation:
         if isinstance(value, ir.NewArray) and not value.iota and value.fill is not None \
                 and value.fill.type is Type.I64 and self._of(r, value.fill) == TAGGED:
             return self.mark_big(key, r.name, cur, "creates it as `[v] * n` with a TAGGED `v`")
+        if isinstance(value, ir.NewArray) and value.start is not None and value.step is not None \
+                and TAGGED in (self._of(r, value.start), self._of(r, value.step)):
+            return self.mark_big(key, r.name, cur, "creates it as `list(r)` of a range with a TAGGED bound")
         if isinstance(value, ir.ListDisplay) and any(v.type is Type.I64 and self._of(r, v) == TAGGED
                                                      for v in value.elements):
             return self.mark_big(key, r.name, cur, "creates it as a display with a TAGGED element")
