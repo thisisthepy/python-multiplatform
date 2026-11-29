@@ -1294,3 +1294,28 @@ def test_a_comprehension_in_the_element_or_a_later_clause(tmp_path: Path):
     comprehension or in the iterable of a later clause: built anew at each pass of the outer loop, just before the
     statement that reads it, as CPython evaluates it there. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, NESTED_COMPS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
+
+
+SUM_LITERALS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    a = [sum(v * x for v in xs) for x in xs]
+    b = sum(xs)
+    c = [sum(xs) + i for i in range(len(xs))]
+    d = {x: sum(v for v in xs if v < x) for x in xs}
+    print(a, b, c, d)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_the_type_pyrefly_gives_a_sum_is_an_int(tmp_path: Path):
+    """Pyrefly types an int sum() as `Literal[0] | int` (its overload for an empty iterable); a union of int literals
+    and int is the type int, so the lists and dicts holding sums need no annotation. Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, SUM_LITERALS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
