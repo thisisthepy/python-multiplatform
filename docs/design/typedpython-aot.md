@@ -553,7 +553,7 @@ typedpython/ranges.py) is its start and stop in hidden int locals, its length co
 constant step; a `for` loop over it (also in a comprehension or an enumerate()), len(), `in`, its truth and its
 repr (print, str, repr, an f-string) are rewritten into what CPython computes. A step that is not an int
 constant, a step of 0 (CPython's ValueError at run time, refused at compile time here), a name bound to a range
-and to anything else, and any other use (passing, returning, indexing, list(), zip(), reversed()) are refused.
+and to anything else, and any other use (passing, returning, indexing, list()) are refused. A range (a name bound to one, or `range(...)` itself, held in a hidden name) is an operand of zip() and reversed() (2026-11-29, agent proposal, not owner-confirmed): the read at position k is start + k * step.
 `sum(it[, start])`, `any(it)` and `all(it)` bound to a name or returned are the loop each means over any iterable a
 `for` loop takes (typedpython/comprehensions.py): an int sum adds as CPython's int path does; a float sum takes a
 float constant start (with the default int start an empty sum is the int 0, which a float cannot hold) and adds
