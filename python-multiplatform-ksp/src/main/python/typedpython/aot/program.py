@@ -460,9 +460,8 @@ class _Checker:
             self.stmt(b)
 
     def counted_loop(self, s: ast.For, it: ast.Call) -> None:
-        """Tier S2c: `for i, x in enumerate(it[, start])` (start an int constant) and `for a, b in zip(xs, ys, ...)` (names
-        of lists or strs, which the front end checks), each unpacked into names; `for x in reversed(xs)` (a name of a
-        list or a str)."""
+        """Tier S2c: `for i, x in enumerate(it[, start])` (start an int constant) and `for a, b in zip(xs, ys, ...)` (lists
+        or strs, which the front end checks), each unpacked into names; `for x in reversed(xs)` (a list or a str)."""
         n = it.func.id                                                  # type: ignore[attr-defined]
         if it.keywords:
             self.rep.error(it, "aot/call", n, f"{n}() takes no keyword argument in an AOT program")
@@ -489,20 +488,15 @@ class _Checker:
             self.rep.error(it, "aot/call", n, "zip() takes one or more lists or strs")
             return
         for a in it.args:
-            if not (isinstance(a, ast.Name) or (isinstance(a, ast.Constant) and isinstance(a.value, str))):
-                self.rep.error(a, "aot/call", n, f"{n}() takes names of lists or strs (or a str constant) in an AOT "
-                                                 "program")
-            self.expr(a)
+            if n != "enumerate" and isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range":
+                for x in a.args:                # a range operand: held as a range object (loops.py, ranges.py)
+                    self.expr(x)
+                continue
+            self.expr(a)        # (any list or str expression: loops.py holds it in a hidden local, the front end types it)
         if n == "zip" and not (isinstance(s.target, ast.Tuple) and len(s.target.elts) == len(it.args)
                 and all(isinstance(e, ast.Name) for e in s.target.elts)):
             self.rep.error(s, "aot/statement", "for", f"zip() of {len(it.args)} is unpacked into {len(it.args)} names "
                                                      "in an AOT program (`for a, b in zip(xs, ys)`)")
-        bound = {x.id for b in s.body for x in ast.walk(b) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
-        bound |= {e.id for e in ast.walk(s.target) if isinstance(e, ast.Name)}
-        for a in it.args:
-            if isinstance(a, ast.Name) and a.id in bound:
-                self.rep.error(a, "aot/statement", "for", f"the loop rebinds `{a.id}`, which {n}() reads: CPython's {n} "
-                                                         f"keeps the object it was given, an AOT {n} reads the name")
         if s.orelse:
             self.rep.error(s.orelse[0], "aot/statement", "for-else", "`else` on a loop is outside the first AOT step")
         for b in s.body:

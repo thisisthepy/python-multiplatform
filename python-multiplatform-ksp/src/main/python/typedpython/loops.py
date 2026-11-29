@@ -21,8 +21,11 @@ the AST the lowering reads, into the loop it means (and so is one over `reversed
   `continue` counts; `i` is bound each step, so after the loop it holds the last count (and keeps its old value when
   the loop does not run), as in CPython. The start is an int constant (aot/program.py checks it), so evaluating it
   before the iterable is not observable.
-* zip: each operand is the name of a list or a str (aot/program.py checks it is a name the loop does not rebind; the
-  lowering refuses a dict or a set at the subscripts this pass marks, `tp_zip`). The length is read at every step, the
+* zip: each operand is a list or a str (the lowering refuses a dict or a set at the subscripts this pass marks,
+  `tp_zip`). An operand that is an expression, or a name the loop rebinds, is first held in a hidden local `h__...`,
+  bound before the loop, left to right, as CPython evaluates zip()'s arguments and keeps the objects (`_hold`); its type
+  is the one Pyrefly gives the expression (by its span; in a comprehension through the comprehension's probe). An
+  operand that holds a comprehension is refused (it would be held after the comprehension pass ran). The length is read at every step, the
   operands left to right: a list iterator reads its list's length at every `next`, and zip stops at the first operand
   that is exhausted, so a list that grows or shrinks in the loop is seen doing so as CPython sees it. The elements are
   read in the order zip reads them.
@@ -33,7 +36,7 @@ the AST the lowering reads, into the loop it means (and so is one over `reversed
                                              k__r1 = k__r1 - 1
                                              body
 
-* reversed: the operand is the name of a list or a str (or a str constant) the loop does not rebind, read by index
+* reversed: the operand is a list or a str (held as zip's are when it is not a name the loop leaves alone), read by index
   from its end; the index is checked against the length at every step, as CPython's reversed list iterator checks
   it, so a list that shrinks in the loop ends it early and one that grows is not seen growing.
 
@@ -62,11 +65,11 @@ def _indexed(f: ast.For) -> ast.Call | None:
     return None
 
 
-def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.Name]:
-    """The name operands of the zip() and reversed() loops of the functions, whose types `rewrite` needs (at their
-    load in the `for` header)."""
+def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.expr]:
+    """The operands of the zip() and reversed() loops of the functions (but a str constant), whose types `rewrite`
+    needs (at their load in the `for` header; an expression by its whole span)."""
     return [a for _, fn in functions for f in ast.walk(fn) if isinstance(f, ast.For) and (c := _indexed(f)) is not None
-            for a in c.args if isinstance(a, ast.Name)]
+            for a in c.args if not (isinstance(a, ast.Constant) and isinstance(a.value, str))]
 
 
 def _element(spelled: str | None, operand: ast.expr) -> str | None:
@@ -79,6 +82,8 @@ def _element(spelled: str | None, operand: ast.expr) -> str | None:
         return "str"
     if spelled.startswith("list[") and spelled.endswith("]"):
         return spelled[5:-1]
+    if spelled == "range":
+        return "int"                    # (ranges.py reads its item at the loop's position: start + position * step)
     return None
 
 
@@ -193,6 +198,12 @@ def _round(q: str, fn: ast.FunctionDef, loops: list[ast.For], out: Kinds, proble
                 taken.add(fresh)
                 break
         target, operands = f.target, f.iter.args                   # type: ignore[attr-defined]
+        held: list[ast.stmt] = []
+        if kind != "enumerate":
+            held = _hold(q, f, operands, out, problems, types, taken, counter, kind)
+            if held is None:
+                continue
+            operands = f.iter.args                                 # type: ignore[attr-defined]
         new = _rewrite(f, kind, fresh)
         if new is None:
             continue
@@ -214,4 +225,44 @@ def _round(q: str, fn: ast.FunctionDef, loops: list[ast.For], out: Kinds, proble
                                     "an operand is a list or a str")
                 break
             mine.setdefault(t.id, []).append((f.lineno, elem))
-        comprehensions._replace(fn, f, new)
+        comprehensions._replace(fn, f, held + new)
+
+
+def _hold(q: str, f: ast.For, operands: list[ast.expr], out: Kinds, problems: dict[str, str], types: dict[int, str],
+          taken: set[str], counter: dict[str, int], kind: str) -> list[ast.stmt] | None:
+    """The operands of zip() / reversed() that the rewritten loop could not read by name, each held in a hidden local
+    bound before the loop, left to right (CPython evaluates the call's arguments, then the loop runs): an expression,
+    and a name the loop rebinds (CPython's iterator keeps the object it was given). The bindings, the operands
+    replaced in `f.iter`; None after a problem. The local's type is the operand's, a list or a str."""
+    bound = {x.id for b in f.body for x in ast.walk(b) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+    bound |= {e.id for e in ast.walk(f.target) if isinstance(e, ast.Name)}
+    out_stmts: list[ast.stmt] = []
+    new_args: list[ast.expr] = []
+    for a in operands:
+        if _operand(a) and not (isinstance(a, ast.Name) and a.id in bound):
+            new_args.append(a)
+            continue
+        if any(isinstance(n, (*comprehensions.COMPS, ast.GeneratorExp, ast.Lambda)) for n in ast.walk(a)):
+            problems.setdefault(q, f"line {f.lineno}: `{ast.unparse(a)}`: an operand of {kind}() holds no "
+                                   "comprehension in an AOT program yet (bind it to a name first)")
+            return None
+        spelled = types.get(id(a)) or types.get((a.lineno, ast.unparse(a)))     # type: ignore[call-overload]
+        if spelled is None or _element(spelled, a) is None:
+            problems.setdefault(q, f"line {f.lineno}: `{ast.unparse(a)}` is a {spelled or 'value of an unknown type'}: "
+                                   f"{kind}() reads its operands by index in an AOT program, so an operand is a list "
+                                   "or a str")
+            return None
+        while True:
+            counter[q] = counter.get(q, 0) + 1
+            h = f"h__{kind[0]}{counter[q]}"
+            if h not in taken:
+                taken.add(h)
+                break
+        if spelled != "range":          # (a held range object is its bounds, which ranges.py types)
+            out.setdefault(q, {})[h] = [(f.lineno, spelled)]
+        out_stmts.append(comprehensions._located(ast.Assign(targets=[_name(h, ast.Store())], value=a), f))
+        held = _name(h, ast.Load())
+        types[id(held)] = spelled
+        new_args.append(held)
+    f.iter.args = new_args                                         # type: ignore[attr-defined]
+    return out_stmts

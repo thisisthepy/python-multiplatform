@@ -1328,7 +1328,7 @@ def _annotation_kind(annotation: ast.expr) -> str:
 def _inferred_kinds(
     path: Path, source: str, tree: ast.Module, functions: list[tuple[str, ast.FunctionDef]],
     comp_sites: "list[comprehensions.Site] | None" = None, comp_types: dict[tuple[int, str], str] | None = None,
-    loop_sites: list[ast.Name] | None = None, loop_types: dict[int, str] | None = None,
+    loop_sites: list[ast.expr] | None = None, loop_types: dict[int, str] | None = None,
 ) -> dict[str, dict[str, list[tuple[int, str]]]]:
     """IR function name -> local -> [(line, base type)] for every unannotated assignment (Pyrefly). AOT mode, tier
     S2c: with `comp_sites`, also the type of each comprehension variable at its probe, into `comp_types`; with
@@ -1350,15 +1350,31 @@ def _inferred_kinds(
         roots = pyrefly.import_roots([str(path)])
         report = pyrefly.run([Path(copy)], [Path(work) / "0", Path(copy).parent, *roots])
         types = report.expression_types.get(copy, {})
+        spans = report.expression_spans.get(copy, {})
 
     if loop_types is not None:
         for a in loop_sites or []:
-            if (a.lineno, a.col_offset + 1) in types:
-                loop_types[id(a)] = rebinding._base(types[(a.lineno, a.col_offset + 1)])
+            if isinstance(a, ast.Name):
+                if (a.lineno, a.col_offset + 1) in types:
+                    loop_types[id(a)] = rebinding._base(types[(a.lineno, a.col_offset + 1)])
+                continue
+            # an expression operand (tier S2c): by its whole span, since a name can start at the same place
+            at = (a.lineno, a.col_offset + 1, a.end_lineno, (a.end_col_offset or 0) + 1)
+            if at in spans:
+                loop_types[id(a)] = rebinding._base(spans[at])
+                # the loop a comprehension's rewrite makes holds a copy of the operand, found by its line and text
+                loop_types[(a.lineno, ast.unparse(a))] = loop_types[id(a)]  # type: ignore[index]
     if comp_types is not None:
         for key, at in placed.items():
             if at in types:
                 comp_types[key] = rebinding._base(types[at])
+        if loop_types is not None:
+            # tier S2c: an expression operand of a zip() / reversed() in a comprehension, for the loop its rewrite
+            # makes (which holds a copy of the operand, found by its line and text)
+            for site in comp_sites or []:
+                for label, op in comprehensions.operand_probes(site.comp):
+                    if (id(site.comp), label) in comp_types:
+                        loop_types[(op.lineno, ast.unparse(op))] = comp_types[(id(site.comp), label)]  # type: ignore[index]
     found: dict[str, dict[str, list[tuple[int, str]]]] = {}
     for p in probes:
         a = p.assignment
