@@ -214,6 +214,93 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[Site]:
     return out
 
 
+def _inline_candidate(e: ast.AST) -> bool:
+    """What `hoist_inline` binds to a hidden name: a list / set / dict comprehension, or a reducer call (of a
+    generator or of any iterable) without a key."""
+    if isinstance(e, COMPS):
+        return True
+    return isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in REDUCERS and len(e.args) >= 1 \
+        and not isinstance(e.args[0], ast.Starred) and not any(k.arg == "key" for k in e.keywords) \
+        and not (e.func.id in ("min", "max") and len(e.args) != 1)
+
+
+def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> None:
+    """A comprehension or a reducer call (`_inline_candidate`) inside an expression of a simple statement (an
+    expression statement, an assignment, an augmented assignment, a return), not its whole value: bound to a hidden
+    name in a statement just before (`tp_hoisted`), which `sites` then finds as any comprehension bound to a name.
+    `sep.join(gen)` joins the list the generator makes, so its generator is a list comprehension first. Left as it is
+    when a call with an effect is evaluated before it (it would run after), or when it is in a part CPython may skip
+    (an if-else branch, an and / or operand after the first)."""
+    for q, fn in functions:
+        taken = _names(fn)
+        k = 0
+        for s in [s for s in _own_statements(fn) if isinstance(s, (ast.Expr, ast.Assign, ast.AugAssign, ast.Return,
+                                                                     ast.AnnAssign))]:
+            value = getattr(s, "value", None)
+            if value is None:
+                continue
+            for c in ast.walk(value):          # `sep.join(gen)`: the list the generator makes
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "join" \
+                        and len(c.args) == 1 and isinstance(c.args[0], ast.GeneratorExp):
+                    g = c.args[0]
+                    c.args = [ast.copy_location(ast.ListComp(elt=g.elt, generators=g.generators), g)]
+            whole = value if isinstance(s, (ast.Assign, ast.AnnAssign, ast.Return)) else None
+            found: list[ast.expr] = []
+
+            def collect(e: ast.AST) -> None:
+                if e is not whole and _inline_candidate(e):
+                    found.append(e)                                      # type: ignore[arg-type]
+                    return
+                if isinstance(e, (ast.Lambda, ast.GeneratorExp, *COMPS)):
+                    return
+                if isinstance(e, ast.IfExp):
+                    collect(e.test)
+                    return
+                if isinstance(e, ast.BoolOp):
+                    collect(e.values[0])
+                    return
+                for child in ast.iter_child_nodes(e):
+                    collect(child)
+
+            collect(value)
+            if not found:
+                continue
+            # (ids of expression nodes only: the Load / Store contexts are objects shared by every node)
+            inside = {id(n) for c in found for n in ast.walk(c) if isinstance(n, ast.expr)}
+
+            def runs_before(c: ast.expr) -> bool:
+                """A call with an effect that CPython evaluates before `c` (one written before it that does not
+                hold it: a call that holds it runs after its arguments)."""
+                mine = {id(x) for x in ast.walk(c) if isinstance(x, ast.expr)}
+                return any(isinstance(n, ast.Call) and id(n) not in inside
+                           and not any(id(x) in mine for x in ast.walk(n))
+                           and (n.lineno, n.col_offset) < (c.lineno, c.col_offset)
+                           and not (isinstance(n.func, ast.Name) and n.func.id in _PURE_CALLS)
+                           for n in ast.walk(value))
+
+            if any(runs_before(c) for c in found):
+                continue
+            pre: list[ast.stmt] = []
+            for c in found:
+                while True:
+                    k += 1
+                    h = f"h__i{k}"
+                    if h not in taken:
+                        taken.add(h)
+                        break
+                bind = _located(ast.Assign(targets=[ast.Name(id=h, ctx=ast.Store())], value=c), s)
+                bind.tp_hoisted = True                                  # type: ignore[attr-defined]
+                pre.append(bind)                                        # type: ignore[arg-type]
+                held = ast.copy_location(ast.Name(id=h, ctx=ast.Load()), c)
+                for parent in ast.walk(s):
+                    for name, v in ast.iter_fields(parent):
+                        if v is c:
+                            setattr(parent, name, held)
+                        elif isinstance(v, list) and any(x is c for x in v):
+                            setattr(parent, name, [held if x is c else x for x in v])
+            _replace(fn, s, pre + [s])
+
+
 def _wrap_reducers(comp: ast.expr, taken: set[str]) -> None:
     """A sum() / any() / all() / min() / max() / sorted() of an iterable that is not a generator, in `comp`'s element
     or a later clause's iterable: the same call of `(v for v in it)` with a fresh `v` (the same items in the same
@@ -292,6 +379,12 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
             head += bound + "tp_key__p, "
             offsets[KEY] = pos + len(bound.encode())
             pos += len(bound.encode()) + len("tp_key__p, ".encode())
+        if getattr(site.stmt, "tp_hoisted", False):
+            # the hidden name's type: the whole value, typed through a name (`hoist_inline`)
+            bound = f"(tp_op__p := {ast.unparse(site.stmt.value)}), "    # type: ignore[attr-defined]
+            head += bound + "tp_op__p, "
+            offsets["<whole>"] = pos + len(bound.encode())
+            pos += len(bound.encode()) + len("tp_op__p, ".encode())
         for label, text_of in inner_probes(site.comp):
             bound = f"(tp_op__p := {text_of}), "
             head += bound + "tp_op__p, "
@@ -384,7 +477,7 @@ def _nested(comp: ast.expr) -> list[ast.expr]:
         inner = collect(elt)
         if not inner:
             continue
-        inside = {id(n) for c in inner for n in ast.walk(c)}
+        inside = {id(n) for c in inner for n in ast.walk(c) if isinstance(n, ast.expr)}
         others = [n for n in ast.walk(elt) if id(n) not in inside and isinstance(n, ast.Call)]
         if all(isinstance(c.func, ast.Name) and c.func.id in _PURE_CALLS for c in others):
             found += inner
@@ -483,6 +576,12 @@ def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kin
         if site.qname in out.problems:
             continue
         try:
+            if getattr(site.stmt, "tp_hoisted", False):
+                spelled = types.get((id(site.comp), "<whole>"))
+                if spelled is None:
+                    raise _Problem(site.stmt.lineno, f"`{ast.unparse(site.stmt.value)}`: its type is not known")  # type: ignore[attr-defined]
+                h = site.stmt.targets[0].id                                 # type: ignore[attr-defined]
+                out.kinds.setdefault(site.qname, {})[h] = [(site.stmt.lineno, spelled)]
             pre = _hoist_inners(site, by_function[site.qname], out, types, taken[site.qname], counter)
             later = _hoist_nested(site, by_function[site.qname], out, types, taken[site.qname], counter)
             new = pre + _rewrite_site(site, by_function[site.qname], out.kinds.setdefault(site.qname, {}), types,

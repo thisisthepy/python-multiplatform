@@ -418,11 +418,6 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
 
 
 @pytest.mark.parametrize("body, reason", [
-    # a comprehension is the value of an assignment to a name or of a return
-    ("    xs = [1, 2]\n    print([x for x in xs])\n", "bind it to a name"),
-    ("    xs = [1, 2]\n    n = len([x for x in xs])\n    print(n)\n", "bind it to a name"),
-    # a generator expression argument is the loop it means only where the call is bound to a name or returned
-    ("    xs = [1, 2]\n    print(sum(x for x in xs))\n", "value of an assignment"),
     # a name bound inside it (`:=`) leaks to the enclosing scope in CPython; `:=` is outside the AOT mode anyway
     ("    xs = [1, 2]\n    ys = [(y := x) for x in xs]\n    print(ys)\n", "NamedExpr"),
     # enumerate and zip are the iterable of a loop, unpacked into names
@@ -445,6 +440,8 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(r[0:2])\n", "bind the slice to a name"),
+    ("    xs = [1, 2]\n    print(g(1), [x for x in xs])\n\n\ndef g(n: int) -> int:\n    print(n)\n    return n\n",
+     "comprehension"),
     ("    xs = [1, 2]\n    ys = [x if x > 5 else min(z for z in xs if z > 9) for x in xs]\n    print(ys)\n",
      "a comprehension holds no comprehension"),
     ("    print(g(3))\n\n\ndef g(n: int) -> range:\n    return range(n)\n", "bind it to a name first"),
@@ -452,19 +449,16 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
     ("    r = range(1, 5, 0)\n    print(len(r))\n", "must not be zero"),
     # sum(), any(), all() of an iterable are bound to a name or returned; a float sum has a float start
-    ("    xs = [1, 2]\n    print(sum(xs))\n", "bind it to a name"),
     ("    xs = [1.5, 2.5]\n    s = sum(xs)\n    print(s)\n", "sum(xs, 0.0)"),
     ("    xs = ['a']\n    s = sum(xs)\n    print(s)\n", "sum() of"),
     ("    xs = [1.5, 2.5]\n    s: float = sum(xs)\n    print(s)\n", "sum(xs, 0.0)"),
     ("    xs = [1, 2]\n    s = any(xs, xs)\n    print(s)\n", "one argument"),
     # min() and max() of an iterable are bound to a name or returned; default= is a constant or a name
     # of the items' type
-    ("    xs = [1, 2]\n    print(min(xs))\n", "bind it to a name"),
     ("    xs = [1, 2]\n    m = max(xs, default=None)\n    print(m)\n", "default"),
     ("    xs = [1, 2]\n    m = max(xs, default=len(xs))\n    print(m)\n", "default"),
     ("    xs = [1.5]\n    m = min(xs, default=0)\n    print(m)\n", "default"),
     # sorted() bound to a name or returned
-    ("    xs = [1, 2]\n    print(sorted(xs))\n", "bind it to a name"),
     ("    xs = [1, 2]\n    ys = sorted(xs, reverse=len(xs) > 1)\n    print(ys)\n", "reverse"),
     # (found here: a comprehension over a list[float] was refused, and float() of a str reached the verifier)
     ("    w = '1.5'\n    x = float(w)\n    print(x)\n", "float() of a str"),
@@ -1479,3 +1473,39 @@ def test_a_slice_of_a_range_with_a_run_time_step(tmp_path: Path):
     owner-confirmed."""
     _compare(tmp_path, VAR_STEP_SLICES, [["0", "20", "1", "4"], ["20", "0", "-2", "100"], ["5", "5", "0", "0"],
                                          ["-7", "30", "-100", "-1"]])
+
+
+INLINE_COMPS = """
+import sys
+
+
+def tag(n: int) -> str:
+    print("tag", n)
+    return "#" + str(n)
+
+
+def spread(xs: list[int]) -> int:
+    return max(xs) - min(xs)
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    print(sum(x for x in xs), len([x for x in xs if x > 1]))
+    print(",".join(str(x) for x in xs))
+    n = len([x for x in xs if x % 2 == 0]) + 1
+    total = 0
+    total += sum(x * x for x in xs)
+    print(n, total, any(x > 3 for x in xs), sorted(xs, reverse=True), spread(xs))
+    print(tag(sum(xs)), len(xs))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_comprehension_or_reducer_inside_an_expression(tmp_path: Path):
+    """A comprehension, a sum() / any() / all() / min() / max() / sorted(), or str.join() of a generator, inside an
+    expression of a simple statement: built first into a hidden name, unless something with an effect is evaluated
+    before it or it is in a part CPython may skip. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, INLINE_COMPS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
