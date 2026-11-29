@@ -1319,3 +1319,31 @@ def test_the_type_pyrefly_gives_a_sum_is_an_int(tmp_path: Path):
     and int is the type int, so the lists and dicts holding sums need no annotation. Agent proposal, not
     owner-confirmed."""
     _compare(tmp_path, SUM_LITERALS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
+
+
+BOOL_SUMS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    a = sum(x > 2 for x in xs)
+    b = sum(x % 2 == 0 for x in xs)
+    c = [sum(z > x for z in xs) for x in xs]
+    t = True
+    d = t + t
+    e = t * 3 - (xs[0] > 1)
+    f = t / 2
+    g = 1.5 + (len(xs) > 2)
+    print(a, b, c, d, e, f, g)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_sum_of_bools_and_arithmetic_on_bool(tmp_path: Path):
+    """A bool is an int in arithmetic (True + True == 2): sum() of bools counts the true ones, and `+ - * / // % **`
+    with a bool operand computes with 0 or 1. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, BOOL_SUMS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])

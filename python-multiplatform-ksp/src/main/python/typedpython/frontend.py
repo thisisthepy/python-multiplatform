@@ -4785,6 +4785,14 @@ class _Lowerer:
                 if rt == Type.BOOL:
                     right = ir.BoolToInt(Type.I64, right)
                     rt = Type.I64
+            else:
+                # tier S2c: a bool is the int 0 or 1 in arithmetic (`True + True == 2`, `sum()` of bools)
+                if lt == Type.BOOL:
+                    left = ir.BoolToInt(Type.I64, left)
+                    lt = Type.I64
+                if rt == Type.BOOL:
+                    right = ir.BoolToInt(Type.I64, right)
+                    rt = Type.I64
         if Type.BOOL in (lt, rt) or Type.NONE in (lt, rt):
             raise Skip(node.lineno, f"arithmetic on {TYPE_NAME[Type.BOOL if Type.BOOL in (lt, rt) else Type.NONE]} "
                                     f"in `{_src(node)}` is not supported")
