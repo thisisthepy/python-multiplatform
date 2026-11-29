@@ -441,7 +441,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    r = reversed(xs)\n    print(r)\n", "reversed"),
     # an operand of zip() / reversed() is a list or a str, also when it is an expression
     ("    d = {1: 2}\n    xs = [1, 2]\n    for a, b in zip(xs, dict(d)):\n        print(a, b)\n", "a list or a str"),
-    ("    xs = [1, 2]\n    for a, b in zip(xs, [x for x in xs]):\n        print(a, b)\n", "bind it to a name"),
+    ("    xs = [1, 2]\n    for a, b in zip(xs, {x for x in xs}):\n        print(a, b)\n", "bind it to a name"),
     # a range parameter is not rebound; range(...) passed to one is of names and constants
     ("    print(g(range(3)))\n\n\ndef g(r: range) -> int:\n    r = range(2)\n    return len(r)\n", "bound again"),
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
@@ -1183,3 +1183,33 @@ def test_a_range_returned_from_a_function(tmp_path: Path):
     """A function annotated `-> range` returns a range object: its start, stop and step, which the caller binds
     to a name (or loops over) as a range of a step known only at run time. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, RANGE_RETURNS, [["0"], ["4"], ["9"], ["-2"]])
+
+
+ZIP_COMPS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    word = sys.argv[2]
+    for a, b in zip([x * 2 for x in xs if x > 1], xs):
+        print(a, b)
+    for c in reversed([w.upper() for w in word]):
+        print(c)
+    for i, (a, c) in enumerate(zip(xs, [str(x) + "!" for x in xs])):
+        print(i, a, c)
+    for y in reversed([x for x in xs if x % 2 == 0]):
+        xs = [y]
+        print(y, xs)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_comprehension_is_an_operand_of_zip_and_reversed(tmp_path: Path):
+    """A list comprehension as an operand of zip() or reversed() in a `for` header: built before the loop into a
+    hidden name, as CPython evaluates the call's arguments, each variable typed at a load of it. Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, ZIP_COMPS, [["1", "a"], ["3,1,2,4", "xyz"], ["5,4", ""]])
