@@ -269,8 +269,8 @@ class GCSchedulingMeasurementTest {
             """
             import ctypes
 
-            _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_char_p)(${python.native.ffi.UpcallStub.resolveHandleStubAddr})
-            _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_long, ctypes.py_object)(
+            _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_char_p)(${python.native.ffi.UpcallStub.resolveHandleStubAddr})
+            _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_longlong, ctypes.py_object)(
                 ${python.native.ffi.UpcallStub.invokeWithArgsStubAddr}
             )
 

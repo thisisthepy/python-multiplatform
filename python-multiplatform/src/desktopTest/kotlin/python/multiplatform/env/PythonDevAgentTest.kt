@@ -31,7 +31,7 @@ class PythonDevAgentTest {
             val overlay = Files.createTempDirectory("pmp-devagent").toFile()
             Python3.exec(
                 "__import__('sys').modules['__main__'].__dict__['_pmp_devagent_test'] = " +
-                    "__import__('${PythonDevAgent.MODULE}').start(0, '$token', '${overlay.absolutePath}')",
+                    "__import__('${PythonDevAgent.MODULE}').start(0, '$token', '${overlay.invariantSeparatorsPath}')",
             )
             val port = PythonTestFixture.eval("_pmp_devagent_test.port").toString().toInt()
             try {
