@@ -357,7 +357,12 @@ class _Checker:
                                                  or _is_dict_list_annotation(s.annotation)
                                                  or _is_list_list_annotation(s.annotation)
                                                  or _list_class_name(s.annotation, self.class_names))):
-                self.expr(s.value)          # (`x: list[str] = []`: an empty list of str, tier S1b; of int, float and
+                if _is_list_list_annotation(s.annotation) and isinstance(s.value, ast.List):
+                    for x in s.value.elts:  # tier S2c: `m: list[list[int]] = [[1], []]`, an empty row is a list[int]
+                        if not (isinstance(x, ast.List) and not x.elts):
+                            self.expr(x)
+                else:
+                    self.expr(s.value)          # (`x: list[str] = []`: an empty list of str, tier S1b; of int, float and
                 #                             tuples, tier S2a)
         elif isinstance(s, ast.AugAssign):
             if not (isinstance(s.target, ast.Name) or self.subscript_target(s.target)) \
@@ -942,6 +947,9 @@ class _Checker:
         elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.attr in LIST_METHODS | DICT_METHODS \
                 and not (f.value.id in ("sys", "math", "time") and f.value.id not in self.shadow):
             pass                            # tier S2a / S2b: a list or dict method (the front end checks the receiver)
+        elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Subscript) and f.attr in LIST_METHODS \
+                and isinstance(f.value.value, ast.Name) and not isinstance(f.value.slice, ast.Slice):
+            self.expr(f.value)              # tier S2c: a method of a row (`m[i].append(v)`; the front end checks m)
         elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute) and f.attr in LIST_METHODS | DICT_METHODS:
             self.expr(f.value)              # tier S2a / S2b: a method of a list or dict field (`self.items.append(x)`)
         elif isinstance(f, ast.Attribute) and f.attr in DICT_METHODS and self.inner_dict(f.value):

@@ -2007,6 +2007,16 @@ class _Lowerer:
         self.start()
         self.current = node
         line = node.lineno
+        if self.info.aot and isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) \
+                and isinstance(node.value.func, ast.Attribute) and self.row_of(node.value.func.value) is not None:
+            # tier S2c: `m[i].append(v)` (any method of a row as a statement): the row held in a hidden name first
+            row = self.held_row(node.value.func.value)          # type: ignore[arg-type]
+            pre = self.take()
+            f = node.value.func
+            call = ast.copy_location(ast.Call(func=ast.copy_location(ast.Attribute(
+                value=ast.copy_location(ast.Name(id=row, ctx=ast.Load()), f.value), attr=f.attr, ctx=f.ctx), f),
+                args=node.value.args, keywords=node.value.keywords), node.value)
+            return pre + self.stmt(ast.copy_location(ast.Expr(value=call), node))
         if isinstance(node, ast.Pass):
             return []
         if isinstance(node, ast.Break):
@@ -2253,8 +2263,9 @@ class _Lowerer:
             return self.take() + [ir.DictListStore(array, idx, value)]
         if self.info.aot and isinstance(target, ast.Subscript) and not isinstance(target.slice, ast.Slice) \
                 and isinstance(target.value, ast.Name) and self.is_local(target.value.id) \
-                and target.value.id not in self.arrays and self.local_type(target.value.id, line) is Type.OBJ_LIST:
-            # tier S2a: `xs[i] = c` of a list[C] (the value, then the index)
+                and target.value.id not in self.arrays \
+                and self.local_type(target.value.id, line) in (Type.OBJ_LIST, Type.LIST_LIST):
+            # tier S2a: `xs[i] = c` of a list[C] (the value, then the index); tier S2c: `m[i] = row` of a list of lists
             array = target.value.id
             value = self.list_item(array, value_node, f"the item stored into `{array}`")
             if not _trivial(value):
@@ -2345,6 +2356,11 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}` is {TYPE_NAME[self.arrays[node.id]]}, but {what} is "
                                  f"{TYPE_NAME[want]}")
             return ir.Local(want, node.id)
+        if self.info.aot and want is Type.I64_ARRAY and isinstance(node, ast.Call) \
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "pop" \
+                and isinstance(node.func.value, ast.Name) and self.is_local(node.func.value.id) \
+                and node.func.value.id not in self.arrays and self.local_type(node.func.value.id, 0) is Type.LIST_LIST:
+            return self.list_method_expr(node.func, node)               # tier S2c: `row = m.pop(i)`, the row moves out
         if self.info.aot and want is Type.I64_ARRAY and self.row_of(node) is not None:
             m, i = self.row_of(node)                                    # type: ignore[misc]
             return ir.ListRow(Type.I64_ARRAY, m, self.list_index_arg(i, "the index of a row"))  # tier S2c: shared
@@ -2963,6 +2979,10 @@ class _Lowerer:
         list the AOT mode makes (held in a hidden name, left to right); anything else must be a list[list[int]]."""
         if isinstance(node, ast.List) and not any(isinstance(e, ast.Starred) for e in node.elts):
             return ir.ListListDisplay(Type.LIST_LIST, tuple(self.row_name(e) for e in node.elts))
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice) and isinstance(node.value, ast.Name) \
+                and self.is_local(node.value.id) and node.value.id not in self.arrays \
+                and self.local_type(node.value.id, 0) is Type.LIST_LIST:
+            return ir.ListListSlice(Type.LIST_LIST, node.value.id, *self.slice_bounds(node.slice))   # a shallow copy
         v = self.value(node)
         if v.type is not Type.LIST_LIST:
             raise Skip(getattr(node, "lineno", 0), f"`{_src(node)}` is {TYPE_NAME.get(v.type, v.type.value)}, but "

@@ -355,7 +355,7 @@ class Representation:
                         for r in n.rows:            # tier S2c: every row of a list[list[int]] is big-capable
                             if (f.name, r) in self._parent:
                                 self.mark_big((f.name, r), f.name, cur, "a row of a list[list[int]]")
-                    elif isinstance(n, ir.ListAppend) and isinstance(n.value, ir.Local) \
+                    elif isinstance(n, (ir.ListAppend, ir.ListInsert, ir.ObjListStore)) and isinstance(n.value, ir.Local) \
                             and self.types_of(f).get(n.array) is Type.LIST_LIST and (f.name, n.value.name) in self._parent:
                         self.mark_big((f.name, n.value.name), f.name, cur, "a row of a list[list[int]]")
                     elif isinstance(n, ir.ListExtend) and (f.name, n.array) in self._parent \

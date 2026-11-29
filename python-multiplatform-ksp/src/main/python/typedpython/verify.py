@@ -365,7 +365,7 @@ from .ir import (
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
 from .ir import (
-    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay,
+    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
@@ -447,7 +447,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
-                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay,
+                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay, ListListSlice,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
                         BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
@@ -2485,6 +2485,20 @@ class _Checker:
         self.result(e, Type.LIST_LIST)
         return e
 
+    def e_ListListSlice(self, e: ListListSlice, state: _State) -> ir.Expr:
+        if self.list_of(e.src, "a slice", state) is not Type.LIST_LIST:
+            self.error(TYPE, f"a slice of '{e.src}', which is not a list[list[int]]")
+        bounds = []
+        for b in (e.start, e.stop, e.step):
+            if b is None:
+                bounds.append(None)
+                continue
+            v = self.expr(b, state)
+            self.slot(v, Type.I64, f"a bound of a slice of '{e.src}'")
+            bounds.append(v)
+        self.result(e, Type.LIST_LIST)
+        return dataclasses.replace(e, start=bounds[0], stop=bounds[1], step=bounds[2])
+
     def e_ListRow(self, e: ListRow, state: _State) -> ir.Expr:
         if not self.arr_here:
             self.error(ESCAPE, f"the row of '{e.array}' is used other than as the value bound to a list[int] name")
@@ -2698,11 +2712,14 @@ class _Checker:
 
     def s_ObjListStore(self, s: ObjListStore, state: _State):
         at = self.list_changed(s.array, "store", state)
-        if at is not None and at is not Type.OBJ_LIST:
+        if at is not None and at not in (Type.OBJ_LIST, Type.LIST_LIST):
             self.error(TYPE, f"ObjListStore into '{s.array}' ({at.value})")
-        value = self.expr(s.value, state)
-        if getattr(value, "type", None) is not Type.OBJ:
-            self.error(TYPE, f"value stored into '{s.array}' is not an instance")
+        if at is Type.LIST_LIST:                        # tier S2c: a row, a list[int] name the list shares
+            value = self.list_item(s.value, at, "store", s.array, state)
+        else:
+            value = self.expr(s.value, state)
+            if getattr(value, "type", None) is not Type.OBJ:
+                self.error(TYPE, f"value stored into '{s.array}' is not an instance")
         idx = self.expr(s.index, state)
         self.slot(idx, Type.I64, f"index of a store into '{s.array}'")
         return dataclasses.replace(s, index=idx, value=value), state
@@ -2916,7 +2933,8 @@ class _Checker:
             # AOT mode: also another list's name (both names then mean the one list) or a call that
             # returns a list
             value = self.array_value(s.value, state)
-            if type(value) not in (Local, Call, FieldGet, ListRow):
+            if type(value) not in (Local, Call, FieldGet, ListRow) \
+                    and not (type(value) is ListPop and self.scalars.get(value.array) is Type.LIST_LIST):
                 self.error(ESCAPE, f"local array '{target}' may be assigned a creation, a list name, a call or a field, "
                                    f"not {type(value).__name__}")
             elif getattr(value, "type", None) is not self.larrays[target]:
