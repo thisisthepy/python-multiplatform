@@ -22,19 +22,19 @@ actual fun bindUpcallOrNull(name: String): Boolean {
         """
         import ctypes
 
-        _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_char_p)(${UpcallStub.resolveHandleStubAddr})
-        _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_long, ctypes.py_object)(
+        _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_char_p)(${UpcallStub.resolveHandleStubAddr})
+        _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_longlong, ctypes.py_object)(
             ${UpcallStub.invokeWithArgsStubAddr}
         )
         # What a proxy's tp_dealloc would call. Reuses the (long) -> int shape Panama already
         # builds for tp_clear, so it costs no stub of its own.
-        _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)(
+        _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)(
             ${UpcallStub.releaseObjectStubAddr}
         )
         # What a cancelled asyncio.Future's done callback calls, so a suspended Kotlin coroutine
         # hears about the cancellation at its next `ensureActive()` rather than at completion.
         # Same (long) -> int shape as _pm_release, so it is one more binding and no new stub shape.
-        _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)(
+        _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)(
             ${UpcallStub.cancelCallStubAddr}
         )
         """.trimIndent(),
