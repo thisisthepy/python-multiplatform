@@ -2650,6 +2650,8 @@ class _FnGen:
         if isinstance(v, ir.NewArray):
             if v.length.type is not Type.I64:
                 raise CGenError(f"{self.f.name}: NewArray length of type {v.length.type}")
+            if v.iota and v.start is not None:
+                raise CGenError(f"{self.f.name}: a NewArray of a range's items is AOT only")
             if v.iota:
                 if at is not Type.I64_ARRAY or v.fill is not None:
                     raise CGenError(f"{self.f.name}: iota NewArray must be I64_ARRAY with no fill")

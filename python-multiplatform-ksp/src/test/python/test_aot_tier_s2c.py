@@ -446,7 +446,6 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    print(g(range(3)))\n\n\ndef g(r: range) -> int:\n    r = range(2)\n    return len(r)\n", "bound again"),
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
-    ("    r = range(3)\n    print(list(r))\n", "a range object"),
     ("    r = range(3)\n    print(r[0:2])\n", "a range object"),
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
@@ -1062,3 +1061,33 @@ def test_a_sum_of_list_expressions(tmp_path: Path):
     is evaluated left to right into a hidden local, then the two are concatenated, as CPython evaluates them. Agent
     proposal, not owner-confirmed."""
     _compare(tmp_path, LIST_SUMS, [["1"], ["3,1,2"], ["5,4,3,2,1"]])
+
+
+RANGE_LISTS = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    a = list(range(2, n, 3))
+    b = list(range(n, -n, -2))
+    r = range(1, n + 1)
+    c = list(r)
+    s = range(n, 0, -3)
+    d = list(s)
+    d.append(99)
+    print(a, b, c, d, len(c))
+    big = n * 10 ** 19
+    e = list(range(big, big + 3 * n, 7))
+    print(e)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_a_range(tmp_path: Path):
+    """`list(range(a, b, c))` and `list(r)` of a range object: a new list of the range's items. Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, RANGE_LISTS, [["0"], ["1"], ["7"], ["-3"]])

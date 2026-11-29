@@ -2504,7 +2504,14 @@ class _Fn:
         if kind is None:
             return self.bad("aot/type", "list", "a list is created where no list name receives it")
         t = self.list_tmp(kind)
-        if e.iota:
+        if e.iota and e.start is not None and e.step is not None:
+            n = self.length_value(e.length, "tpa_int_to_range_len")
+            if kind == "int":
+                lo, st = self.tagged(e.start), self.tagged(e.step)
+            else:
+                lo, st = self.ev(e.start), self.ev(e.step)
+            self.emit(f"if ({lfn(kind, 'range_list')}({lo}, {n}, {st}, &{t})) {self.fail()}")
+        elif e.iota:
             n = self.length_value(e.length, "tpa_int_to_range_len")
             self.emit(f"if ({lfn(kind, 'iota')}({n}, &{t})) {self.fail()}")
         else:

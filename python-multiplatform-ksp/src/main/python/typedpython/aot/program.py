@@ -818,11 +818,12 @@ class _Checker:
                 if isinstance(a, ast.Name) and not c.keywords:
                     return                  # tier S2a: `list(xs)`, a copy (the front end checks xs is a list)
                 if not (isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range"
-                        and len(a.args) == 1 and not a.keywords and "range" not in self.shadow):
-                    self.rep.error(c, "aot/builtin", n, "`list()` is only supported as `list(range(n))` and `list(xs)` "
-                                   "of a list in the AOT mode")
+                        and 1 <= len(a.args) <= 3 and not a.keywords and "range" not in self.shadow):
+                    self.rep.error(c, "aot/builtin", n, "`list()` is only supported as `list(range(...))`, `list(r)` "
+                                   "of a range and `list(xs)` of a list in the AOT mode")
                     return
-                self.expr(a.args[0])
+                for x in a.args:            # (tier S2c: `list(range(a, b, c))`, a range held by ranges.py)
+                    self.expr(x)
                 return
             elif n == "set":
                 if c.keywords or len(c.args) > 1 or (c.args and not isinstance(c.args[0], (ast.Name, ast.List))):
