@@ -3029,10 +3029,15 @@ class _Checker:
 
     def s_ListSortKeyed(self, s: ListSortKeyed, state: _State):
         reverse = self.expr(s.reverse, state)
-        self.slot(reverse, Type.BOOL, f"reverse of the keyed sort of '{s.keys}'")
-        kt = self.list_of(s.keys, "keyed sort", state)
-        if kt not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST) and kt is not None:
-            self.error(TYPE, f"keys '{s.keys}' of a sort ({kt.value}): only int, float or str keys are sorted by")
+        self.slot(reverse, Type.BOOL, f"reverse of the keyed sort of '{s.keys[0] if s.keys else ''}'")
+        if not s.keys:
+            self.error(TYPE, "keyed sort with no keys")
+        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(s.keys) > 1 else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        for k in s.keys:
+            kt = self.list_of(k, "keyed sort", state)
+            if kt not in allowed and kt is not None:
+                self.error(TYPE, f"keys '{k}' of a sort ({kt.value}): only int, float or str keys, or tuples of int "
+                                 "and str, are sorted by")
         if not s.arrays:
             self.error(TYPE, f"keyed sort by '{s.keys}' of no list")
         for a in s.arrays:

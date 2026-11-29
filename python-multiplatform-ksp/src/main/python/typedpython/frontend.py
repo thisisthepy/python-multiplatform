@@ -3611,11 +3611,15 @@ class _Lowerer:
         sorted by them (one list, or the element lists of a list of tuples)."""
         line = node.lineno
         keys, rev, *lists = node.args
-        assert isinstance(keys, ast.Name) and lists and all(isinstance(a, ast.Name) for a in lists)
-        kt = self.list_type(keys.id)
-        if kt not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST):
-            raise Skip(line, f"the keys of a sort are {TYPE_NAME.get(kt, kt.value)}; an AOT program sorts by int, float "
-                             "or str keys")
+        kn = keys.elts if isinstance(keys, ast.Tuple) else [keys]
+        assert kn and all(isinstance(k, ast.Name) for k in kn) and lists and all(isinstance(a, ast.Name) for a in lists)
+        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(kn) > 1 or isinstance(keys, ast.Tuple) \
+            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        for k in kn:
+            kt = self.list_type(k.id)                                       # type: ignore[attr-defined]
+            if kt not in allowed:
+                raise Skip(line, f"the keys of a sort are {TYPE_NAME.get(kt, kt.value)}; an AOT program sorts by int, "
+                                 "float or str keys, or tuples of int and str")
         reverse = self.value(rev)
         if reverse.type is not Type.BOOL:
             raise Skip(line, f"reverse= is a bool in an AOT program, not {TYPE_NAME.get(reverse.type, reverse.type.value)}")
@@ -3626,7 +3630,7 @@ class _Lowerer:
         self.hoist_ok = False
         for a in names:
             self.list_effect(a)
-        return self.take() + [ir.ListSortKeyed(keys.id, reverse, names)]
+        return self.take() + [ir.ListSortKeyed(tuple(k.id for k in kn), reverse, names)]  # type: ignore[attr-defined]
 
     def list_method_stmt(self, node: ast.Call) -> list[ir.Stmt]:
         """`a.append(v)`, `a.insert(i, v)`, `a.extend(b)`, `a.clear()`, `a.reverse()`, `a.remove(v)` as statements."""

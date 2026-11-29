@@ -779,7 +779,8 @@ def test_a_key_that_raises_leaves_the_list_as_it_was(tmp_path: Path):
     ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda a, b=1: a)\n    print(ys)\n", "one parameter"),
     ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda a: [a for a in xs])\n    print(ys)\n", "lambda"),
     # the keys are int, float or str
-    ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: (v, v))\n    print(ys)\n", "key"),
+    ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: (v, v / 2))\n    print(ys)\n", "float"),
+    ("    xs = [1, 2]\n    m = min(xs, key=lambda v: (v, v))\n    print(m)\n", "tuple key"),
     ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: v > 1)\n    print(ys)\n", "key"),
     # list.sort(key=...): CPython shows the key an empty list, which an item or a list name could reach
     ("    xs = [1, 2]\n    zs = xs\n    xs.sort(key=lambda v: len(zs))\n    print(xs)\n", "empty"),
@@ -789,6 +790,41 @@ def test_a_key_that_raises_leaves_the_list_as_it_was(tmp_path: Path):
 def test_what_a_key_cannot_do_yet_is_refused_with_the_reason(tmp_path: Path, body: str, reason: str):
     found = _rules(tmp_path, "def f() -> None:\n" + body + MAIN)
     assert any(reason in r or reason in m for r, m in found), found
+
+
+TUPLE_KEYS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    words = sys.argv[2].split(",")
+    a = sorted(xs, key=lambda v: (v % 3, -v))
+    b = sorted(words, key=lambda w: (len(w), w), reverse=True)
+    print(a, b)
+    pairs: list[tuple[int, str]] = []
+    for x in xs:
+        pairs.append((x % 2, str(x % 4)))
+    pairs.sort(key=lambda p: (p[1], p[0]))
+    print(pairs)
+    big = [v * 1000000000000000000 for v in xs]
+    big.sort(key=lambda v: (v % 7, v // 3), reverse=True)
+    print(big)
+    xs.sort(key=lambda v: (str(v)[-1:], v % 2, v))
+    print(xs)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_tuple_key_sorts_lexicographically(tmp_path: Path):
+    """A key whose value is a tuple of int and str (design 4.3.2, S2c) sorts as CPython compares tuples: element by
+    element, the first unequal element decides, equal keys keep their order (also with reverse=True). A float element
+    is refused (NaN breaks tuple comparison's equality step), as is a tuple key of min() / max(). Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, TUPLE_KEYS, [["1", "a"], ["7,3,10,4,13,1,22", "bb,a,ccc,ab,b"], ["5,5,5,2,8", "x"]])
 
 
 GENS = """
