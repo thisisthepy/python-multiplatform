@@ -1021,3 +1021,44 @@ def test_a_generator_expression_argument_is_the_loop_it_means(tmp_path: Path):
 def test_what_a_generator_argument_cannot_do_yet_is_refused_with_the_reason(tmp_path: Path, body: str, reason: str):
     found = _rules(tmp_path, "def f() -> None:\n" + body + MAIN)
     assert any(reason in r or reason in m for r, m in found), found
+
+
+LIST_SUMS = """
+import sys
+
+
+def doubled(xs: list[int]) -> list[int]:
+    print("doubled", len(xs))
+    return [x * 2 for x in xs]
+
+
+def words(n: int) -> list[str]:
+    print("words", n)
+    return ["w" + str(i) for i in range(n)]
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    fs = [x * 0.5 for x in xs]
+    a = xs + [9]
+    b = [0] + xs + doubled(xs)
+    c = xs[1:] + xs[:1]
+    d = fs + [0.5] + fs[::-1]
+    e = words(len(xs)) + ["end"] + words(1)
+    print(a, b, c, d, e)
+    for x, y in zip(xs + [100], b):
+        print(x, y)
+    for w in reversed(e + ["z"]):
+        print(w)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_sum_of_list_expressions(tmp_path: Path):
+    """`a + b` of lists where an operand is any list expression (a display, a slice, a call, another sum): each operand
+    is evaluated left to right into a hidden local, then the two are concatenated, as CPython evaluates them. Agent
+    proposal, not owner-confirmed."""
+    _compare(tmp_path, LIST_SUMS, [["1"], ["3,1,2"], ["5,4,3,2,1"]])

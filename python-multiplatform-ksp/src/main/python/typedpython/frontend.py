@@ -3442,6 +3442,34 @@ class _Lowerer:
 
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and lst(node.left) and lst(node.right):
             return ir.ListConcat(want, lst(node.left), lst(node.right))          # type: ignore[arg-type]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and want in (*ir.ARRAYS, *STR_LISTS) \
+                and self.listish(node.left, want) and self.listish(node.right, want):
+            # tier S2c: an operand that is not a list name (a display, a slice, a call, another sum) is evaluated
+            # into a temporary, left to right as CPython evaluates them, and the two are concatenated by name
+            ok = self.hoist_ok          # (the left operand's own lowering does not stop the right one being held)
+
+            def side(x: ast.expr) -> str:
+                name = lst(x)
+                if name is not None:
+                    return name
+                if not ok:
+                    raise Skip(getattr(x, "lineno", 0), f"`{_src(x)}` cannot be held in a temporary here (part of "
+                                                        "the statement before it must run first); bind it to a name "
+                                                        "in a statement of its own")
+                if want in ir.ARRAYS:
+                    e = self.array_expr(x, want, "an operand of a list concatenation")
+                else:
+                    e = self.value(x)
+                    if e.type != want:
+                        raise Skip(getattr(x, "lineno", 0), f"`{_src(x)}` is {TYPE_NAME[e.type]}, but an operand "
+                                                            f"of a list concatenation is {TYPE_NAME[want]}")
+                held = self.temp(e)
+                self.hoist_ok = ok
+                if want in ir.ARRAYS:
+                    self.arrays[held.name] = want
+                return held.name
+            left = side(node.left)
+            return ir.ListConcat(want, left, side(node.right))
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             if lst(node.left) and not isinstance(node.right, ast.List):
                 return ir.ListRepeat(want, lst(node.left), an_int(node.right, "the count of a list repeat"))  # type: ignore[arg-type]
@@ -3461,6 +3489,25 @@ class _Lowerer:
                 return ir.ListSlice(want, src, None, None, None)                  # type: ignore[arg-type]
             return ir.CopyArray(want, src)                                        # type: ignore[arg-type]
         return None
+
+    def listish(self, x: ast.expr, want: Type) -> bool:
+        """`x` is, by its form, a list of type `want` (tier S2c, an operand of a list concatenation): a list name, a
+        list display or comprehension, a slice or a repeat of one, a call of a program function returning one, or
+        a sum of such."""
+        if isinstance(x, ast.Name):
+            return self.is_list_name(x.id) and self.list_type(x.id) == want
+        if isinstance(x, (ast.List, ast.ListComp)):
+            return True
+        if isinstance(x, ast.Subscript) and isinstance(x.slice, ast.Slice):
+            return self.listish(x.value, want)
+        if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
+            return self.listish(x.left, want) and self.listish(x.right, want)
+        if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Mult):
+            return self.listish(x.left, want) or self.listish(x.right, want)
+        if isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and not self.is_local(x.func.id) \
+                and x.func.id in self.env:
+            return self.env[x.func.id].returns == want
+        return False
 
     def slice_bounds(self, sl: ast.Slice) -> list[ir.Expr | None]:
         return [None if b is None else self.list_index_arg(b, "a bound of a list slice")
