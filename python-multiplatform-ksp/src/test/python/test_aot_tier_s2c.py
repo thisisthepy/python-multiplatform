@@ -1240,3 +1240,28 @@ def test_a_comprehension_in_the_first_iterable_of_a_comprehension(tmp_path: Path
     enumerate(): built first into a hidden name, as CPython evaluates the first iterable in the enclosing scope before
     the comprehension runs. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, INNER_COMPS, [["1", "a"], ["3,1,2,4", "xyz"], ["5,4", ""]])
+
+
+INNER_SET_DICT = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    b = [k + v for k, v in {x: x * x for x in xs}.items()]
+    c = [k for k in {x: 1 for x in xs if x > 1}]
+    d = sum(v for v in {x % 4: x for x in xs})
+    e = [str(i) + ":" + str(k) for i, k in enumerate({x * 10: x for x in xs})]
+    print(b, c, d, e)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_dict_comprehension_in_the_first_iterable(tmp_path: Path):
+    """A dict comprehension that is the first iterable of a comprehension (or the receiver of its `.items()`,
+    or under its enumerate()): built first into a hidden name, as CPython evaluates the first iterable in the enclosing
+    scope. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, INNER_SET_DICT, [["1"], ["3,1,2,4,3"], ["5,4,9"]])

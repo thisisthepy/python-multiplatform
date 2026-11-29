@@ -937,6 +937,9 @@ class _Checker:
             self.expr(f.value)              # tier S2a / S2b: a method of a list or dict field (`self.items.append(x)`)
         elif isinstance(f, ast.Attribute) and f.attr in DICT_METHODS and self.inner_dict(f.value):
             self.expr(f.value)              # tier S2b: a method of a dict held by a dict (`d[k].get(j, 0)`)
+        elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.DictComp) and f.attr in ("items", "keys", "values") \
+                and not c.args and not c.keywords:
+            self.expr(f.value)              # tier S2c: `{k: v for ...}.items()`, held in a name (comprehensions._inners)
         else:
             self.rep.error(f, "aot/call", ast.unparse(f), f"the call of `{ast.unparse(f)}` is outside the first AOT step")
         for a in c.args:

@@ -291,14 +291,15 @@ def _inners(comp: ast.expr) -> list[ast.ListComp]:
     if not gens:
         return []
     it = gens[0].iter
-    if isinstance(it, ast.ListComp):
-        found = [it]
-    else:
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "enumerate" and it.args:
-            it = it.args[0]
-        found = [it] if isinstance(it, ast.ListComp) else []
-        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "reversed"):
-            found = [a for a in it.args if isinstance(a, ast.ListComp)]
+    if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "enumerate" and it.args:
+        it = it.args[0]
+    if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and isinstance(it.func.value, ast.DictComp) \
+            and it.func.attr in ("items", "keys", "values") and not it.args:
+        it = it.func.value                  # (tier S2c: `{k: v for ...}.items()`, the dict held, then its view)
+    # (a set comprehension is not: an AOT program does not loop over a set, whose order is CPython's set table)
+    found: list = [it] if isinstance(it, (ast.ListComp, ast.DictComp)) else []
+    if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "reversed"):
+        found = [a for a in it.args if isinstance(a, ast.ListComp)]     # (zip / reversed read lists by index)
     return [c for c in found if not any(n is not c and isinstance(n, (*COMPS, ast.GeneratorExp, ast.Lambda,
                                                                       ast.NamedExpr)) for n in ast.walk(c))]
 
