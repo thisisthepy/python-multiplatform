@@ -2173,6 +2173,71 @@ static TPA_UNUSED void tpa_perm_apply(tpa_perm *p, void *d, size_t esz)
 TPA__DEF_KEYSORT(tpa_i64_keysort, int64_t, tpa_i64_list, TPA__LT_KNUM)
 TPA__DEF_KEYSORT(tpa_f64_keysort, double, tpa_f64_list, TPA__LT_KNUM)
 
+/* Tier S2c: sorting by a tuple key of int and str elements. The keys are the element lists of the hidden list of
+ * tuples, one column per element; CPython's tuple comparison finds the first element that is not equal and compares
+ * that one, which for int and str (total orders) is the first column whose comparison is not 0. A float element is
+ * refused by the compiler (NaN is not equal to itself). Each pair carries the columns, so the comparison needs no
+ * global state (free-threaded safe). `int tpa_tuple_keysort(tpa_perm *p, const tpa_kcol *cols, int ncol, int reverse,
+ * int64_t n, size_t esz)`: every column's length is checked by the caller. */
+typedef int (*tpa_kcol_cmp)(const void *list, int64_t i, int64_t j);
+typedef struct { tpa_kcol_cmp cmp; const void *list; } tpa_kcol;
+typedef struct { const tpa_kcol *c; int n; } tpa_kcols;
+typedef struct { int64_t i; const tpa_kcols *c; } tpa__tkpair;
+static inline int tpa__tk_lt(const tpa__tkpair *a, const tpa__tkpair *b)
+{
+    int j, r;
+    for (j = 0; j < a->c->n; j++) {
+        r = a->c->c[j].cmp(a->c->c[j].list, a->i, b->i);
+        if (r != 0) {
+            return r < 0;
+        }
+    }
+    return 0;
+}
+#define TPA__LT_TK(a, b) tpa__tk_lt(&(a), &(b))
+TPA__DEF_SORT(tpa__tk_s, tpa__tkpair, TPA__LT_TK)
+static TPA_UNUSED int tpa_tuple_keysort(tpa_perm *p, const tpa_kcol *cols, int ncol, int reverse, int64_t n, size_t esz)
+{
+    tpa__tkpair *pr;
+    tpa_kcols kc;
+    int64_t j;
+    p->n = 0;
+    p->idx = NULL;
+    p->tmp = NULL;
+    if (tpa_perm__alloc(p, n, esz)) {
+        return -1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    pr = (tpa__tkpair *)malloc((size_t)n * sizeof(tpa__tkpair));
+    if (pr == NULL) {
+        tpa_perm_free(p);
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    kc.c = cols;
+    kc.n = ncol;
+    for (j = 0; j < n; j++) {
+        pr[j].i = j;
+        pr[j].c = &kc;
+    }
+    if (tpa__tk_s__listsort(pr, n, reverse)) {
+        free(pr);
+        tpa_perm_free(p);
+        return -1;
+    }
+    for (j = 0; j < n; j++) {
+        p->idx[j] = pr[j].i;
+    }
+    free(pr);
+    return 0;
+}
+static TPA_UNUSED int tpa_i64_col_cmp(const void *l, int64_t i, int64_t j)
+{
+    const int64_t a = ((const tpa_i64_list *)l)->d[i], b = ((const tpa_i64_list *)l)->d[j];
+    return a < b ? -1 : a > b;
+}
+
 /* Tier S2a: searching a list[int] of the RAW kind (a list of float is never searched: NaN's identity, design 4.3.2).
  * list.index(v): the first position, else ValueError("list.index(x): x not in list") (Objects/listobject.c
  * list_index_impl since CPython 3.14, the baseline; the value is not formatted); list.count(v); `v in l`. */

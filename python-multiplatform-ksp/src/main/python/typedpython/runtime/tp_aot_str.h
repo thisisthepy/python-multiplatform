@@ -1219,6 +1219,10 @@ static TPA_UNUSED int tpa_str_list_sort(tpa_str_list *l, int reverse)
 /* Tier S2c: sorting by str keys (TPA__DEF_KEYSORT in tp_aot.h), in code point order */
 #define TPA__LT_KSTR(a, b) (tpa_str_cmp((a).k, (b).k) < 0)
 TPA__DEF_KEYSORT(tpa_str_keysort, tpa_str *, tpa_str_list, TPA__LT_KSTR)
+static TPA_UNUSED int tpa_str_col_cmp(const void *l, int64_t i, int64_t j)
+{
+    return tpa_str_cmp(((const tpa_str_list *)l)->d[i], ((const tpa_str_list *)l)->d[j]);
+}
 
 /* A growing list while split builds its result (a private buffer, not a value). */
 typedef struct {

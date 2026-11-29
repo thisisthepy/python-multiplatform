@@ -1007,11 +1007,15 @@ class _Function:
                           for c in self.comps(name)]
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) \
                 and s.value.func.id == KEYSORT and len(s.value.args) == 3 and isinstance(s.value.args[2], ast.Name) \
-                and s.value.args[2].id in self.lists:
-            # tier S2c: the keyed sort of a list of tuples moves every element list by the one order of the keys
+                and (s.value.args[2].id in self.lists
+                     or isinstance(s.value.args[0], ast.Name) and s.value.args[0].id in self.lists):
+            # tier S2c: the keyed sort of a list of tuples moves every element list by the one order of the keys;
+            # keys that are tuples are their element lists, compared element by element (`KEYSORT((k0, k1), r, ...)`)
             keys, rev, lst = s.value.args
-            return [ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[keys, rev, *self.comps(lst.id)],  # type: ignore[attr-defined]
-                                            keywords=[]))]
+            if isinstance(keys, ast.Name) and keys.id in self.lists:
+                keys = ast.Tuple(elts=self.comps(keys.id), ctx=ast.Load())
+            arrays = self.comps(lst.id) if lst.id in self.lists else [lst]   # type: ignore[attr-defined]
+            return [ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[keys, rev, *arrays], keywords=[]))]
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute) \
                 and isinstance(s.value.func.value, ast.Name) and s.value.func.value.id in self.lists:
             call = s.value
