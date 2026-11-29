@@ -16,11 +16,14 @@ AST the lowering reads, into what CPython computes for a range object:
     if r: / not r / bool(r)     r__lo1 < r__hi1 (a negative step: r__hi1 < r__lo1)
     list(r)                     RANGE_LIST(r__lo1, r__n3, 3) (ir.NewArray with a start and a step: a new list of the
                                 items; `x = list(range(a, b, c))` holds the range in a hidden name first)
+    s = r[i:j:k]                s = range(r__lo1 + I * 3, r__lo1 + J * 3, 3 * k), I and J clamped as slice.indices clamps
+                                them (k a nonzero int constant, i and j names or constants; `for x in r[i:j]` holds the
+                                slice in a hidden name first), then rewritten as any range name is
     print(r), str(r), repr(r)   f"range({r__lo1}, {r__hi1}, 3)" (`range(a, b)` for a step of 1); in an f-string the same
                                 parts, spliced in
 
 The loop a comprehension or an enumerate() makes over `r` is rewritten too (this pass runs after theirs). Anything
-else is refused naming the reason: a range object returned, sliced, in a list or compared; a name bound to a range and to anything else; a step that is not an int constant (the
+else is refused naming the reason: a range object returned, sliced but not bound to a name, in a list or compared; a name bound to a range and to anything else; a step that is not an int constant (the
 lowering of a `for` over a range needs a constant step) or is 0 (CPython raises ValueError at run time; refused at
 compile time here); a binding whose arguments read the name itself; `x in r` of an `x` that is not a name or a
 constant (it is read twice).
@@ -98,6 +101,42 @@ class _Range:
 
     def length(self) -> ast.expr:
         return _load(self.n)
+
+    def sliced(self, sl: ast.Slice, line: int) -> ast.expr:
+        """`r[i:j:k]`: the range CPython makes, `range(lo + I * step, lo + J * step, step * k)`, I and J the bounds
+        clamped as slice.indices(len(r)) clamps them. The bounds are names or int constants (each is read more than
+        once) and k is a nonzero int constant (the new range's step is a constant)."""
+        if self.variable:
+            raise _Problem(line, f"a slice of the range parameter `{self.name}` is not in the AOT mode yet")
+        k = 1 if sl.step is None else _int_constant(sl.step)
+        if k is None or k == 0:
+            raise _Problem(line, f"the step of a slice of the range object `{self.name}` is a nonzero int constant in "
+                                 "an AOT program")
+        for b in (sl.lower, sl.upper):
+            if b is not None and not (isinstance(b, ast.Name) or _int_constant(b) is not None):
+                raise _Problem(line, f"`{_src(b)}`: a bound of a slice of the range object `{self.name}` is a name "
+                                     "or an int constant in an AOT program (it is read more than once)")
+        n = lambda: _load(self.n)                                   # noqa: E731
+
+        def clamp(b: ast.expr | None, default: ast.expr, low: int) -> ast.expr:
+            if b is None:
+                return default
+            high: ast.expr = n() if low == 0 else ast.BinOp(left=n(), op=ast.Sub(), right=ast.Constant(1))
+            wrapped = ast.IfExp(test=ast.Compare(left=b, ops=[ast.Lt()], comparators=[ast.Constant(0)]),
+                                body=ast.BinOp(left=b, op=ast.Add(), right=n()), orelse=b)
+            inner = ast.Call(func=_load("max"), args=[wrapped, ast.Constant(low)], keywords=[])
+            return ast.Call(func=_load("min"), args=[inner, high], keywords=[])
+
+        if k > 0:
+            i, j = clamp(sl.lower, ast.Constant(0), 0), clamp(sl.upper, n(), 0)
+        else:
+            last = ast.BinOp(left=n(), op=ast.Sub(), right=ast.Constant(1))
+            i, j = clamp(sl.lower, last, -1), clamp(sl.upper, ast.Constant(-1), -1)
+
+        def at(b: ast.expr) -> ast.expr:
+            moved = b if self.step == 1 else ast.BinOp(left=b, op=ast.Mult(), right=ast.Constant(self.step))
+            return ast.BinOp(left=_load(self.lo), op=ast.Add(), right=moved)
+        return ast.Call(func=_load("range"), args=[at(i), at(j), ast.Constant(self.step * k)], keywords=[])
 
     def count(self) -> ast.expr:
         """The length computed from the bounds (CPython's range length), in the binding's own statement."""
@@ -208,6 +247,11 @@ class _Uses(ast.NodeTransformer):
                 k = ast.Call(func=_load(RANGE_INDEX), args=[k, _load(self.r.n)], keywords=[])
             at: ast.expr = k if self.r.step == 1 else ast.BinOp(left=k, op=ast.Mult(), right=self.r.step_expr())
             return ast.copy_location(ast.BinOp(left=_load(self.r.lo), op=ast.Add(), right=at), node)
+        if self.r.is_me(node.value) and isinstance(node.ctx, ast.Load) and isinstance(node.slice, ast.Slice):
+            if not getattr(node, "tp_bound", False):
+                raise _Problem(node.lineno, f"`{_src(node)}`: a slice of a range object is bound to a name (or "
+                                            "looped over) in an AOT program; bind the slice to a name first")
+            return ast.copy_location(self.r.sliced(node.slice, node.lineno), node)
         return self.generic_visit(node)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
@@ -442,6 +486,28 @@ def _held_lists(fn: ast.FunctionDef) -> None:
         comprehensions._replace(fn, s, [bind, s])               # type: ignore[list-item]
 
 
+def _held_slices(fn: ast.FunctionDef, names: set[str], taken: set[str]) -> None:
+    """`for x in r[i:j:k]` of a range name: the slice held in a hidden name bound just before the loop (CPython
+    evaluates the iterable once), which is then a range name of its own."""
+    for f in [f for f in ast.walk(fn) if isinstance(f, ast.For)]:
+        it = f.iter
+        if not (isinstance(it, ast.Subscript) and isinstance(it.slice, ast.Slice) and isinstance(it.value, ast.Name)
+                and it.value.id in names):
+            continue
+        k = 0
+        while f"h__s{k}" in taken:
+            k += 1
+        h = f"h__s{k}"
+        taken.add(h)
+        bind = comprehensions._located(ast.Assign(targets=[_store(h)], value=it), f)
+        f.iter = ast.copy_location(_load(h), it)
+        comprehensions._replace(fn, f, [bind, f])               # type: ignore[list-item]
+    for s in ast.walk(fn):
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) \
+                and isinstance(s.value, ast.Subscript) and isinstance(s.value.slice, ast.Slice):
+            s.value.tp_bound = True                             # type: ignore[attr-defined]
+
+
 def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple[Kinds, dict[str, str]]:
     """Rewrite every range object of the functions in place (see the module docstring): the kinds with the hidden
     bounds added, and the problems (IR function name -> "line N: ...")."""
@@ -462,8 +528,15 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
                 _Inline(params).visit(fn)
             for pos in mine:                    # (from the last, so the earlier positions stay where they are)
                 _param(fn, q, pos, out.setdefault(q, {}), taken, counter, params)
-            for name in names:
-                _one(fn, q, name, out.setdefault(q, {}), taken, counter, params)
+            done: set[str] = set()
+            while names:                        # (a slice of a range is a new range, bound to a name in turn)
+                _held_slices(fn, set(names), taken)
+                for name in names:
+                    _one(fn, q, name, out.setdefault(q, {}), taken, counter, params)
+                done |= set(names)
+                names = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign)
+                                and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                                and _is_range(s.value)} - done)
             _flatten(fn)
         except _Problem as e:
             problems.setdefault(q, f"line {e.line}: {e}")

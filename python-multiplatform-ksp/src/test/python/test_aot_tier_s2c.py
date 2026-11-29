@@ -446,7 +446,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    print(g(range(3)))\n\n\ndef g(r: range) -> int:\n    r = range(2)\n    return len(r)\n", "bound again"),
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
-    ("    r = range(3)\n    print(r[0:2])\n", "a range object"),
+    ("    r = range(3)\n    print(r[0:2])\n", "bind the slice to a name"),
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
     ("    r = range(1, 5, 0)\n    print(len(r))\n", "must not be zero"),
@@ -1091,3 +1091,45 @@ def test_list_of_a_range(tmp_path: Path):
     """`list(range(a, b, c))` and `list(r)` of a range object: a new list of the range's items. Agent proposal, not
     owner-confirmed."""
     _compare(tmp_path, RANGE_LISTS, [["0"], ["1"], ["7"], ["-3"]])
+
+
+RANGE_SLICES = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    i = int(sys.argv[2])
+    j = int(sys.argv[3])
+    r = range(1, n, 3)
+    s = r[i:j]
+    ls = list(s)
+    print(s, len(s), ls)
+    t = r[::-1]
+    lt = list(t)
+    print(t, len(t), lt)
+    u = r[j:i:-2]
+    lu = list(u)
+    print(u, len(u), lu)
+    v = r[i:]
+    w = v[:j]
+    lw = list(w)
+    print(v, w, lw)
+    q = range(n, -n, -4)
+    p = q[1::2]
+    lp = list(p)
+    print(p, lp)
+    for x in r[i:j]:
+        print(x)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_slice_of_a_range(tmp_path: Path):
+    """`r[i:j:k]` of a range object with an int constant k: the range CPython makes (bounds clamped as
+    slice.indices clamps them, then start + bound * step). Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, RANGE_SLICES, [["10", "1", "3"], ["20", "-2", "100"], ["0", "0", "0"], ["17", "-100", "-1"],
+                                      ["9", "5", "2"]])
