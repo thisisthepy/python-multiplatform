@@ -2769,6 +2769,20 @@ class _Fn:
         self.emit(f"if (tpa_obj_list_get({lst}, {idx}, &{p})) {self.fail()}")
         return f"((tpa_int_list *){p})"
 
+    def ev_ListListSlice(self, e: ir.ListListSlice) -> str:
+        vals, has = [], []
+        for b, flag in ((e.start, "TPA_SLICE_START"), (e.stop, "TPA_SLICE_STOP"), (e.step, "TPA_SLICE_STEP")):
+            if b is None:
+                vals.append("0")
+            else:
+                vals.append(self.clamp(b))
+                has.append(flag)
+        self.g.uses_str = self.g.uses_dict = True
+        t = self.olslot()
+        self.emit(f"if (tpa_obj_list_slice(v_{mangle(e.src)}, {', '.join(vals)}, {' | '.join(has) or '0'}, &{t})) "
+                  f"{self.fail()}")
+        return t
+
     def ev_ListListDisplay(self, e: ir.ListListDisplay) -> str:
         self.g.uses_str = self.g.uses_dict = True
         t = self.olslot()
@@ -3307,6 +3321,16 @@ class _Fn:
             return "0"
         kind = found[1]
         has = 0 if e.index is None else 1
+        if self.types.get(e.array) is Type.LIST_LIST:             # tier S2c: the row's reference moves out
+            p = self.tmp("void *", "NULL")
+            self.emit(f"if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &{p})) {self.fail()}")
+            if self.bind_kind is None:                            # (a pop whose row is not bound: let it go)
+                self.emit(f"tpa_int_list_release((tpa_int_list *){p}); {p} = NULL;")
+                return "NULL"
+            if self.bind_kind != "int":
+                self.bad("aot/type", e.array, "a row popped from a list[list[int]] is bound to a list that is not "
+                         "big-capable (the list classification did not mark it)")
+            return f"((tpa_int_list *){p})"
         if kind == "dict":                                        # tier S2b: the dict's reference moves out
             t = self.dslot()
             self.emit("{")

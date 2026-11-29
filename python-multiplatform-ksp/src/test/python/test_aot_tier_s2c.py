@@ -1630,3 +1630,45 @@ def test_a_library_refuses_a_list_of_lists(tmp_path: Path):
     src.write_text("def f(m: list[list[int]]) -> int:\n    return len(m)\n")
     found = program.analyze(src, library=True).findings
     assert any(f.rule == "aot/type" and "list[list[int]]" in f.message for f in found), found
+
+
+GRIDS2 = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    m: list[list[int]] = [[1, 2], [3], []]
+    a = [n, n + 1]
+    m.append(a)
+    m[1] = [7, 8, 9]
+    print(m, len(m))
+    last = m.pop()
+    last.append(5)
+    print(last, m)
+    m.insert(0, [0])
+    first = m.pop(0)
+    print(first, m)
+    c = m[:]
+    c[0].append(100)
+    c.append([42])
+    print(m, c, len(c))
+    s = m[1:]
+    t = m[::-1]
+    m.extend(s)
+    print(s, t, m)
+    if n > 0:
+        q = m[n]
+        print(q)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_lists_display_store_pop_insert_copy_slice_extend(tmp_path: Path):
+    """list[list[int]], stage 2: a display of rows, `m[i] = row`, pop() and pop(i), insert, a copy and a slice (new
+    lists sharing the rows, as CPython's shallow copies do), extend; an index outside is CPython's IndexError.
+    Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, GRIDS2, [["0"], ["1"], ["3"], ["9"]])

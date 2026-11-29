@@ -1268,6 +1268,17 @@ class ListListDisplay(Expr):
 
 
 @dataclass(frozen=True)
+class ListListSlice(Expr):
+    """`src[start:stop:step]` of a LIST_LIST name (type LIST_LIST, tier S2c): a new list sharing the rows (a missing
+    bound is None; `src[:]` is a copy), PySlice_AdjustIndices; ValueError("slice step cannot be zero")."""
+
+    src: str
+    start: Expr | None
+    stop: Expr | None
+    step: Expr | None
+
+
+@dataclass(frozen=True)
 class ListRow(Expr):
     """`m[i]` of a LIST_LIST name `array` (type I64_ARRAY, AOT mode, tier S2c): the row itself, shared; only the value
     of an Assign to a list[int] local (a negative index from the end, IndexError outside)."""

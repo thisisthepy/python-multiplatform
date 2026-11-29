@@ -2734,6 +2734,23 @@ static TPA_UNUSED int tpa_obj_list_insert(tpa_obj_list *l, int64_t i, void *v)
     return 0;
 }
 
+/* Tier S2c: `l[a:b:c]` of a list of counted items (a list[list[int]]): a new list holding the same items, each
+ * retained (CPython's shallow copy), PySlice_AdjustIndices' bounds (tpa__slice). */
+static TPA_UNUSED int tpa_obj_list_slice(const tpa_obj_list *l, int64_t start, int64_t stop, int64_t step, int has,
+                                         tpa_obj_list **out)
+{
+    int64_t first, by, n, k;
+    if (tpa__slice(l->len, start, stop, step, has, &first, &by, &n) || tpa_obj_list_alloc(n, l->ret, l->rel, out)) {
+        return -1;
+    }
+    for (k = 0; k < n; k++) {
+        void *v = l->d[first + k * by];
+        l->ret(v);
+        (*out)->d[k] = v;
+    }
+    return 0;
+}
+
 static TPA_UNUSED int tpa_obj_list_extend(tpa_obj_list *l, const tpa_obj_list *o)
 {
     int64_t n = l->len, m = o->len, k;
