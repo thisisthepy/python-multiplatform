@@ -1097,10 +1097,11 @@ def _is_view_annotation(ann: ast.expr) -> bool:
 
 
 def _is_list_list_annotation(ann: ast.expr) -> bool:
-    """`list[list[int]]` (tier S2c)."""
+    """`list[list[int]]`, `list[list[float]]`, `list[list[str]]` (tier S2c)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
             and isinstance(ann.slice, ast.Subscript) and isinstance(ann.slice.value, ast.Name)
-            and ann.slice.value.id == "list" and isinstance(ann.slice.slice, ast.Name) and ann.slice.slice.id == "int")
+            and ann.slice.value.id == "list" and isinstance(ann.slice.slice, ast.Name)
+            and ann.slice.slice.id in ("int", "float", "str"))
 
 
 def _is_dict_list_annotation(ann: ast.expr) -> bool:

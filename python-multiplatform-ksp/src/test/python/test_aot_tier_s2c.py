@@ -440,6 +440,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(r[0:2])\n", "bind the slice to a name"),
+    ("    m: list[list[float]] = [[1.0]]\n    print([1.0] in m)\n", "aot/identity"),
     ("    xs = [1, 2]\n    print(g(1), [x for x in xs])\n\n\ndef g(n: int) -> int:\n    print(n)\n    return n\n",
      "comprehension"),
     ("    xs = [1, 2]\n    ys = [x if x > 5 else min(z for z in xs if z > 9) for x in xs]\n    print(ys)\n",
@@ -1704,3 +1705,56 @@ def test_list_of_lists_search_compare_remove(tmp_path: Path):
     CPython's list does (the first unequal row decides; ValueError when no row is equal). Agent proposal, not
     owner-confirmed."""
     _compare(tmp_path, GRIDS3, [["0"], ["3"], ["5"]])
+
+
+GRIDS_FS = """
+import sys
+
+
+def scale(g: list[list[float]], k: float) -> list[list[float]]:
+    out: list[list[float]] = []
+    for row in g:
+        out.append([x * k for x in row])
+    return out
+
+
+def words(n: int) -> list[list[str]]:
+    w: list[list[str]] = [["a", "b"], []]
+    for i in range(n):
+        w[1].append(str(i))
+        w.append(["w" + str(i)])
+    return w
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    g: list[list[float]] = [[0.5, 1.0], [2.5]]
+    g.append([n * 0.25])
+    h = scale(g, 2.0)
+    h[0][1] = -0.0
+    r = h[1]
+    r.append(1e300 * 10)
+    print(g, h, len(h), h[0][0] + h[1][0], r)
+    w = words(n)
+    w[0][1] = "B"
+    last = w.pop()
+    c = w[:]
+    c[0].append("z")
+    print(w, last, c, len(w[1]), w[0][0] + w[1][0] if n > 0 else "-")
+    wb: list[list[str]] = [["b"]]
+    print(["a", "B", "z"] in w, w.index([]) if n == 0 else w.count(["a", "B", "z"]), w == c, w < wb)
+    for ws in w:
+        print(len(ws), ws)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_lists_of_lists_of_float_and_of_str(tmp_path: Path):
+    """list[list[float]] and list[list[str]]: the list[list[int]] stages with float rows and str rows (shared, built,
+    indexed twice, stored into, popped, copied, looped over, printed); str rows are searched and compared by value,
+    float rows are not compared (CPython tests each pair of floats by identity first, which an AOT program does not
+    have). Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, GRIDS_FS, [["0"], ["1"], ["3"]])

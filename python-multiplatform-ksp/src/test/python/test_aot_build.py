@@ -2522,14 +2522,14 @@ REJECTED = {
     "conditional expression of two types": ("def f(a: bool) -> float:\n    return 1 if a else 2.0\n",
                                             ("aot/front-end", 2, "f")),
     "missing annotation": ("def f(a) -> int:\n    return 1\n", ("aot/annotation", 1, "parameter `a`")),
-    "list of lists annotation": ("def f(a: list[list[float]]) -> int:\n    return 1\n",          # (tier S2c: of int,
-                                 ("aot/type", 1, "list[list[float]]")),                           # compiled)
+    "list of lists annotation": ("def f(a: list[list[bool]]) -> int:\n    return 1\n",   # (tier S2c: of int, float
+                                 ("aot/type", 1, "list[list[bool]]")),                     # and str, compiled)
     "tuple of lists annotation": ("def f(a: tuple[list[int], int]) -> int:\n    return 1\n",
                                   ("aot/type", 1, "tuple[list[int], int]")),        # (tier S2a: tuples of scalars and str)
     "list in a tuple return": ("def f(a: list[float]) -> tuple[list[float], int]:\n    return a, 1\n",
                                ("aot/type", 1, "tuple[list[float], int]")),
     # the constructs the AOT mode does not have yet, each named
-    "list in a list": ("def f() -> int:\n    x = [[1.0]]\n    return 0\n", ("aot/front-end", 2, "f")),
+    "list in a list": ("def f() -> int:\n    x = [[True]]\n    return 0\n", ("aot/front-end", 2, "f")),  # (S2c: not bool)
     "list method": ("def f(a: list[float]) -> None:\n    a.sort(cmp=abs)\n", ("aot/keyword", 2, "cmp")),   # (sort: S2c, no cmp=)
     "list comparison": ("def f(a: list[float], b: list[float]) -> bool:\n    return a == b\n", ("aot/front-end", 2, "f")),
     "list module constant": ("A = [1.0]\n", ("aot/constant", 1, "A")),

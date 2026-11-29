@@ -1545,14 +1545,33 @@ static TPA_UNUSED int tpa_bool_list_repr(const tpa_i64_list *l, tpa_str **out)
     return tpa__abuf_done(&b, rc, out);
 }
 
-/* Tier S2c: the retain and release a list[list[int]] (a tpa_obj_list of big-capable int lists) carries. */
+/* Tier S2c: lists of lists (list[list[int]] of big-capable int lists, list[list[float]], list[list[str]]): a
+ * tpa_obj_list of rows. Each row kind gives the retain and release the list carries, its repr and its comparison. */
+static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out);
+static TPA_UNUSED int tpa_int_list_cmp(const tpa_int_list *a, const tpa_int_list *b, int op);
 static TPA_UNUSED void tpa_int_list__vret(void *l) { tpa_int_list_retain((tpa_int_list *)l); }
 static TPA_UNUSED void tpa_int_list__vrel(void *l) { tpa_int_list_release((tpa_int_list *)l); }
+static TPA_UNUSED void tpa_f64_list__vret(void *l) { tpa_f64_retain((tpa_f64_list *)l); }
+static TPA_UNUSED void tpa_f64_list__vrel(void *l) { tpa_f64_release((tpa_f64_list *)l); }
+static TPA_UNUSED void tpa_str_list__vret(void *l) { tpa_str_list_retain((tpa_str_list *)l); }
+static TPA_UNUSED void tpa_str_list__vrel(void *l) { tpa_str_list_release((tpa_str_list *)l); }
 
-static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out);
+typedef int (*tpa_row_repr_fn)(const void *row, tpa_str **out);
+typedef int (*tpa_row_cmp_fn)(const void *a, const void *b, int op);
+static TPA_UNUSED int tpa__row_repr_int(const void *r, tpa_str **out) { return tpa_int_list_repr((const tpa_int_list *)r, out); }
+static TPA_UNUSED int tpa__row_repr_f64(const void *r, tpa_str **out) { return tpa_f64_list_repr((const tpa_f64_list *)r, out); }
+static TPA_UNUSED int tpa__row_repr_str(const void *r, tpa_str **out) { return tpa_str_list_repr((tpa_str_list *)r, out); }
+static TPA_UNUSED int tpa__row_cmp_int(const void *a, const void *b, int op)
+{
+    return tpa_int_list_cmp((const tpa_int_list *)a, (const tpa_int_list *)b, op);
+}
+static TPA_UNUSED int tpa__row_cmp_str(const void *a, const void *b, int op)
+{
+    return tpa_str_list_cmp((const tpa_str_list *)a, (const tpa_str_list *)b, op);
+}
 
-/* repr of a list[list[int]]: `[[1, 2], [3]]`, each row's repr in turn. */
-static TPA_UNUSED int tpa_list_list_repr(const tpa_obj_list *l, tpa_str **out)
+/* repr of a list of lists: `[[1, 2], ['a']]`, each row's repr in turn (its code points as UTF-8). */
+static TPA_UNUSED int tpa_rows_repr(const tpa_obj_list *l, tpa_row_repr_fn repr, tpa_str **out)
 {
     tpa__abuf b = {NULL, 0, 0};
     int64_t i, k;
@@ -1561,11 +1580,12 @@ static TPA_UNUSED int tpa_list_list_repr(const tpa_obj_list *l, tpa_str **out)
         tpa_str *r = NULL;
         rc = (i > 0 ? tpa__abuf_put(&b, ", ", 2) : 0);
         if (rc == 0) {
-            rc = tpa_int_list_repr((const tpa_int_list *)l->d[i], &r);
+            rc = repr(l->d[i], &r);
         }
         for (k = 0; rc == 0 && k < r->len; k++) {
-            char c = (char)tpa_str_at(r, k);            /* (the repr of an int list is ASCII) */
-            rc = tpa__abuf_put(&b, &c, 1);
+            char b4[4];
+            size_t w = tpa_int__utf8_put(tpa_str_at(r, k), b4);
+            rc = tpa__abuf_put(&b, b4, w);
         }
         if (r != NULL) {
             tpa_str_release(r);
@@ -1574,14 +1594,15 @@ static TPA_UNUSED int tpa_list_list_repr(const tpa_obj_list *l, tpa_str **out)
     return tpa__abuf_done(&b, rc, out);
 }
 
-/* Tier S2c: rows compared as CPython's list compares items: identity first, then ==; list_richcompare's order for
- * two lists of rows (the first unequal row decides, else the lengths). op: 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=. */
-static int tpa_list_list__eq(const tpa_int_list *a, const tpa_int_list *b)
+/* Rows compared as CPython's list compares items: identity, then ==; list_richcompare's order for two lists of
+ * rows (the first unequal row decides, else the lengths). op: 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=. A comparison of two
+ * rows cannot fail (an int or a str row). */
+static int tpa_rows__eq(const void *a, const void *b, tpa_row_cmp_fn cmp)
 {
-    return a == b || tpa_int_list_cmp(a, b, 0);
+    return a == b || cmp(a, b, 0);
 }
 
-static TPA_UNUSED int tpa_list_list_cmp(const tpa_obj_list *a, const tpa_obj_list *b, int op)
+static TPA_UNUSED int tpa_rows_cmp(const tpa_obj_list *a, const tpa_obj_list *b, int op, tpa_row_cmp_fn cmp)
 {
     int64_t i, n;
     if (op <= 1 && a->len != b->len) {
@@ -1589,42 +1610,41 @@ static TPA_UNUSED int tpa_list_list_cmp(const tpa_obj_list *a, const tpa_obj_lis
     }
     n = a->len < b->len ? a->len : b->len;
     for (i = 0; i < n; i++) {
-        const tpa_int_list *x = (const tpa_int_list *)a->d[i], *y = (const tpa_int_list *)b->d[i];
-        if (!tpa_list_list__eq(x, y)) {
+        if (!tpa_rows__eq(a->d[i], b->d[i], cmp)) {
             if (op <= 1) {
                 return op == 1;
             }
-            return tpa_int_list_cmp(x, y, op);
+            return cmp(a->d[i], b->d[i], op);
         }
     }
     return tpa__cmp_outcome(op, a->len < b->len ? -1 : a->len > b->len ? 1 : 0);
 }
 
-static TPA_UNUSED int tpa_list_list_contains(const tpa_obj_list *l, const tpa_int_list *row)
+static TPA_UNUSED int tpa_rows_contains(const tpa_obj_list *l, const void *row, tpa_row_cmp_fn cmp)
 {
     int64_t i;
     for (i = 0; i < l->len; i++) {
-        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+        if (tpa_rows__eq(l->d[i], row, cmp)) {
             return 1;
         }
     }
     return 0;
 }
 
-static TPA_UNUSED int64_t tpa_list_list_count(const tpa_obj_list *l, const tpa_int_list *row)
+static TPA_UNUSED int64_t tpa_rows_count(const tpa_obj_list *l, const void *row, tpa_row_cmp_fn cmp)
 {
     int64_t i, k = 0;
     for (i = 0; i < l->len; i++) {
-        k += tpa_list_list__eq((const tpa_int_list *)l->d[i], row);
+        k += tpa_rows__eq(l->d[i], row, cmp);
     }
     return k;
 }
 
-static TPA_UNUSED int tpa_list_list_index(const tpa_obj_list *l, const tpa_int_list *row, int64_t *out)
+static TPA_UNUSED int tpa_rows_index(const tpa_obj_list *l, const void *row, tpa_row_cmp_fn cmp, int64_t *out)
 {
     int64_t i;
     for (i = 0; i < l->len; i++) {
-        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+        if (tpa_rows__eq(l->d[i], row, cmp)) {
             *out = i;
             return 0;
         }
@@ -1632,16 +1652,16 @@ static TPA_UNUSED int tpa_list_list_index(const tpa_obj_list *l, const tpa_int_l
     return tpa_raise(TPA_ValueError, "list.index(x): x not in list");
 }
 
-static TPA_UNUSED int tpa_list_list_remove(tpa_obj_list *l, const tpa_int_list *row)
+static TPA_UNUSED int tpa_rows_remove(tpa_obj_list *l, const void *row, tpa_row_cmp_fn cmp)
 {
     int64_t i;
     for (i = 0; i < l->len; i++) {
-        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+        if (tpa_rows__eq(l->d[i], row, cmp)) {
             void *got = NULL;
             if (tpa_obj_list_pop(l, 1, i, &got)) {
                 return -1;
             }
-            tpa_int_list_release((tpa_int_list *)got);
+            l->rel(got);
             return 0;
         }
     }

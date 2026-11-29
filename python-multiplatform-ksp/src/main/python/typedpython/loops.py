@@ -98,9 +98,14 @@ def row_loops(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> dic
     problems: dict[str, str] = {}
     for q, fn in functions:
         mine = kinds.get(q, {})
-        nested = {a.arg for a in fn.args.args if a.annotation is not None
-                  and ast.unparse(a.annotation).replace(" ", "") == "list[list[int]]"}
-        nested |= {n for n, v in mine.items() if v and all(k.replace(" ", "") == "list[list[int]]" for _, k in v)}
+        nested: dict[str, str] = {}             # name -> the type of its rows
+        for a in fn.args.args:
+            if a.annotation is not None and (row := _row_of_spelling(ast.unparse(a.annotation))) is not None:
+                nested[a.arg] = row
+        for n, v in mine.items():
+            rows = {_row_of_spelling(k) for _, k in v}
+            if v and len(rows) == 1 and None not in rows:
+                nested[n] = rows.pop()                                  # type: ignore[assignment]
         if not nested:
             continue
         taken = comprehensions._names(fn)
@@ -129,8 +134,17 @@ def row_loops(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> dic
             entry = kinds.setdefault(q, {})
             entry[c] = [(f.lineno, "int")]
             if not any(ln == f.lineno for ln, _ in entry.get(f.target.id, [])):
-                entry.setdefault(f.target.id, []).append((f.lineno, "list[int]"))
+                entry.setdefault(f.target.id, []).append((f.lineno, nested[m]))
     return problems
+
+
+def _row_of_spelling(spelled: str) -> str | None:
+    """`list[list[T]]` (T int, float or str) -> `list[T]`, the type of its rows; None for anything else."""
+    s = spelled.replace(" ", "")
+    for t in ("int", "float", "str"):
+        if s == f"list[list[{t}]]":
+            return f"list[{t}]"
+    return None
 
 
 def _sliced(e: ast.expr) -> bool:
