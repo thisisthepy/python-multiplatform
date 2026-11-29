@@ -1168,6 +1168,16 @@ class BytesIndex(Expr):
 
 
 @dataclass(frozen=True)
+class RangeIndex(Expr):
+    """The position `index` of a range object of length `length` (tier S2c, ranges.py `RANGE_INDEX`, type I64 in
+    [0, length)): a negative index counts from the end; outside, CPython's IndexError("range object index out of
+    range"). Both are I64 (an index outside 64 bits is CPython's IndexError); `index` is evaluated first."""
+
+    index: Expr
+    length: Expr
+
+
+@dataclass(frozen=True)
 class BytesContainsInt(Expr):
     """`needle in hay` (`negate`: `not in`) of an I64 needle and a BYTES hay (tier S2c, type BOOL); a needle outside
     range(0, 256) is CPython's ValueError("byte must be in range(0, 256)"). `needle` is evaluated first."""

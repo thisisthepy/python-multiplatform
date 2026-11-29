@@ -536,6 +536,8 @@ class Representation:
             return TAGGED if self.list_big(r.name, e.array) else RAW
         if isinstance(e, ir.ListSearch):
             return RAW                                     # a position or a count: inside the length
+        if isinstance(e, ir.RangeIndex):                   # (tier S2c) a position below the range's length
+            return RAW if self._of(r, e.length) == RAW else TAGGED
         if isinstance(e, ir.FieldGet):
             return self.field_reps.get((e.cls, e.field), RAW)
         if isinstance(e, (ir.ArgvInt, ir.FloatToInt, ir.StrToInt, ir.MathCall, ir.StrParseInt)):

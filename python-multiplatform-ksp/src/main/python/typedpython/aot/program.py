@@ -275,6 +275,9 @@ class _Checker:
                 if arg.annotation is not None:
                     self.annotation(arg.annotation, f"parameter `{arg.arg}`", arg)
                 continue
+            if not is_method and not self.library and isinstance(arg.annotation, ast.Name) \
+                    and arg.annotation.id == "range" and "range" not in self.shadow:
+                continue                    # tier S2c: a range object passed in (typedpython/ranges.py)
             self.annotation(arg.annotation, f"parameter `{arg.arg}`", arg, allow_tuple=True)
         self.annotation(fn.returns, f"the return of `{fn.name}`", fn, allow_none=True, allow_tuple=True)
 
@@ -930,6 +933,11 @@ class _Checker:
         for a in c.args:
             if isinstance(a, ast.List) and not a.elts:
                 continue                    # `f([])`: an empty list for a list[str] parameter (the front end checks)
+            if isinstance(f, ast.Name) and f.id in self.arity and isinstance(a, ast.Call) \
+                    and isinstance(a.func, ast.Name) and a.func.id == "range" and "range" not in self.shadow:
+                for x in a.args:            # tier S2c: a range object passed to a `range` parameter (ranges.py)
+                    self.expr(x)
+                continue
             self.expr(a)
 
 

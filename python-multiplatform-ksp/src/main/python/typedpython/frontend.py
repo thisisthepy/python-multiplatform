@@ -4986,6 +4986,12 @@ class _Lowerer:
                 return ir.Len(Type.I64, node.args[0].id)
             if self.info.aot and plain and name == tuples.TUPLE_INDEX and len(node.args) >= 2:
                 return self.tuple_index(node)
+            if self.info.aot and plain and name == ranges.RANGE_INDEX and len(node.args) == 2:
+                idx, n = (self.value(a) for a in node.args)               # tier S2c: `r[i]` (ranges.py)
+                if idx.type is not Type.I64:
+                    raise Skip(line, f"range object indices must be integers, not "
+                                     f"{TYPE_NAME.get(idx.type, idx.type.value)}")
+                return ir.RangeIndex(Type.I64, idx, n)
             if self.info.aot and plain:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:

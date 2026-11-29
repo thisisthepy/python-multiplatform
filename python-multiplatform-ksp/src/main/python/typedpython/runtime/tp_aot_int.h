@@ -2611,6 +2611,25 @@ static TPA_UNUSED int tpa_int_list_sort(tpa_int_list *l, int reverse)
 /* Tier S2c: sorting by big-capable int keys (TPA__DEF_KEYSORT in tp_aot.h) */
 #define TPA__LT_KINT(a, b) (tpa_int_cmp((a).k, (b).k) < 0)
 TPA__DEF_KEYSORT(tpa_int_keysort, tpa_int, tpa_int_list, TPA__LT_KINT)
+/* Tier S2c: the position `i` of a range object whose length `n` may be outside 64 bits (tpa_range_index in
+ * tp_aot.h for the int64 one): a negative one counts from the end, one outside is CPython's IndexError. */
+static TPA_UNUSED int tpa_range_index_big(tpa_int i, tpa_int n, tpa_int *out)
+{
+    tpa_int at = tpa_int_small(0);
+    if (tpa_int_cmp(i, tpa_int_small(0)) < 0) {
+        if (tpa_int_add(i, n, &at)) {
+            return -1;
+        }
+    } else {
+        tpa_int_set(&at, i);
+    }
+    if (tpa_int_cmp(at, tpa_int_small(0)) < 0 || tpa_int_cmp(at, n) >= 0) {
+        tpa_int_clear(&at);
+        return tpa_raise(TPA_IndexError, "range object index out of range");
+    }
+    *out = at;
+    return 0;
+}
 static TPA_UNUSED int tpa_int_col_cmp(const void *l, int64_t i, int64_t j)
 {
     return tpa_int_cmp(((const tpa_int_list *)l)->d[i], ((const tpa_int_list *)l)->d[j]);

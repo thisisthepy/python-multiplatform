@@ -369,6 +369,7 @@ from .ir import (
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
+from .ir import RangeIndex
 from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
 from .ir import ParInfo
@@ -448,7 +449,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
                         StrChr, ArgvStr, StrParseInt, StrWrite, FString,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
-                        BytesIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
+                        BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
                         StrMethod, StrListDisplay, StrListLen, StrListIndex,
                         StrNarrow, ListPop, ListSearch, ListStr, ListCompare, ListConcat, ListRepeat, ListSlice,
@@ -2219,6 +2220,12 @@ class _Checker:
         index = self.int_operand(e.index, state, "index of a bytes")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value, index=index)
+
+    def e_RangeIndex(self, e: RangeIndex, state: _State) -> ir.Expr:
+        index = self.int_operand(e.index, state, "index of a range object")
+        length = self.int_operand(e.length, state, "length of a range object")
+        self.result(e, Type.I64)
+        return dataclasses.replace(e, index=index, length=length)
 
     def e_BytesContainsInt(self, e: BytesContainsInt, state: _State) -> ir.Expr:
         if type(e.negate) is not bool:

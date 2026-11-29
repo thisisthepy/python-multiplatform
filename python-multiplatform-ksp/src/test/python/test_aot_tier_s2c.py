@@ -442,9 +442,12 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     # an operand of zip() / reversed() is a list or a str, also when it is an expression
     ("    d = {1: 2}\n    xs = [1, 2]\n    for a, b in zip(xs, dict(d)):\n        print(a, b)\n", "a list or a str"),
     ("    xs = [1, 2]\n    for a, b in zip(xs, [x for x in xs]):\n        print(a, b)\n", "bind it to a name"),
+    # a range parameter is not rebound; range(...) passed to one is of names and constants
+    ("    print(g(range(3)))\n\n\ndef g(r: range) -> int:\n    r = range(2)\n    return len(r)\n", "bound again"),
+    ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(list(r))\n", "a range object"),
-    ("    r = range(3)\n    print(r[0])\n", "a range object"),
+    ("    r = range(3)\n    print(r[0:2])\n", "a range object"),
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
     ("    r = range(1, 5, 0)\n    print(len(r))\n", "must not be zero"),
@@ -855,6 +858,11 @@ def main() -> None:
         print(k)
     sq = [i * x for i, x in zip(range(5, -5, -1), xs)]
     print(sq, len(r))
+    big = range(n, n * 10 ** 20, 7)
+    print(r[0], r[-1], r[1], r[len(r) - 1], big[n], big[-n])
+    k = int(sys.argv[2])
+    print(r[k - 1])
+    print(r[k])
 
 
 if __name__ == "__main__":
@@ -863,10 +871,63 @@ if __name__ == "__main__":
 
 
 def test_a_range_is_an_operand_of_zip_and_reversed(tmp_path: Path):
-    """A range, given as range(...) or as a name bound to one, is an operand of zip() and reversed() (in a loop and in
+    """`r[i]` of a range object is start + position * step, a negative i counted from the end and one outside CPython's
+    IndexError("range object index out of range"). A range, given as range(...) or as a name bound to one, is an operand of zip() and reversed() (in a loop and in
     a comprehension): its item at a position the loop reads is start + position * step, so no list is made. Agent
     proposal, not owner-confirmed."""
-    _compare(tmp_path, ZIP_RANGES, [["1"], ["4,5,6"], ["9,8,7,6,5,4,3"]])
+    _compare(tmp_path, ZIP_RANGES, [["1", "0"], ["4,5,6", "-4"], ["9,8,7,6,5,4,3", "4"], ["2", "-5"]])
+
+
+RANGE_ARGS = """
+import sys
+
+
+def total(r: range) -> int:
+    t = 0
+    for x in r:
+        t = t + x
+    return t
+
+
+def describe(r: range, k: int) -> str:
+    inside = k in r
+    if r:
+        return f"{r} len={len(r)} first={r[0]} last={r[-1]} has {k}: {inside} sum={total(r)}"
+    return f"{r} empty, has {k}: {inside}"
+
+
+def pairs(r: range, xs: list[int]) -> list[int]:
+    back = [v for v in reversed(r)]
+    print(back)
+    return [i * x for i, x in zip(r, xs)]
+
+
+def main() -> None:
+    a = int(sys.argv[1])
+    b = int(sys.argv[2])
+    k = int(sys.argv[3])
+    r = range(a, b, 3)
+    print(describe(r, k))
+    print(describe(range(b, a, -2), k))
+    print(describe(range(a, b), k))
+    print(describe(range(b), k))
+    xs = [1, 2, 3]
+    ps = pairs(range(a, b, 2), xs)
+    print(ps)
+    print(total(r), total(range(a)))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_range_object_is_passed_to_a_function(tmp_path: Path):
+    """A parameter annotated `range` takes a range object: a name bound to one, or `range(...)` of names and
+    constants. The callee reads it by its start, stop, step and length (its step is not a constant there): a `for`
+    loop, len(), `in`, an index, zip() / reversed(), its truth, its repr, and passing it on. Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, RANGE_ARGS, [["0", "10", "3"], ["5", "1", "4"], ["-7", "8", "-1"], ["3", "3", "3"]])
 
 
 TUPLE_KEYS = """
