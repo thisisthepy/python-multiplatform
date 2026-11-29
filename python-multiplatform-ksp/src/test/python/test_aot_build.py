@@ -2522,7 +2522,6 @@ REJECTED = {
     "conditional expression of two types": ("def f(a: bool) -> float:\n    return 1 if a else 2.0\n",
                                             ("aot/front-end", 2, "f")),
     "missing annotation": ("def f(a) -> int:\n    return 1\n", ("aot/annotation", 1, "parameter `a`")),
-    "list of bool annotation": ("def f(a: list[bool]) -> int:\n    return 1\n", ("aot/type", 1, "list[bool]")),
     "list of lists annotation": ("def f(a: list[list[int]]) -> int:\n    return 1\n", ("aot/type", 1, "list[list[int]]")),
     "tuple of lists annotation": ("def f(a: tuple[list[int], int]) -> int:\n    return 1\n",
                                   ("aot/type", 1, "tuple[list[int], int]")),        # (tier S2a: tuples of scalars and str)
@@ -2537,7 +2536,6 @@ REJECTED = {
         "def g(a: list[float]) -> int:\n    return 0\n\ndef f() -> int:\n    return g([1.0])\n",
         ("aot/front-end", 5, "f")),
     "mixed list display": ("def f() -> int:\n    x = [1, 2.0]\n    return 0\n", ("aot/front-end", 2, "f")),
-    "list of bools": ("def f() -> int:\n    x = [True, False]\n    return 0\n", ("aot/front-end", 2, "f")),
     "list store of an int into floats": ("def f(a: list[float]) -> None:\n    a[0] = 1\n", ("aot/front-end", 2, "f")),
     "list index that is a float": (
         "def f(a: list[float], x: float) -> float:\n    return a[x]\n", ("aot/front-end", 2, "f")),
@@ -2631,7 +2629,6 @@ SOURCE_LEVEL_ROWS = frozenset({
     "list in a tuple return",
     "list method",
     "list module constant",
-    "list of bool annotation",
     "list of lists annotation",
     "math attribute",
     "math function",

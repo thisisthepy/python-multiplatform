@@ -423,8 +423,6 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    n = len([x for x in xs])\n    print(n)\n", "bind it to a name"),
     # a generator expression argument is the loop it means only where the call is bound to a name or returned
     ("    xs = [1, 2]\n    print(sum(x for x in xs))\n", "value of an assignment"),
-    # what the loop it means cannot hold is refused as that loop is
-    ("    xs = [1, 2]\n    ys = [x > 1 for x in xs]\n    print(ys)\n", "list[bool]"),
     # a name bound inside it (`:=`) leaks to the enclosing scope in CPython; `:=` is outside the AOT mode anyway
     ("    xs = [1, 2]\n    ys = [(y := x) for x in xs]\n    print(ys)\n", "NamedExpr"),
     # enumerate and zip are the iterable of a loop, unpacked into names
@@ -1383,3 +1381,58 @@ def test_a_loop_over_a_slice_of_a_list(tmp_path: Path):
     """`for v in xs[i:j:k]` of a list: the slice is a new list made before the loop, so a loop that changes or
     rebinds `xs` does not see it change. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, SLICE_LOOPS, [["1", "0"], ["3,1,2,4", "2"], ["5,4,9,2", "-1"], ["7", "9"]])
+
+
+BOOL_LISTS = """
+import sys
+
+
+def flags_of(xs: list[int]) -> list[bool]:
+    return [x > 2 for x in xs]
+
+
+def count(bs: list[bool]) -> int:
+    n = 0
+    for b in bs:
+        if b:
+            n += 1
+    return n
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    bs = flags_of(xs)
+    n = sum(bs)
+    print(bs, len(bs), count(bs), n)
+    bs.append(True)
+    bs[0] = not bs[0]
+    print(bs, bs[0], bs[-1], True in bs, bs.count(False))
+    cs: list[bool] = [False] * 3
+    cs[1] = len(xs) > 1
+    ds = cs + bs
+    y = any(cs)
+    z = all(cs)
+    print(cs, ds, y, z)
+    bs.sort()
+    print(bs, str(bs[0]))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_bools(tmp_path: Path):
+    """`list[bool]`: a list whose items are True and False, printed as such; they count as 1 and 0 where CPython
+    counts them (sum(), sort()). Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, BOOL_LISTS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
+
+
+def test_a_library_refuses_a_list_of_bools(tmp_path: Path):
+    """A library's C ABI carries no list[bool] yet: refused naming the reason, not lost at the boundary. Agent
+    proposal, not owner-confirmed."""
+    from typedpython.aot import program
+    src = tmp_path / "m.py"
+    src.write_text("def f(bs: list[bool]) -> int:\n    return len(bs)\n")
+    found = program.analyze(src, library=True).findings
+    assert any(f.rule == "aot/type" and "list[bool]" in f.message for f in found), found

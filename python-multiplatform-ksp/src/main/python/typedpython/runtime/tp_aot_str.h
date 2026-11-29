@@ -1372,6 +1372,21 @@ static TPA_UNUSED int tpa_i64_list_repr(const tpa_i64_list *l, tpa_str **out)
     return tpa__abuf_done(&b, rc, out);
 }
 
+/* Tier S2c: repr of a list[bool], held as 0 and 1 in an i64 list: `[True, False]`. */
+static TPA_UNUSED int tpa_bool_list_repr(const tpa_i64_list *l, tpa_str **out)
+{
+    tpa__abuf b = {NULL, 0, 0};
+    int64_t i;
+    int rc = tpa__abuf_put(&b, "[", 1);
+    for (i = 0; i < l->len && rc == 0; i++) {
+        rc = (i > 0 ? tpa__abuf_put(&b, ", ", 2) : 0);
+        if (rc == 0) {
+            rc = l->d[i] ? tpa__abuf_put(&b, "True", 4) : tpa__abuf_put(&b, "False", 5);
+        }
+    }
+    return tpa__abuf_done(&b, rc, out);
+}
+
 static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out)
 {
     tpa__abuf b = {NULL, 0, 0};

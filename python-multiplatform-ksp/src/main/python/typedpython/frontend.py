@@ -300,6 +300,14 @@ STR_METHODS = {
 }
 STR_METHOD_KEYWORDS = {"split": ("sep", "maxsplit"), "replace": ("count",)}
 ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
+# AOT mode, tier S2c: a list[bool] is a native list too (BOOL_ARRAY: 0 and 1 in an int64 list, read as bools); outside
+# the AOT mode BOOL_ARRAY is only a numpy bool buffer parameter
+AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
+
+
+def _array_elem(t: Type) -> Type:
+    """The element type of the native list type `t`."""
+    return {Type.F64_ARRAY: Type.F64, Type.BOOL_ARRAY: Type.BOOL}.get(t, Type.I64)
 
 BINOP = {
     ast.Add: ir.BinOpKind.ADD, ast.Sub: ir.BinOpKind.SUB, ast.Mult: ir.BinOpKind.MUL,
@@ -1255,8 +1263,8 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
             buffer = None       # #220: used as a whole object (np.sum(x), x.T, passed on): opaque
         if buffer is not None:
             params.append(ir.ArrayParam(a.arg, buffer[0], False, buffer[1]))  # `stored` set later
-        elif kind in ARRAY_KIND:
-            params.append(ir.ArrayParam(a.arg, ARRAY_KIND[kind], False))  # `stored` set later
+        elif kind in (AOT_ARRAY_KIND if info is not None and info.aot else ARRAY_KIND):
+            params.append(ir.ArrayParam(a.arg, AOT_ARRAY_KIND[kind], False))  # `stored` set later
         elif (c := _class_of(kind, classes or {})) is not None:
             params.append(ir.Param(a.arg, Type.OBJ, c[0], c[1]))
         elif info is not None and info.aot and (lc := _obj_list_class(kind, classes or {})) is not None:
@@ -1278,7 +1286,7 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
         returns = kinds_map.get(_aot_kind(rk) if kinds_map is AOT_KIND else rk, Type.OBJ)
         if returns == Type.OBJ and info is not None and info.aot:
             # AOT mode: a returned list is a native array (a counted list the caller then owns)
-            returns = ARRAY_KIND.get(_annotation_kind(fn.returns), returns)
+            returns = AOT_ARRAY_KIND.get(_annotation_kind(fn.returns), returns)
         if returns in ir.SCALARS and any(
                 isinstance(p, ir.ArrayParam) and p.buffer == "numpy" for p in params):
             returns = Type.OBJ      # #220: the interpreter returns np.float64 / np.int64 / np.bool
@@ -1826,10 +1834,11 @@ class _Lowerer:
                 where = next(line for line, k in kinds if k != kinds[0][1])
                 raise Skip(where, f"local `{name}` is given values of types "
                                   + " and ".join(f"`{k}`" for k in distinct))
-            if distinct[0] not in ARRAY_KIND:
+            arrays = AOT_ARRAY_KIND if self.info.aot else ARRAY_KIND
+            if distinct[0] not in arrays:
                 raise Skip(kinds[0][0], f"local `{name}: {distinct[0]}`: a native list holds only floats or only "
                                         "ints (`list[float]` or `list[int]`)")
-            found[name] = ARRAY_KIND[distinct[0]]
+            found[name] = arrays[distinct[0]]
         return found
 
     def _array_type(self, name: str, cs, found: dict[str, Type]) -> Type:
@@ -1842,10 +1851,11 @@ class _Lowerer:
             raise Skip(line, f"local `{name}` is given values of types "
                              + " and ".join(f"`{k}`" for k in distinct))
         if distinct:
-            if distinct[0] not in ARRAY_KIND:
+            arrays = AOT_ARRAY_KIND if self.info.aot else ARRAY_KIND
+            if distinct[0] not in arrays:
                 raise Skip(line, f"local `{name}: {distinct[0]}`: a native array's element type "
                                  "must be exactly int or float")
-            return ARRAY_KIND[distinct[0]]
+            return arrays[distinct[0]]
         for _, kind, value in cs:  # unknown to Pyrefly: a copy takes its source's type
             if kind == "copy":
                 src = value.value.id
@@ -2285,7 +2295,7 @@ class _Lowerer:
         """The IR of the list `node` of type `want` (AOT mode): `Local` of a list name, `NewArray`,
         `CopyArray`, `ListDisplay` or a `Call` of a program function; else Skip."""
         line = node.lineno
-        elem = Type.F64 if want == Type.F64_ARRAY else Type.I64
+        elem = _array_elem(want)
         if isinstance(node, ast.Name):
             if node.id not in self.arrays:
                 raise Skip(line, f"`{_src(node)}` is not a list, but {what} is {TYPE_NAME[want]}")
@@ -2341,7 +2351,7 @@ class _Lowerer:
             if not node.elts and self.info.aot:
                 # tier S2a: `xs: list[int] = []` where the list's type is known (an annotation, a parameter, the
                 # inferred type), the empty creation `[v] * 0`
-                return ir.NewArray(want, ir.Const(Type.I64, 0), ir.Const(elem, 0.0 if elem == Type.F64 else 0))
+                return ir.NewArray(want, ir.Const(Type.I64, 0), ir.Const(elem, 0.0 if elem == Type.F64 else False if elem == Type.BOOL else 0))
             if not node.elts:
                 raise Skip(line, "an empty list display `[]` has no element type here (a native list holds only "
                                  "floats or only ints)")
@@ -3574,7 +3584,7 @@ class _Lowerer:
     def list_elem(self, array: str) -> Type:
         t = self.list_type(array)
         return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT,
-                Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT}.get(t, Type.I64)
+                Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT, Type.BOOL_ARRAY: Type.BOOL}.get(t, Type.I64)
 
     def obj_list_cls(self, name: str) -> str | None:
         """The element class of the list[C] local or parameter `name`."""
@@ -3673,7 +3683,7 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: reverse= is a bool in an AOT program, not "
                                  f"{TYPE_NAME.get(reverse.type, reverse.type.value)}")
         t = self.list_type(array)
-        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST):
+        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY):
             raise Skip(line, f"`{_src(node)}`: `{array}` is a {TYPE_NAME.get(t, t.value)}; an AOT program sorts a list "
                              "of int, float or str (a None item, or a class instance, has no order in CPython)")
         self.hoist_ok = False
@@ -4047,7 +4057,7 @@ class _Lowerer:
     def new_array(self, name: str, value_node: ast.expr, node: ast.stmt) -> list[ir.Stmt]:
         line = node.lineno
         t = self.local_arrays[name]
-        elem = Type.F64 if t == Type.F64_ARRAY else Type.I64
+        elem = _array_elem(t)
         what = f"local array `{name}: {TYPE_NAME[t]}`"
         kind = _creation_kind(value_node)
         if kind == "iota":
@@ -4313,7 +4323,7 @@ class _Lowerer:
             # CPython's iterator holds the list it started on; this lowering reads the name at every step
             raise Skip(line, f"`for {var} in {array}` whose body rebinds `{array}`: CPython keeps iterating the "
                              "first list, which an AOT program does not hold yet; iterate a copy or another name")
-        elem = Type.F64 if self.arrays[array] == Type.F64_ARRAY else Type.I64
+        elem = _array_elem(self.arrays[array])
         t = self.types.get(var) or self.local_type(var, line)
         if t is Type.OBJ:       # nothing but the loop binds it (Pyrefly gives a loop target no type): the element's
             self.types[var] = t = elem
