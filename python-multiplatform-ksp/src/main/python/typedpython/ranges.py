@@ -209,6 +209,13 @@ class _Uses(ast.NodeTransformer):
         self.r = r
         self.params = params or {}      # function -> the positions of its `range` parameters (in the source)
 
+    def visit_Return(self, node: ast.Return) -> ast.AST:
+        # tier S2c: `return r` from a function annotated `-> range`: its start, stop and step (_returns)
+        if node.value is not None and self.r.is_me(node.value):
+            node.value = ast.copy_location(ast.Tuple(elts=self.r.passed(), ctx=ast.Load()), node.value)
+            return node
+        return self.generic_visit(node)
+
     def visit_For(self, node: ast.For) -> ast.AST:
         if self.r.is_me(node.iter) and self.r.variable:
             # the step is a parameter: `for k in range(length): x = start + k * step`
@@ -372,10 +379,7 @@ def _param(fn: ast.FunctionDef, q: str, pos: int, kinds: dict[str, list[tuple[in
     fn.args.args[pos:pos + 1] = [ast.copy_location(ast.arg(arg=h, annotation=_load("int")), arg) for h in (lo, hi, st)]
     for h in hidden:
         kinds.setdefault(h, []).append((fn.lineno, "int"))
-    # the length, at entry: CPython's range length for either sign of the step
-    up = f"max(0, ({hi} - {lo} + {st} - 1) // {st})"
-    down = f"max(0, ({lo} - {hi} - {st} - 1) // (0 - {st}))"
-    entry = ast.parse(f"if {st} > 0:\n    {n} = {up}\nelse:\n    {n} = {down}\n").body[0]
+    entry = _length_stmt(lo, hi, st, n)
     first = 1 if fn.body and isinstance(fn.body[0], ast.Expr) and isinstance(fn.body[0].value, ast.Constant) else 0
     at = fn.body[first] if len(fn.body) > first else fn
     for x in ast.walk(entry):
@@ -383,6 +387,95 @@ def _param(fn: ast.FunctionDef, q: str, pos: int, kinds: dict[str, list[tuple[in
             ast.copy_location(x, at)
     fn.body.insert(first, entry)
     ast.fix_missing_locations(fn)
+
+
+def _length_stmt(lo: str, hi: str, st: str, n: str) -> ast.stmt:
+    """`n = len(range(lo, hi, st))` of a step known at run time: CPython's range length for either sign."""
+    up = f"max(0, ({hi} - {lo} + {st} - 1) // {st})"
+    down = f"max(0, ({lo} - {hi} - {st} - 1) // (0 - {st}))"
+    return ast.parse(f"if {st} > 0:\n    {n} = {up}\nelse:\n    {n} = {down}\n").body[0]
+
+
+def _range_returns(functions: list[tuple[str, ast.FunctionDef]]) -> set[str]:
+    """The module functions annotated `-> range`."""
+    return {fn.name for q, fn in functions if "." not in q
+            and isinstance(fn.returns, ast.Name) and fn.returns.id == "range"}
+
+
+def _returns_range(e: ast.AST | None, returns: set[str]) -> bool:
+    return isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in returns
+
+
+def _callee(fn: ast.FunctionDef) -> None:
+    """A function annotated `-> range` returns its start, stop and step (`tuple[int, int, int]`): `return range(...)`
+    here (a range name and a range parameter are returned by their `_Uses`; a call of another such function returns
+    its tuple as it is)."""
+    for s in ast.walk(fn):
+        if isinstance(s, ast.Return) and _is_range(s.value):
+            a = s.value.args                                            # type: ignore[union-attr]
+            if s.value.keywords or not 1 <= len(a) <= 3:                # type: ignore[union-attr]
+                raise _Problem(s.lineno, "range() takes one to three positional arguments")
+            if len(a) == 3 and _int_constant(a[2]) == 0:
+                raise _Problem(s.lineno, f"`{_src(s.value)}`: range() arg 3 must not be zero (CPython raises "
+                                         "ValueError; an AOT program refuses it when it is compiled)")
+            parts = [ast.Constant(0), a[0], ast.Constant(1)] if len(a) == 1 else \
+                [a[0], a[1], a[2] if len(a) == 3 else ast.Constant(1)]
+            s.value = ast.copy_location(ast.Tuple(elts=parts, ctx=ast.Load()), s.value)
+
+
+def _returned(fn: ast.FunctionDef, q: str, name: str, kinds: dict[str, list[tuple[int, str]]], taken: set[str],
+              counter: dict[str, int], params: dict[str, set[int]], returns: set[str]) -> None:
+    """A local bound only to calls of functions annotated `-> range`: three hidden ints bound by the call (start,
+    stop, step), the length computed after each binding, and its uses rewritten as a range of a run-time step."""
+    sites = [s for s in ast.walk(fn) if isinstance(s, ast.Assign) and len(s.targets) == 1
+             and isinstance(s.targets[0], ast.Name) and s.targets[0].id == name and _returns_range(s.value, returns)]
+    targets = {id(s.targets[0]) for s in sites}
+    for b in _bindings(fn, name):
+        if id(b) not in targets:
+            line = getattr(b, "lineno", sites[0].lineno)
+            raise _Problem(line, f"`{name}` is bound to a range a function returns at line {sites[0].lineno} and to "
+                                 f"something else at line {line}: an AOT range object is bound to one kind of value")
+    hidden = [_fresh(f"{name}__{s}", taken, counter, q) for s in ("lo", "hi", "st", "n")]
+    lo, hi, st, n = hidden
+    r = _Range(name, lo, hi, n, st, fresh=lambda base: _fresh(base, taken, counter, q), kinds=kinds)
+    _Uses(r, params).visit(fn)
+    ast.fix_missing_locations(fn)
+    for x in ast.walk(fn):
+        if r.is_me(x):
+            raise _Problem(getattr(x, "lineno", sites[0].lineno), f"`{name}` is a range object: {_USES}")
+    for s in sites:
+        unpack = ast.Assign(targets=[ast.Tuple(elts=[_store(lo), _store(hi), _store(st)], ctx=ast.Store())],
+                            value=s.value)
+        new = [comprehensions._located(unpack, s)]
+        entry = _length_stmt(lo, hi, st, n)
+        for x in ast.walk(entry):
+            if hasattr(x, "lineno"):
+                ast.copy_location(x, s)
+        new.append(entry)
+        for h in hidden:
+            kinds.setdefault(h, []).append((s.lineno, "int"))
+        comprehensions._replace(fn, s, new)                     # type: ignore[arg-type]
+    ast.fix_missing_locations(fn)
+
+
+def _held_calls(fn: ast.FunctionDef, returns: set[str], taken: set[str]) -> None:
+    """`for x in f(...)` of a function annotated `-> range`: the call held in a hidden name bound just before; a call
+    of such a function anywhere else than as a name's value, a loop's iterable or a return's value is refused."""
+    for f in [f for f in ast.walk(fn) if isinstance(f, ast.For) and _returns_range(f.iter, returns)]:
+        k = 0
+        while f"h__g{k}" in taken:
+            k += 1
+        h = f"h__g{k}"
+        taken.add(h)
+        bind = comprehensions._located(ast.Assign(targets=[_store(h)], value=f.iter), f)
+        f.iter = ast.copy_location(_load(h), f.iter)
+        comprehensions._replace(fn, f, [bind, f])               # type: ignore[list-item]
+    allowed = {id(s.value) for s in ast.walk(fn) if isinstance(s, (ast.Assign, ast.Return))
+               and (isinstance(s, ast.Return) or (len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)))}
+    for c in ast.walk(fn):
+        if _returns_range(c, returns) and id(c) not in allowed:
+            raise _Problem(c.lineno, f"`{_src(c)}` returns a range object: an AOT program binds it to a name (or loops "  # type: ignore[attr-defined]
+                                     "over it or returns it); bind it to a name first")
 
 
 def _bindings(fn: ast.FunctionDef, name: str) -> list[ast.AST]:
@@ -514,12 +607,13 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
     out = {q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()}
     problems: dict[str, str] = {}
     params = _range_params(functions)
+    returns = _range_returns(functions)
     for q, fn in functions:
         _held_lists(fn)
         names = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign) and len(s.targets) == 1
                         and isinstance(s.targets[0], ast.Name) and _is_range(s.value)})
         mine = sorted(params.get(fn.name, set()) if "." not in q else set(), reverse=True)
-        if not names and not mine and not params:
+        if not names and not mine and not params and not returns:
             continue
         taken = comprehensions._names(fn)
         counter: dict[str, int] = {}
@@ -528,6 +622,15 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
                 _Inline(params).visit(fn)
             for pos in mine:                    # (from the last, so the earlier positions stay where they are)
                 _param(fn, q, pos, out.setdefault(q, {}), taken, counter, params)
+            if returns:
+                if fn.name in returns and "." not in q:
+                    _callee(fn)
+                _held_calls(fn, returns, taken)
+                got = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign)
+                              and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                              and _returns_range(s.value, returns)})
+                for name in got:
+                    _returned(fn, q, name, out.setdefault(q, {}), taken, counter, params, returns)
             done: set[str] = set()
             while names:                        # (a slice of a range is a new range, bound to a name in turn)
                 _held_slices(fn, set(names), taken)
@@ -538,6 +641,8 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
                                 and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
                                 and _is_range(s.value)} - done)
             _flatten(fn)
+            if fn.name in returns and "." not in q:
+                fn.returns = ast.copy_location(ast.parse("tuple[int, int, int]", mode="eval").body, fn.returns)
         except _Problem as e:
             problems.setdefault(q, f"line {e.line}: {e}")
     return out, problems
