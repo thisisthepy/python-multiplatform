@@ -1213,3 +1213,30 @@ def test_a_comprehension_is_an_operand_of_zip_and_reversed(tmp_path: Path):
     hidden name, as CPython evaluates the call's arguments, each variable typed at a load of it. Agent proposal, not
     owner-confirmed."""
     _compare(tmp_path, ZIP_COMPS, [["1", "a"], ["3,1,2,4", "xyz"], ["5,4", ""]])
+
+
+INNER_COMPS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    word = sys.argv[2]
+    a = [p + q for p, q in zip(xs, [y * 10 for y in xs if y > 1])]
+    b = [c + "." for c in reversed([w.upper() for w in word])]
+    d = [v * 2 for v in [x + 1 for x in xs]]
+    e = sum(i * v for i, v in enumerate([x * x for x in xs]))
+    f = [str(i) + s for i, s in enumerate([w + w for w in word])]
+    print(a, b, d, e, f)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_comprehension_in_the_first_iterable_of_a_comprehension(tmp_path: Path):
+    """A list comprehension that is the first iterable of a comprehension, or an operand of its zip() / reversed() /
+    enumerate(): built first into a hidden name, as CPython evaluates the first iterable in the enclosing scope before
+    the comprehension runs. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, INNER_COMPS, [["1", "a"], ["3,1,2,4", "xyz"], ["5,4", ""]])

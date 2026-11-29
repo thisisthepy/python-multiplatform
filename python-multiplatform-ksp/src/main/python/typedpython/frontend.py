@@ -468,6 +468,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         comp_sites += loops.hold_comprehensions(every, early_kinds, loop_types, comp_types)
         rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types)
         # ... and a loop over enumerate() / zip() is the loop it means (typedpython/loops.py), comprehensions' included
+        loop_types.update(rewritten.held)    # (the hidden name an inner comprehension was bound to)
         rewritten.kinds, loop_problems = loops.rewrite(every, rewritten.kinds, loop_types)
         # ... and a range object held in a name is its bounds (typedpython/ranges.py), after the loops that read it
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
