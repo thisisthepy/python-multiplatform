@@ -18,7 +18,7 @@ AST the lowering reads, into what CPython computes for a range object:
                                 parts, spliced in
 
 The loop a comprehension or an enumerate() makes over `r` is rewritten too (this pass runs after theirs). Anything
-else is refused naming the reason: a range object passed, returned, sliced, in a list, compared, or given to
+else is refused naming the reason: a range object returned, sliced, in a list, compared, or given to
 list(); a name bound to a range and to anything else; a step that is not an int constant (the
 lowering of a `for` over a range needs a constant step) or is 0 (CPython raises ValueError at run time; refused at
 compile time here); a binding whose arguments read the name itself; `x in r` of an `x` that is not a name or a
@@ -27,6 +27,7 @@ constant (it is read twice).
 from __future__ import annotations
 
 import ast
+from typing import Callable
 
 from typedpython import comprehensions
 
@@ -62,8 +63,23 @@ def _load(n: str) -> ast.Name:
 
 
 class _Range:
-    def __init__(self, name: str, lo: str, hi: str, n: str, step: int) -> None:
+    """A range object as hidden ints: `step` is the constant step of a local, or the name of a parameter's step."""
+
+    def __init__(self, name: str, lo: str, hi: str, n: str, step: int | str,
+                 fresh: "Callable[[str], str] | None" = None, kinds: Kinds | None = None) -> None:
         self.name, self.lo, self.hi, self.n, self.step = name, lo, hi, n, step
+        self.fresh, self.kinds = fresh, kinds
+
+    @property
+    def variable(self) -> bool:
+        return isinstance(self.step, str)
+
+    def step_expr(self) -> ast.expr:
+        return _load(self.step) if isinstance(self.step, str) else ast.Constant(self.step)
+
+    def passed(self) -> list[ast.expr]:
+        """What a call passes for it to a `range` parameter: start, stop, step (the callee computes the length)."""
+        return [_load(self.lo), _load(self.hi), self.step_expr()]
 
     def is_me(self, e: ast.AST) -> bool:
         return isinstance(e, ast.Name) and e.id == self.name and isinstance(e.ctx, ast.Load)
@@ -88,11 +104,22 @@ class _Range:
         return ast.Call(func=_load("max"), args=[ast.Constant(0), span], keywords=[])
 
     def truth(self) -> ast.expr:
+        if isinstance(self.step, str):
+            return ast.Compare(left=ast.Constant(0), ops=[ast.Lt()], comparators=[_load(self.n)])
         a, b = (self.lo, self.hi) if self.step > 0 else (self.hi, self.lo)
         return ast.Compare(left=_load(a), ops=[ast.Lt()], comparators=[_load(b)])
 
     def contains(self, x: ast.expr) -> ast.expr:
         import copy
+        if isinstance(self.step, str):
+            # (x - start) % step == 0 and 0 <= (x - start) // step < length: exact for either sign of the step
+            off = lambda: ast.BinOp(left=copy.deepcopy(x), op=ast.Sub(), right=_load(self.lo))   # noqa: E731
+            aligned = ast.Compare(left=ast.BinOp(left=off(), op=ast.Mod(), right=_load(self.step)), ops=[ast.Eq()],
+                                  comparators=[ast.Constant(0)])
+            at = lambda: ast.BinOp(left=off(), op=ast.FloorDiv(), right=_load(self.step))   # noqa: E731
+            low = ast.Compare(left=ast.Constant(0), ops=[ast.LtE()], comparators=[at()])
+            high = ast.Compare(left=at(), ops=[ast.Lt()], comparators=[_load(self.n)])
+            return ast.BoolOp(op=ast.And(), values=[aligned, low, high])
         if self.step > 0:
             bounds = ast.Compare(left=_load(self.lo), ops=[ast.LtE(), ast.Lt()],
                                  comparators=[copy.deepcopy(x), _load(self.hi)])
@@ -108,23 +135,54 @@ class _Range:
         return ast.BoolOp(op=ast.And(), values=[bounds, aligned])
 
     def parts(self) -> list[ast.expr]:
+        if isinstance(self.step, str):
+            return [ast.FormattedValue(value=self.text(), conversion=-1, format_spec=None)]
         tail = ")" if self.step == 1 else f", {self.step})"
         return [ast.Constant("range("), ast.FormattedValue(value=_load(self.lo), conversion=-1, format_spec=None),
                 ast.Constant(", "), ast.FormattedValue(value=_load(self.hi), conversion=-1, format_spec=None),
                 ast.Constant(tail)]
 
     def text(self) -> ast.expr:
+        if isinstance(self.step, str):
+            two = ast.JoinedStr(values=[ast.Constant("range("), _fv(self.lo), ast.Constant(", "), _fv(self.hi),
+                                        ast.Constant(")")])
+            three = ast.JoinedStr(values=[ast.Constant("range("), _fv(self.lo), ast.Constant(", "), _fv(self.hi),
+                                          ast.Constant(", "), _fv(self.step), ast.Constant(")")])
+            one = ast.Compare(left=_load(self.step), ops=[ast.Eq()], comparators=[ast.Constant(1)])
+            return ast.IfExp(test=one, body=two, orelse=three)
         return ast.JoinedStr(values=self.parts())
+
+
+def _fv(name: str) -> ast.FormattedValue:
+    return ast.FormattedValue(value=_load(name), conversion=-1, format_spec=None)
 
 
 class _Uses(ast.NodeTransformer):
     """Rewrite the uses of one range object (see the module docstring)."""
 
-    def __init__(self, r: _Range) -> None:
+    def __init__(self, r: _Range, params: dict[str, set[int]] | None = None) -> None:
         self.r = r
+        self.params = params or {}      # function -> the positions of its `range` parameters (in the source)
 
     def visit_For(self, node: ast.For) -> ast.AST:
-        if self.r.is_me(node.iter):
+        if self.r.is_me(node.iter) and self.r.variable:
+            # the step is a parameter: `for k in range(length): x = start + k * step`
+            if not isinstance(node.target, ast.Name) or self.r.fresh is None:
+                raise _Problem(node.lineno, f"a loop over the range parameter `{self.r.name}` binds one name in an "
+                                            "AOT program")
+            k = self.r.fresh(f"{self.r.name}__k")
+            assert self.r.kinds is not None
+            self.r.kinds.setdefault(k, []).append((node.lineno, "int"))
+            if not any(ln == node.lineno for ln, _ in self.r.kinds.get(node.target.id, [])):
+                self.r.kinds.setdefault(node.target.id, []).append((node.lineno, "int"))
+            item = ast.Assign(targets=[node.target], value=ast.BinOp(
+                left=_load(self.r.lo), op=ast.Add(), right=ast.BinOp(left=_load(k), op=ast.Mult(),
+                                                                     right=self.r.step_expr())))
+            node.target = ast.Name(id=k, ctx=ast.Store())
+            node.iter = ast.Call(func=_load("range"), args=[_load(self.r.n)], keywords=[])
+            node.body = [comprehensions._located(item, node)] + node.body      # type: ignore[list-item]
+            ast.fix_missing_locations(node)
+        elif self.r.is_me(node.iter):
             node.iter = ast.copy_location(self.r.call(), node.iter)
         return self.generic_visit(node)
 
@@ -142,7 +200,7 @@ class _Uses(ast.NodeTransformer):
             k = self.visit(node.slice)
             if not getattr(node, "tp_indexed", False):
                 k = ast.Call(func=_load(RANGE_INDEX), args=[k, _load(self.r.n)], keywords=[])
-            at: ast.expr = k if self.r.step == 1 else ast.BinOp(left=k, op=ast.Mult(), right=ast.Constant(self.r.step))
+            at: ast.expr = k if self.r.step == 1 else ast.BinOp(left=k, op=ast.Mult(), right=self.r.step_expr())
             return ast.copy_location(ast.BinOp(left=_load(self.r.lo), op=ast.Add(), right=at), node)
         return self.generic_visit(node)
 
@@ -163,6 +221,13 @@ class _Uses(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         f = node.func
+        if isinstance(f, ast.Name) and f.id in self.params:
+            args: list[ast.expr] = []
+            for i, a in enumerate(node.args):
+                if i in self.params[f.id] and self.r.is_me(a):
+                    a = _passed(self.r.passed(), a)     # (flattened into the call once every range is rewritten)
+                args.append(a)
+            node.args = args
         if isinstance(f, ast.Name) and len(node.args) == 1 and not node.keywords and self.r.is_me(node.args[0]):
             made = {"len": self.r.length, "bool": self.r.truth, "str": self.r.text, "repr": self.r.text}.get(f.id)
             if made is not None:
@@ -183,6 +248,90 @@ class _Uses(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
+def _passed(parts: list[ast.expr], at: ast.expr) -> ast.expr:
+    t = ast.copy_location(ast.Tuple(elts=[ast.copy_location(p, at) for p in parts], ctx=ast.Load()), at)
+    t.tp_range_arg = True                                               # type: ignore[attr-defined]
+    return t
+
+
+def _flatten(fn: ast.FunctionDef) -> None:
+    for c in ast.walk(fn):
+        if isinstance(c, ast.Call) and any(getattr(a, "tp_range_arg", False) for a in c.args):
+            c.args = [x for a in c.args for x in (a.elts if getattr(a, "tp_range_arg", False) else [a])]  # type: ignore[attr-defined]
+
+
+def _range_params(functions: list[tuple[str, ast.FunctionDef]]) -> dict[str, set[int]]:
+    """Module function -> the positions of its parameters annotated `range`."""
+    return {fn.name: found for q, fn in functions if "." not in q
+            if (found := {i for i, a in enumerate(fn.args.args)
+                          if isinstance(a.annotation, ast.Name) and a.annotation.id == "range"})}
+
+
+class _Inline(ast.NodeTransformer):
+    """`f(..., range(a, b, 3), ...)` to a `range` parameter: start, stop and the constant step, of names and constants
+    (CPython evaluates them before the call, as the arguments are here)."""
+
+    def __init__(self, params: dict[str, set[int]]) -> None:
+        self.params = params
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        f = node.func
+        if not (isinstance(f, ast.Name) and f.id in self.params):
+            return node
+        for i, a in enumerate(node.args):
+            if i not in self.params[f.id] or not _is_range(a):
+                continue
+            assert isinstance(a, ast.Call)
+            if a.keywords or not 1 <= len(a.args) <= 3:
+                raise _Problem(a.lineno, "range() takes one to three positional arguments")
+            if not all(isinstance(x, (ast.Name, ast.Constant)) or _int_constant(x) is not None for x in a.args):
+                raise _Problem(a.lineno, f"`{_src(a)}` passed to `{f.id}`: its arguments are names or constants in an "
+                                         "AOT program (bind the range to a name first)")
+            step = 1 if len(a.args) < 3 else _int_constant(a.args[2])
+            if step is None or step == 0:
+                raise _Problem(a.lineno, f"the step of `{_src(a)}` is a nonzero int constant in an AOT program")
+            lo: ast.expr = ast.Constant(0) if len(a.args) == 1 else a.args[0]
+            hi = a.args[0] if len(a.args) == 1 else a.args[1]
+            import copy
+            node.args[i] = _passed([copy.deepcopy(lo), copy.deepcopy(hi), ast.Constant(step)], a)
+        return node
+
+
+def _param(fn: ast.FunctionDef, q: str, pos: int, kinds: dict[str, list[tuple[int, str]]], taken: set[str],
+           counter: dict[str, int], params: dict[str, set[int]]) -> None:
+    """The `range` parameter at `pos`: four int parameters (start, stop, step, length), its uses rewritten."""
+    arg = fn.args.args[pos]
+    name = arg.arg
+    for b in _bindings(fn, name):
+        if b is not arg:
+            raise _Problem(getattr(b, "lineno", fn.lineno), f"the range parameter `{name}` is bound again: an AOT range "
+                                                             "parameter is not rebound")
+    hidden = [_fresh(f"{name}__{s}", taken, counter, q) for s in ("lo", "hi", "st", "n")]
+    r = _Range(name, hidden[0], hidden[1], hidden[3], hidden[2],
+               fresh=lambda base: _fresh(base, taken, counter, q), kinds=kinds)
+    _Uses(r, params).visit(fn)
+    ast.fix_missing_locations(fn)
+    for n in ast.walk(fn):
+        if r.is_me(n):
+            raise _Problem(getattr(n, "lineno", fn.lineno), f"`{name}` is a range object: {_USES}")
+    lo, hi, st, n = hidden
+    fn.args.args[pos:pos + 1] = [ast.copy_location(ast.arg(arg=h, annotation=_load("int")), arg) for h in (lo, hi, st)]
+    for h in hidden:
+        kinds.setdefault(h, []).append((fn.lineno, "int"))
+    # the length, at entry: CPython's range length for either sign of the step
+    up = f"max(0, ({hi} - {lo} + {st} - 1) // {st})"
+    down = f"max(0, ({lo} - {hi} - {st} - 1) // (0 - {st}))"
+    entry = ast.parse(f"if {st} > 0:\n    {n} = {up}\nelse:\n    {n} = {down}\n").body[0]
+    first = 1 if fn.body and isinstance(fn.body[0], ast.Expr) and isinstance(fn.body[0].value, ast.Constant) else 0
+    at = fn.body[first] if len(fn.body) > first else fn
+    for x in ast.walk(entry):
+        if hasattr(x, "lineno"):
+            ast.copy_location(x, at)
+    fn.body.insert(first, entry)
+    ast.fix_missing_locations(fn)
+
+
 def _bindings(fn: ast.FunctionDef, name: str) -> list[ast.AST]:
     """Every node of `fn` that binds `name` (a statement, or a parameter)."""
     out: list[ast.AST] = [a for a in ast.walk(fn.args) if isinstance(a, ast.arg) and a.arg == name]
@@ -193,7 +342,7 @@ def _bindings(fn: ast.FunctionDef, name: str) -> list[ast.AST]:
 
 
 def _one(fn: ast.FunctionDef, q: str, name: str, kinds: dict[str, list[tuple[int, str]]], taken: set[str],
-         counter: dict[str, int]) -> None:
+         counter: dict[str, int], params: dict[str, set[int]]) -> None:
     sites = [s for s in ast.walk(fn) if isinstance(s, ast.Assign) and len(s.targets) == 1
              and isinstance(s.targets[0], ast.Name) and s.targets[0].id == name and _is_range(s.value)]
     sites.sort(key=lambda s: (s.lineno, s.col_offset))
@@ -229,7 +378,7 @@ def _one(fn: ast.FunctionDef, q: str, name: str, kinds: dict[str, list[tuple[int
     assert step is not None
     lo, hi = _fresh(f"{name}__lo", taken, counter, q), _fresh(f"{name}__hi", taken, counter, q)
     r = _Range(name, lo, hi, _fresh(f"{name}__n", taken, counter, q), step)
-    _Uses(r).visit(fn)
+    _Uses(r, params).visit(fn)
     ast.fix_missing_locations(fn)       # (a made node takes the location of the node it is in)
     for n in ast.walk(fn):
         if r.is_me(n):
@@ -268,17 +417,23 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
     bounds added, and the problems (IR function name -> "line N: ...")."""
     out = {q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()}
     problems: dict[str, str] = {}
+    params = _range_params(functions)
     for q, fn in functions:
         names = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign) and len(s.targets) == 1
                         and isinstance(s.targets[0], ast.Name) and _is_range(s.value)})
-        if not names:
+        mine = sorted(params.get(fn.name, set()) if "." not in q else set(), reverse=True)
+        if not names and not mine and not params:
             continue
         taken = comprehensions._names(fn)
         counter: dict[str, int] = {}
-        for name in names:
-            try:
-                _one(fn, q, name, out.setdefault(q, {}), taken, counter)
-            except _Problem as e:
-                problems.setdefault(q, f"line {e.line}: {e}")
-                break
+        try:
+            if params:
+                _Inline(params).visit(fn)
+            for pos in mine:                    # (from the last, so the earlier positions stay where they are)
+                _param(fn, q, pos, out.setdefault(q, {}), taken, counter, params)
+            for name in names:
+                _one(fn, q, name, out.setdefault(q, {}), taken, counter, params)
+            _flatten(fn)
+        except _Problem as e:
+            problems.setdefault(q, f"line {e.line}: {e}")
     return out, problems
