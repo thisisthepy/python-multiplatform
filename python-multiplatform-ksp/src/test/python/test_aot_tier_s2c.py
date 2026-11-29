@@ -1436,3 +1436,46 @@ def test_a_library_refuses_a_list_of_bools(tmp_path: Path):
     src.write_text("def f(bs: list[bool]) -> int:\n    return len(bs)\n")
     found = program.analyze(src, library=True).findings
     assert any(f.rule == "aot/type" and "list[bool]" in f.message for f in found), found
+
+
+VAR_STEP_SLICES = """
+import sys
+
+
+def make(a: int, b: int) -> range:
+    return range(a, b, -3 if a > b else 2)
+
+
+def show(r: range, i: int, j: int) -> int:
+    s = r[i:j]
+    t = r[::-1]
+    u = s[1::2]
+    ls = list(s)
+    print(s, len(s), ls, t, u)
+    for x in r[j:i:-1]:
+        print(x)
+    return len(t)
+
+
+def main() -> None:
+    a = int(sys.argv[1])
+    b = int(sys.argv[2])
+    i = int(sys.argv[3])
+    j = int(sys.argv[4])
+    m = make(a, b)
+    w = m[i:j]
+    print(m, w, len(w))
+    print(show(m, i, j), show(range(b, a, 5), j, i))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_slice_of_a_range_with_a_run_time_step(tmp_path: Path):
+    """A slice of a range parameter or of a range a function returns, whose step is known only at run time: the same
+    clamped bounds (they depend on the slice's step only), its step the range's times the slice's. Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, VAR_STEP_SLICES, [["0", "20", "1", "4"], ["20", "0", "-2", "100"], ["5", "5", "0", "0"],
+                                         ["-7", "30", "-100", "-1"]])

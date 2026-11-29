@@ -105,9 +105,9 @@ class _Range:
     def sliced(self, sl: ast.Slice, line: int) -> ast.expr:
         """`r[i:j:k]`: the range CPython makes, `range(lo + I * step, lo + J * step, step * k)`, I and J the bounds
         clamped as slice.indices(len(r)) clamps them. The bounds are names or int constants (each is read more than
-        once) and k is a nonzero int constant (the new range's step is a constant)."""
-        if self.variable:
-            raise _Problem(line, f"a slice of the range parameter `{self.name}` is not in the AOT mode yet")
+        once) and k is a nonzero int constant (the clamping depends on k's sign only). Of a range whose step is known
+        only at run time, the new range's (start, stop, step) as a tuple marked `tp_range_tuple`, which `_returned`
+        binds as it binds a range a function returns."""
         k = 1 if sl.step is None else _int_constant(sl.step)
         if k is None or k == 0:
             raise _Problem(line, f"the step of a slice of the range object `{self.name}` is a nonzero int constant in "
@@ -134,8 +134,14 @@ class _Range:
             i, j = clamp(sl.lower, last, -1), clamp(sl.upper, ast.Constant(-1), -1)
 
         def at(b: ast.expr) -> ast.expr:
-            moved = b if self.step == 1 else ast.BinOp(left=b, op=ast.Mult(), right=ast.Constant(self.step))
+            moved = b if self.step == 1 else ast.BinOp(left=b, op=ast.Mult(), right=self.step_expr())
             return ast.BinOp(left=_load(self.lo), op=ast.Add(), right=moved)
+        if self.variable:
+            step: ast.expr = self.step_expr() if k == 1 else ast.BinOp(left=self.step_expr(), op=ast.Mult(),
+                                                                       right=ast.Constant(k))
+            made = ast.Tuple(elts=[at(i), at(j), step], ctx=ast.Load())
+            made.tp_range_tuple = True                              # type: ignore[attr-defined]
+            return made
         return ast.Call(func=_load("range"), args=[at(i), at(j), ast.Constant(self.step * k)], keywords=[])
 
     def count(self) -> ast.expr:
@@ -403,7 +409,10 @@ def _range_returns(functions: list[tuple[str, ast.FunctionDef]]) -> set[str]:
 
 
 def _returns_range(e: ast.AST | None, returns: set[str]) -> bool:
-    return isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in returns
+    """`e` gives a range of a run-time step as three ints: a call of a function annotated `-> range`, or the slice of
+    such a range (`_Range.sliced`)."""
+    return (isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in returns) \
+        or getattr(e, "tp_range_tuple", False)
 
 
 def _callee(fn: ast.FunctionDef) -> None:
@@ -620,26 +629,34 @@ def rewrite(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> tuple
         try:
             if params:
                 _Inline(params).visit(fn)
+            if mine:                            # (`for x in r[i:j]` of a range parameter: held first)
+                _held_slices(fn, {fn.args.args[p].arg for p in mine}, taken)
             for pos in mine:                    # (from the last, so the earlier positions stay where they are)
                 _param(fn, q, pos, out.setdefault(q, {}), taken, counter, params)
+            if returns and fn.name in returns and "." not in q:
+                _callee(fn)
             if returns:
-                if fn.name in returns and "." not in q:
-                    _callee(fn)
                 _held_calls(fn, returns, taken)
+            done: set[str] = set()
+            while True:                         # (a slice of a range is a new range, bound to a name in turn)
                 got = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign)
                               and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
-                              and _returns_range(s.value, returns)})
-                for name in got:
-                    _returned(fn, q, name, out.setdefault(q, {}), taken, counter, params, returns)
-            done: set[str] = set()
-            while names:                        # (a slice of a range is a new range, bound to a name in turn)
-                _held_slices(fn, set(names), taken)
-                for name in names:
-                    _one(fn, q, name, out.setdefault(q, {}), taken, counter, params)
-                done |= set(names)
+                              and _returns_range(s.value, returns)} - done)
+                if got:
+                    _held_slices(fn, set(got), taken)
+                    for name in got:
+                        _returned(fn, q, name, out.setdefault(q, {}), taken, counter, params, returns)
+                    done |= set(got)
                 names = sorted({s.targets[0].id for s in ast.walk(fn) if isinstance(s, ast.Assign)
                                 and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
                                 and _is_range(s.value)} - done)
+                if names:
+                    _held_slices(fn, set(names), taken)
+                    for name in names:
+                        _one(fn, q, name, out.setdefault(q, {}), taken, counter, params)
+                    done |= set(names)
+                if not got and not names:
+                    break
             _flatten(fn)
             if fn.name in returns and "." not in q:
                 fn.returns = ast.copy_location(ast.parse("tuple[int, int, int]", mode="eval").body, fn.returns)
