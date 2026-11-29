@@ -543,7 +543,8 @@ def _zero_tuple(spelled: str) -> ast.expr | None:
 
 
 def _key_type(spelled: str | None, call: ast.Call, line: int) -> str:
-    """The type of a key's value (int, float or str; of min() / max() bool too), from its probe."""
+    """The type of a key's value (int, float or str; of min() / max() bool too; of a sort a tuple of int and str), from
+    its probe."""
     import re
     name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id      # type: ignore[attr-defined]
     if spelled is None:
@@ -551,10 +552,19 @@ def _key_type(spelled: str | None, call: ast.Call, line: int) -> str:
     parts = {"int" if re.fullmatch(r"(typing\.)?Literal\[-?\d+\]", p.strip()) else rebinding._base(p.strip())
              for p in spelled.split("|")}
     allowed = (*_KEY_TYPES, "bool") if name in ("min", "max") else _KEY_TYPES
+    tup = re.fullmatch(r"(?:builtins\.)?tuple\[(.*)\]", spelled.strip())
+    if tup is not None and "|" not in spelled:
+        elts = [rebinding._base(e.strip()) for e in tup.group(1).split(",")]
+        if name in ("min", "max"):
+            raise _Problem(line, f"`{ast.unparse(call)}`: min() / max() with a tuple key is not in the AOT mode yet")
+        if not elts or "..." in elts or any(e not in ("int", "str") for e in elts):
+            raise _Problem(line, f"`{ast.unparse(call)}`: its key gives a {spelled}; a tuple key of an AOT sort holds "
+                                 "int and str (a float element is refused: NaN breaks tuple comparison's equality step)")
+        return f"tuple[{', '.join(elts)}]"
     if len(parts) != 1 or next(iter(parts)) not in allowed:
         raise _Problem(line, f"`{ast.unparse(call)}`: its key gives a {spelled}; an AOT program compares by an int, "
-                             f"float or str key{' or a bool one' if name in ('min', 'max') else ''} (a tuple key is "
-                             "not in the AOT mode yet)")
+                             f"float or str key{' or a bool one' if name in ('min', 'max') else ''} (a tuple key of "
+                             "int and str is taken by sorted() and list.sort())")
     return next(iter(parts))
 
 

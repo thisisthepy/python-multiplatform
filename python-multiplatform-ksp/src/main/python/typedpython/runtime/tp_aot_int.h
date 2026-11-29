@@ -2611,6 +2611,10 @@ static TPA_UNUSED int tpa_int_list_sort(tpa_int_list *l, int reverse)
 /* Tier S2c: sorting by big-capable int keys (TPA__DEF_KEYSORT in tp_aot.h) */
 #define TPA__LT_KINT(a, b) (tpa_int_cmp((a).k, (b).k) < 0)
 TPA__DEF_KEYSORT(tpa_int_keysort, tpa_int, tpa_int_list, TPA__LT_KINT)
+static TPA_UNUSED int tpa_int_col_cmp(const void *l, int64_t i, int64_t j)
+{
+    return tpa_int_cmp(((const tpa_int_list *)l)->d[i], ((const tpa_int_list *)l)->d[j]);
+}
 
 /* list.pop: the element's reference moves to `*out` (which gives up the one it held) */
 static TPA_UNUSED int tpa_int_list_pop(tpa_int_list *l, int has_index, int64_t i, tpa_int *out)
