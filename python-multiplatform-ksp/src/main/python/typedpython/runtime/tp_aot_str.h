@@ -1574,6 +1574,80 @@ static TPA_UNUSED int tpa_list_list_repr(const tpa_obj_list *l, tpa_str **out)
     return tpa__abuf_done(&b, rc, out);
 }
 
+/* Tier S2c: rows compared as CPython's list compares items: identity first, then ==; list_richcompare's order for
+ * two lists of rows (the first unequal row decides, else the lengths). op: 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=. */
+static int tpa_list_list__eq(const tpa_int_list *a, const tpa_int_list *b)
+{
+    return a == b || tpa_int_list_cmp(a, b, 0);
+}
+
+static TPA_UNUSED int tpa_list_list_cmp(const tpa_obj_list *a, const tpa_obj_list *b, int op)
+{
+    int64_t i, n;
+    if (op <= 1 && a->len != b->len) {
+        return op == 1;
+    }
+    n = a->len < b->len ? a->len : b->len;
+    for (i = 0; i < n; i++) {
+        const tpa_int_list *x = (const tpa_int_list *)a->d[i], *y = (const tpa_int_list *)b->d[i];
+        if (!tpa_list_list__eq(x, y)) {
+            if (op <= 1) {
+                return op == 1;
+            }
+            return tpa_int_list_cmp(x, y, op);
+        }
+    }
+    return tpa__cmp_outcome(op, a->len < b->len ? -1 : a->len > b->len ? 1 : 0);
+}
+
+static TPA_UNUSED int tpa_list_list_contains(const tpa_obj_list *l, const tpa_int_list *row)
+{
+    int64_t i;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static TPA_UNUSED int64_t tpa_list_list_count(const tpa_obj_list *l, const tpa_int_list *row)
+{
+    int64_t i, k = 0;
+    for (i = 0; i < l->len; i++) {
+        k += tpa_list_list__eq((const tpa_int_list *)l->d[i], row);
+    }
+    return k;
+}
+
+static TPA_UNUSED int tpa_list_list_index(const tpa_obj_list *l, const tpa_int_list *row, int64_t *out)
+{
+    int64_t i;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+            *out = i;
+            return 0;
+        }
+    }
+    return tpa_raise(TPA_ValueError, "list.index(x): x not in list");
+}
+
+static TPA_UNUSED int tpa_list_list_remove(tpa_obj_list *l, const tpa_int_list *row)
+{
+    int64_t i;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_list_list__eq((const tpa_int_list *)l->d[i], row)) {
+            void *got = NULL;
+            if (tpa_obj_list_pop(l, 1, i, &got)) {
+                return -1;
+            }
+            tpa_int_list_release((tpa_int_list *)got);
+            return 0;
+        }
+    }
+    return tpa_raise(TPA_ValueError, "list.remove(x): x not in list");
+}
+
 static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out)
 {
     tpa__abuf b = {NULL, 0, 0};

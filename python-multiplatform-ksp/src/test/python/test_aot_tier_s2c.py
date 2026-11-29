@@ -1672,3 +1672,35 @@ def test_list_of_lists_display_store_pop_insert_copy_slice_extend(tmp_path: Path
     lists sharing the rows, as CPython's shallow copies do), extend; an index outside is CPython's IndexError.
     Agent proposal, not owner-confirmed."""
     _compare(tmp_path, GRIDS2, [["0"], ["1"], ["3"], ["9"]])
+
+
+GRIDS3 = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    m: list[list[int]] = [[1, 2], [3], [n], [1, 2]]
+    o: list[list[int]] = [[1, 2], [3], [n], [1, 2]]
+    p: list[list[int]] = [[1, 2], [4]]
+    probe = [n]
+    print([3] in m, probe in m, [9] not in m, m.count([1, 2]), m.index([3]))
+    print(m == o, m != o, m < p, p > m, m <= o, m == p)
+    m.remove([1, 2])
+    print(m, m.index([1, 2]))
+    big = [10 ** 30]
+    m.append(big)
+    print([10 ** 30] in m, m.index(probe))
+    m.remove([7])
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_lists_search_compare_remove(tmp_path: Path):
+    """list[list[int]], stage 3: `in`, count(), index(), remove() and the comparisons compare rows by value, as
+    CPython's list does (the first unequal row decides; ValueError when no row is equal). Agent proposal, not
+    owner-confirmed."""
+    _compare(tmp_path, GRIDS3, [["0"], ["3"], ["5"]])
