@@ -78,6 +78,8 @@ class Site:
     stmt: ast.stmt
     comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
     call: ast.Call | None = None          # sum() / any() / all(): the call, `comp` its iterable as `(v for v in it)`
+    # the comprehension variables -> their hidden locals, filled by the rewrite (for `_hoist_nested`)
+    mapping: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -304,6 +306,63 @@ def _inners(comp: ast.expr) -> list[ast.ListComp]:
                                                                       ast.NamedExpr)) for n in ast.walk(c))]
 
 
+_PURE_CALLS = ("len", "abs", "str", "int", "float", "bool", "min", "max", "round")
+
+
+def _is_nested(e: ast.AST) -> bool:
+    """A comprehension `_nested` builds at each pass: a list or dict comprehension, or a reducer of a generator
+    without a key, each holding no comprehension of its own."""
+    if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in REDUCERS and len(e.args) == 1 \
+            and isinstance(e.args[0], ast.GeneratorExp) and not e.keywords:
+        body: ast.AST = e.args[0]
+    elif isinstance(e, (ast.ListComp, ast.DictComp)):
+        body = e
+    else:
+        return False
+    return not any(n is not body and isinstance(n, (*COMPS, ast.GeneratorExp, ast.Lambda, ast.NamedExpr))
+                   for n in ast.walk(body))
+
+
+def _nested(comp: ast.expr) -> list[ast.expr]:
+    """The comprehensions of `comp`'s element and of the iterables of its later clauses that are built anew at each
+    pass of the outer loop (`_is_nested`), in the order CPython evaluates them. One in the element only when what
+    else the element calls is a builtin without effects (the inner one is built before the rest of the element)."""
+    found: list[ast.expr] = []
+
+    def collect(e: ast.AST) -> list[ast.expr]:
+        if _is_nested(e):
+            return [e]                                                   # type: ignore[list-item]
+        out: list[ast.expr] = []
+        # (not a part CPython may skip: a branch of `a if c else b`, an operand of `and` / `or` after the first)
+        if isinstance(e, ast.IfExp):
+            return collect(e.test)
+        if isinstance(e, ast.BoolOp):
+            return collect(e.values[0])
+        for child in ast.iter_child_nodes(e):
+            out += collect(child)
+        return out
+
+    gens = getattr(comp, "generators", [])
+    for g in gens[1:]:
+        found += collect(g.iter)
+    elts = [comp.key, comp.value] if isinstance(comp, ast.DictComp) else [getattr(comp, "elt", None)]
+    for elt in elts:
+        if elt is None:
+            continue
+        inner = collect(elt)
+        if not inner:
+            continue
+        inside = {id(n) for c in inner for n in ast.walk(c)}
+        others = [n for n in ast.walk(elt) if id(n) not in inside and isinstance(n, ast.Call)]
+        if all(isinstance(c.func, ast.Name) and c.func.id in _PURE_CALLS for c in others):
+            found += inner
+    return found
+
+
+def _nested_body(c: ast.expr) -> ast.expr:
+    return c.args[0] if isinstance(c, ast.Call) else c                  # type: ignore[return-value]
+
+
 def inner_probes(comp: ast.expr) -> list[tuple[str, str]]:
     """Probe entries (label, expression text) typing each inner comprehension of `comp` (`_inners`) and each of its
     variables: `<in k>` the comprehension, `<in k.v>` the variable (`[v for <its clauses, no conditions>][0]`)."""
@@ -313,6 +372,13 @@ def inner_probes(comp: ast.expr) -> list[tuple[str, str]]:
         clauses = " ".join(f"for {ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in c.generators)
         for v in _variables(c):
             out.append((f"<in{k}.{v}>", f"[{v} {clauses}][0]"))
+    for k, c in enumerate(_nested(comp)):
+        # (inside the probe's head, where the outer variables are bound, as they are where the inner one is built)
+        out.append((f"<ne{k}>", ast.unparse(c)))
+        body = _nested_body(c)
+        clauses = " ".join(f"for {ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in body.generators)  # type: ignore[attr-defined]
+        for v in _variables(body):                                      # type: ignore[arg-type]
+            out.append((f"<ne{k}.{v}>", f"[{v} {clauses}][0]"))
     return out
 
 
@@ -386,8 +452,22 @@ def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kin
             continue
         try:
             pre = _hoist_inners(site, by_function[site.qname], out, types, taken[site.qname], counter)
+            later = _hoist_nested(site, by_function[site.qname], out, types, taken[site.qname], counter)
             new = pre + _rewrite_site(site, by_function[site.qname], out.kinds.setdefault(site.qname, {}), types,
                                       taken[site.qname], counter)
+            for h, inner in later:
+                # the outer variables the inner one reads, renamed as the outer rewrite renamed them (in place, so
+                # the probe's types keyed by the nodes still apply); an inner variable of an outer one's name is not
+                own = set(_variables(inner.comp))
+                if own & set(site.mapping):
+                    raise _Problem(site.stmt.lineno, f"`{ast.unparse(inner.stmt.value)}` rebinds a variable of the "  # type: ignore[attr-defined]
+                                                     "comprehension it is in, which an AOT program does not do yet")
+                for n in ast.walk(inner.stmt):
+                    if isinstance(n, ast.Name) and n.id in site.mapping:
+                        n.id = site.mapping[n.id]
+                stmts = _rewrite_site(inner, by_function[site.qname], out.kinds.setdefault(site.qname, {}), types,
+                                      taken[site.qname], counter)
+                _insert_before_use(new, h, stmts, site.stmt.lineno)
         except _Problem as e:
             out.problems[site.qname] = f"line {e.line}: {e}"
             continue
@@ -425,6 +505,67 @@ def _hoist_inners(site: Site, fn: ast.FunctionDef, out: Rewrite, types: dict[tup
                 elif isinstance(value, list) and any(x is c for x in value):
                     setattr(parent, name, [held if x is c else x for x in value])
     return pre
+
+
+def _hoist_nested(site: Site, fn: ast.FunctionDef, out: Rewrite, types: dict[tuple[int, str], str], taken: set[str],
+                  counter: dict[str, int]) -> list[tuple[str, list[ast.stmt]]]:
+    """Each comprehension of the site's element and later iterables (`_nested`): rewritten as a site of its own bound
+    to a hidden name (its variables typed at the site's probe) and replaced in the site by that name. The name and
+    its statements, which `_insert_before_use` puts at each pass of the outer loop."""
+    kinds = out.kinds.setdefault(site.qname, {})
+    s = site.stmt
+    made: list[tuple[str, list[ast.stmt]]] = []
+    for k, c in enumerate(_nested(site.comp)):
+        spelled = types.get((id(site.comp), f"<ne{k}>"))
+        if spelled is None:
+            raise _Problem(s.lineno, f"`{ast.unparse(c)}`: the comprehension's type is not known")
+        body = _nested_body(c)
+        for v in _variables(body):                                      # type: ignore[arg-type]
+            got = types.get((id(site.comp), f"<ne{k}.{v}>"))
+            if got is None:
+                raise _Problem(s.lineno, f"`{ast.unparse(c)}`: the type of `{v}` is not known")
+            types[(id(body), v)] = got
+        h = _fresh("h", taken, counter, site.qname)
+        bind = _located(ast.Assign(targets=[ast.Name(id=h, ctx=ast.Store())], value=c), s)
+        assert isinstance(bind, ast.Assign)
+        kinds.setdefault(h, []).append((s.lineno, spelled))
+        inner = Site(site.qname, bind, body, c if isinstance(c, ast.Call) else None)  # type: ignore[arg-type]
+        made.append((h, inner))                 # type: ignore[arg-type]  (rewritten once the outer one is)
+        held = ast.copy_location(ast.Name(id=h, ctx=ast.Load()), c)
+        for parent in ast.walk(site.comp):
+            for name, value in ast.iter_fields(parent):
+                if value is c:
+                    setattr(parent, name, held)
+                elif isinstance(value, list) and any(x is c for x in value):
+                    setattr(parent, name, [held if x is c else x for x in value])
+    return made
+
+
+def _insert_before_use(block: list[ast.stmt], h: str, stmts: list[ast.stmt], line: int) -> None:
+    """Put `stmts` just before the innermost statement of `block` that reads `h` (the rewritten outer loop)."""
+    def reads(n: ast.AST) -> bool:
+        return any(isinstance(x, ast.Name) and x.id == h and isinstance(x.ctx, ast.Load) for x in ast.walk(n))
+
+    def own_reads(s: ast.stmt) -> bool:
+        """`s` reads `h` itself, not only in a statement of a block of its own."""
+        parts = [v for f, v in ast.iter_fields(s) if f not in ("body", "orelse", "finalbody", "handlers")]
+        return any(reads(p) for v in parts for p in (v if isinstance(v, list) else [v]) if isinstance(p, ast.AST))
+
+    def visit(b: list[ast.stmt]) -> bool:
+        for i, s in enumerate(b):
+            if not reads(s):
+                continue
+            if own_reads(s):
+                b[i:i] = list(stmts)
+                return True
+            for f in ("body", "orelse", "finalbody"):
+                inner = getattr(s, f, None)
+                if isinstance(inner, list) and visit(inner):
+                    return True
+        return False
+
+    if not visit(block):
+        raise _Problem(line, f"the comprehension held in `{h}` is not read by the loop made of its outer one")
 
 
 def _fresh(base: str, taken: set[str], counter: dict[str, int], q: str) -> str:
@@ -535,6 +676,7 @@ def _rewrite_site(site: Site, fn: ast.FunctionDef, kinds: dict[str, list[tuple[i
                 mapping[n.id] = hidden
         target = _renamed(g.target, mapping)
         clauses.append((target, it, [_renamed(c, mapping) for c in g.ifs]))  # type: ignore[misc]
+    site.mapping.update(mapping)
 
     # the innermost statement: add the element
     accn = lambda ctx: ast.Name(id=acc, ctx=ctx)    # noqa: E731
