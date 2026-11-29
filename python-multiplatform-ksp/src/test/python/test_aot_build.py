@@ -2522,7 +2522,8 @@ REJECTED = {
     "conditional expression of two types": ("def f(a: bool) -> float:\n    return 1 if a else 2.0\n",
                                             ("aot/front-end", 2, "f")),
     "missing annotation": ("def f(a) -> int:\n    return 1\n", ("aot/annotation", 1, "parameter `a`")),
-    "list of lists annotation": ("def f(a: list[list[int]]) -> int:\n    return 1\n", ("aot/type", 1, "list[list[int]]")),
+    "list of lists annotation": ("def f(a: list[list[float]]) -> int:\n    return 1\n",          # (tier S2c: of int,
+                                 ("aot/type", 1, "list[list[float]]")),                           # compiled)
     "tuple of lists annotation": ("def f(a: tuple[list[int], int]) -> int:\n    return 1\n",
                                   ("aot/type", 1, "tuple[list[int], int]")),        # (tier S2a: tuples of scalars and str)
     "list in a tuple return": ("def f(a: list[float]) -> tuple[list[float], int]:\n    return a, 1\n",

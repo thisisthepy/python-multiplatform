@@ -1572,3 +1572,61 @@ def test_float_of_a_str(tmp_path: Path):
         ["1.5|abc"], ["1__0"], ["_1"], ["1_"], ["0x10"], [""], ["1e"], ["e5"], ["+"], ["1 2"], ["nan(1)"],
         ["inf_"], ["1.2.3"], ["- 1"], ["'q'"],
     ])
+
+
+GRIDS = """
+import sys
+
+
+def grid(n: int, m: int) -> list[list[int]]:
+    g: list[list[int]] = []
+    for i in range(n):
+        row = [i * m + j for j in range(m)]
+        g.append(row)
+    return g
+
+
+def total(g: list[list[int]]) -> int:
+    t = 0
+    for row in g:
+        for v in row:
+            t += v
+    return t
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    m = int(sys.argv[2])
+    g = grid(n, m)
+    print(g, len(g), total(g))
+    sq = [[x * x for x in row] for row in g]
+    print(sq)
+    if n > 0 and m > 0:
+        g[0][0] = 10 ** 20
+        r = g[n - 1]
+        r.append(7)
+        k = len(g[n - 1])
+        print(g[0][0], g[n - 1], k, r[len(r) - 1])
+    print(g, total(g))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_lists_of_int(tmp_path: Path):
+    """`list[list[int]]`: a list whose items are lists of int, shared as CPython shares them (`r = g[i]` is the row
+    itself), built by append and by comprehensions, indexed twice, stored into, looped over and printed; any int
+    fits in a row. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, GRIDS, [["0", "0"], ["1", "1"], ["3", "4"], ["2", "0"]])
+
+
+def test_a_library_refuses_a_list_of_lists(tmp_path: Path):
+    """A library's C ABI carries no list[list[int]] yet: refused at the boundary. Agent proposal, not
+    owner-confirmed."""
+    from typedpython.aot import program
+    src = tmp_path / "m.py"
+    src.write_text("def f(m: list[list[int]]) -> int:\n    return len(m)\n")
+    found = program.analyze(src, library=True).findings
+    assert any(f.rule == "aot/type" and "list[list[int]]" in f.message for f in found), found

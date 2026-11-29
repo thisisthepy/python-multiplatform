@@ -1545,6 +1545,35 @@ static TPA_UNUSED int tpa_bool_list_repr(const tpa_i64_list *l, tpa_str **out)
     return tpa__abuf_done(&b, rc, out);
 }
 
+/* Tier S2c: the retain and release a list[list[int]] (a tpa_obj_list of big-capable int lists) carries. */
+static TPA_UNUSED void tpa_int_list__vret(void *l) { tpa_int_list_retain((tpa_int_list *)l); }
+static TPA_UNUSED void tpa_int_list__vrel(void *l) { tpa_int_list_release((tpa_int_list *)l); }
+
+static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out);
+
+/* repr of a list[list[int]]: `[[1, 2], [3]]`, each row's repr in turn. */
+static TPA_UNUSED int tpa_list_list_repr(const tpa_obj_list *l, tpa_str **out)
+{
+    tpa__abuf b = {NULL, 0, 0};
+    int64_t i, k;
+    int rc = tpa__abuf_put(&b, "[", 1);
+    for (i = 0; i < l->len && rc == 0; i++) {
+        tpa_str *r = NULL;
+        rc = (i > 0 ? tpa__abuf_put(&b, ", ", 2) : 0);
+        if (rc == 0) {
+            rc = tpa_int_list_repr((const tpa_int_list *)l->d[i], &r);
+        }
+        for (k = 0; rc == 0 && k < r->len; k++) {
+            char c = (char)tpa_str_at(r, k);            /* (the repr of an int list is ASCII) */
+            rc = tpa__abuf_put(&b, &c, 1);
+        }
+        if (r != NULL) {
+            tpa_str_release(r);
+        }
+    }
+    return tpa__abuf_done(&b, rc, out);
+}
+
 static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out)
 {
     tpa__abuf b = {NULL, 0, 0};

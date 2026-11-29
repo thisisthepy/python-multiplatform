@@ -351,6 +351,13 @@ class Representation:
                         self.bind((f.name, RETURN), n.value, f, cur, "return")
                     elif isinstance(n, ir.Call):
                         self.bind_call(n, f, cur)
+                    elif isinstance(n, ir.ListListDisplay):
+                        for r in n.rows:            # tier S2c: every row of a list[list[int]] is big-capable
+                            if (f.name, r) in self._parent:
+                                self.mark_big((f.name, r), f.name, cur, "a row of a list[list[int]]")
+                    elif isinstance(n, ir.ListAppend) and isinstance(n.value, ir.Local) \
+                            and self.types_of(f).get(n.array) is Type.LIST_LIST and (f.name, n.value.name) in self._parent:
+                        self.mark_big((f.name, n.value.name), f.name, cur, "a row of a list[list[int]]")
                     elif isinstance(n, ir.ListExtend) and (f.name, n.array) in self._parent \
                             and (f.name, n.other) in self._parent:
                         # tier S2a: the items of `other` move into `array` (a copy of each item, so one group)

@@ -83,6 +83,8 @@ class Type(Enum):
     #                         copy that makes it, or `Function.dict_kinds[name]` for a local
     KEY_TUPLE = "tuple key"  # AOT mode only (tier S2b): a tuple made to be a dict key (`ir.KeyTuple`), a counted
     #                         `tpa_dtup`; it exists only as the key operand of a dict node
+    LIST_LIST = "list[list[int]]"  # AOT mode only (tier S2c): a counted `tpa_obj_list` of big-capable `tpa_int_list`
+    #                                rows (agent proposal, not owner-confirmed); a row is read by `ListRow` into a name
     DICT_LIST = "list[dict]"  # AOT mode only (tier S2b): a list of dicts, a counted `tpa_obj_list` of `tpa_dict`; the
     #                         dicts' kinds are kept where a DICT's are (the Param's / FieldDecl's `kinds`,
     #                         `Function.return_kinds`, `Function.dict_kinds[name]`, the display's `kinds`)
@@ -1256,6 +1258,22 @@ class StrParseInt(Expr):
     """`int(value)` of a STR (type I64, TAGGED: any int CPython parses)."""
 
     value: Expr
+
+
+@dataclass(frozen=True)
+class ListListDisplay(Expr):
+    """`[r1, r2]` of list[int] names (type LIST_LIST, AOT mode, tier S2c): a new list sharing the rows."""
+
+    rows: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ListRow(Expr):
+    """`m[i]` of a LIST_LIST name `array` (type I64_ARRAY, AOT mode, tier S2c): the row itself, shared; only the value
+    of an Assign to a list[int] local (a negative index from the end, IndexError outside)."""
+
+    array: str
+    index: Expr
 
 
 @dataclass(frozen=True)
