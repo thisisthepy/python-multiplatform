@@ -67,9 +67,70 @@ def _indexed(f: ast.For) -> ast.Call | None:
 
 def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.expr]:
     """The operands of the zip() and reversed() loops of the functions (but a str constant), whose types `rewrite`
-    needs (at their load in the `for` header; an expression by its whole span)."""
-    return [a for _, fn in functions for f in ast.walk(fn) if isinstance(f, ast.For) and (c := _indexed(f)) is not None
-            for a in c.args if not (isinstance(a, ast.Constant) and isinstance(a.value, str))]
+    needs (at their load in the `for` header; an expression by its whole span); of an operand that is a list
+    comprehension, also the first load of each of its variables (`hold_comprehensions`)."""
+    out: list[ast.expr] = []
+    for _, fn in functions:
+        for f in ast.walk(fn):
+            if isinstance(f, ast.For) and (c := _indexed(f)) is not None:
+                for a in c.args:
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                        continue
+                    out.append(a)
+                    if isinstance(a, ast.ListComp):
+                        out += [ld for ld in _first_loads(a).values()]
+    return out
+
+
+def _first_loads(comp: ast.ListComp) -> dict[str, ast.Name]:
+    """Each variable of `comp` -> its first load (in source order) inside the comprehension."""
+    names = comprehensions._variables(comp)
+    loads = sorted((n for n in ast.walk(comp) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                    and n.id in names), key=lambda n: (n.lineno, n.col_offset))
+    found: dict[str, ast.Name] = {}
+    for n in loads:
+        found.setdefault(n.id, n)
+    return found
+
+
+def hold_comprehensions(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds, types: dict[int, str],
+                        comp_types: dict[tuple[int, str], str]) -> list[comprehensions.Site]:
+    """A list comprehension that is an operand of a zip() / reversed() loop: bound to a hidden name just before the
+    loop (CPython evaluates the call's arguments before the loop), which the comprehension pass then rewrites as any
+    comprehension bound to a name. The name has the type Pyrefly gives the comprehension (by its span), and each
+    variable the type of its first load in it (the `for` header is not probed). The new sites; an operand whose types
+    are not all known is left as it is, for `_hold` to refuse."""
+    out: list[comprehensions.Site] = []
+    for q, fn in functions:
+        taken = comprehensions._names(fn)
+        k = 0
+        for f in [f for f in ast.walk(fn) if isinstance(f, ast.For)]:
+            c = _indexed(f)
+            if c is None:
+                continue
+            for i, a in enumerate(c.args):
+                if not isinstance(a, ast.ListComp) or id(a) not in types:
+                    continue
+                loads = _first_loads(a)
+                names = comprehensions._variables(a)
+                if any(n not in loads or id(loads[n]) not in types for n in names):
+                    continue
+                while True:
+                    k += 1
+                    h = f"h__q{k}"
+                    if h not in taken:
+                        taken.add(h)
+                        break
+                bind = comprehensions._located(ast.Assign(targets=[_name(h, ast.Store())], value=a), f)
+                held = ast.copy_location(_name(h, ast.Load()), a)
+                types[id(held)] = types[id(a)]
+                c.args[i] = held
+                comprehensions._replace(fn, f, [bind, f])           # type: ignore[list-item]
+                kinds.setdefault(q, {}).setdefault(h, []).append((f.lineno, types[id(a)]))
+                for n in names:
+                    comp_types[(id(a), n)] = types[id(loads[n])]
+                out.append(comprehensions.Site(q, bind, a))
+    return out
 
 
 def _element(spelled: str | None, operand: ast.expr) -> str | None:

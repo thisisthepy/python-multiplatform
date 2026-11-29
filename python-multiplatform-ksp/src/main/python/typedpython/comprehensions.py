@@ -52,7 +52,9 @@ evaluates the iterable first; this was a defect for any iterable before generato
 
 Not rewritten, left for the lowering to refuse naming the reason: a comprehension anywhere else (an operand, an
 argument), a generator expression anywhere else (aot/generator), an async comprehension; and refused here: `:=` inside one (it binds
-a name of the enclosing function in CPython), a nested comprehension inside one.
+a name of the enclosing function in CPython), a nested comprehension inside one (but a list comprehension in the
+first iterable, alone or as an operand of its zip() / reversed() / enumerate(): `_inners` binds it to a hidden name
+first, as CPython evaluates the first iterable in the enclosing scope; its variables typed at the site's probe).
 """
 from __future__ import annotations
 
@@ -82,6 +84,8 @@ class Site:
 class Rewrite:
     kinds: Kinds
     problems: dict[str, str] = field(default_factory=dict)      # IR function name -> skip reason ("line N: ...")
+    # id of the hidden name an inner comprehension was bound to (`_inners`) -> its type, for loops.py
+    held: dict[int, str] = field(default_factory=dict)
 
 
 class _Problem(Exception):
@@ -254,6 +258,11 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
             head += bound + "tp_key__p, "
             offsets[KEY] = pos + len(bound.encode())
             pos += len(bound.encode()) + len("tp_key__p, ".encode())
+        for label, text_of in inner_probes(site.comp):
+            bound = f"(tp_op__p := {text_of}), "
+            head += bound + "tp_op__p, "
+            offsets[label] = pos + len(bound.encode())
+            pos += len(bound.encode()) + len("tp_op__p, ".encode())
         for label, op in operand_probes(site.comp):
             # an expression operand of a zip() / reversed() the comprehension's loop reads, typed through a name
             bound = f"(tp_op__p := {ast.unparse(op)}), "
@@ -272,6 +281,38 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
         for n in offsets:
             placed[(id(site.comp), n)] = (line_no, at + offsets[n] + 1)
     return "".join(lines), probes, placed
+
+
+def _inners(comp: ast.expr) -> list[ast.ListComp]:
+    """The list comprehensions in the first iterable of `comp` that are bound to a hidden name before it (CPython
+    evaluates the first iterable in the enclosing scope, before the comprehension runs): the iterable itself, or an
+    operand of its zip() / reversed() (under an enumerate() too). Each holds no comprehension of its own."""
+    gens = getattr(comp, "generators", [])
+    if not gens:
+        return []
+    it = gens[0].iter
+    if isinstance(it, ast.ListComp):
+        found = [it]
+    else:
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "enumerate" and it.args:
+            it = it.args[0]
+        found = [it] if isinstance(it, ast.ListComp) else []
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "reversed"):
+            found = [a for a in it.args if isinstance(a, ast.ListComp)]
+    return [c for c in found if not any(n is not c and isinstance(n, (*COMPS, ast.GeneratorExp, ast.Lambda,
+                                                                      ast.NamedExpr)) for n in ast.walk(c))]
+
+
+def inner_probes(comp: ast.expr) -> list[tuple[str, str]]:
+    """Probe entries (label, expression text) typing each inner comprehension of `comp` (`_inners`) and each of its
+    variables: `<in k>` the comprehension, `<in k.v>` the variable (`[v for <its clauses, no conditions>][0]`)."""
+    out: list[tuple[str, str]] = []
+    for k, c in enumerate(_inners(comp)):
+        out.append((f"<in{k}>", ast.unparse(c)))
+        clauses = " ".join(f"for {ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in c.generators)
+        for v in _variables(c):
+            out.append((f"<in{k}.{v}>", f"[{v} {clauses}][0]"))
+    return out
 
 
 def operand_probes(comp: ast.expr) -> list[tuple[str, ast.expr]]:
@@ -343,13 +384,46 @@ def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kin
         if site.qname in out.problems:
             continue
         try:
-            new = _rewrite_site(site, by_function[site.qname], out.kinds.setdefault(site.qname, {}), types,
-                                taken[site.qname], counter)
+            pre = _hoist_inners(site, by_function[site.qname], out, types, taken[site.qname], counter)
+            new = pre + _rewrite_site(site, by_function[site.qname], out.kinds.setdefault(site.qname, {}), types,
+                                      taken[site.qname], counter)
         except _Problem as e:
             out.problems[site.qname] = f"line {e.line}: {e}"
             continue
         _replace(by_function[site.qname], site.stmt, new)
     return out
+
+
+def _hoist_inners(site: Site, fn: ast.FunctionDef, out: Rewrite, types: dict[tuple[int, str], str], taken: set[str],
+                  counter: dict[str, int]) -> list[ast.stmt]:
+    """Each inner comprehension of the site (`_inners`), left to right: bound to a hidden name, rewritten as a site
+    of its own (its variables typed by the site's probe), and replaced in the site by that name."""
+    pre: list[ast.stmt] = []
+    kinds = out.kinds.setdefault(site.qname, {})
+    s = site.stmt
+    for k, c in enumerate(_inners(site.comp)):
+        spelled = types.get((id(site.comp), f"<in{k}>"))
+        if spelled is None:
+            raise _Problem(s.lineno, f"`{ast.unparse(c)}`: the comprehension's type is not known")
+        for v in _variables(c):
+            got = types.get((id(site.comp), f"<in{k}.{v}>"))
+            if got is None:
+                raise _Problem(s.lineno, f"`{ast.unparse(c)}`: the type of `{v}` is not known")
+            types[(id(c), v)] = got
+        h = _fresh("h", taken, counter, site.qname)
+        bind = _located(ast.Assign(targets=[ast.Name(id=h, ctx=ast.Store())], value=c), s)
+        assert isinstance(bind, ast.Assign)
+        kinds.setdefault(h, []).append((s.lineno, spelled))
+        pre += _rewrite_site(Site(site.qname, bind, c), fn, kinds, types, taken, counter)
+        held = ast.copy_location(ast.Name(id=h, ctx=ast.Load()), c)
+        out.held[id(held)] = spelled
+        for parent in ast.walk(site.comp):
+            for name, value in ast.iter_fields(parent):
+                if value is c:
+                    setattr(parent, name, held)
+                elif isinstance(value, list) and any(x is c for x in value):
+                    setattr(parent, name, [held if x is c else x for x in value])
+    return pre
 
 
 def _fresh(base: str, taken: set[str], counter: dict[str, int], q: str) -> str:
