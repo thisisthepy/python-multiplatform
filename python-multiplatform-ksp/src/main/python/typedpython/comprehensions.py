@@ -224,19 +224,57 @@ def _inline_candidate(e: ast.AST) -> bool:
         and not (e.func.id in ("min", "max") and len(e.args) != 1)
 
 
-def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> None:
+@dataclass
+class IfHoist:
+    """A comprehension or reducer `hoist_inline` bound before an `if` / `elif` (whose line no probe may precede):
+    typed by the spans Pyrefly gives the nodes of the `if` line. `loads`: variable -> the node typing it (its first
+    load, or the iterable an item variable reads, `item` True)."""
+    bind: ast.Assign
+    comp: ast.expr
+    whole: ast.expr
+    loads: dict[str, tuple[ast.expr, bool]]
+    arg: ast.expr | None = None             # a reducer's iterable: Pyrefly types it, not the call's result
+
+    def whole_type(self, typed: "dict[int, str]") -> str | None:
+        """The type of the bound value: a comprehension's by its span; a reducer's from its iterable's items, as
+        CPython's sum() / min() / max() / sorted() / any() / all() give them."""
+        if not isinstance(self.whole, ast.Call):
+            return typed.get(id(self.whole))
+        f = self.whole.func.id                                          # type: ignore[attr-defined]
+        if f in ("any", "all"):
+            return "bool"
+        spelled = typed.get(id(self.arg)) if self.arg is not None else None
+        if spelled is None or "[" not in spelled or not spelled.endswith("]"):
+            return None
+        # (the first argument: `Generator[int, None, None]` is spelled with its send and return types too)
+        item = rebinding._split_top_level(spelled[spelled.index("[") + 1:-1])[0].strip()
+        if f == "sorted":
+            return f"list[{item}]"
+        if f == "sum":
+            start = self.whole.args[1] if len(self.whole.args) > 1 else None
+            if item == "float" or (isinstance(start, ast.Constant) and type(start.value) is float):
+                return "float"
+            return "int" if item in ("int", "bool") else None
+        return item                                                     # min / max
+
+
+def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
     """A comprehension or a reducer call (`_inline_candidate`) inside an expression of a simple statement (an
     expression statement, an assignment, an augmented assignment, a return), not its whole value: bound to a hidden
     name in a statement just before (`tp_hoisted`), which `sites` then finds as any comprehension bound to a name.
     `sep.join(gen)` joins the list the generator makes, so its generator is a list comprehension first. Left as it is
     when a call with an effect is evaluated before it (it would run after), or when it is in a part CPython may skip
-    (an if-else branch, an and / or operand after the first)."""
+    (an if-else branch, an and / or operand after the first).
+
+    The test of an `if` (an `elif` too: the `if` in an `else` block) the same, the binding put just before the `if`
+    in its own block; those are returned (`IfHoist`), typed without a probe."""
+    ifs: list[IfHoist] = []
     for q, fn in functions:
         taken = _names(fn)
         k = 0
         for s in [s for s in _own_statements(fn) if isinstance(s, (ast.Expr, ast.Assign, ast.AugAssign, ast.Return,
-                                                                     ast.AnnAssign))]:
-            value = getattr(s, "value", None)
+                                                                     ast.AnnAssign, ast.If))]:
+            value = s.test if isinstance(s, ast.If) else getattr(s, "value", None)
             if value is None:
                 continue
             for c in ast.walk(value):          # `sep.join(gen)`: the list the generator makes
@@ -290,6 +328,9 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> None:
                         break
                 bind = _located(ast.Assign(targets=[ast.Name(id=h, ctx=ast.Store())], value=c), s)
                 bind.tp_hoisted = True                                  # type: ignore[attr-defined]
+                if isinstance(s, ast.If):
+                    bind.tp_hoisted_if = True                           # type: ignore[attr-defined]
+                    ifs.append(_if_hoist(bind, c, taken))                # type: ignore[arg-type]
                 pre.append(bind)                                        # type: ignore[arg-type]
                 held = ast.copy_location(ast.Name(id=h, ctx=ast.Load()), c)
                 for parent in ast.walk(s):
@@ -299,6 +340,34 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> None:
                         elif isinstance(v, list) and any(x is c for x in v):
                             setattr(parent, name, [held if x is c else x for x in v])
             _replace(fn, s, pre + [s])
+    return ifs
+
+
+def _if_hoist(bind: ast.Assign, c: ast.expr, taken: set[str]) -> IfHoist:
+    """The typing record of a candidate bound before an `if`. A reducer of an iterable that is not a generator is the
+    same call of `(v for v in it)` first, `v` typed as an item of `it`."""
+    if isinstance(c, ast.Call) and not isinstance(c.args[0], (ast.GeneratorExp, *COMPS)):
+        k = 0
+        while f"item__f{k}" in taken:
+            k += 1
+        v = f"item__f{k}"
+        taken.add(v)
+        it = c.args[0]
+        gen = ast.GeneratorExp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
+            target=ast.Name(id=v, ctx=ast.Store()), iter=it, ifs=[], is_async=0)])
+        for n in ast.walk(gen):
+            if "lineno" in n._attributes and not hasattr(n, "lineno"):
+                ast.copy_location(n, it)
+        c.args = [gen] + c.args[1:]
+        return IfHoist(bind, gen, c, {v: (it, True)}, it)
+    comp = c.args[0] if isinstance(c, ast.Call) else c
+    names = _variables(comp)                                            # type: ignore[arg-type]
+    loads = sorted((n for n in ast.walk(comp) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                    and n.id in names), key=lambda n: (n.lineno, n.col_offset))
+    first: dict[str, tuple[ast.expr, bool]] = {}
+    for n in loads:
+        first.setdefault(n.id, (n, False))
+    return IfHoist(bind, comp, c, first, comp if isinstance(c, ast.Call) else None)
 
 
 def _wrap_reducers(comp: ast.expr, taken: set[str]) -> None:
@@ -354,6 +423,8 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
                     if a.end_line == s.lineno and a.end_byte <= s.col_offset)
         inserts.append((s.lineno, s.col_offset + shift, site))
     for line_no, at, site in sorted(inserts, key=lambda t: (t[0], t[1]), reverse=True):
+        if getattr(site.stmt, "tp_hoisted_if", False):
+            continue                        # (typed by its spans: no probe may precede an `if`)
         names = _variables(site.comp)
         if not names:
             continue
