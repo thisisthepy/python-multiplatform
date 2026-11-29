@@ -2087,6 +2087,19 @@ static inline TPA_UNUSED int tpa_f64_sort(tpa_f64_list *l, int reverse)
  * so a MemoryError leaves every list as it was.
  * TPA__DEF_KEYSORT(NAME, KT, LIST, LTK) defines `int NAME(tpa_perm *p, LIST *keys, int reverse, int64_t n, size_t esz)`:
  * the positions into `*p` (free with tpa_perm_free), 0, or -1 with the error and `*p` empty. */
+/* Tier S2c: the position `i` of a range object of length `n` (ranges.py): a negative one counts from the end, one
+ * outside is CPython's IndexError("range object index out of range") (Objects/rangeobject.c compute_range_item). */
+static TPA_UNUSED int tpa_range_index(int64_t i, int64_t n, int64_t *out)
+{
+    if (i < 0) {
+        i += n;
+    }
+    if (i < 0 || i >= n) {
+        return tpa_raise(TPA_IndexError, "range object index out of range");
+    }
+    *out = i;
+    return 0;
+}
 typedef struct { int64_t n; int64_t *idx; char *tmp; } tpa_perm;
 static TPA_UNUSED void tpa_perm_free(tpa_perm *p)
 {

@@ -1708,6 +1708,14 @@ class _Fn:
         i = self.raw_index(e.index)                # an int outside 64 bits: CPython's IndexError
         return self.fallible("int64_t", f"tpa_bytes_index({b}, {i}, @)")
 
+    def ev_RangeIndex(self, e: ir.RangeIndex) -> str:
+        if self.rep(e) == TAGGED:                  # a length outside 64 bits: the position is a big-capable int
+            i = self.tagged(e.index)
+            return self.fallible_int(f"tpa_range_index_big({i}, {self.tagged(e.length)}, @)")
+        i = self.raw_index(e.index)                # an int outside 64 bits: CPython's IndexError
+        n = self.raw_index(e.length)
+        return self.fallible("int64_t", f"tpa_range_index({i}, {n}, @)")
+
     def ev_BytesContainsInt(self, e: ir.BytesContainsInt) -> str:
         x = self.clamp(e.needle)                   # an int outside 64 bits clamps (PyNumber_AsSsize_t(x, NULL))
         b = self.str_value(e.hay, "the right operand of `in`")
