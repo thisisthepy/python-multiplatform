@@ -494,11 +494,11 @@ class JniCallConventionClassificationTest {
         }
 
         val bindingsSourceText: String by lazy {
-            File(moduleDirectory, "src/androidMain/kotlin/python/native/ffi/bindings.kt").readText()
+            File(moduleDirectory, "src/androidMain/kotlin/python/native/ffi/bindings.kt").readText().replace("\r\n", "\n")
         }
 
         private val jniOnLoadSourceText: String by lazy {
-            File(moduleDirectory, "src/artMain/cinterop/jni_onload.def").readText()
+            File(moduleDirectory, "src/artMain/cinterop/jni_onload.def").readText().replace("\r\n", "\n")
         }
 
         /**
@@ -644,7 +644,7 @@ class JniCallConventionClassificationTest {
                 .filter { it.isFile && it.extension == "h" && "internal" !in it.path.split(File.separator) }
                 .sortedBy { it.path }
                 .forEach { header ->
-                    val text = stripComments(header.readText(), nestable = false)
+                    val text = stripComments(header.readText().replace("\r\n", "\n"), nestable = false)
                     for (match in Regex("""PyAPI_FUNC\s*\(""").findAll(text)) {
                         val returnClose = matchingBracket(text, match.range.last, '(', ')')
                         if (returnClose < 0) continue
@@ -684,7 +684,7 @@ class JniCallConventionClassificationTest {
                 root.walkTopDown()
                     .filter { it.isFile && it.extension == "kt" && it.name != "bindings.kt" }
                     .forEach { file ->
-                        val live = stripComments(file.readText(), nestable = true)
+                        val live = stripComments(file.readText().replace("\r\n", "\n"), nestable = true)
                         for (match in Regex("""\bbindings\.([A-Za-z0-9_]+)""").findAll(live)) {
                             result.getOrPut(match.groupValues[1]) { LinkedHashSet() } += file.name
                         }
