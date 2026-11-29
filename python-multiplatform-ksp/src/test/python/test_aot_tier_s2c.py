@@ -447,6 +447,8 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(r[0:2])\n", "bind the slice to a name"),
+    ("    xs = [1, 2]\n    ys = [x if x > 5 else min(z for z in xs if z > 9) for x in xs]\n    print(ys)\n",
+     "a comprehension holds no comprehension"),
     ("    print(g(3))\n\n\ndef g(n: int) -> range:\n    return range(n)\n", "bind it to a name first"),
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
@@ -1265,3 +1267,30 @@ def test_a_dict_comprehension_in_the_first_iterable(tmp_path: Path):
     or under its enumerate()): built first into a hidden name, as CPython evaluates the first iterable in the enclosing
     scope. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, INNER_SET_DICT, [["1"], ["3,1,2,4,3"], ["5,4,9"]])
+
+
+NESTED_COMPS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    a: list[int] = [sum(v * x for v in xs) for x in xs]
+    b = [x + y for x in xs for y in [z for z in xs if z > x]]
+    c = [len([z for z in xs if z < x]) for x in xs]
+    d = [max(z * x for z in xs) for x in xs if x > 1]
+    e: int = sum(1 if any(z == x + 1 for z in xs) else 0 for x in xs)
+    f = [str(x) + ":" + str(sorted(z % x for z in xs)[0]) for x in xs if x > 0]
+    print(a, b, c, d, e, f)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_comprehension_in_the_element_or_a_later_clause(tmp_path: Path):
+    """A comprehension, or a sum() / any() / all() / min() / max() / sorted() of a generator, in the element of a
+    comprehension or in the iterable of a later clause: built anew at each pass of the outer loop, just before the
+    statement that reads it, as CPython evaluates it there. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, NESTED_COMPS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
