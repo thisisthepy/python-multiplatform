@@ -279,6 +279,9 @@ class _Checker:
                     and arg.annotation.id == "range" and "range" not in self.shadow:
                 continue                    # tier S2c: a range object passed in (typedpython/ranges.py)
             self.annotation(arg.annotation, f"parameter `{arg.arg}`", arg, allow_tuple=True)
+        if not is_method and not self.library and isinstance(fn.returns, ast.Name) and fn.returns.id == "range" \
+                and "range" not in self.shadow:
+            return                          # tier S2c: a range object returned (typedpython/ranges.py)
         self.annotation(fn.returns, f"the return of `{fn.name}`", fn, allow_none=True, allow_tuple=True)
 
     # -- statements
@@ -290,6 +293,11 @@ class _Checker:
                     return
                 if isinstance(s.value, ast.Tuple):       # `return a, b`: a fixed tuple of scalars
                     for x in s.value.elts:
+                        self.expr(x)
+                    return
+                if isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) \
+                        and s.value.func.id == "range" and "range" not in self.shadow:
+                    for x in s.value.args:  # tier S2c: `return range(...)` (ranges.py checks the annotation)
                         self.expr(x)
                     return
                 self.expr(s.value)

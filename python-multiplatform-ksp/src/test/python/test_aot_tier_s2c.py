@@ -447,6 +447,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1, 2]\n    print(g(range(len(xs))))\n\n\ndef g(r: range) -> int:\n    return len(r)\n", "bind the range"),
     # a range object is used by a loop, len(), `in`, its truth and its repr; its step is an int constant
     ("    r = range(3)\n    print(r[0:2])\n", "bind the slice to a name"),
+    ("    print(g(3))\n\n\ndef g(n: int) -> range:\n    return range(n)\n", "bind it to a name first"),
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
     ("    r = range(1, 5, 0)\n    print(len(r))\n", "must not be zero"),
@@ -1133,3 +1134,52 @@ def test_a_slice_of_a_range(tmp_path: Path):
     slice.indices clamps them, then start + bound * step). Agent proposal, not owner-confirmed."""
     _compare(tmp_path, RANGE_SLICES, [["10", "1", "3"], ["20", "-2", "100"], ["0", "0", "0"], ["17", "-100", "-1"],
                                       ["9", "5", "2"]])
+
+
+RANGE_RETURNS = """
+import sys
+
+
+def evens(n: int) -> range:
+    return range(0, n, 2)
+
+
+def down(n: int) -> range:
+    r = range(n, 0, -3)
+    return r
+
+
+def pick(r: range, back: bool) -> range:
+    if back:
+        return down(len(r))
+    return r
+
+
+def upto(n: int) -> range:
+    print("upto", n)
+    return range(n)
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    e = evens(n)
+    d = down(n)
+    print(e, len(e), d, len(d), 4 in e, 3 in d)
+    p = pick(e, n > 5)
+    lp = list(p)
+    print(p, lp, bool(p))
+    for x in upto(n):
+        print(x)
+    s = pick(d, True)
+    print(s, len(s), s[0] if s else -1)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_range_returned_from_a_function(tmp_path: Path):
+    """A function annotated `-> range` returns a range object: its start, stop and step, which the caller binds
+    to a name (or loops over) as a range of a step known only at run time. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, RANGE_RETURNS, [["0"], ["4"], ["9"], ["-2"]])
