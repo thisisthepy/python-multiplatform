@@ -1347,3 +1347,39 @@ def test_a_sum_of_bools_and_arithmetic_on_bool(tmp_path: Path):
     """A bool is an int in arithmetic (True + True == 2): sum() of bools counts the true ones, and `+ - * / // % **`
     with a bool operand computes with 0 or 1. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, BOOL_SUMS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
+
+
+SLICE_LOOPS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    i = int(sys.argv[2])
+    fs = [x * 0.5 for x in xs]
+    ws = [str(x) for x in xs]
+    for v in xs[:i]:
+        print(v)
+    for f in fs[i::-1]:
+        print(f)
+    for w in ws[1:]:
+        ws.append(w)
+        print(w, len(ws))
+    for v in xs[::2]:
+        xs = [v]
+        print(v, xs)
+    total = 0
+    for x in fs[:]:
+        total += 1
+    print(total)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_loop_over_a_slice_of_a_list(tmp_path: Path):
+    """`for v in xs[i:j:k]` of a list: the slice is a new list made before the loop, so a loop that changes or
+    rebinds `xs` does not see it change. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, SLICE_LOOPS, [["1", "0"], ["3,1,2,4", "2"], ["5,4,9,2", "-1"], ["7", "9"]])

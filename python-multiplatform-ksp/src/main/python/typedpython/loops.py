@@ -79,7 +79,37 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.expr]:
                     out.append(a)
                     if isinstance(a, ast.ListComp):
                         out += [ld for ld in _first_loads(a).values()]
+            elif isinstance(f, ast.For) and _sliced(f.iter):
+                out.append(f.iter.value)        # (`hold_slices`: a slice of a list[T] is a list[T])  # type: ignore[attr-defined]
     return out
+
+
+def _sliced(e: ast.expr) -> bool:
+    return isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice) and isinstance(e.value, ast.Name)
+
+
+def hold_slices(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds, types: dict[int, str]) -> None:
+    """`for v in xs[i:j:k]` of a list name: the slice bound to a hidden name just before the loop (CPython makes the
+    new list before the loop starts), of the type Pyrefly gives the list (Pyrefly records no type for the slice in a
+    `for` header; a slice of a list[T] is a list[T]). A slice of anything else (a
+    str, a range) is left as it is."""
+    for q, fn in functions:
+        taken = comprehensions._names(fn)
+        k = 0
+        for f in [f for f in ast.walk(fn) if isinstance(f, ast.For) and _sliced(f.iter)]:
+            spelled = types.get(id(f.iter.value))                  # type: ignore[attr-defined]
+            if spelled is None or not spelled.startswith("list["):
+                continue
+            while True:
+                k += 1
+                h = f"h__l{k}"
+                if h not in taken:
+                    taken.add(h)
+                    break
+            bind = comprehensions._located(ast.Assign(targets=[_name(h, ast.Store())], value=f.iter), f)
+            f.iter = ast.copy_location(_name(h, ast.Load()), f.iter)
+            comprehensions._replace(fn, f, [bind, f])           # type: ignore[list-item]
+            kinds.setdefault(q, {}).setdefault(h, []).append((f.lineno, spelled))
 
 
 def _first_loads(comp: ast.ListComp) -> dict[str, ast.Name]:
