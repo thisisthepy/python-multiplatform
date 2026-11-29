@@ -82,6 +82,8 @@ def _element(spelled: str | None, operand: ast.expr) -> str | None:
         return "str"
     if spelled.startswith("list[") and spelled.endswith("]"):
         return spelled[5:-1]
+    if spelled == "range":
+        return "int"                    # (ranges.py reads its item at the loop's position: start + position * step)
     return None
 
 
@@ -256,7 +258,8 @@ def _hold(q: str, f: ast.For, operands: list[ast.expr], out: Kinds, problems: di
             if h not in taken:
                 taken.add(h)
                 break
-        out.setdefault(q, {})[h] = [(f.lineno, spelled)]
+        if spelled != "range":          # (a held range object is its bounds, which ranges.py types)
+            out.setdefault(q, {})[h] = [(f.lineno, spelled)]
         out_stmts.append(comprehensions._located(ast.Assign(targets=[_name(h, ast.Store())], value=a), f))
         held = _name(h, ast.Load())
         types[id(held)] = spelled

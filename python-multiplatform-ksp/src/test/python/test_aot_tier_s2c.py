@@ -448,7 +448,6 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    r = range(3)\n    r = 4\n    print(r)\n", "a range object"),
     ("    n = 2\n    r = range(0, 9, n)\n    print(len(r))\n", "step"),
     ("    r = range(1, 5, 0)\n    print(len(r))\n", "must not be zero"),
-    ("    r = range(3)\n    xs = [1, 2]\n    for a, b in zip(r, xs):\n        print(a, b)\n", "a list or a str"),
     # sum(), any(), all() of an iterable are bound to a name or returned; a float sum has a float start
     ("    xs = [1, 2]\n    print(sum(xs))\n", "bind it to a name"),
     ("    xs = [1.5, 2.5]\n    s = sum(xs)\n    print(s)\n", "sum(xs, 0.0)"),
@@ -836,6 +835,38 @@ def test_zip_and_reversed_of_any_list_or_str_expression(tmp_path: Path):
     arguments, and held in hidden locals; a name the loop rebinds is held the same way, since CPython's zip and
     reversed keep the object they were given. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, ZIP_EXPRS, [["1", "a"], ["3,1,2", "xyz"], ["5,4,3,2,1", ""]])
+
+
+ZIP_RANGES = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    n = len(xs)
+    for i, x in zip(range(n), xs):
+        print(i, x)
+    r = range(10, 0, -3)
+    for a, b in zip(r, xs):
+        print(a, b)
+    for k in reversed(range(1, n * 2, 2)):
+        print(k)
+    for k in reversed(r):
+        print(k)
+    sq = [i * x for i, x in zip(range(5, -5, -1), xs)]
+    print(sq, len(r))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_range_is_an_operand_of_zip_and_reversed(tmp_path: Path):
+    """A range, given as range(...) or as a name bound to one, is an operand of zip() and reversed() (in a loop and in
+    a comprehension): its item at a position the loop reads is start + position * step, so no list is made. Agent
+    proposal, not owner-confirmed."""
+    _compare(tmp_path, ZIP_RANGES, [["1"], ["4,5,6"], ["9,8,7,6,5,4,3"]])
 
 
 TUPLE_KEYS = """

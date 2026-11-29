@@ -488,6 +488,10 @@ class _Checker:
             self.rep.error(it, "aot/call", n, "zip() takes one or more lists or strs")
             return
         for a in it.args:
+            if n != "enumerate" and isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range":
+                for x in a.args:                # a range operand: held as a range object (loops.py, ranges.py)
+                    self.expr(x)
+                continue
             self.expr(a)        # (any list or str expression: loops.py holds it in a hidden local, the front end types it)
         if n == "zip" and not (isinstance(s.target, ast.Tuple) and len(s.target.elts) == len(it.args)
                 and all(isinstance(e, ast.Name) for e in s.target.elts)):
