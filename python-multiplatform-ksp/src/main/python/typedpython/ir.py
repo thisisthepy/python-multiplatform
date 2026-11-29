@@ -1259,6 +1259,13 @@ class StrParseInt(Expr):
 
 
 @dataclass(frozen=True)
+class StrParseFloat(Expr):
+    """`float(value)` of a STR (type F64, AOT mode, tier S2c): CPython's float_from_string, ValueError otherwise."""
+
+    value: Expr
+
+
+@dataclass(frozen=True)
 class StrWrite(Expr):
     """`sys.stdout.write(value)` or (`err`) `sys.stderr.write(value)` of a STR (type I64: `len(value)`, as the text
     stream returns)."""

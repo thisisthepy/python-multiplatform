@@ -365,7 +365,7 @@ from .ir import (
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
 from .ir import (
-    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt,
+    ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
@@ -447,7 +447,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
-                        StrChr, ArgvStr, StrParseInt, StrWrite, FString,
+                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
                         BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
@@ -2283,6 +2283,11 @@ class _Checker:
     def e_StrParseInt(self, e: StrParseInt, state: _State) -> ir.Expr:
         value = self.str_operand(e.value, state, "argument of int()")
         self.result(e, Type.I64)
+        return dataclasses.replace(e, value=value)
+
+    def e_StrParseFloat(self, e: StrParseFloat, state: _State) -> ir.Expr:
+        value = self.str_operand(e.value, state, "argument of float()")
+        self.result(e, Type.F64)
         return dataclasses.replace(e, value=value)
 
     def e_StrWrite(self, e: StrWrite, state: _State) -> ir.Expr:

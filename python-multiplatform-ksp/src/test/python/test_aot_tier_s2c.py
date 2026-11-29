@@ -460,8 +460,9 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    xs = [1.5]\n    m = min(xs, default=0)\n    print(m)\n", "default"),
     # sorted() bound to a name or returned
     ("    xs = [1, 2]\n    ys = sorted(xs, reverse=len(xs) > 1)\n    print(ys)\n", "reverse"),
-    # (found here: a comprehension over a list[float] was refused, and float() of a str reached the verifier)
-    ("    w = '1.5'\n    x = float(w)\n    print(x)\n", "float() of a str"),
+    # (found here: a comprehension over a list[float] was refused, and float() of a str reached the verifier; a str
+    # is converted since tier S2c, what float() still does not take is refused by the front end)
+    ("    w = b'1.5'\n    x = float(w)\n    print(x)\n", "float() of a bytes"),
 ])
 def test_what_a_comprehension_cannot_do_yet_is_refused_with_the_reason(tmp_path: Path, body: str, reason: str):
     found = _rules(tmp_path, "def f() -> None:\n" + body + MAIN)
@@ -1542,3 +1543,32 @@ def test_a_comprehension_or_reducer_in_an_if_test(tmp_path: Path):
     block (an `elif` only once the tests before it were false), each typed by the span Pyrefly gives it (an `if` line
     is not probed). Agent proposal, not owner-confirmed."""
     _compare(tmp_path, IF_TESTS, [["1"], ["3,1,2,4"], ["2,2"], ["1,2"], ["0,1"]])
+
+
+FLOAT_STRS = """
+import sys
+
+
+def main() -> None:
+    for t in sys.argv[1].split("|"):
+        x = float(t)
+        print(x, repr(x), x * 2)
+    print(float(True), float(" 3 ") + 1)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_float_of_a_str(tmp_path: Path):
+    """`float(s)` of a str: CPython's float_from_string (surrounding whitespace, a sign, digits with single
+    underscores between them, a fraction, an exponent, inf / infinity / nan in any case, Unicode decimal digits,
+    an overflow to inf), correctly rounded; anything else is CPython's ValueError with the string's repr. Agent
+    proposal, not owner-confirmed."""
+    good = "1.5| -2e3 |1_000.25|inf|-Infinity|nAn|1e999|.5|5.|0.1|123456789012345678901234567890|4.9e-324|1e-400"
+    _compare(tmp_path, FLOAT_STRS, [
+        [good], ["\\u0661\\u0662.5".encode().decode("unicode_escape")], ["\\u20031.25\\u3000".encode().decode("unicode_escape")],
+        ["1.5|abc"], ["1__0"], ["_1"], ["1_"], ["0x10"], [""], ["1e"], ["e5"], ["+"], ["1 2"], ["nan(1)"],
+        ["inf_"], ["1.2.3"], ["- 1"], ["'q'"],
+    ])

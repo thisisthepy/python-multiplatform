@@ -642,6 +642,164 @@ static TPA_UNUSED int tpa_str_to_int(tpa_str *s, tpa_int *out)
     return rc;
 }
 
+/* float(s), tier S2c (agent proposal, not owner-confirmed): CPython's float_from_string. Each character is first
+ * made ASCII as _PyUnicode_TransformDecimalAndSpaceToASCII makes it (a Unicode space becomes ' ', a Unicode decimal
+ * digit its ASCII digit, anything else non-ASCII '?'), surrounding ASCII whitespace is stripped, an underscore is
+ * kept out only between two digits (_Py_string_to_number_with_underscores_for_float), and what is left must be
+ * `[+-](inf|infinity|nan)` (any case) or `[+-]` digits `[.digits]` or `.digits`, with an optional
+ * `(e|E)[+-]digits`; strtod (C locale, correctly rounded; an overflow is +-inf, as CPython gives it) reads it.
+ * Anything else: ValueError "could not convert string to float: " + repr(s). */
+static int tpa_str__float_invalid(tpa_str *s)
+{
+    static const char pre[] = "could not convert string to float: ";
+    char m[sizeof tpa_exc.msg];
+    size_t n = sizeof pre - 1;
+    tpa_str *r = NULL;
+    int64_t i;
+    memcpy(m, pre, n);
+    if (tpa_str_repr(s, &r)) {
+        return -1;
+    }
+    for (i = 0; i < r->len; i++) {
+        char b4[4];
+        size_t w = tpa_int__utf8_put(tpa_str_at(r, i), b4);
+        if (n + w >= sizeof m) {
+            break;
+        }
+        memcpy(m + n, b4, w);
+        n += w;
+    }
+    m[n] = '\0';
+    tpa_str_release(r);
+    return tpa_raise(TPA_ValueError, m);
+}
+
+static char tpa_str__float_ascii(uint32_t c)
+{
+    size_t k;
+    if (c < 0x80) {
+        return (char)c;
+    }
+    if (c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000) {
+        return ' ';
+    }
+    for (k = 1; k < sizeof tpa_int__nd_zero / sizeof tpa_int__nd_zero[0]; k++) {
+        if (c >= tpa_int__nd_zero[k] && c <= tpa_int__nd_zero[k] + 9) {
+            return (char)('0' + (c - tpa_int__nd_zero[k]));
+        }
+    }
+    return '?';
+}
+
+static int tpa_str__ascii_space(char c)
+{
+    return c == ' ' || (c >= 9 && c <= 13) || (c >= 0x1C && c <= 0x1F);
+}
+
+static int tpa_str__is_digit(char c) { return c >= '0' && c <= '9'; }
+
+static TPA_UNUSED int tpa_str_to_f64(tpa_str *s, double *out)
+{
+    char *a, *b, *end;
+    int64_t i, n = s->len, lo = 0, hi, k = 0, j;
+    int ok = 1, digits = 0;
+    a = (char *)malloc((size_t)n + 1);
+    b = (char *)malloc((size_t)n + 1);
+    if (a == NULL || b == NULL) {
+        free(a);
+        free(b);
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    for (i = 0; i < n; i++) {
+        a[i] = tpa_str__float_ascii(tpa_str_at(s, i));
+        if (a[i] == '\0') {
+            ok = 0;                         /* an embedded NUL is never part of a float */
+        }
+    }
+    hi = n;
+    while (lo < hi && tpa_str__ascii_space(a[lo])) {
+        lo += 1;
+    }
+    while (hi > lo && tpa_str__ascii_space(a[hi - 1])) {
+        hi -= 1;
+    }
+    for (i = lo; i < hi && ok; i++) {
+        if (a[i] == '_') {
+            if (!(i > lo && tpa_str__is_digit(a[i - 1]) && i + 1 < hi && tpa_str__is_digit(a[i + 1]))) {
+                ok = 0;
+            }
+            continue;
+        }
+        b[k++] = a[i];
+    }
+    b[k] = '\0';
+    /* the grammar */
+    j = 0;
+    if (ok && (b[j] == '+' || b[j] == '-')) {
+        j += 1;
+    }
+    if (ok) {
+        const char *w = b + j;
+        size_t rest = (size_t)(k - j), t;
+        char low[9];
+        for (t = 0; t < rest && t < 8; t++) {
+            low[t] = (char)((w[t] >= 'A' && w[t] <= 'Z') ? w[t] + 32 : w[t]);
+        }
+        low[t] = '\0';
+        if ((rest == 3 && (strcmp(low, "inf") == 0 || strcmp(low, "nan") == 0))
+            || (rest == 8 && strcmp(low, "infinity") == 0)) {
+            j = k;                          /* strtod reads these, in any case */
+        }
+        else {
+            while (j < k && tpa_str__is_digit(b[j])) {
+                j += 1;
+                digits += 1;
+            }
+            if (j < k && b[j] == '.') {
+                j += 1;
+                while (j < k && tpa_str__is_digit(b[j])) {
+                    j += 1;
+                    digits += 1;
+                }
+            }
+            if (digits == 0) {
+                ok = 0;
+            }
+            if (ok && j < k && (b[j] == 'e' || b[j] == 'E')) {
+                int ed = 0;
+                j += 1;
+                if (j < k && (b[j] == '+' || b[j] == '-')) {
+                    j += 1;
+                }
+                while (j < k && tpa_str__is_digit(b[j])) {
+                    j += 1;
+                    ed += 1;
+                }
+                if (ed == 0) {
+                    ok = 0;
+                }
+            }
+            if (j != k) {
+                ok = 0;
+            }
+        }
+    }
+    if (ok && k > 0) {
+        *out = strtod(b, &end);
+        ok = (end == b + k);
+    }
+    else {
+        ok = 0;
+    }
+    free(a);
+    free(b);
+    if (!ok) {
+        return tpa_str__float_invalid(s);
+    }
+    return 0;
+}
+
 #if !defined(TPA_LIBRARY)
 /* sys.argv[i] for an int64 index, decoded as the reference decodes it (UTF-8 with surrogateescape on POSIX, the
  * UTF-16 `wmain` arguments on Windows); out of range is IndexError("list index out of range"). */

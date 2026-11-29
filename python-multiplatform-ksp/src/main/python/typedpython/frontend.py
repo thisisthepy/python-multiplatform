@@ -5099,6 +5099,10 @@ class _Lowerer:
                     return ir.ToFloat(Type.F64, arg)
                 if arg.type == Type.F64:
                     return arg  # float(x) of an exact float is x itself
+                if self.info.aot and arg.type is Type.STR:
+                    return ir.StrParseFloat(Type.F64, arg)      # tier S2c: CPython's float_from_string
+                if self.info.aot and arg.type is Type.BOOL:
+                    return ir.ToFloat(Type.F64, ir.BoolToInt(Type.I64, arg))
                 if self.info.aot:
                     # (an AOT program has no object to convert: before, a str reached the verifier as one)
                     raise Skip(node.lineno, f"`{_src(node)}`: float() of a {TYPE_NAME.get(arg.type, arg.type.value)} "

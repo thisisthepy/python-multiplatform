@@ -1777,6 +1777,10 @@ class _Fn:
         s = self.str_value(e.value, "the argument of int()")
         return self.fallible_int(f"tpa_str_to_int({s}, @)")
 
+    def ev_StrParseFloat(self, e: ir.StrParseFloat) -> str:
+        s = self.str_value(e.value, "the argument of float()")       # tier S2c
+        return self.fallible("double", f"tpa_str_to_f64({s}, @)")
+
     def ev_StrWrite(self, e: ir.StrWrite) -> str:
         s = self.str_value(e.value, "the argument of write()")
         if e.err:
