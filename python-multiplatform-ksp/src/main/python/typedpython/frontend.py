@@ -468,11 +468,25 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
                   for m in c.body if isinstance(m, ast.FunctionDef)]
         # tier S2c: a comprehension bound to a name or returned is the loop it means (typedpython/comprehensions.py),
         # its variables typed at a probe; rewritten before the tuples are split (a loop over a list of tuples)
-        comprehensions.hoist_inline(every)   # (a comprehension inside an expression: bound to a hidden name first)
+        # (a comprehension inside an expression: bound to a hidden name first; before an `if`, typed by its spans)
+        if_hoists = comprehensions.hoist_inline(every)
         comp_sites = comprehensions.sites(every)
         comp_types: dict[tuple[int, str], str] = {}
         loop_types: dict[int, str] = {}
-        early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types, loops.sites(every), loop_types)
+        typed_by_span = [h.whole for h in if_hoists] + [h.arg for h in if_hoists if h.arg is not None] \
+            + [n for h in if_hoists for n, _ in h.loads.values()]
+        early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types,
+                                      loops.sites(every) + typed_by_span, loop_types)
+        for h in if_hoists:
+            whole = h.whole_type(loop_types)
+            if whole is not None:
+                comp_types[(id(h.comp), "<whole>")] = whole
+            for v, (n, item) in h.loads.items():
+                got = loop_types.get(id(n))
+                if got is not None and item:
+                    got = loops._element(got, n)
+                if got is not None:
+                    comp_types[(id(h.comp), v)] = got
         # ... and a list comprehension that is an operand of a zip() / reversed() loop is bound to a hidden name first
         comp_sites += loops.hold_comprehensions(every, early_kinds, loop_types, comp_types)
         loops.hold_slices(every, early_kinds, loop_types)   # ... and a slice of a list a `for` loop iterates
@@ -1373,6 +1387,9 @@ def _inferred_kinds(
                 continue
             # an expression operand (tier S2c): by its whole span, since a name can start at the same place
             at = (a.lineno, a.col_offset + 1, a.end_lineno, (a.end_col_offset or 0) + 1)
+            if at not in spans and isinstance(a, ast.GeneratorExp):
+                # the sole argument of a call: Python's node holds the call's parentheses, Pyrefly's span does not
+                at = (a.lineno, a.col_offset + 2, a.end_lineno, (a.end_col_offset or 0))
             if at in spans:
                 loop_types[id(a)] = rebinding._base(spans[at])
                 # the loop a comprehension's rewrite makes holds a copy of the operand, found by its line and text

@@ -1509,3 +1509,36 @@ def test_a_comprehension_or_reducer_inside_an_expression(tmp_path: Path):
     expression of a simple statement: built first into a hidden name, unless something with an effect is evaluated
     before it or it is in a part CPython may skip. Agent proposal, not owner-confirmed."""
     _compare(tmp_path, INLINE_COMPS, [["1"], ["3,1,2,4"], ["5,4,9,2"]])
+
+
+IF_TESTS = """
+import sys
+
+
+def main() -> None:
+    xs = [int(t) for t in sys.argv[1].split(",")]
+    if any(x > 3 for x in xs):
+        print("big")
+    elif sum(x for x in xs) > 5:
+        print("many")
+    elif max(xs) == 2 and len(xs) > 1:
+        print("two")
+    else:
+        print("small")
+    for k in range(3):
+        if len([x for x in xs if x > k]) >= 2:
+            print(k, "at least two")
+        if all(x != k for x in xs) or k == 0:
+            print(k, "none or zero")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_comprehension_or_reducer_in_an_if_test(tmp_path: Path):
+    """The test of an `if` or `elif` may hold a comprehension or a reducer call: built just before the `if` in its own
+    block (an `elif` only once the tests before it were false), each typed by the span Pyrefly gives it (an `if` line
+    is not probed). Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, IF_TESTS, [["1"], ["3,1,2,4"], ["2,2"], ["1,2"], ["0,1"]])
