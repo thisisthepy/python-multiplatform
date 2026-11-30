@@ -13,6 +13,8 @@ import fixture.aot.nested.Nested
 import fixture.aot.errors.TripleResult
 import fixture.aot.errors.TypedPythonAotException
 import fixture.aot.nbody.Nbody
+import fixture.aot.strs.DictI64Str
+import fixture.aot.strs.DictStrI64
 import fixture.aot.strs.StrList
 import fixture.aot.strs.StrListList
 import fixture.aot.strs.Strs
@@ -968,6 +970,35 @@ class AotLibraryCallTest {
             }
             assertTrue(xs.toList().all { it in words })
         }
+    }
+
+    // counts(["a", "\u00e9", "a"]) is {"a": 2, "\u00e9": 1}; score of a missing key "zz" raises KeyError("'zz'");
+    // names(3) is {0: "n0\u00e9", 3: "n1\u00e9", 6: "n2\u00e9"} (ABI version 6).
+    @Test
+    fun aDictWithAStrKeyOrAStrValueCrossesAsCPythonGivesIt() {
+        StrList.of(listOf("a", "\u00e9", "a")).use { xs ->
+            Strs.counts(xs).use { d ->
+                assertEquals(mapOf("a" to 2L, "\u00e9" to 1L), d.toMap())
+                assertEquals(listOf("a", "\u00e9"), d.toMap().keys.toList(), "insertion order")
+                assertEquals(2L, Strs.score(d, "a"))
+                assertEquals(1L, d["\u00e9"])
+                assertEquals(null, d["zz"])
+                assertTrue(d.containsKey("a"))
+                val e = assertFailsWith<StrsException> { Strs.score(d, "zz") }
+                assertEquals("KeyError", e.className)
+                assertEquals("'zz'", e.message)
+            }
+        }
+        DictStrI64.of(linkedMapOf("\uD83D\uDE00" to 7L, "" to 0L)).use { d ->
+            assertEquals(7L, Strs.score(d, "\uD83D\uDE00"))
+            assertEquals(listOf("\uD83D\uDE00", ""), d.toMap().keys.toList())
+        }
+        Strs.names(3).use { d ->
+            assertEquals(mapOf(0L to "n0\u00e9", 3L to "n1\u00e9", 6L to "n2\u00e9"), d.toMap())
+            assertEquals("n1\u00e9", d[3L])
+            assertEquals(null, d[4L])
+        }
+        DictI64Str.of(linkedMapOf(5L to "x\u0000y")).use { assertEquals("x\u0000y", it[5L]) }
     }
 
     /** The shared library's path: the directory of the `<prefix>.json` `aot-lib` wrote and the file name it names. */
