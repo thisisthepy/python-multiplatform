@@ -158,7 +158,7 @@ from typedpython.ir import Type
 ABI_VERSION = 6
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
               "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list")
+              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str")
 _TYPE_NAME = {Type.I64: "i64", Type.F64: "f64", Type.BOOL: "bool", Type.F64_ARRAY: "f64_list",
               Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list",
               Type.STR_OPT: "str_opt", Type.STR_OPT_LIST: "str_opt_list"}
@@ -174,7 +174,8 @@ _DICT_KINDS = {"dict_i64_i64": ("i64", "i64", "TPA_DK_INT", "TPA_DV_INT"),
                "dict_str_i64": ("str", "i64", "TPA_DK_STR", "TPA_DV_INT"),
                "dict_str_f64": ("str", "f64", "TPA_DK_STR", "TPA_DV_F64"),
                "dict_str_bool": ("str", "bool", "TPA_DK_STR", "TPA_DV_BOOL"),
-               "dict_i64_str": ("i64", "str", "TPA_DK_INT", "TPA_DV_STR")}
+               "dict_i64_str": ("i64", "str", "TPA_DK_INT", "TPA_DV_STR"),
+               "dict_str_str": ("str", "str", "TPA_DK_STR", "TPA_DV_STR")}
 _PY_ANY = {**_PY_NAME, "str": "str"}
 # ABI version 4: the lists of lists that cross the boundary: the IR type, the row's boundary type and runtime kind
 _NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list_list": (Type.F64_LIST_LIST, "f64_list", "f64"),

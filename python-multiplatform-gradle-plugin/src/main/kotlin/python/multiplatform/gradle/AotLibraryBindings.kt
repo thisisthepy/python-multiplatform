@@ -27,7 +27,7 @@ import org.gradle.api.GradleException
  * decision of 2026-11-30, not owner-confirmed); version 5 the types `str` (two C arguments, UTF-8 bytes and their
  * length; a result is two out pointers and is freed with `runtime.free`) and `str_list` with its `lists` entry (leader
  * decision of 2026-11-30, not owner-confirmed); version 6 the dict types `dict_str_i64`, `dict_str_f64`,
- * `dict_str_bool` and `dict_i64_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
+ * `dict_str_bool`, `dict_i64_str` and `dict_str_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
  * owner-confirmed).
  */
 const val AOT_LIBRARY_ABI_VERSION = 6
@@ -39,7 +39,7 @@ const val AOT_MAX_RETURNS = 16
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
     "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list",
+    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str",
 )
 
 /** The six C symbols of the `str_list` type of ABI version 5: each item is copied in and out as UTF-8. */
@@ -56,6 +56,7 @@ val AOT_NESTED_ROW: Map<String, String> = linkedMapOf(
 val AOT_DICT_VALUE: Map<String, String> = linkedMapOf(
     "dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool",
     "dict_str_i64" to "i64", "dict_str_f64" to "f64", "dict_str_bool" to "bool", "dict_i64_str" to "str",
+    "dict_str_str" to "str",
 )
 
 /** The boundary type of the key of each dict type: `i64`, or `str` (ABI version 6). */
