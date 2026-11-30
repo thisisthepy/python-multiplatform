@@ -34,6 +34,23 @@ plugins {
     id("org.thisisthepy.python.multiplatform.bindings")
 }
 
+/**
+ * #191: which desktop path `compose.desktop.application` builds. Unset is the default JVM app
+ * (`desktopMain/.../main.kt`, upstream-style AWT window). `-Psample.desktopOutput=NativeImage` builds the
+ * same `App()` as an extended GraalVM native image in the fork's AWT-free window
+ * (`src/desktopAwtFreeMain/.../AwtFreeMain.kt`); the fork's plugin selects the path (#191 decision 5),
+ * so only `windowing`, `mainClass`, one source directory and the window dependencies change here.
+ */
+val sampleDesktopOutput = providers.gradleProperty("sample.desktopOutput").orNull
+val awtFreeImage = when (sampleDesktopOutput) {
+    null, "Jvm" -> false
+    "NativeImage" -> true
+    else -> throw GradleException("sample.desktopOutput must be Jvm or NativeImage, not '$sampleDesktopOutput'")
+}
+if (awtFreeImage && !System.getProperty("os.name").startsWith("Mac")) {
+    throw GradleException("sample.desktopOutput=NativeImage is macOS only so far (graalvm-macos); Linux follows")
+}
+
 kotlin {
     // Re-enabled: the comment above this used to say "currently not supported by Python
     // Multiplatform", which was true when it was written (the library had no wasmJs target at
@@ -119,6 +136,16 @@ kotlin {
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
             implementation(libs.kotlinx.coroutines.swing)
+        }
+        if (awtFreeImage) {
+            desktopMain.kotlin.srcDir("src/desktopAwtFreeMain/kotlin")
+            desktopMain.dependencies {
+                implementation(libs.compose.window.common)
+                implementation(libs.compose.window.scene)
+                implementation(libs.compose.window.graalvm.macos)
+                implementation(libs.compose.skiko.awt)
+                compileOnly(libs.graalvm.nativeimage.sdk)
+            }
         }
         val macosArm64Main by getting
         macosArm64Main.dependencies {
@@ -314,12 +341,25 @@ pythonBindings {
 
 compose.desktop {
     application {
-        mainClass = "org.thisisthepy.python.multiplatform.demo.MainKt"
+        mainClass = if (awtFreeImage) "org.thisisthepy.python.multiplatform.demo.AwtFreeMainKt" else "org.thisisthepy.python.multiplatform.demo.MainKt"
+        if (awtFreeImage) {
+            output = org.jetbrains.compose.desktop.application.dsl.ApplicationOutput.NativeImage
+            windowing = org.jetbrains.compose.desktop.application.dsl.ApplicationWindowing.AwtFree
+        }
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "io.github.thisisthepy.python.multiplatform.demo"
             packageVersion = "1.0.0"
+        }
+    }
+}
+
+// As in the fork's hello-awtfree: the fork's skiko-awt replaces upstream's under the same capability.
+if (awtFreeImage) {
+    configurations.configureEach {
+        resolutionStrategy.capabilitiesResolution.withCapability("org.jetbrains.skiko:skiko-awt") {
+            select("org.thisisthepy.compose.skiko:skiko-awt:${libs.versions.compose.libraries.get()}")
         }
     }
 }
