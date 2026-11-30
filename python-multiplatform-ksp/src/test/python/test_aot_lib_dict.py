@@ -237,7 +237,7 @@ def dlib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_dict_kinds_the_signatures_use(dlib):
     d, h, c = dlib.description, dlib.header, dlib.c
-    assert d["abi_version"] == 4
+    assert d["abi_version"] == 5
     for kind in KINDS:
         assert kind in library.VOCABULARY
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
@@ -278,7 +278,7 @@ def test_a_library_without_a_dict_at_its_boundary_has_no_dict_entry(tmp_path):
             return len(d)
         ''')
     _c, h, d = aot.generate_library(src, exports=["inside"], prefix="nd")
-    assert d["abi_version"] == 4 and "dicts" not in d and "nd_dict_" not in h
+    assert d["abi_version"] == 5 and "dicts" not in d and "nd_dict_" not in h
 
 
 @pytest.mark.parametrize("xs", [[], [3, 1, 3, 2, 1, 3], list(range(40)) * 2, [-5, 2 ** 62, -5]])

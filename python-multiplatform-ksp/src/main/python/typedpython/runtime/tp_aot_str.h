@@ -996,14 +996,86 @@ typedef struct tpa_str_list {
     tpa_rc_t rc;
     int64_t len;
     int64_t cap;
+#if defined(TPA_THREADS)
+    tpa_int_list_lock_t lock;               /* 0 free, 1 held; see "Threads" below */
+#endif
     tpa_str **d;
 } tpa_str_list;
 #else
 typedef struct tpa_str_list {
     tpa_rc_t rc;
     int64_t len;
+#if defined(TPA_THREADS)
+    tpa_int_list_lock_t lock;               /* 0 free, 1 held; see "Threads" below */
+#endif
     tpa_str *d[];
 } tpa_str_list;
+#endif
+
+/* Threads (library ABI version 5; leader decision 2026-11-30, not owner-confirmed; the helpers are an agent proposal).
+ * Under TPA_THREADS (a library build) a list of str may be shared by threads: the caller's <p>_str_list_set and a
+ * call that reads or stores into the same list. A slot is read ("load the pointer, then retain it") and written ("put
+ * the new pointer, release the old one") in several steps, so each list carries the spin lock of tp_aot_int.h's
+ * big-capable list (the same flag type, acquire and release, pause and yield). Every function of this header that
+ * reads or writes the items of a list holds it: a single item (get, store), a loop that neither allocates nor
+ * records an error nor takes another lock (contains, count, index, reverse; a comparison of two lists takes both
+ * locks in address order), or, for anything that allocates or calls out (repr, join, concatenation, repetition,
+ * slices, extend's source, set(), sort), a PIN: a private copy made under the lock (each item retained, nothing
+ * allocated under it), worked on, released. A sort writes its sorted copy back under the lock, exchanging each slot,
+ * and releases the old items after the unlock. A list that crosses the library boundary never changes length
+ * (aot/library-resize), so the length is not under the lock. Without TPA_THREADS the field and every helper are
+ * absent and the code is what it was. */
+#if defined(TPA_THREADS)
+static inline void tpa_str_list__lock(const tpa_str_list *l)
+{
+    tpa_int_list_lock_t *f = &((tpa_str_list *)l)->lock;      /* the lock is not part of the list's value */
+    unsigned spins = 0;
+    while (!TPA_INT_LIST__LOCK_TRY(f)) {
+        TPA_INT_LIST__RELAX();
+        if (++spins >= 64u) {
+            TPA_INT_LIST__YIELD();
+            spins = 0;
+        }
+    }
+}
+
+static inline void tpa_str_list__unlock(const tpa_str_list *l)
+{
+    TPA_INT_LIST__LOCK_CLEAR(&((tpa_str_list *)l)->lock);
+}
+
+/* Both lists' locks, the lower address first (no two threads wait on each other); one lock when a == b. */
+static inline void tpa_str_list__lock2(const tpa_str_list *a, const tpa_str_list *b)
+{
+    if (a == b) {
+        tpa_str_list__lock(a);
+    }
+    else if ((uintptr_t)a < (uintptr_t)b) {
+        tpa_str_list__lock(a);
+        tpa_str_list__lock(b);
+    }
+    else {
+        tpa_str_list__lock(b);
+        tpa_str_list__lock(a);
+    }
+}
+
+static inline void tpa_str_list__unlock2(const tpa_str_list *a, const tpa_str_list *b)
+{
+    tpa_str_list__unlock(a);
+    if (a != b) {
+        tpa_str_list__unlock(b);
+    }
+}
+#define TPA_STR_LIST__LOCK(l) tpa_str_list__lock(l)
+#define TPA_STR_LIST__UNLOCK(l) tpa_str_list__unlock(l)
+#define TPA_STR_LIST__LOCK2(a, b) tpa_str_list__lock2((a), (b))
+#define TPA_STR_LIST__UNLOCK2(a, b) tpa_str_list__unlock2((a), (b))
+#else
+#define TPA_STR_LIST__LOCK(l) ((void)0)
+#define TPA_STR_LIST__UNLOCK(l) ((void)0)
+#define TPA_STR_LIST__LOCK2(a, b) ((void)0)
+#define TPA_STR_LIST__UNLOCK2(a, b) ((void)0)
 #endif
 
 static TPA_UNUSED int tpa_str_list__alloc(int64_t n, tpa_str_list **out)
@@ -1058,6 +1130,40 @@ static TPA_UNUSED void tpa_str_list_release(tpa_str_list *l)
     }
 }
 
+#if defined(TPA_THREADS)
+/* A PIN of l (see Threads above): a private list of the same items, each retained under l's lock (allocated before
+ * it); MemoryError on failure. */
+static TPA_UNUSED int tpa_str_list__pin(const tpa_str_list *l, tpa_str_list **out)
+{
+    int64_t i;
+    if (tpa_str_list__alloc(l->len, out)) {
+        return -1;
+    }
+    TPA_STR_LIST__LOCK(l);
+    for (i = 0; i < l->len; i++) {
+        tpa_str_retain(l->d[i]);
+        (*out)->d[i] = l->d[i];
+    }
+    TPA_STR_LIST__UNLOCK(l);
+    return 0;
+}
+
+/* The items of the pin `p` (as long as l) become l's: each slot exchanged under l's lock, then the old items, now in
+ * p, released with p after the unlock. */
+static TPA_UNUSED void tpa_str_list__write_back(tpa_str_list *l, tpa_str_list *p)
+{
+    int64_t i;
+    TPA_STR_LIST__LOCK(l);
+    for (i = 0; i < l->len; i++) {
+        tpa_str *t = l->d[i];
+        l->d[i] = p->d[i];
+        p->d[i] = t;
+    }
+    TPA_STR_LIST__UNLOCK(l);
+    tpa_str_list_release(p);
+}
+#endif
+
 static inline void tpa_str_list_set(tpa_str_list **slot, tpa_str_list *v)
 {
     tpa_str_list_retain(v);
@@ -1092,8 +1198,10 @@ static TPA_UNUSED int tpa_str_list_get(tpa_str_list *l, int64_t i, tpa_str **out
     if (tpa_slot(l->len, i, 0, &slot)) {
         return -1;
     }
+    TPA_STR_LIST__LOCK(l);
     tpa_str_retain(l->d[slot]);
     *out = l->d[slot];
+    TPA_STR_LIST__UNLOCK(l);
     return 0;
 }
 
@@ -1107,9 +1215,11 @@ static TPA_UNUSED int tpa_str_list_store(tpa_str_list *l, int64_t i, tpa_str *v)
         return -1;
     }
     tpa_str_retain(v);
+    TPA_STR_LIST__LOCK(l);
     old = l->d[slot];
     l->d[slot] = v;
-    tpa_str_release(old);
+    TPA_STR_LIST__UNLOCK(l);
+    tpa_str_release(old);           /* (after the unlock: a release may free) */
     return 0;
 }
 
@@ -1118,31 +1228,39 @@ static TPA_UNUSED int tpa_str_list_store(tpa_str_list *l, int64_t i, tpa_str *v)
 static TPA_UNUSED int tpa_str_list_contains(const tpa_str_list *l, tpa_str *v)
 {
     int64_t i;
-    for (i = 0; i < l->len; i++) {
-        if (tpa_str_eq(l->d[i], v)) {
-            return 1;
-        }
+    int found = 0;
+    TPA_STR_LIST__LOCK(l);
+    for (i = 0; i < l->len && !found; i++) {
+        found = tpa_str_eq(l->d[i], v);
     }
-    return 0;
+    TPA_STR_LIST__UNLOCK(l);
+    return found;
 }
 
 static TPA_UNUSED int64_t tpa_str_list_count(const tpa_str_list *l, tpa_str *v)
 {
     int64_t i, k = 0;
+    TPA_STR_LIST__LOCK(l);
     for (i = 0; i < l->len; i++) {
         k += tpa_str_eq(l->d[i], v) ? 1 : 0;
     }
+    TPA_STR_LIST__UNLOCK(l);
     return k;
 }
 
 static TPA_UNUSED int tpa_str_list_index(const tpa_str_list *l, tpa_str *v, int64_t *out)
 {
-    int64_t i;
-    for (i = 0; i < l->len; i++) {
+    int64_t i, at = -1;
+    TPA_STR_LIST__LOCK(l);
+    for (i = 0; i < l->len && at < 0; i++) {
         if (tpa_str_eq(l->d[i], v)) {
-            *out = i;
-            return 0;
+            at = i;
         }
+    }
+    TPA_STR_LIST__UNLOCK(l);
+    if (at >= 0) {
+        *out = at;
+        return 0;
     }
     return tpa_raise(TPA_ValueError, "list.index(x): x not in list");
 }
@@ -1218,7 +1336,7 @@ static TPA_UNUSED int tpa_str_list_insert(tpa_str_list *l, int64_t i, tpa_str *v
     return 0;
 }
 
-static TPA_UNUSED int tpa_str_list_extend(tpa_str_list *l, const tpa_str_list *o)
+static TPA_UNUSED int tpa_str_list__extend(tpa_str_list *l, const tpa_str_list *o)
 {
     int64_t n = l->len, m = o->len, k;
     if (m == 0) {
@@ -1276,7 +1394,37 @@ static TPA_UNUSED int tpa_str_list_pop(tpa_str_list *l, int has_index, int64_t i
 
 #define TPA__STR_RET(x) tpa_str_retain(x)
 #define TPA__STR_REL(x) tpa_str_release(x)
-TPA__DEF_LIST_SPLICE(tpa_str_list_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_str_list__sp_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize)
+#define tpa_str_list_delitem tpa_str_list__sp_delitem
+#define tpa_str_list_delslice tpa_str_list__sp_delslice
+#if defined(TPA_THREADS)
+static TPA_UNUSED int tpa_str_list_setslice(tpa_str_list *l, int64_t start, int64_t stop, int64_t step, int has,
+                                            const tpa_str_list *o)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(o, &p)) {
+        return -1;
+    }
+    rc = tpa_str_list__sp_setslice(l, start, stop, step, has, p);
+    tpa_str_list_release(p);
+    return rc;
+}
+static TPA_UNUSED int tpa_str_list_extend(tpa_str_list *l, const tpa_str_list *o)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(o, &p)) {
+        return -1;
+    }
+    rc = tpa_str_list__extend(l, p);
+    tpa_str_list_release(p);
+    return rc;
+}
+#else
+#define tpa_str_list_setslice tpa_str_list__sp_setslice
+#define tpa_str_list_extend tpa_str_list__extend
+#endif
 
 static TPA_UNUSED int tpa_str_list_remove(tpa_str_list *l, tpa_str *v)
 {
@@ -1296,7 +1444,7 @@ static TPA_UNUSED int tpa_str_list_remove(tpa_str_list *l, tpa_str *v)
 #define TPA__OWN_STR(slot, v) ((slot) = (v))
 /* Tier S2a: a + b, a * n and a[start:stop:step] of lists of str: new lists, each item retained (the slots of a fresh list
  * hold NULL until written, so a failure releases what was written). */
-static TPA_UNUSED int tpa_str_list_concat(const tpa_str_list *a, const tpa_str_list *b, tpa_str_list **out)
+static TPA_UNUSED int tpa_str_list__concat(const tpa_str_list *a, const tpa_str_list *b, tpa_str_list **out)
 {
     int64_t i;
     if (a->len > INT64_MAX - b->len) {
@@ -1316,7 +1464,7 @@ static TPA_UNUSED int tpa_str_list_concat(const tpa_str_list *a, const tpa_str_l
     return 0;
 }
 
-static TPA_UNUSED int tpa_str_list_repeat(const tpa_str_list *a, int64_t n, tpa_str_list **out)
+static TPA_UNUSED int tpa_str_list__repeat(const tpa_str_list *a, int64_t n, tpa_str_list **out)
 {
     int64_t total, k;
     if (tpa__repeat_size(a->len, n, &total) || tpa_str_list__alloc(total, out)) {
@@ -1329,7 +1477,7 @@ static TPA_UNUSED int tpa_str_list_repeat(const tpa_str_list *a, int64_t n, tpa_
     return 0;
 }
 
-static TPA_UNUSED int tpa_str_list_slice(const tpa_str_list *a, int64_t start, int64_t stop, int64_t step, int has, tpa_str_list **out)
+static TPA_UNUSED int tpa_str_list__slice(const tpa_str_list *a, int64_t start, int64_t stop, int64_t step, int has, tpa_str_list **out)
 {
     int64_t first, by, n, k;
     if (tpa__slice(a->len, start, stop, step, has, &first, &by, &n) || tpa_str_list__alloc(n, out)) {
@@ -1346,25 +1494,32 @@ static TPA_UNUSED int tpa_str_list_slice(const tpa_str_list *a, int64_t start, i
 static TPA_UNUSED int tpa_str_list_cmp(const tpa_str_list *a, const tpa_str_list *b, int op)
 {
     int64_t i, n = a->len < b->len ? a->len : b->len;
+    int c = a->len < b->len ? -1 : a->len > b->len ? 1 : 0, ne = 0;
+    TPA_STR_LIST__LOCK2(a, b);
     for (i = 0; i < n; i++) {
         if (!tpa_str_eq(a->d[i], b->d[i])) {
-            if (op <= 1) {
-                return op == 1;
-            }
-            return tpa__cmp_outcome(op, tpa_str_cmp(a->d[i], b->d[i]));
+            ne = 1;
+            c = tpa_str_cmp(a->d[i], b->d[i]);
+            break;
         }
     }
-    return tpa__cmp_outcome(op, a->len < b->len ? -1 : a->len > b->len ? 1 : 0);
+    TPA_STR_LIST__UNLOCK2(a, b);
+    if (ne && op <= 1) {
+        return op == 1;
+    }
+    return tpa__cmp_outcome(op, c);
 }
 
 static TPA_UNUSED void tpa_str_list_reverse(tpa_str_list *l)
 {
     int64_t i, j;
+    TPA_STR_LIST__LOCK(l);
     for (i = 0, j = l->len - 1; i < j; i++, j--) {
         tpa_str *t = l->d[i];
         l->d[i] = l->d[j];
         l->d[j] = t;
     }
+    TPA_STR_LIST__UNLOCK(l);
 }
 
 /* Tier S2c: list.sort() of a list[str], CPython's listsort (TPA__DEF_SORT in tp_aot.h) in code point order */
@@ -1372,7 +1527,20 @@ static TPA_UNUSED void tpa_str_list_reverse(tpa_str_list *l)
 TPA__DEF_SORT(tpa_sort_str, tpa_str *, TPA__LT_STR)
 static TPA_UNUSED int tpa_str_list_sort(tpa_str_list *l, int reverse)
 {
+#if defined(TPA_THREADS)
+    tpa_str_list *p = NULL;
+    if (tpa_str_list__pin(l, &p)) {
+        return -1;
+    }
+    if (tpa_sort_str__listsort(p->d, p->len, reverse)) {
+        tpa_str_list_release(p);
+        return -1;
+    }
+    tpa_str_list__write_back(l, p);
+    return 0;
+#else
     return tpa_sort_str__listsort(l->d, l->len, reverse);
+#endif
 }
 /* Tier S2c: sorting by str keys (TPA__DEF_KEYSORT in tp_aot.h), in code point order */
 #define TPA__LT_KSTR(a, b) (tpa_str_cmp((a).k, (b).k) < 0)
@@ -1431,7 +1599,7 @@ static int tpa_str__acc_finish(tpa_str__acc *a, int rc, tpa_str_list **out)
 }
 
 /* repr(l): "['a', 'b']", each element's repr. */
-static TPA_UNUSED int tpa_str_list_repr(tpa_str_list *l, tpa_str **out)
+static TPA_UNUSED int tpa_str_list__repr(tpa_str_list *l, tpa_str **out)
 {
     int64_t i, k = 0, n = l->len == 0 ? 1 : 2 * l->len + 1;
     tpa_str **parts = (tpa_str **)calloc((size_t)n + 1, sizeof(tpa_str *));
@@ -1458,6 +1626,60 @@ static TPA_UNUSED int tpa_str_list_repr(tpa_str_list *l, tpa_str **out)
     free(parts);
     return rc;
 }
+
+/* The pinned forms (see Threads above); without TPA_THREADS the names are the functions themselves. */
+#if defined(TPA_THREADS)
+static TPA_UNUSED int tpa_str_list_concat(const tpa_str_list *a, const tpa_str_list *b, tpa_str_list **out)
+{
+    tpa_str_list *pa = NULL, *pb = NULL;
+    int rc = -1;
+    if (tpa_str_list__pin(a, &pa) == 0 && tpa_str_list__pin(b, &pb) == 0) {
+        rc = tpa_str_list__concat(pa, pb, out);
+    }
+    tpa_str_list_release(pa);
+    tpa_str_list_release(pb);
+    return rc;
+}
+static TPA_UNUSED int tpa_str_list_repeat(const tpa_str_list *a, int64_t n, tpa_str_list **out)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(a, &p)) {
+        return -1;
+    }
+    rc = tpa_str_list__repeat(p, n, out);
+    tpa_str_list_release(p);
+    return rc;
+}
+static TPA_UNUSED int tpa_str_list_slice(const tpa_str_list *a, int64_t start, int64_t stop, int64_t step, int has,
+                                         tpa_str_list **out)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(a, &p)) {
+        return -1;
+    }
+    rc = tpa_str_list__slice(p, start, stop, step, has, out);
+    tpa_str_list_release(p);
+    return rc;
+}
+static TPA_UNUSED int tpa_str_list_repr(tpa_str_list *l, tpa_str **out)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(l, &p)) {
+        return -1;
+    }
+    rc = tpa_str_list__repr(p, out);
+    tpa_str_list_release(p);
+    return rc;
+}
+#else
+#define tpa_str_list_concat tpa_str_list__concat
+#define tpa_str_list_repeat tpa_str_list__repeat
+#define tpa_str_list_slice tpa_str_list__slice
+#define tpa_str_list_repr tpa_str_list__repr
+#endif
 
 /* Tier S2a: repr(l) of a list of float / int: "[1.5, -0.0, 3]", each item's repr (all ASCII), built in one byte
  * buffer. An int past the digit limit raises CPython's ValueError, as repr of the list does. */
@@ -1689,7 +1911,7 @@ static TPA_UNUSED int tpa_int_list_repr(const tpa_int_list *l, tpa_str **out)
 }
 
 /* sep.join(l). */
-static TPA_UNUSED int tpa_str_join_list(tpa_str *sep, tpa_str_list *l, tpa_str **out)
+static TPA_UNUSED int tpa_str__join_list(tpa_str *sep, tpa_str_list *l, tpa_str **out)
 {
     int64_t i, k = 0;
     int rc;
@@ -1717,6 +1939,21 @@ static TPA_UNUSED int tpa_str_join_list(tpa_str *sep, tpa_str_list *l, tpa_str *
     free(parts);
     return rc;
 }
+#if defined(TPA_THREADS)
+static TPA_UNUSED int tpa_str_join_list(tpa_str *sep, tpa_str_list *l, tpa_str **out)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(l, &p)) {
+        return -1;
+    }
+    rc = tpa_str__join_list(sep, p, out);
+    tpa_str_list_release(p);
+    return rc;
+}
+#else
+#define tpa_str_join_list tpa_str__join_list
+#endif
 
 /* s.split(sep[, maxsplit]) with a str separator (stringlib split): ValueError("empty separator"). */
 static TPA_UNUSED int tpa_str_split_sep(tpa_str *s, tpa_str *sep, int64_t maxsplit, tpa_str_list **out)
@@ -2590,6 +2827,60 @@ static TPA_UNUSED int tpa_bytes_decode(tpa_str *b, tpa_str **out)
     *out = r;
     return 0;
 }
+
+#if defined(TPA_LIBRARY)
+/* Library ABI version 5 (leader decision 2026-11-30, not owner-confirmed; the messages are agent proposals): a str
+ * crosses the boundary as UTF-8 bytes and a length, strict in both directions, as CPython's utf-8 codec. An argument
+ * is decoded as bytes.decode() decodes (CPython's UnicodeDecodeError); a NULL pointer with a length above 0, or a
+ * negative length, is the ABI-level TypeError naming the argument (a NULL pointer with length 0 is ""). */
+static TPA_UNUSED int tpa_lib_str_in(const char *p, int64_t n, const char *arg, tpa_str **out)
+{
+    char m[256];
+    tpa_str *b = NULL;
+    int rc;
+    if (n < 0) {
+        snprintf(m, sizeof m, "argument '%s' has a negative length", arg);
+        return tpa_raise(TPA_TypeError, m);
+    }
+    if (p == NULL && n > 0) {
+        snprintf(m, sizeof m, "argument '%s' is a null str pointer", arg);
+        return tpa_raise(TPA_TypeError, m);
+    }
+    if (n == 0) {
+        *out = &tpa_str__empty;
+        return 0;
+    }
+    if (tpa_str__alloc(n, 1, &b)) {
+        return -1;
+    }
+    memcpy(TPA_STR_DATA(b), p, (size_t)n);
+    rc = tpa_bytes_decode(b, out);
+    tpa_str_release(b);
+    return rc;
+}
+
+/* A str result or item handed out: s.encode() (a surrogate is CPython's UnicodeEncodeError) into a new block the
+ * caller frees with <p>_free, NUL-terminated after `*len` bytes (the text itself may hold NUL). */
+static TPA_UNUSED int tpa_lib_str_out(tpa_str *s, char **out, int64_t *len)
+{
+    tpa_str *b = NULL;
+    char *c;
+    if (tpa_str_encode(s, &b)) {
+        return -1;
+    }
+    c = (char *)malloc((size_t)b->len + 1);
+    if (c == NULL) {
+        tpa_str_release(b);
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    memcpy(c, TPA_STR_DATA(b), (size_t)b->len);
+    c[b->len] = '\0';
+    *out = c;
+    *len = b->len;
+    tpa_str_release(b);
+    return 0;
+}
+#endif
 
 #undef TPA__CONT
 

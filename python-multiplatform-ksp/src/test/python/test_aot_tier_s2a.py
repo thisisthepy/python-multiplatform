@@ -1608,7 +1608,7 @@ def test_a_tuple_use_with_no_aot_form_is_named(tmp_path: Path, body: str, words:
 def test_a_library_does_not_export_a_tuple_parameter(tmp_path: Path):
     """Inside the program a tuple parameter is one parameter per element; the library boundary keeps the signature as
     written, so exporting one is the named `aot/export` finding (an internal function may take one); a returned tuple
-    with a str element is not exported yet either (the Kotlin result class holds scalars)."""
+    with a str element is exported since ABI version 5."""
     from typedpython.aot import library
     p = _write(tmp_path, """
 def inner(p: tuple[int, int]) -> int:
@@ -1626,8 +1626,10 @@ def total(n: int) -> int:
 def named(n: int) -> tuple[str, int]:
     return "n", n
 """, "lib.py")
-    for name in ("take", "named"):          # (a str element of a returned tuple: not across the boundary yet either)
-        with pytest.raises(aot.AotError) as raised:
-            library.generate_library(p, exports=[name], prefix="p")
-        assert [(f.rule, f.name) for f in raised.value.findings] == [("aot/export", name)]
+    with pytest.raises(aot.AotError) as raised:
+        library.generate_library(p, exports=["take"], prefix="p")
+    assert [(f.rule, f.name) for f in raised.value.findings] == [("aot/export", "take")]
     library.generate_library(p, exports=["total"], prefix="p")
+    # since ABI version 5 a str element of a returned tuple crosses the boundary (two out pointers)
+    _, _, d = library.generate_library(p, exports=["named"], prefix="p")
+    assert d["functions"][0]["returns"] == ["str", "i64"]

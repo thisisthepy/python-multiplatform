@@ -4,7 +4,7 @@ import java.io.File
 import kotlin.system.exitProcess
 
 /**
- * The AOT library fixture as one executable (issue #456): the same 31 scenarios [AotLibraryCallTest] runs under
+ * The AOT library fixture as one executable (issue #456): the same 34 scenarios [AotLibraryCallTest] runs under
  * JUnit, called directly so they can run inside a GraalVM native image without JUnit or reflection.
  *
  * When the `aot.<prefix>.description` system properties are unset (the native binary started on its own without
@@ -16,6 +16,7 @@ fun main() {
     besideTheExecutable("aot.bigints.description", "libs/bigints/bigints.json")
     besideTheExecutable("aot.dicts.description", "libs/dicts/dicts.json")
     besideTheExecutable("aot.nested.description", "libs/nested/nested.json")
+    besideTheExecutable("aot.strs.description", "libs/strs/strs.json")
 
     val scenarios: List<Pair<String, AotLibraryCallTest.() -> Unit>> = listOf(
         "nbodyEnergiesAndPositionsEqualCPythonBitForBit" to { nbodyEnergiesAndPositionsEqualCPythonBitForBit() },
@@ -74,6 +75,11 @@ fun main() {
         "noLibpythonImageIsLoadedInTheProcessLinuxProcMapsMacosVmmapOrLsof" to {
             noLibpythonImageIsLoadedInTheProcessLinuxProcMapsMacosVmmapOrLsof()
         },
+        "aStrGoesInAndOutAsCPythonGivesItAndASurrogateIsAUnicodeEncodeError" to {
+            aStrGoesInAndOutAsCPythonGivesItAndASurrogateIsAUnicodeEncodeError()
+        },
+        "aStrListIsReadAndWrittenByTheLibraryAndByKotlin" to { aStrListIsReadAndWrittenByTheLibraryAndByKotlin() },
+        "oneStrListIsWrittenAndReadOnSeveralThreadsAtOnce" to { oneStrListIsWrittenAndReadOnSeveralThreadsAtOnce() },
         "everyBoundMethodHandleDescriptorIsDeclaredInTheGeneratedReachabilityMetadata" to {
             everyBoundMethodHandleDescriptorIsDeclaredInTheGeneratedReachabilityMetadata()
         },
@@ -87,6 +93,7 @@ fun main() {
             test.loadBigints()
             test.loadDicts()
             test.loadNested()
+            test.loadStrs()
             test.scenario()
             println("PASS $name")
         } catch (t: Throwable) {
