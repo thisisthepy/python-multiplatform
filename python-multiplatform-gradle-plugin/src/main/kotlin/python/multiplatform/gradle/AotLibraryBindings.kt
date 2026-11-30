@@ -27,7 +27,7 @@ import org.gradle.api.GradleException
  * decision of 2026-11-30, not owner-confirmed); version 5 the types `str` (two C arguments, UTF-8 bytes and their
  * length; a result is two out pointers and is freed with `runtime.free`) and `str_list` with its `lists` entry (leader
  * decision of 2026-11-30, not owner-confirmed); version 6 the dict types `dict_str_i64`, `dict_str_f64`,
- * `dict_str_bool` and `dict_i64_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
+ * `dict_str_bool`, `dict_i64_str` and `dict_str_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
  * owner-confirmed).
  */
 const val AOT_LIBRARY_ABI_VERSION = 6
@@ -39,7 +39,8 @@ const val AOT_MAX_RETURNS = 16
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
     "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list",
+    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str",
+    "str_opt_list_list",
 )
 
 /** The six C symbols of the `str_list` type of ABI version 5: each item is copied in and out as UTF-8. */
@@ -50,12 +51,14 @@ data class AotStrListSymbols(
 /** The list-of-lists types of ABI version 4: the boundary type of the rows of each. */
 val AOT_NESTED_ROW: Map<String, String> = linkedMapOf(
     "int_list_list" to "int_list", "f64_list_list" to "f64_list", "str_list_list" to "str_list",
+    "str_opt_list_list" to "str_opt_list",
 )
 
 /** The dict types (ABI version 3, and version 6 for a str key or value): the boundary type of the value of each. */
 val AOT_DICT_VALUE: Map<String, String> = linkedMapOf(
     "dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool",
     "dict_str_i64" to "i64", "dict_str_f64" to "f64", "dict_str_bool" to "bool", "dict_i64_str" to "str",
+    "dict_str_str" to "str",
 )
 
 /** The boundary type of the key of each dict type: `i64`, or `str` (ABI version 6). */
@@ -234,8 +237,11 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         if (free == null && strOpt != null) {
             fail("function `${f.name}` uses the type `$strOpt`, but the description has no \"free\" under \"runtime\"")
         }
-        if (strOptList == null && "str_opt_list" in types) {
-            fail("function `${f.name}` uses the type `str_opt_list`, but the description has no \"str_opt_list\" under \"lists\"")
+        if (strOptList == null && ("str_opt_list" in types || "str_opt_list_list" in types)) {
+            fail("function `${f.name}` uses the type `${if ("str_opt_list" in types) "str_opt_list" else "str_opt_list_list"}`, but the description has no \"str_opt_list\" under \"lists\"")
+        }
+        if (free == null && "str_opt_list_list" in types) {
+            fail("function `${f.name}` uses the type `str_opt_list_list`, but the description has no \"free\" under \"runtime\"")
         }
         val strDict = types.firstOrNull { it in AOT_DICT_VALUE && (AOT_DICT_KEY[it] == "str" || AOT_DICT_VALUE[it] == "str") }
         if (free == null && strDict != null) {
@@ -1309,9 +1315,10 @@ private fun renderAotNestedList(packageName: String, objectName: String, type: S
     val (array, py) = when (type) {
         "int_list_list" -> "LongArray" to "int"
         "str_list_list" -> "List<String>" to "str"          // ABI version 5: StrList rows
+        "str_opt_list_list" -> "List<String?>" to "str | None"  // ABI version 6: StrOptList rows
         else -> "DoubleArray" to "float"
     }
-    val copy = if (type == "str_list_list") "toList" else "to$array"
+    val copy = if (type == "str_list_list" || type == "str_opt_list_list") "toList" else "to$array"
     val sb = StringBuilder()
     fun line(text: String = "") {
         sb.append(text).append('\n')

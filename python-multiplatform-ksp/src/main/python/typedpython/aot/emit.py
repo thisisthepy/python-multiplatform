@@ -84,7 +84,8 @@ LIST_C = {"f64": "tpa_f64_list", "i64": "tpa_i64_list", "int": "tpa_int_list"}
 
 # tier S2c: a list of lists' rows: (C type, the retain / release wrapper stem, the repr and comparison suffix)
 ROWS_C = {Type.LIST_LIST: ("tpa_int_list", "tpa_int_list", "int"), Type.F64_LIST_LIST: ("tpa_f64_list", "tpa_f64_list", "f64"),
-          Type.STR_LIST_LIST: ("tpa_str_list", "tpa_str_list", "str")}
+          Type.STR_LIST_LIST: ("tpa_str_list", "tpa_str_list", "str"),
+          Type.STR_OPT_LIST_LIST: ("tpa_str_list", "tpa_str_list", "str_opt")}  # (no row comparison: verify refuses it)
 
 
 def list_ptr(kind: str) -> str:
@@ -3350,7 +3351,7 @@ class _Fn:
             ct = ROWS_C[self.types[e.array]][0]
             p = self.tmp("void *", "NULL")
             self.emit(f"if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &{p})) {self.fail()}")
-            if self.types[e.array] is Type.STR_LIST_LIST:         # a list[str] row: held by a slot, retained by a name
+            if self.types[e.array] in (Type.STR_LIST_LIST, Type.STR_OPT_LIST_LIST):         # a list[str] row: held by a slot, retained by a name
                 t = self.lslot()
                 self.emit(f"{t} = ({ct} *){p};")
                 return t

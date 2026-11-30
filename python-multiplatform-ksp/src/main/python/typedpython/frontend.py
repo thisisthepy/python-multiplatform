@@ -135,6 +135,7 @@ TYPE_NAME = {
     Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes",
     Type.OBJ_LIST: "list of a compiled class", Type.DICT: "dict", Type.DICT_LIST: "list of dicts",
     Type.LIST_LIST: "list[list[int]]", Type.F64_LIST_LIST: "list[list[float]]", Type.STR_LIST_LIST: "list[list[str]]",
+    Type.STR_OPT_LIST_LIST: "list[list[str | None]]",
     Type.F64_ARRAY: "list[float]", Type.I64_ARRAY: "list[int]", Type.BOOL_ARRAY: "NDArray[np.bool_]",
 }
 SCALAR_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL}
@@ -154,6 +155,8 @@ def _aot_kind(kind: str) -> str:
         kind = kind.replace("str | str", "str")
     if kind.startswith("list[") and kind.endswith("]") and kind[5:-1].replace(" ", "") in _OPT_STR_SPELLINGS:
         return "list[str | None]"       # tier S2a: every spelling of a list of `str | None`
+    if kind.startswith("list[list[") and kind.endswith("]]") and kind[10:-2].replace(" ", "") in _OPT_STR_SPELLINGS:
+        return "list[list[str | None]]"  # #443 ABI 6: and of a list of those
     return kind
 
 
@@ -306,7 +309,7 @@ ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
 AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
 # AOT mode, tier S2c: the lists of lists (ir.LIST_LISTS)
 LIST_LIST_KINDS = {"list[list[int]]": Type.LIST_LIST, "list[list[float]]": Type.F64_LIST_LIST,
-                   "list[list[str]]": Type.STR_LIST_LIST}
+                   "list[list[str]]": Type.STR_LIST_LIST, "list[list[str | None]]": Type.STR_OPT_LIST_LIST}
 
 
 def _array_elem(t: Type) -> Type:
@@ -2995,10 +2998,10 @@ class _Lowerer:
     def row_name(self, node: ast.expr, row: Type = Type.I64_ARRAY) -> str:
         """A row given to a list of lists: a list name of the row type, or the list `node` makes, held in a hidden
         name (a list[int] / list[float] is an array name; a list[str] a STR_LIST value)."""
-        if row is Type.STR_LIST:
-            if isinstance(node, ast.Name) and self.is_local(node.id) and self.local_type(node.id, 0) is Type.STR_LIST:
+        if row in (Type.STR_LIST, Type.STR_OPT_LIST):
+            if isinstance(node, ast.Name) and self.is_local(node.id) and self.local_type(node.id, 0) is row:
                 return node.id
-            held = self.temp(self.coerce(self.value(node), Type.STR_LIST, node, "a row of a list[list[str]]"))
+            held = self.temp(self.coerce(self.value(node), row, node, f"a row of a list[{TYPE_NAME[row]}]"))
             return held.name
         if isinstance(node, ast.Name) and node.id in self.arrays and self.arrays[node.id] is row:
             return node.id
@@ -3694,7 +3697,8 @@ class _Lowerer:
         str and the repr of a list are the same text (tier S2a). None for anything else."""
         if self.info.aot and isinstance(node, ast.Name) and node.id in self.arrays:
             return ir.ListStr(Type.STR, node.id)
-        if self.info.aot and self.row_of(node) is not None:
+        if self.info.aot and self.row_of(node) is not None \
+                and ir.ROW_TYPE[self.list_type(self.row_of(node)[0])] not in STR_LISTS:  # (a str row: a value)
             return ir.ListStr(Type.STR, self.held_row(node))     # tier S2c: `print(m[i])`, the row
         if self.info.aot and isinstance(node, ast.Name) and self.is_local(node.id) \
                 and self.local_type(node.id, 0) in ir.LIST_LISTS:

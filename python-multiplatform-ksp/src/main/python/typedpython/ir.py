@@ -87,6 +87,7 @@ class Type(Enum):
     #                                rows (agent proposal, not owner-confirmed); a row is read by `ListRow` into a name
     F64_LIST_LIST = "list[list[float]]"  # ... of `tpa_f64_list` rows (tier S2c)
     STR_LIST_LIST = "list[list[str]]"    # ... of `tpa_str_list` rows (tier S2c)
+    STR_OPT_LIST_LIST = "list[list[str | None]]"  # ... of `tpa_str_list` rows whose items may be NULL (#443, ABI 6)
     DICT_LIST = "list[dict]"  # AOT mode only (tier S2b): a list of dicts, a counted `tpa_obj_list` of `tpa_dict`; the
     #                         dicts' kinds are kept where a DICT's are (the Param's / FieldDecl's `kinds`,
     #                         `Function.return_kinds`, `Function.dict_kinds[name]`, the display's `kinds`)
@@ -94,8 +95,9 @@ class Type(Enum):
 
 SCALARS = (Type.I64, Type.F64, Type.BOOL)
 # AOT mode, tier S2c: the lists of lists and the type of their rows
-LIST_LISTS = (Type.LIST_LIST, Type.F64_LIST_LIST, Type.STR_LIST_LIST)
-ROW_TYPE = {Type.LIST_LIST: Type.I64_ARRAY, Type.F64_LIST_LIST: Type.F64_ARRAY, Type.STR_LIST_LIST: Type.STR_LIST}
+LIST_LISTS = (Type.LIST_LIST, Type.F64_LIST_LIST, Type.STR_LIST_LIST, Type.STR_OPT_LIST_LIST)
+ROW_TYPE = {Type.LIST_LIST: Type.I64_ARRAY, Type.F64_LIST_LIST: Type.F64_ARRAY, Type.STR_LIST_LIST: Type.STR_LIST,
+            Type.STR_OPT_LIST_LIST: Type.STR_OPT_LIST}
 # AOT mode, tier S2b: what a dict holds. A key is an int (I64: always a tagged `tpa_int` in the table, so a big int is a
 # key like any other), a str, or a bool (an I64 key the table marks as a bool: `1 == True`, and the key keeps the type
 # it was first inserted with); a value is an int (tagged), a float, a bool, a str or `str | None` (NULL for None), or a

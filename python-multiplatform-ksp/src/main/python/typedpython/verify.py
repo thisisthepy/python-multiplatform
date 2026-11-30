@@ -2504,7 +2504,7 @@ class _Checker:
         return dataclasses.replace(e, start=bounds[0], stop=bounds[1], step=bounds[2])
 
     def e_ListRow(self, e: ListRow, state: _State) -> ir.Expr:
-        if not self.arr_here and e.type is not Type.STR_LIST:    # (a list[str] row is a value, retained by its name)
+        if not self.arr_here and e.type not in _STR_LISTS:    # (a list[str] row is a value, retained by its name)
             self.error(ESCAPE, f"the row of '{e.array}' is used other than as the value bound to a list name")
         at = self.list_of(e.array, "a row read", state)
         if at not in ir.LIST_LISTS or ir.ROW_TYPE[at] is not e.type:

@@ -1757,3 +1757,56 @@ def test_lists_of_lists_of_float_and_of_str(tmp_path: Path):
     float rows are not compared (CPython tests each pair of floats by identity first, which an AOT program does not
     have). Agent proposal, not owner-confirmed."""
     _compare(tmp_path, GRIDS_FS, [["0"], ["1"], ["3"]])
+
+
+GRIDS_SO = """
+import sys
+
+
+def holes(n: int) -> list[list[str | None]]:
+    out: list[list[str | None]] = []
+    for i in range(n):
+        row: list[str | None] = []
+        for j in range(i + 1):
+            row.append(None if j % 2 == 1 else "r" + str(j))
+        out.append(row)
+    return out
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    w = holes(n)
+    w.append([None, "z"])
+    last = w.pop()
+    c = w[:]
+    c.append(["q"])
+    k = 0
+    for r in w:
+        for s in r:
+            if s is not None:
+                k += len(s)
+    print(w, last, c, len(w), k)
+    if n > 2:
+        print(w[1][1], w[1][0], w[1], str(w[2]))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_lists_of_str_or_none(tmp_path: Path):
+    """list[list[str | None]] (#443, ABI 6): built, popped, copied, looped over, indexed twice, compared, printed with
+    its None items, as CPython does. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, GRIDS_SO, [["0"], ["1"], ["3"]])
+
+
+def test_rows_of_str_or_none_are_not_compared_or_searched(tmp_path: Path):
+    """A row of `str | None` items is not compared or searched (as a list[str | None] is not): refused, never a crash on
+    a None item."""
+    from typedpython.aot import program
+    for line in ('    print(m[0] == ["a"])', '    print(["a"] in m)'):
+        src = tmp_path / "m.py"
+        src.write_text("def main() -> None:\n    m: list[list[str | None]] = [[\"a\", None]]\n" + line + "\n")
+        with pytest.raises(aot.AotError):
+            aot.generate_library(src, exports=["main"], prefix="r")
