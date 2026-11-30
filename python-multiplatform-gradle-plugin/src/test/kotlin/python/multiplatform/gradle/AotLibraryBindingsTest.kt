@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 /**
  * The Kotlin generator for a TypedPython AOT library (SPEC N-17, #458): `<prefix>.json` in, Kotlin text out.
  *
- * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 3) and holds
+ * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 4) and holds
  * every type of the boundary vocabulary: scalars, both lists, a tuple return, a None return, and parameter and
  * function names that are Kotlin hard keywords. The expected text is asserted on signatures, on the carrier
  * descriptor of each symbol, on the status check and exception path, and on the rules the desktop FFM code of this
@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  */
 class AotLibraryBindingsTest {
 
-    private fun description(abi: Int = 3, extraFunction: String = ""): String = """
+    private fun description(abi: Int = 4, extraFunction: String = ""): String = """
         {
           "prefix": "kit",
           "library": "libkit.dylib",
@@ -423,18 +423,101 @@ class AotLibraryBindingsTest {
         }
     }
 
+    // --- lists of lists (abi_version 4, #443) ----------------------------------------------------------
+
+    private fun nestedEntry(type: String, row: String) = """
+        "$type": {"row": "$row", "new": "kit_${type}_new", "append": "kit_${type}_append", "len": "kit_${type}_len",
+                  "get": "kit_${type}_get", "set": "kit_${type}_set", "retain": "kit_${type}_retain",
+                  "release": "kit_${type}_release"}
+    """.trimIndent()
+
+    private val nestedFunctions = ",\n" + """
+        {"name": "total", "symbol": "kit_total", "line": 31,
+         "params": [{"name": "m", "type": "int_list_list"}], "returns": ["i64"]},
+        {"name": "scaled_rows", "symbol": "kit_scaled_rows", "line": 32,
+         "params": [{"name": "m", "type": "f64_list_list"}, {"name": "f", "type": "f64"}], "returns": ["f64_list_list"]}
+    """.trimIndent()
+
+    private fun withNested(intList: Boolean = true): String {
+        val plain = description(extraFunction = nestedFunctions).let {
+            if (intList) it.replace("\"lists\": {", "\"lists\": {\n$intListEntry,") else it
+        }
+        val end = Regex("""}\s*}\s*$""").find(plain) ?: error("the description does not end in two braces")
+        return plain.substring(0, end.range.first) + "},\n  \"nested_lists\": {\n" + listOf(
+            nestedEntry("int_list_list", "int_list"), nestedEntry("f64_list_list", "f64_list"),
+        ).joinToString(",\n") + "\n  }\n}"
+    }
+
+    @Test
+    fun aListOfListsIsAParameterAndAResultWithOneClassPerKind() {
+        val files = render(json = withNested())
+        assertEquals(
+            listOf("AotFfm.kt", "Kit.kt", "F64List.kt", "I64List.kt", "IntList.kt", "IntListList.kt", "F64ListList.kt"),
+            files.keys.toList(),
+        )
+        val kit = files.getValue("Kit.kt")
+        assertTrue(kit.contains("    fun total(m: IntListList): Long {"), kit)
+        assertTrue(kit.contains("    fun scaled_rows(m: F64ListList, f: Double): F64ListList {"), kit)
+        assertTrue(kit.contains("f_scaled_rows.invokeExact(m.pointer(), f, __out) as Int"), kit)
+        assertTrue(kit.contains("return F64ListList.owned(__h, __h.rt.readLong(__out))"), kit)
+        for ((symbol, descriptor) in mapOf(
+            "kit_int_list_list_new" to "()J", "kit_int_list_list_append" to "(JJ)I", "kit_int_list_list_len" to "(J)J",
+            "kit_f64_list_list_get" to "(JJJ)I", "kit_f64_list_list_set" to "(JJJ)I", "kit_f64_list_list_release" to "(J)V",
+            "kit_total" to "(JJ)I", "kit_scaled_rows" to "(JDJ)I",
+        )) {
+            assertTrue(kit.contains("rt.downcall(\"$symbol\", \"$descriptor\")"), "$symbol should be bound as $descriptor:\n$kit")
+        }
+        assertTrue(kit.contains("\"intListListAppend\" to intListListAppend,"), kit)
+        val withN = aotDowncallDescriptors(parseAotLibraryDescription(withNested()))
+        assertTrue(AotForeignDescriptor("long", emptyList()) in withN, withN.toString())
+        assertTrue(AotForeignDescriptor("int", listOf("long", "long")) in withN, withN.toString())
+    }
+
+    @Test
+    fun theListOfListsClassesShareTheRowsAndKeepTheLibrarysErrors() {
+        val files = render(json = withNested())
+        val i = files.getValue("IntListList.kt")
+        assertTrue(i.contains("class IntListList private constructor(private val lib: Kit.Handles, pointer: Long) : AutoCloseable {"), i)
+        assertTrue(i.contains("operator fun get(index: Int): IntList {"), i)
+        assertTrue(i.contains("return IntList.owned(lib, lib.rt.readLong(out))"), i)
+        assertTrue(i.contains("operator fun set(index: Int, row: IntList) {"), i)
+        assertTrue(i.contains("lib.intListListAppend.invokeExact(pointer(), row.pointer()) as Int"), i)
+        assertTrue(i.contains("fun toList(): List<LongArray> {"), i)
+        assertTrue(i.contains("fun of(rows: List<LongArray>): IntListList {"), i)
+        assertTrue(i.contains("never writes a list of lists"), "the sharing rule is documented")
+        assertFalse(i.contains(".invoke("), "no inexact invoke")
+        val f = files.getValue("F64ListList.kt")
+        assertTrue(f.contains("operator fun get(index: Int): F64List {"), f)
+        assertTrue(f.contains("fun toList(): List<DoubleArray> {"), f)
+        assertTrue(f.contains("for (r in rows) F64List.of(r).use { list.add(it) }"), f)
+    }
+
+    @Test
+    fun aListOfListsWithoutItsEntryOrItsRowKindFails() {
+        assertFalse(render().values.any { it.contains("ListList") }, "no list of lists in a library without one")
+        val e = assertFailsWith<GradleException> { parseAotLibraryDescription(description(extraFunction = nestedFunctions)) }
+        assertTrue(e.message!!.contains("`total`") && e.message!!.contains("int_list_list"), e.message)
+        val noRows = assertFailsWith<GradleException> { parseAotLibraryDescription(withNested(intList = false)) }
+        assertTrue(noRows.message!!.contains("int_list"), noRows.message)
+        val wrong = withNested().replace("\"f64_list_list\": {\"row\": \"f64_list\"", "\"f64_list_list\": {\"row\": \"i64_list\"")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(wrong) }
+        for (name in listOf("IntListList", "F64ListList")) {
+            assertFailsWith<GradleException> { render(name = name) }
+        }
+    }
+
     // --- task failures --------------------------------------------------------------------------------
 
     @Test
     fun aWrongAbiVersionIsAClearFailure() {
-        // Versions 1 and 2 are rejected too: no library of an earlier version is deployed and the compiler writes 3 only.
-        for (wrong in listOf(1, 2, 4)) {
+        // Versions 1 to 3 are rejected too: no library of an earlier version is deployed and the compiler writes 4 only.
+        for (wrong in listOf(1, 2, 3, 5)) {
             val e = assertFailsWith<GradleException> { parseAotLibraryDescription(description(abi = wrong)) }
             assertTrue(e.message!!.contains("abi_version $wrong"), e.message)
-            assertTrue(e.message!!.contains("reads abi_version 3 only"), e.message)
+            assertTrue(e.message!!.contains("reads abi_version 4 only"), e.message)
         }
-        assertEquals(3, AOT_LIBRARY_ABI_VERSION)
-        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 3,", "")) }
+        assertEquals(4, AOT_LIBRARY_ABI_VERSION)
+        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 4,", "")) }
     }
 
     @Test

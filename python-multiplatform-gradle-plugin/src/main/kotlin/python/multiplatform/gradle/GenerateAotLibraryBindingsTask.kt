@@ -23,9 +23,9 @@ import org.gradle.api.tasks.TaskAction
  *
  * ### What it reads and writes
  *
- * Reads only the description file (`abi_version` must be 3). Writes, under [outputDirectory] and in the directory
+ * Reads only the description file (`abi_version` must be 4). Writes, under [outputDirectory] and in the directory
  * of [packageName]: `AotFfm.kt` (the FFM helper and `TypedPythonAotException`), `<objectName>.kt` (the object with
- * `load(libraryPath)` and one function per export), `F64List.kt` and `I64List.kt`, `IntList.kt` when the description has an `int_list` entry, and one `Dict...kt` per entry of `dicts` (`DictI64I64.kt`, `DictI64F64.kt`, `DictI64Bool.kt`). See [renderAotLibraryBindings].
+ * `load(libraryPath)` and one function per export), `F64List.kt` and `I64List.kt`, `IntList.kt` when the description has an `int_list` entry, one `Dict...kt` per entry of `dicts` (`DictI64I64.kt`, `DictI64F64.kt`, `DictI64Bool.kt`), and `IntListList.kt` / `F64ListList.kt` per entry of `nested_lists`. See [renderAotLibraryBindings].
  * Give each library its own package: the helper and the list classes have fixed names.
  *
  * When [resourceOutputDirectory] is set, also writes `META-INF/native-image/<packageName>/<prefix>/reachability-metadata.json`

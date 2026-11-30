@@ -240,8 +240,8 @@ class _Checker:
                            "not carry yet (a program has it: tier S2c)")
         elif _is_list_annotation(ann) or _is_str_list_annotation(ann) or _is_optional_str_annotation(ann):
             return
-        elif not self.library and _is_list_list_annotation(ann):
-            return                          # tier S2c: list[list[int]] (a library's C ABI does not carry it yet)
+        elif _is_list_list_annotation(ann):
+            return                          # tier S2c: list[list[int]] (a library's boundary: aot/library.py, ABI version 4)
         elif _is_class_list_annotation(ann, self.class_names):
             return                          # tier S2a: list[C] of a compiled class
         elif _is_class_annotation(ann, self.class_names):

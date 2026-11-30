@@ -2771,9 +2771,10 @@ class _Fn:
             v, n = self.ev(e.index), self.tmp("int64_t")
             self.emit(f"if (tpa_slot_int(({lst})->len, {v}, 0, &{n})) {self.fail()}")
             idx = n
-        p = self.tmp("void *", "NULL")
-        self.emit(f"if (tpa_obj_list_get({lst}, {idx}, &{p})) {self.fail()}")
-        return f"(({ROWS_C[self.types[e.array]][0]} *){p})"
+        # (read the slot, not tpa_obj_list_get: that gives a new reference, and the row is borrowed here)
+        n = self.tmp("int64_t")
+        self.emit(f"if (tpa_slot(({lst})->len, {idx}, 0, &{n})) {self.fail()}")
+        return f"(({ROWS_C[self.types[e.array]][0]} *)({lst})->d[{n}])"
 
     def ev_ListListSlice(self, e: ir.ListListSlice) -> str:
         vals, has = [], []
