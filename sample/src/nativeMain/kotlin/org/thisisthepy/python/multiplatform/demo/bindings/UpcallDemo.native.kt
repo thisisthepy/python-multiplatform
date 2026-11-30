@@ -8,7 +8,7 @@ import python.multiplatform.reflection.UpcallTable
  *
  * KSP writes its output into the *leaf* target's source set --
  * `build/generated/ksp/iosSimulatorArm64/iosSimulatorArm64Main/kotlin` and one sibling per
- * target -- and `iosMain` is an intermediate source set those leaves depend on, not the other way
+ * target -- and `nativeMain` is an intermediate source set those leaves depend on, not the other way
  * round. So `python.multiplatform.generated.FunctionTable` is unresolvable from here for the same
  * reason it is unresolvable from `commonMain`. That used to cost three identical
  * `InstallTable.ios*.kt` files, one per leaf.
@@ -28,7 +28,7 @@ import python.multiplatform.reflection.UpcallTable
  * What is *not* true any more is the reason this file used to give. It said iOS had no boundary
  * shim at all, and that stopped being the case when `python.native.ffi.UpcallEntry` landed in
  * `nativeMain`: it publishes real `PyMethodDef`-backed builtins, which is the only route on this
- * target because this project's `Python.framework` ships no `_ctypes`. `ProxyDemo.ios.kt` next
+ * target because this project's `Python.framework` ships no `_ctypes`. `ProxyDemo.native.kt` next
  * door uses it, and records the one place the library's two halves disagree about the bootstrap.
  */
 actual fun callKotlinFromPython(): String {
@@ -36,6 +36,6 @@ actual fun callKotlinFromPython(): String {
     if (!handle.isValid) return "the name was not in the table (handle -1)"
     val value = UpcallTable.invoke(handle, emptyArray())
     return "table hit: handle ${handle.raw} -> $value  (Kotlin-side call; " +
-        "this target has a PyMethodDef shim too -- ProxyDemo.ios.kt publishes and uses it -- " +
+        "this target has a PyMethodDef shim too -- ProxyDemo.native.kt publishes and uses it -- " +
         "this particular demo just doesn't route through it)"
 }
