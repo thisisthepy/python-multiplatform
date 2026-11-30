@@ -72,6 +72,7 @@ class Program:
     main: ast.If | None = None
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
 
     def bodies(self) -> dict[str, object]:
         """IR function name -> an object with `.body` (the function's own statements, original nodes)
@@ -1150,6 +1151,30 @@ def _without_main_guards(source: str, tree: ast.Module) -> str:
     return "\n".join(lines)
 
 
+def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int]]:
+    """#587: the source with `from typedpython import realtime` and each `@realtime` line of a module-level function
+    blanked (the marker is the identity in CPython; the AOT check is `aot/realtime.py`), and the marked functions with
+    their lines. Only that exact import and that bare decorator are taken; anything else is left to the usual checks."""
+    lines = source.split("\n")
+    imported = False
+    for s in tree.body:
+        if (isinstance(s, ast.ImportFrom) and s.level == 0 and s.module == "typedpython" and len(s.names) == 1
+                and s.names[0].name == "realtime" and s.names[0].asname is None and s.lineno == s.end_lineno):
+            lines[s.lineno - 1] = ""
+            imported = True
+    marked: dict[str, int] = {}
+    if not imported:
+        return source, marked
+    for s in tree.body:
+        if isinstance(s, ast.FunctionDef):
+            for d in s.decorator_list:
+                if isinstance(d, ast.Name) and d.id == "realtime" and d.lineno == d.end_lineno \
+                        and lines[d.lineno - 1].strip() == "@realtime":
+                    lines[d.lineno - 1] = ""
+                    marked[s.name] = s.lineno
+    return "\n".join(lines), marked
+
+
 def analyze(entry: Path, *, library: bool = False) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
@@ -1163,10 +1188,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
         if library:
             source = _without_main_guards(source, tree)
             tree = ast.parse(source, filename=str(entry))
+        source, marked = _without_realtime(source, tree)
+        if marked or "typedpython" in source:
+            tree = ast.parse(source, filename=str(entry))
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
-    program = Program(entry, entry.name, source, tree)
+    program = Program(entry, entry.name, source, tree, realtime=marked)
 
     # -- module level
     has_math = False

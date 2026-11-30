@@ -135,6 +135,21 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         seen = {(f.line, f.rule, f.name) for f in found}
         found += [f for f in more if f not in entry_missing and (f.line, f.rule, f.name) not in seen]
         return None, found
+    if getattr(program, "realtime", None):                               # #587: the @realtime call trees
+        from typedpython.aot import alloc as alloc_mod
+        from typedpython.aot import classes as classes_mod
+        from typedpython.aot import realtime as realtime_mod
+        from typedpython.aot import rep as rep_mod
+        from typedpython.aot.rep import TAGGED
+
+        reps = rep_mod.infer(proved, strict=strict_int)
+        tagged_fields = {k for k, v in reps.field_reps.items() if v == TAGGED}
+        cls_analysis = classes_mod.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes},
+                                                   tagged_fields)
+        if not cls_analysis.findings:
+            rt = realtime_mod.check(proved, program, alloc_mod.analyze_alloc(proved, cls_analysis))
+            if rt:
+                return None, rt
     return emit_fn(proved, program)
 
 
