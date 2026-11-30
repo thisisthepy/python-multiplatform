@@ -3275,8 +3275,20 @@ class _Fn:
         else:
             self.emit(f"    if ({fn[keys[0][1]]}(&tpa_pm, {keys[0][0]}, {rev}, {first}->len, tpa_esz)) "  # type: ignore[index]
                       f"{self.fail()}")
+        # a library build (ABI version 5): a list of str another thread may read is permuted as its pin and written
+        # back under its lock (tp_aot_str.h, Threads); every pin is made before any list moves
+        pins = {}
+        if getattr(self.g, "library", False):
+            for c, kind in lists:                                           # type: ignore[misc]
+                if kind == "str" and c not in pins:
+                    pins[c] = self.tmp("tpa_str_list *", "NULL")
+                    self.strlist_slots.append(pins[c])
+                    self.emit(f"    if (tpa_str_list__pin({c}, &{pins[c]})) {{ tpa_perm_free(&tpa_pm); {self.fail()} }}")
         for c, _ in lists:                                                  # type: ignore[misc]
-            self.emit(f"    tpa_perm_apply(&tpa_pm, (void *){c}->d, sizeof {c}->d[0]);")
+            d = pins.get(c, c)
+            self.emit(f"    tpa_perm_apply(&tpa_pm, (void *){d}->d, sizeof {d}->d[0]);")
+        for c, pc in pins.items():
+            self.emit(f"    tpa_str_list__write_back({c}, {pc}); {pc} = NULL;")
         self.emit("    tpa_perm_free(&tpa_pm);")
         self.emit("}")
 
@@ -4189,6 +4201,7 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
     function bodies, and every finding of those functions."""
     reachable = dataclasses.replace(module, functions=tuple(f for f in module.functions if f.name in names))
     g = _Gen(reachable, program, strict_int)
+    g.library = True                    # ABI version 5: a list of str's keyed sort goes through its pin
     bodies: list[list[str]] = []
     for f in g.fns.values():
         fn = _Fn(g, f)

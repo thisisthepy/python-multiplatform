@@ -341,11 +341,11 @@ if __name__ == "__main__":
     assert 'tpa_print_str("n =", 3);' in c_text           # a plain literal argument is written as it was
 
 
-def test_str_in_a_library_export_is_refused(tmp_path: Path):
+def test_str_in_a_library_export_crosses_the_boundary_since_abi_version_5(tmp_path: Path):
+    """It was `aot/library-str` until the str ABI (version 5; test_aot_lib_str.py calls it)."""
     src = _write(tmp_path, """
 def name(n: int) -> str:
     return str(n)
 """, "lib.py")
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(src, exports=["name"], prefix="lib")
-    assert any(f.rule == "aot/library-str" for f in e.value.findings), e.value
+    _, header, d = aot.generate_library(src, exports=["name"], prefix="lib")
+    assert d["functions"][0]["returns"] == ["str"] and "lib_free" in header

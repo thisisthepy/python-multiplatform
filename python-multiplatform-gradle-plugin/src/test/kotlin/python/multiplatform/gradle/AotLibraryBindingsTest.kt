@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 /**
  * The Kotlin generator for a TypedPython AOT library (SPEC N-17, #458): `<prefix>.json` in, Kotlin text out.
  *
- * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 4) and holds
+ * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 5) and holds
  * every type of the boundary vocabulary: scalars, both lists, a tuple return, a None return, and parameter and
  * function names that are Kotlin hard keywords. The expected text is asserted on signatures, on the carrier
  * descriptor of each symbol, on the status check and exception path, and on the rules the desktop FFM code of this
@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  */
 class AotLibraryBindingsTest {
 
-    private fun description(abi: Int = 4, extraFunction: String = ""): String = """
+    private fun description(abi: Int = 5, extraFunction: String = ""): String = """
         {
           "prefix": "kit",
           "library": "libkit.dylib",
@@ -506,29 +506,103 @@ class AotLibraryBindingsTest {
         }
     }
 
+    // --- str and str_list (abi_version 5) ------------------------------------------------------------
+
+    private val strFunctions = ",\n" + """
+        {"name": "greet", "symbol": "kit_greet", "line": 41,
+         "params": [{"name": "name", "type": "str"}], "returns": ["str"]},
+        {"name": "measure", "symbol": "kit_measure", "line": 42,
+         "params": [{"name": "s", "type": "str"}, {"name": "k", "type": "i64"}], "returns": ["i64", "str"]},
+        {"name": "upper_all", "symbol": "kit_upper_all", "line": 43,
+         "params": [{"name": "xs", "type": "str_list"}], "returns": ["str_list"]}
+    """.trimIndent()
+
+    private val strListEntry = """
+        "str_list": {"element": "str", "new": "kit_str_list_new", "len": "kit_str_list_len", "get": "kit_str_list_get",
+                     "set": "kit_str_list_set", "retain": "kit_str_list_retain", "release": "kit_str_list_release"}
+    """.trimIndent()
+
+    private fun withStr(free: Boolean = true, strList: Boolean = true): String =
+        description(extraFunction = strFunctions).let {
+            if (free) it.replace("\"last_error\": \"kit_last_error\"}", "\"last_error\": \"kit_last_error\", \"free\": \"kit_free\"}") else it
+        }.let { if (strList) it.replace("\"lists\": {", "\"lists\": {\n$strListEntry,") else it }
+
+    @Test
+    fun aStrIsTwoCArgumentsAndTwoOutSlotsAndAKotlinString() {
+        val files = render(json = withStr())
+        assertEquals(listOf("AotFfm.kt", "Kit.kt", "F64List.kt", "I64List.kt", "StrList.kt"), files.keys.toList())
+        val kit = files.getValue("Kit.kt")
+        assertTrue(kit.contains("    fun greet(name: String): String {"), kit)
+        assertTrue(kit.contains("        val __s_name = __h.rt.utf8(name)"), kit)
+        assertTrue(kit.contains("f_greet.invokeExact(__s_name.address, __s_name.length, __out, __out + 8L) as Int"), kit)
+        assertTrue(kit.contains("java.lang.ref.Reference.reachabilityFence(__s_name)"), kit)
+        assertTrue(kit.contains("return __h.rt.takeUtf8(__h.free, __h.rt.readLong(__out), __h.rt.readLong(__out + 8L))"), kit)
+        assertTrue(kit.contains("data class MeasureResult(val v0: Long, val v1: String)"), kit)
+        assertTrue(kit.contains("f_measure.invokeExact(__s_s.address, __s_s.length, k, __out, __out + 8L, __out + 16L) as Int"), kit)
+        assertTrue(kit.contains("__h.rt.takeUtf8(__h.free, __h.rt.readLong(__out + 8L), __h.rt.readLong(__out + 16L))"), kit)
+        assertTrue(kit.contains("    fun upper_all(xs: StrList): StrList {"), kit)
+        assertTrue(kit.contains("return StrList.owned(__h, __h.rt.readLong(__out))"), kit)
+        for ((symbol, descriptor) in mapOf(
+            "kit_free" to "(J)V", "kit_greet" to "(JJJJ)I", "kit_measure" to "(JJJJJJ)I", "kit_upper_all" to "(JJ)I",
+            "kit_str_list_new" to "(J)J", "kit_str_list_get" to "(JJJJ)I", "kit_str_list_set" to "(JJJJ)I",
+            "kit_str_list_release" to "(J)V",
+        )) {
+            assertTrue(kit.contains("rt.downcall(\"$symbol\", \"$descriptor\")"), "$symbol should be bound as $descriptor:\n$kit")
+        }
+        val d = aotDowncallDescriptors(parseAotLibraryDescription(withStr()))
+        assertTrue(AotForeignDescriptor("int", List(6) { "long" }) in d, d.toString())
+        val ffm = files.getValue("AotFfm.kt")
+        assertTrue(ffm.contains("fun utf8(text: String): Utf8 {"), ffm)
+        assertTrue(ffm.contains("\"UnicodeEncodeError\""), "a lone surrogate is refused before the call")
+    }
+
+    @Test
+    fun theStrListClassCopiesItemsAndKeepsTheLibrarysErrors() {
+        val l = render(json = withStr()).getValue("StrList.kt")
+        assertTrue(l.contains("class StrList private constructor(private val lib: Kit.Handles, pointer: Long) : AutoCloseable {"), l)
+        assertTrue(l.contains("operator fun get(index: Int): String {"), l)
+        assertTrue(l.contains("lib.strListGet.invokeExact(p, index.toLong(), out, out + 8L) as Int"), l)
+        assertTrue(l.contains("operator fun set(index: Int, value: String) {"), l)
+        assertTrue(l.contains("lib.strListSet.invokeExact(p, index.toLong(), s.address, s.length) as Int"), l)
+        assertTrue(l.contains("fun of(values: List<String>): StrList {"), l)
+        assertTrue(l.contains("fun toList(): List<String> {"), l)
+        assertFalse(l.contains(".invoke("), "no inexact invoke")
+    }
+
+    @Test
+    fun aStrWithoutFreeOrAStrListWithoutItsEntryFails() {
+        assertFalse(render().containsKey("StrList.kt"), "no StrList in a library without one")
+        assertFalse(render().getValue("Kit.kt").contains("val free"), "no free in a library without str")
+        val e = assertFailsWith<GradleException> { parseAotLibraryDescription(withStr(free = false)) }
+        assertTrue(e.message!!.contains("\"free\""), e.message)
+        val l = assertFailsWith<GradleException> { parseAotLibraryDescription(withStr(strList = false)) }
+        assertTrue(l.message!!.contains("str_list"), l.message)
+        assertFailsWith<GradleException> { render(name = "StrList") }
+    }
+
     // --- task failures --------------------------------------------------------------------------------
 
     @Test
     fun aWrongAbiVersionIsAClearFailure() {
-        // Versions 1 to 3 are rejected too: no library of an earlier version is deployed and the compiler writes 4 only.
-        for (wrong in listOf(1, 2, 3, 5)) {
+        // Versions 1 to 4 are rejected too: no library of an earlier version is deployed and the compiler writes 5 only.
+        for (wrong in listOf(1, 2, 3, 4, 6)) {
             val e = assertFailsWith<GradleException> { parseAotLibraryDescription(description(abi = wrong)) }
             assertTrue(e.message!!.contains("abi_version $wrong"), e.message)
-            assertTrue(e.message!!.contains("reads abi_version 4 only"), e.message)
+            assertTrue(e.message!!.contains("reads abi_version 5 only"), e.message)
         }
-        assertEquals(4, AOT_LIBRARY_ABI_VERSION)
-        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 4,", "")) }
+        assertEquals(5, AOT_LIBRARY_ABI_VERSION)
+        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 5,", "")) }
     }
 
     @Test
     fun anUnknownTypeFailsNamingTheFunction() {
-        val badReturn = description(extraFunction = ",\n" + """{"name": "label", "symbol": "kit_label", "line": 11, "params": [], "returns": ["str"]}""")
+        val badReturn = description(extraFunction = ",\n" + """{"name": "label", "symbol": "kit_label", "line": 11, "params": [], "returns": ["str_opt"]}""")
         val e = assertFailsWith<GradleException> { parseAotLibraryDescription(badReturn) }
-        assertTrue(e.message!!.contains("`label`") && e.message!!.contains("`str`"), e.message)
+        assertTrue(e.message!!.contains("`label`") && e.message!!.contains("`str_opt`"), e.message)
 
-        val badParam = description(extraFunction = ",\n" + """{"name": "greet", "symbol": "kit_greet", "line": 12, "params": [{"name": "who", "type": "str"}], "returns": []}""")
+        val badParam = description(extraFunction = ",\n" + """{"name": "greet", "symbol": "kit_greet", "line": 12, "params": [{"name": "who", "type": "str_opt"}], "returns": []}""")
         val p = assertFailsWith<GradleException> { parseAotLibraryDescription(badParam) }
-        assertTrue(p.message!!.contains("`greet`") && p.message!!.contains("`str`"), p.message)
+        assertTrue(p.message!!.contains("`greet`") && p.message!!.contains("`str_opt`"), p.message)
     }
 
     @Test

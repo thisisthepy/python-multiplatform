@@ -120,9 +120,13 @@ static int64_t tpa_dict__hash_str(tpa_str *s)
         h = (h ^ c) * 1099511628211ULL;
     }
     h = tpa_dict__mix(h) & 0x3fffffffffffffffULL;      /* never -1 */
+#if !defined(TPA_THREADS)
+    /* (a literal is shared and never written; in a library build no str is: one item of a list[str] may be hashed by
+     * two threads at once, so the hash is computed each time there) */
     if (!tpa_str__immortal(s)) {
-        s->hash = (int64_t)h;                            /* (a literal is shared and never written) */
+        s->hash = (int64_t)h;
     }
+#endif
     return (int64_t)h;
 }
 
@@ -1236,7 +1240,7 @@ static TPA_UNUSED int tpa_set_disjoint(const tpa_dict *a, const tpa_dict *b)
 
 /* set(xs) of a list[str] / of a raw list[int] (its `d` and `len`) / of a big-capable list[int]: each item added in
  * the list's order (set_update_internal over the list's iterator; nothing runs between two items). */
-static TPA_UNUSED int tpa_set_from_strs(const tpa_str_list *l, tpa_dict **out)
+static TPA_UNUSED int tpa_set__from_strs(const tpa_str_list *l, tpa_dict **out)
 {
     tpa_dict *r = NULL;
     int64_t i;
@@ -1252,6 +1256,21 @@ static TPA_UNUSED int tpa_set_from_strs(const tpa_str_list *l, tpa_dict **out)
     *out = r;
     return 0;
 }
+#if defined(TPA_THREADS)                /* a list of str another thread may write: its pin (tp_aot_str.h, Threads) */
+static TPA_UNUSED int tpa_set_from_strs(const tpa_str_list *l, tpa_dict **out)
+{
+    tpa_str_list *p = NULL;
+    int rc;
+    if (tpa_str_list__pin(l, &p)) {
+        return -1;
+    }
+    rc = tpa_set__from_strs(p, out);
+    tpa_str_list_release(p);
+    return rc;
+}
+#else
+#define tpa_set_from_strs tpa_set__from_strs
+#endif
 
 static TPA_UNUSED int tpa_set_from_i64s(const int64_t *d, int64_t n, tpa_dict **out)
 {
