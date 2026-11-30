@@ -520,7 +520,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   delivery listener inline): a bare `pthread` the runtime never attached, a Kotlin/Native `Worker`, or a
   `kotlinx.coroutines` dispatcher thread, which is a `Worker` underneath. The thread attaches on entry to
   the scope and is detached when it ends (depth back to 0); the sample's iOS section 7 does it with a
-  `Worker` (`sample/src/iosMain/.../ProxyDemo.ios.kt`).
+  `Worker` (`sample/src/nativeMain/.../ProxyDemo.native.kt`).
   `Status: implemented` on desktop and Kotlin/Native, `PM/desktopTest/.../upcall/AsyncUpcallDeliveryTest.kt`,
   `AsyncUpcallCancellationTest.kt`, `AsyncUpcallEarlyCancellationTest.kt`, `PM/nativeTest/.../AsyncUpcallNative*Test.kt`,
   `PM/nativeTest/.../AsyncUpcallWorkerDeliveryTest.kt` (the `Worker` rule),

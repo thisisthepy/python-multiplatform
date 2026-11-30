@@ -298,7 +298,7 @@ trampolines exist. GraalVM native image upcalls are verified by hand
   is manual (`:sample:nativeCompile`, Liberica NIK); only the reachability metadata is guarded
   automatically.
 - **13.3 iOS sample section 7, slow path, closed (2026-11-21, #164 item 11).** The sample resumes the
-  parked continuation from a Kotlin/Native `Worker` (`sample/src/iosMain/.../bindings/ProxyDemo.ios.kt`),
+  parked continuation from a Kotlin/Native `Worker` (`sample/src/nativeMain/.../bindings/ProxyDemo.native.kt`),
   the rule is written in SPEC U-5 ("Resuming from a Kotlin/Native thread") and `PM/iosMain/README.md`,
   and the library proves it for a `Worker` as well as for a bare pthread
   (`PM/nativeTest/.../AsyncUpcallWorkerDeliveryTest.kt`, `AsyncUpcallNative*Test.kt`). The sample's
