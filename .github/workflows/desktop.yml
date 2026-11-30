@@ -545,11 +545,14 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
-      - name: Setup Liberica NIK 25
+      # Upstream GraalVM 25, not Liberica NIK: the fork's plugin refuses NIK for windowing = AwtFree on
+      # macOS (NIK runs main on a new thread, and the AWT-free window must be called from the first one).
+      # The plugin finds it through GRAALVM_HOME, which this action sets.
+      - name: Setup GraalVM Community 25
         uses: graalvm/setup-graalvm@v1
         with:
           java-version: '25'
-          distribution: 'liberica'
+          distribution: 'graalvm-community'
           set-java-home: 'false'
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
