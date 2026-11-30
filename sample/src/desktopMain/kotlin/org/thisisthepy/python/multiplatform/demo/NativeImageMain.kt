@@ -65,10 +65,10 @@ fun main() {
         import ctypes
 
         try:
-            resolve = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_char_p)($resolveAddr)
-            invoke = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_long)($invokeAddr)
+            resolve = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_char_p)($resolveAddr)
+            invoke = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_longlong)($invokeAddr)
             invoke_args = ctypes.CFUNCTYPE(
-                ctypes.py_object, ctypes.c_long, ctypes.py_object
+                ctypes.py_object, ctypes.c_longlong, ctypes.py_object
             )($invokeWithArgsAddr)
 
             handle = resolve(b"$UPCALL_ENTRY_NAME")

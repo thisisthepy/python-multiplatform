@@ -51,10 +51,10 @@ class PackagedPythonHomeTest {
         val resolved = PackagedPythonHome.resolve(
             environmentHome = null,
             property = properties(inNativeImage),
-            isDirectory = { it == "/apps/demo/python-multiplatform-home" },
+            isDirectory = { it == File(File("/apps/demo").absoluteFile, "python-multiplatform-home").path },
             executablePath = { "/apps/demo/demo" },
         )
-        assertEquals("/apps/demo/python-multiplatform-home", resolved?.path)
+        assertEquals(File(File("/apps/demo").absoluteFile, "python-multiplatform-home").path, resolved?.path)
     }
 
     @Test

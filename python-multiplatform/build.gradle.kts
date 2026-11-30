@@ -195,6 +195,35 @@ val extractedDir = file("$downloadDir/extracted/$configuredPythonVersion")
 val desktopFlavourSuffix = "-freethreaded"
 
 /**
+ * Repairs the shared-library symlink stubs `tarTree` leaves in an extracted desktop prefix (#551).
+ *
+ * python-build-standalone ships `lib/libpython3.15t.so -> libpython3.15t.so.1.0`, and Gradle's
+ * `tarTree` extracts that link as a 0-byte regular file. The jar never noticed (stageDesktopLibraries
+ * drops the stub and renames the real file), but this prefix is also desktopTest's PYTHONHOME, and a
+ * test that loads libpython out of the prefix the way a packaged app does (SPEC L-9,
+ * PackagedPythonHomeLaunchTest) failed on Linux with "file too short" (batch run 45973628546). The
+ * plugin's own staging already materialises links (PythonHomeStaging.extractTarGzMaterialisingLinks);
+ * this does the same for the library's extraction. A relative symlink where the host allows one, a
+ * copy otherwise. Idempotent, so it also repairs a prefix extracted before this existed.
+ */
+fun materialiseLibraryStubs(extracted: File) {
+    val versioned = Regex("""^(lib.+\.so)(\.\d+)+$""")
+    extracted.walkTopDown()
+        .filter { it.isFile && versioned.matches(it.name) }
+        .forEach { real ->
+            val stub = File(real.parentFile, versioned.find(real.name)!!.groupValues[1])
+            val stubPath = stub.toPath()
+            if (Files.isSymbolicLink(stubPath) || !stub.exists() || stub.length() != 0L) return@forEach
+            stub.delete()
+            try {
+                Files.createSymbolicLink(stubPath, Path.of(real.name))
+            } catch (_: Exception) {
+                real.copyTo(stub, overwrite = true)
+            }
+        }
+}
+
+/**
  * Fails the build when the extracted CPython's own headers report a version other than
  * `pythonVersion` (issue #47). The archive name and the lockfile say what was meant to be
  * downloaded; `PY_VERSION` in `patchlevel.h` says what it is. iOS once shipped 3.14.6 (BeeWare
@@ -545,6 +574,7 @@ val downloadTasks = desktopTargets.map { (platform, pbsTarget) ->
                     into(extractDir)
                 }
             }
+            materialiseLibraryStubs(extractDir)
             requireHeaderVersion(platform, extractDir)
         }
     }
@@ -1234,6 +1264,9 @@ kotlin {
                     if (file.length() == 0L) { exclude(); return@eachFile }
                     val platform = relativePath.segments[0].removeSuffix(desktopFlavourSuffix)
                     val filename = name.replace(Regex("""(\.so)(\.\d+)+$"""), "$1")
+                    // materialiseLibraryStubs made `libX.so` a real library (a link or a copy), so
+                    // `libX.so.1.0` would land on the same path a second time.
+                    if (filename != name && File(file.parentFile, filename).length() > 0L) { exclude(); return@eachFile }
                     path = "lib/$platform/$filename"
                 }
                 includeEmptyDirs = false
@@ -2080,22 +2113,13 @@ val buildWasmPython by tasks.registering(Exec::class) {
 }
 
 /**
- * Where `python-multiplatform/scripts/wasm/build-cpython.sh wheels` puts the pinned compiled wheels the wasm suite loads
- * (`wasmJsTest/.../WasmCompiledWheelTest`). Not checked in: they are downloaded by URL and accepted
- * only against the sha256 the script pins.
+ * The compiled wheels the wasm suite loads (`wasmJsTest/.../WasmCompiledWheelTest`): test fixtures
+ * checked in under `src/wasmJsTest/resources/wheels/`, built by pypackpack (#82) and pinned by sha256
+ * in the test and the README beside them (leader, 2026-11-27). `-PwasmWheelsDir` overrides it.
  */
 val wasmWheelsDir: String = (project.findProperty("wasmWheelsDir")?.toString()
     ?: System.getenv("PMP_WASM_WHEELS_DIR")
-    ?: rootProject.layout.projectDirectory.dir(".caches/wasm-wheels").asFile.absolutePath)
-
-/** Downloads the pinned wheels into [wasmWheelsDir]. Network, a few MB; nothing depends on it. */
-val fetchWasmWheels by tasks.registering(Exec::class) {
-    group = "python"
-    description = "Downloads the pinned pyemscripten_2026_0 wheels the wasm suite loads into .caches/"
-    val script = rootProject.layout.projectDirectory.file("python-multiplatform/scripts/wasm/build-cpython.sh").asFile
-    environment("WASM_WHEELS_DIR", wasmWheelsDir)
-    commandLine("bash", script.absolutePath, "wheels")
-}
+    ?: layout.projectDirectory.dir("src/wasmJsTest/resources/wheels").asFile.absolutePath)
 
 /**
  * The test-only tail of the test bundle's `cpython-config.mjs`: where the wheels were extracted, and
@@ -2666,7 +2690,7 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>().co
 
     onlyIf { wasmRuntimePresent(pythonDir.resolve("python.mjs")) }
 
-    // Fetching the wheels changes what WasmCompiledWheelTest can prove, so it re-runs the suite.
+    // Changing the wheels changes what WasmCompiledWheelTest can prove, so it re-runs the suite.
     inputs.files(fileTree(wasmWheelsDir) { include("*.whl") })
         .withPropertyName("wasmWheels").optional()
 
@@ -2704,7 +2728,7 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest>().co
             logger.lifecycle(
                 "No wheels in $wasmWheelsDir -- WasmCompiledWheelTest will " +
                     (if (requireWasmRuntime) "FAIL (-PrequireWasmRuntime)" else "skip") +
-                    ". Fetch them with python-multiplatform/scripts/wasm/build-cpython.sh wheels (or :python-multiplatform:fetchWasmWheels)."
+                    ". The fixtures live in python-multiplatform/src/wasmJsTest/resources/wheels (see its README)."
             )
         }
         dir.resolve("cpython-config.mjs").appendText(

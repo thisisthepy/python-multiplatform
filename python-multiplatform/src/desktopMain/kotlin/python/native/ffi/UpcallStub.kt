@@ -95,14 +95,14 @@ object UpcallStub {
         Panama.createUpcallStubLongToLong(handle)
     }
 
-    /** `Python's ctypes.CFUNCTYPE(c_long, c_char_p)` target: name -> handle. */
+    /** `Python's ctypes.CFUNCTYPE(c_longlong, c_char_p)` target: name -> handle. */
     val resolveHandleStubAddr: Long by lazy {
         val method = UpcallTarget::class.java.methods.first { it.name == "upcallResolveHandle" }
         val handle = MethodHandles.lookup().unreflect(method)
         Panama.createUpcallStubLongToLong(handle)
     }
 
-    /** `Python's ctypes.CFUNCTYPE(c_long, c_long)` target: handle -> result. */
+    /** `Python's ctypes.CFUNCTYPE(c_longlong, c_longlong)` target: handle -> result. */
     val invokeHandleStubAddr: Long by lazy {
         val method = UpcallTarget::class.java.methods.first { it.name == "upcallInvokeHandle" }
         val handle = MethodHandles.lookup().unreflect(method)
@@ -110,7 +110,7 @@ object UpcallStub {
     }
 
     /**
-     * `ctypes.CFUNCTYPE(py_object, c_long, py_object)` target: (handle, args tuple) -> result.
+     * `ctypes.CFUNCTYPE(py_object, c_longlong, py_object)` target: (handle, args tuple) -> result.
      *
      * The one stub that carries arguments, and the same C shape a `PyCFunction` slot takes. See
      * [UpcallTarget.upcallInvokeWithArgs].
@@ -121,14 +121,14 @@ object UpcallStub {
         Panama.createUpcallStubII_L(handle)
     }
 
-    /** `ctypes.CFUNCTYPE(c_int, c_long)` target: object handle -> 1 if it released a live entry. */
+    /** `ctypes.CFUNCTYPE(c_int, c_longlong)` target: object handle -> 1 if it released a live entry. */
     val releaseObjectStubAddr: Long by lazy {
         val method = UpcallTarget::class.java.methods.first { it.name == "upcallReleaseObject" }
         val handle = MethodHandles.lookup().unreflect(method)
         Panama.createUpcallStubI_I(handle)
     }
 
-    /** `ctypes.CFUNCTYPE(c_int, c_long)` target: pending-call handle -> 1 if it cancelled a live call. */
+    /** `ctypes.CFUNCTYPE(c_int, c_longlong)` target: pending-call handle -> 1 if it cancelled a live call. */
     val cancelCallStubAddr: Long by lazy {
         val method = UpcallTarget::class.java.methods.first { it.name == "upcallCancelCall" }
         val handle = MethodHandles.lookup().unreflect(method)

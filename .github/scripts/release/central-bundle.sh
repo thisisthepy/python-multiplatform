@@ -67,8 +67,7 @@ else
 fi
 (( fail == 0 )) || exit 1
 
-echo "== left out of the bundle (not built on this machine)"
-grep -h "CENTRAL-SKIPPED" "$root/.cache/central-gradle.log" || echo "(none)"
+"$root/.github/scripts/release/check-central-skipped.sh" "$root/.cache/central-gradle.log" || exit 1
 echo "== coordinates in the bundle"
 find "$staging" -name '*.pom' | while IFS= read -r pom; do
     rel="${pom#"$staging"/}"; ver="$(basename "$(dirname "$rel")")"; art="$(basename "$(dirname "$(dirname "$rel")")")"
