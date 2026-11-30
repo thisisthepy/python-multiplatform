@@ -15,6 +15,7 @@ fun main() {
     besideTheExecutable("aot.errors.description", "libs/errors/errors.json")
     besideTheExecutable("aot.bigints.description", "libs/bigints/bigints.json")
     besideTheExecutable("aot.dicts.description", "libs/dicts/dicts.json")
+    besideTheExecutable("aot.nested.description", "libs/nested/nested.json")
 
     val scenarios: List<Pair<String, AotLibraryCallTest.() -> Unit>> = listOf(
         "nbodyEnergiesAndPositionsEqualCPythonBitForBit" to { nbodyEnergiesAndPositionsEqualCPythonBitForBit() },
@@ -85,6 +86,7 @@ fun main() {
             test.load()
             test.loadBigints()
             test.loadDicts()
+            test.loadNested()
             test.scenario()
             println("PASS $name")
         } catch (t: Throwable) {

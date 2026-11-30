@@ -17,7 +17,7 @@ plugins {
 // TypedPython AOT libraries called from Kotlin with no CPython (SPEC N-17, #458)
 // ---------------------------------------------------------------------------------------------
 //
-// Task graph, per library `<p>` (nbody, errors, bigints, dicts):
+// Task graph, per library `<p>` (nbody, errors, bigints, dicts, nested):
 //
 //   describe<P>Library   python describe_library.py: the front end and the generator only, writes <p>.json. No C
 //        |               compiler runs. Needs the host Python (pyrefly).
@@ -73,6 +73,12 @@ val aotLibraries = listOf(
         objectName = "Dicts",
         source = file("src/desktopTest/aot/dicts.py"),
         exports = "counts,total,lookup,scaled,evens,same,big",
+    ),
+    AotLibrarySpec(
+        prefix = "nested",
+        objectName = "Nested",
+        source = file("src/desktopTest/aot/nested.py"),
+        exports = "total,grid,bump,scaled,same",
     ),
 )
 

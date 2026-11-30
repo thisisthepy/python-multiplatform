@@ -18,13 +18,15 @@ import org.gradle.api.GradleException
  */
 
 /**
- * The `abi_version` of the description this generator reads: 3, the only value, and every other value is rejected. There
+ * The `abi_version` of the description this generator reads: 4, the only value, and every other value is rejected. There
  * are no deployed libraries of an earlier version, and the compiler in this repository (`typedpython/aot/library.py`)
- * writes 3 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
+ * writes 4 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
  * (#465; leader decision 2026-11-16, not owner-confirmed); version 3 the dict types `dict_i64_i64`, `dict_i64_f64`,
- * `dict_i64_bool` and the `dicts` object (#443, tier S2b; agent proposal, not owner-confirmed).
+ * `dict_i64_bool` and the `dicts` object (#443, tier S2b; agent proposal, not owner-confirmed); version 4 the
+ * list-of-lists types `int_list_list`, `f64_list_list` and the `nested_lists` object (#443; the shape is a leader
+ * decision of 2026-11-30, not owner-confirmed).
  */
-const val AOT_LIBRARY_ABI_VERSION = 3
+const val AOT_LIBRARY_ABI_VERSION = 4
 
 /** Out pointers of one function the per-thread scratch block of the helper holds (16 slots of 8 bytes). */
 const val AOT_MAX_RETURNS = 16
@@ -32,7 +34,11 @@ const val AOT_MAX_RETURNS = 16
 /** The boundary vocabulary of `typedpython.aot.library.VOCABULARY`. */
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
+    "int_list_list", "f64_list_list",
 )
+
+/** The list-of-lists types of ABI version 4: the boundary type of the rows of each. */
+val AOT_NESTED_ROW: Map<String, String> = linkedMapOf("int_list_list" to "int_list", "f64_list_list" to "f64_list")
 
 /** The dict types of ABI version 3: the boundary type of the value of each (the keys are `i64`). */
 val AOT_DICT_VALUE: Map<String, String> = linkedMapOf("dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool")
@@ -55,6 +61,12 @@ data class AotDictSymbols(
     val len: String, val retain: String, val release: String,
 )
 
+/** The seven C symbols of one list-of-lists type of ABI version 4 ([type] is one of [AOT_NESTED_ROW]'s keys). */
+data class AotNestedListSymbols(
+    val type: String, val new: String, val append: String, val len: String, val get: String, val set: String,
+    val retain: String, val release: String,
+)
+
 data class AotLibraryDescription(
     val prefix: String,
     val library: String,
@@ -67,6 +79,8 @@ data class AotLibraryDescription(
     val intList: AotIntListSymbols? = null,
     /** One entry per dict type some signature uses (type name to symbols), in the order of [AOT_DICT_VALUE]. */
     val dicts: Map<String, AotDictSymbols> = emptyMap(),
+    /** One entry per list-of-lists type some signature uses, in the order of [AOT_NESTED_ROW]. */
+    val nestedLists: Map<String, AotNestedListSymbols> = emptyMap(),
 )
 
 private fun fail(message: String): Nothing = throw GradleException(message)
@@ -124,6 +138,21 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
     }
     rawDicts?.keys?.firstOrNull { it !in AOT_DICT_VALUE }?.let { fail("\"dicts\" has the unknown type `$it`") }
 
+    val rawNested = root["nested_lists"]?.let {
+        it as? Map<*, *> ?: fail("\"nested_lists\" of the AOT library description is not an object")
+    }
+    val nestedLists = linkedMapOf<String, AotNestedListSymbols>()
+    for ((type, row) in AOT_NESTED_ROW) {
+        val entry = rawNested?.get(type) ?: continue
+        val e = entry as? Map<*, *> ?: fail("\"$type\" under \"nested_lists\" is not an object")
+        if (text(e, "row", type) != row) fail("\"$type\" under \"nested_lists\" has the row ${e["row"]}, not $row")
+        nestedLists[type] = AotNestedListSymbols(
+            type, text(e, "new", type), text(e, "append", type), text(e, "len", type), text(e, "get", type),
+            text(e, "set", type), text(e, "retain", type), text(e, "release", type),
+        )
+    }
+    rawNested?.keys?.firstOrNull { it !in AOT_NESTED_ROW }?.let { fail("\"nested_lists\" has the unknown type `$it`") }
+
     val rawFunctions = root["functions"] as? List<*> ?: fail("the AOT library description has no \"functions\" array")
     val functions = rawFunctions.map { raw ->
         val f = raw as? Map<*, *> ?: fail("an entry of \"functions\" is not an object")
@@ -148,8 +177,13 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
     for (f in functions) {
         val missing = (f.params.map { it.type } + f.returns).firstOrNull { it in AOT_DICT_VALUE && it !in dicts }
         if (missing != null) fail("function `${f.name}` uses the type `$missing`, but the description has no \"$missing\" under \"dicts\"")
+        val nested = (f.params.map { it.type } + f.returns).firstOrNull { it in AOT_NESTED_ROW && it !in nestedLists }
+        if (nested != null) {
+            fail("function `${f.name}` uses the type `$nested`, but the description has no \"$nested\" under \"nested_lists\"")
+        }
     }
     if (intList == null) {
+        if ("int_list_list" in nestedLists) fail("\"int_list_list\" has rows of the type `int_list`, but the description has no \"int_list\" under \"lists\"")
         for (f in functions) {
             if (f.params.any { it.type == "int_list" } || "int_list" in f.returns) {
                 fail("function `${f.name}` uses the type `int_list`, but the description has no \"int_list\" under \"lists\"")
@@ -166,6 +200,7 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         i64List = listSymbols("i64_list"),
         intList = intList,
         dicts = dicts,
+        nestedLists = nestedLists,
     )
 }
 
@@ -191,6 +226,7 @@ private fun kotlinType(type: String): String = when (type) {
     "i64_list" -> "I64List"
     "int_list" -> "IntList"
     in AOT_DICT_VALUE -> aotDictClassName(type)
+    in AOT_NESTED_ROW -> aotDictClassName(type)        // IntListList, F64ListList
     else -> fail("unknown boundary type `$type`")
 }
 
@@ -200,7 +236,7 @@ internal fun aotDictClassName(type: String): String =
 
 /** The carrier letter of a parameter in the helper's descriptor strings: `J` long, `D` double, `B` byte (`uint8_t`). */
 internal fun aotCarrier(type: String): Char = when (type) {
-    "i64", "f64_list", "i64_list", "int_list", in AOT_DICT_VALUE -> 'J'
+    "i64", "f64_list", "i64_list", "int_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> 'J'
     "f64" -> 'D'
     "bool" -> 'B'
     else -> fail("unknown boundary type `$type`")
@@ -250,6 +286,11 @@ fun aotDowncallDescriptors(d: AotLibraryDescription): List<AotForeignDescriptor>
         signatures += "(JJJ)I" // dict _get
         signatures += "(JJ)I"  // dict _contains
         signatures += "(JJJJ)I" // dict _next
+    }
+    if (d.nestedLists.isNotEmpty()) {
+        signatures += "()J"    // list of lists _new
+        signatures += "(JJ)I"  // list of lists _append
+        signatures += "(JJJ)I" // list of lists _get, _set
     }
     for (f in d.functions) {
         signatures += aotDescriptor(f)
@@ -346,7 +387,7 @@ private fun validate(d: AotLibraryDescription, packageName: String, objectName: 
         fail("the object name `$objectName` is not a Kotlin identifier")
     }
     if (objectName in setOf("F64List", "I64List", "IntList", "AotFfm", "AotFfmRuntime", "TypedPythonAotException") ||
-        objectName in AOT_DICT_VALUE.keys.map(::aotDictClassName)
+        objectName in AOT_DICT_VALUE.keys.map(::aotDictClassName) || objectName in AOT_NESTED_ROW.keys.map(::aotDictClassName)
     ) {
         fail("the object name `$objectName` is one of the generated helper classes")
     }
@@ -378,7 +419,8 @@ private const val GENERATED = "// GENERATED by python-multiplatform-gradle-plugi
 /**
  * The generated sources of one library, as relative file name to text: `AotFfm.kt` (the helper and the exception, the
  * same text for every library), `<objectName>.kt`, `F64List.kt` and `I64List.kt`, `IntList.kt` only when the description has the `int_list` entry,
- * and `DictI64I64.kt` / `DictI64F64.kt` / `DictI64Bool.kt` for each entry of `dicts`, all in
+ * `DictI64I64.kt` / `DictI64F64.kt` / `DictI64Bool.kt` for each entry of `dicts`, and `IntListList.kt` /
+ * `F64ListList.kt` for each entry of `nested_lists`, all in
  * [packageName].
  */
 fun renderAotLibraryBindings(d: AotLibraryDescription, packageName: String, objectName: String): Map<String, String> {
@@ -391,6 +433,7 @@ fun renderAotLibraryBindings(d: AotLibraryDescription, packageName: String, obje
     )
     if (d.intList != null) files["IntList.kt"] = renderAotIntList(packageName, objectName)
     for (type in d.dicts.keys) files["${aotDictClassName(type)}.kt"] = renderAotDict(packageName, objectName, type)
+    for (type in d.nestedLists.keys) files["${aotDictClassName(type)}.kt"] = renderAotNestedList(packageName, objectName, type)
     return files
 }
 
@@ -489,6 +532,16 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
         line("        val ${h}Retain: MethodHandle = rt.downcall(\"${s.retain}\", \"(J)V\")")
         line("        val ${h}Release: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
     }
+    for (s in d.nestedLists.values) {
+        val h = aotDictClassName(s.type).replaceFirstChar(Char::lowercaseChar)
+        line("        val ${h}New: MethodHandle = rt.downcall(\"${s.new}\", \"()J\")")
+        line("        val ${h}Append: MethodHandle = rt.downcall(\"${s.append}\", \"(JJ)I\")")
+        line("        val ${h}Len: MethodHandle = rt.downcall(\"${s.len}\", \"(J)J\")")
+        line("        val ${h}Get: MethodHandle = rt.downcall(\"${s.get}\", \"(JJJ)I\")")
+        line("        val ${h}Set: MethodHandle = rt.downcall(\"${s.set}\", \"(JJJ)I\")")
+        line("        val ${h}Retain: MethodHandle = rt.downcall(\"${s.retain}\", \"(J)V\")")
+        line("        val ${h}Release: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
+    }
     for (f in d.functions) {
         line("        val f_${f.name}: MethodHandle = rt.downcall(\"${f.symbol}\", \"${aotDescriptor(f)}\")")
     }
@@ -509,6 +562,12 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
     for (type in d.dicts.keys) {
         val h = aotDictClassName(type).replaceFirstChar(Char::lowercaseChar)
         for (op in listOf("New", "Set", "Get", "Contains", "Next", "Len", "Retain", "Release")) {
+            line("            \"$h$op\" to $h$op,")
+        }
+    }
+    for (type in d.nestedLists.keys) {
+        val h = aotDictClassName(type).replaceFirstChar(Char::lowercaseChar)
+        for (op in listOf("New", "Append", "Len", "Get", "Set", "Retain", "Release")) {
             line("            \"$h$op\" to $h$op,")
         }
     }
@@ -536,7 +595,7 @@ private fun renderAotFunction(f: AotFunction): String {
         val n = aotKotlinName(it.name)
         when (it.type) {
             "bool" -> "(if ($n) 1 else 0).toByte()"
-            "f64_list", "i64_list", "int_list", in AOT_DICT_VALUE -> "$n.pointer()"
+            "f64_list", "i64_list", "int_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> "$n.pointer()"
             else -> n
         }
     } + f.returns.indices.map { if (it == 0) "__out" else "__out + ${it * 8}L" }
@@ -549,7 +608,7 @@ private fun renderAotFunction(f: AotFunction): String {
             "f64_list" -> "F64List.owned(__h, __h.rt.readLong($at))"
             "i64_list" -> "I64List.owned(__h, __h.rt.readLong($at))"
             "int_list" -> "IntList.owned(__h, __h.rt.readLong($at))"
-            in AOT_DICT_VALUE -> "${aotDictClassName(t)}.owned(__h, __h.rt.readLong($at))"
+            in AOT_DICT_VALUE, in AOT_NESTED_ROW -> "${aotDictClassName(t)}.owned(__h, __h.rt.readLong($at))"
             else -> fail("unknown boundary type `$t`")
         }
     }
@@ -939,6 +998,127 @@ private fun renderAotDict(packageName: String, objectName: String, type: String)
     line()
     line("        /** Wraps a handle the library returned: the caller owns one count of it. */")
     line("        internal fun owned(lib: $objectName.Handles, pointer: Long): $cls = $cls(lib, pointer)")
+    line("    }")
+    line("}")
+    return sb.toString()
+}
+
+/**
+ * `IntListList.kt` / `F64ListList.kt`: the Kotlin side of one list-of-lists handle of ABI version 4 (#443; the shape is a
+ * leader decision of 2026-11-30, not owner-confirmed; the shape of the class is an agent proposal, not owner-confirmed).
+ * The rows are the row kind's own class ([IntList] or [F64List]), shared as in Python: [get] gives a new object over the
+ * same native row, which the caller closes. Every access is a call into the library; a failure is the library's error
+ * record as a [TypedPythonAotException].
+ */
+private fun renderAotNestedList(packageName: String, objectName: String, type: String): String {
+    val cls = aotDictClassName(type)
+    val h = cls.replaceFirstChar(Char::lowercaseChar)
+    val row = kotlinType(AOT_NESTED_ROW.getValue(type))
+    val (array, py) = if (type == "int_list_list") "LongArray" to "int" else "DoubleArray" to "float"
+    val sb = StringBuilder()
+    fun line(text: String = "") {
+        sb.append(text).append('\n')
+    }
+    line(GENERATED)
+    line("//")
+    line("// The Kotlin side of the library's counted `list[list[$py]]` handle (abi_version 4). Leader decision 2026-11-30 for the")
+    line("// shape, not owner-confirmed; the shape of this class is an agent proposal, not owner-confirmed.")
+    line("@file:Suppress(\"unused\")")
+    line()
+    line("package $packageName")
+    line()
+    line("/**")
+    line(" * A `list[list[$py]]` of the compiled library, behind a counted handle: a list of [$row] rows, shared as in Python.")
+    line(" *")
+    line(" * - Create one with `$cls()` (empty) and [add], or `$cls.of(rows)`; a list an exported function returns is wrapped as an")
+    line(" *   owned handle. [get] gives the row itself, not a copy, as a new [$row] object that you close; a change to its")
+    line(" *   elements shows wherever the row is. [add] and [set] share the row you pass (close it afterwards as usual).")
+    line(" * - An index out of range throws [TypedPythonAotException] with class `IndexError` and the messages of the source")
+    line(" *   language; a negative index counts from the end, as in Python. There is no Kotlin-side bounds check.")
+    line(" * - Threads: the library never writes a list of lists that crosses its boundary (a function that would is not exported),")
+    line(" *   so one object may be read, and passed to calls, from several threads at once. Build it with [add] and [set] before")
+    line(" *   you share it: an [add] or [set] while another thread uses the same list is a data race, the caller's to prevent.")
+    line(" * - [close] gives up this object's ownership, once; calling it again does nothing. Use after [close] throws")
+    line(" *   [IllegalStateException]. An unclosed list is not freed by the garbage collector (agent proposal).")
+    line(" *   A function that returns its argument gives a new object over the same native list; each is closed on its own.")
+    line(" *   Do not call [close] while another thread is using the list.")
+    line(" */")
+    line("class $cls private constructor(private val lib: $objectName.Handles, pointer: Long) : AutoCloseable {")
+    line("    private val owner = java.util.concurrent.atomic.AtomicLong(pointer)")
+    line()
+    line("    /** An empty list. Needs the library loaded. */")
+    line("    constructor() : this($objectName.native(), allocate($objectName.native()))")
+    line()
+    line("    /** True once [close] has run. */")
+    line("    val isClosed: Boolean get() = owner.get() == 0L")
+    line()
+    line("    /** The native handle for a call; throws [IllegalStateException] when closed. */")
+    line("    internal fun pointer(): Long {")
+    line("        val p = owner.get()")
+    line("        if (p == 0L) throw IllegalStateException(\"$cls is closed\")")
+    line("        return p")
+    line("    }")
+    line()
+    line("    /** The number of rows. */")
+    line("    val size: Int get() = Math.toIntExact(lib.${h}Len.invokeExact(pointer()) as Long)")
+    line()
+    line("    /** The row at [index] (negative counts from the end), shared: a new object over the same native row, to close. */")
+    line("    operator fun get(index: Int): $row {")
+    line("        val p = pointer()")
+    line("        val out = lib.rt.scratch()")
+    line("        val rc = lib.${h}Get.invokeExact(p, index.toLong(), out) as Int")
+    line("        if (rc != 0) throw lib.rt.lastError(lib.lastError)")
+    line("        return $row.owned(lib, lib.rt.readLong(out))")
+    line("    }")
+    line()
+    line("    /** `l[index] = row` (negative counts from the end), the row shared. */")
+    line("    operator fun set(index: Int, row: $row) {")
+    line("        val rc = lib.${h}Set.invokeExact(pointer(), index.toLong(), row.pointer()) as Int")
+    line("        if (rc != 0) throw lib.rt.lastError(lib.lastError)")
+    line("    }")
+    line()
+    line("    /** `l.append(row)`, the row shared. */")
+    line("    fun add(row: $row) {")
+    line("        val rc = lib.${h}Append.invokeExact(pointer(), row.pointer()) as Int")
+    line("        if (rc != 0) throw lib.rt.lastError(lib.lastError)")
+    line("    }")
+    line()
+    line("    /** A copy of the rows. */")
+    line("    fun toList(): List<$array> {")
+    line("        val out = ArrayList<$array>()")
+    line("        for (i in 0 until size) get(i).use { out.add(it.to$array()) }")
+    line("        return out")
+    line("    }")
+    line()
+    line("    /** Gives up this object's ownership of the native list, once. */")
+    line("    override fun close() {")
+    line("        val p = owner.getAndSet(0L)")
+    line("        if (p != 0L) lib.${h}Release.invokeExact(p) as Unit")
+    line("    }")
+    line()
+    line("    override fun toString(): String = if (isClosed) \"$cls(closed)\" else \"$cls(size=\" + size + \")\"")
+    line()
+    line("    companion object {")
+    line("        /** A new list holding a copy of each of [rows]. Needs the library loaded. */")
+    line("        fun of(rows: List<$array>): $cls {")
+    line("            val list = $cls()")
+    line("            try {")
+    line("                for (r in rows) $row.of(r).use { list.add(it) }")
+    line("            } catch (e: Throwable) {")
+    line("                list.close()")
+    line("                throw e")
+    line("            }")
+    line("            return list")
+    line("        }")
+    line()
+    line("        /** Wraps a handle the library returned: the caller owns one count of it. */")
+    line("        internal fun owned(lib: $objectName.Handles, pointer: Long): $cls = $cls(lib, pointer)")
+    line()
+    line("        private fun allocate(lib: $objectName.Handles): Long {")
+    line("            val pointer = lib.${h}New.invokeExact() as Long")
+    line("            if (pointer == 0L) throw lib.rt.lastError(lib.lastError)")
+    line("            return pointer")
+    line("        }")
     line("    }")
     line("}")
     return sb.toString()
