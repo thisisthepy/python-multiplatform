@@ -264,6 +264,21 @@ internal class AotFfmRuntime {
         return Utf8(segment, addressExact.invokeExact(segment) as Long, bytes.size.toLong())
     }
 
+    /**
+     * [text] as the two C arguments of a `str | None` (ABI version 6): null is a NULL pointer with length 0, and a
+     * string, also "", a non-NULL pointer (one byte is allocated for "", so it is not taken for None).
+     */
+    fun utf8Opt(text: String?): Utf8 {
+        if (text == null) return Utf8(null, 0L, 0L)
+        if (text.isNotEmpty()) return utf8(text)
+        val segment = allocateExact.invokeExact(1L, 1L) as Any
+        return Utf8(segment, addressExact.invokeExact(segment) as Long, 0L)
+    }
+
+    /** A `str | None` result: null for a NULL [address], else the str (then freed), as [takeUtf8]. */
+    fun takeUtf8Opt(free: MethodHandle, address: Long, length: Long): String? =
+        if (address == 0L) null else takeUtf8(free, address, length)
+
     /** The str result at [address] ([length] bytes of UTF-8, valid by the library's strict encoder), then freed. */
     fun takeUtf8(free: MethodHandle, address: Long, length: Long): String {
         if (address == 0L) return ""

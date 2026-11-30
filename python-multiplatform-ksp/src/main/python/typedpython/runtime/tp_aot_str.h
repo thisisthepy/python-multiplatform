@@ -2880,6 +2880,28 @@ static TPA_UNUSED int tpa_lib_str_out(tpa_str *s, char **out, int64_t *len)
     tpa_str_release(b);
     return 0;
 }
+
+/* `str | None` (ABI version 6, leader decision 2026-11-30, not owner-confirmed): a NULL pointer with length 0 is None
+ * (*out NULL), any other pointer a str as tpa_lib_str_in reads it ("" is a non-NULL pointer with length 0). A None
+ * result is NULL with length 0; a str result is a block as tpa_lib_str_out makes it (NUL-terminated, so never NULL). */
+static TPA_UNUSED int tpa_lib_str_opt_in(const char *p, int64_t n, const char *arg, tpa_str **out)
+{
+    if (p == NULL && n == 0) {
+        *out = NULL;
+        return 0;
+    }
+    return tpa_lib_str_in(p, n, arg, out);
+}
+
+static TPA_UNUSED int tpa_lib_str_opt_out(tpa_str *s, char **out, int64_t *len)
+{
+    if (s == NULL) {
+        *out = NULL;
+        *len = 0;
+        return 0;
+    }
+    return tpa_lib_str_out(s, out, len);
+}
 #endif
 
 #undef TPA__CONT

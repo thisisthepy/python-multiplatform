@@ -1,5 +1,5 @@
 """A small library for `AotLibraryCallTest`: str, list[str] list[list[str]] (ABI version 5) and dicts with a str key or value
-(ABI version 6) across the boundary (#443).
+and `str | None`, list[str | None] (ABI version 6) across the boundary (#443).
 
 A str is UTF-8 bytes and a length at the C level (Kotlin: String, encoded and decoded strictly), and list[str] the counted
 handle StrList, whose items are under a per-list lock in the library. Compiled with `python -m typedpython aot-lib` and
@@ -61,4 +61,20 @@ def names(n: int) -> dict[int, str]:
     out: dict[int, str] = {}
     for i in range(n):
         out[i * 3] = "n" + str(i) + "\u00e9"
+    return out
+
+
+def opt(s: str | None) -> str | None:
+    if s is None:
+        return None
+    return s + "!"
+
+
+def holes(n: int) -> list[str | None]:
+    out: list[str | None] = []
+    for i in range(n):
+        if i % 2 == 1:
+            out.append(None)
+        else:
+            out.append(str(i))
     return out
