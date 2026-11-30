@@ -1378,21 +1378,71 @@ static TPA_UNUSED int tpa_lib_null_dict(const char *arg)
     return tpa_raise(TPA_TypeError, m);
 }
 
-/* An empty dict of int keys and `vk` values; NULL with a MemoryError record. */
-static TPA_UNUSED tpa_dict *tpa_lib_dict_new(int vk)
+/* ABI version 6 (leader decision 2026-11-30, not owner-confirmed): a str key (TPA_DK_STR) or a str value (TPA_DV_STR,
+ * never None at the boundary) crosses as the str of tp_aot_str.h does: in as `tpa_lib_sin` (UTF-8 bytes and a length,
+ * decoded strictly), out as `tpa_lib_sout` (a block the caller frees with <p>_free, encoded strictly; on -1 the block
+ * is NULL and the length 0). Every other key and value goes through `void *` as the C type of its kind. */
+typedef struct { const char *p; int64_t n; } tpa_lib_sin;
+typedef struct { char **p; int64_t *n; } tpa_lib_sout;
+
+/* An empty dict of `kk` keys and `vk` values; NULL with a MemoryError record. */
+static TPA_UNUSED tpa_dict *tpa_lib_dict_new_kv(int kk, int vk)
 {
     tpa_dict *d = NULL;
-    if (tpa_dict_new(TPA_DK_INT, vk, 0, &d) != 0) {
+    if (tpa_dict_new(kk, vk, 0, &d) != 0) {
         return NULL;
     }
     tpa_lib_clear_error();
     return d;
 }
 
-/* The word of a boundary value (a TAGGED int for TPA_DV_INT: a new reference the caller releases). */
+static TPA_UNUSED tpa_dict *tpa_lib_dict_new(int vk)
+{
+    return tpa_lib_dict_new_kv(TPA_DK_INT, vk);
+}
+
+static void tpa_lib_dict__sout_clear(const void *out)
+{
+    const tpa_lib_sout *o = (const tpa_lib_sout *)out;
+    *o->p = NULL;
+    *o->n = 0;
+}
+
+/* The word of a boundary key (a new reference the caller releases with tpa_lib_dict__key_drop). */
+static int tpa_lib_dict__key_word(int kk, const void *in, tpa_dw *out)
+{
+    tpa_int k;
+    tpa_str *s;
+    if (kk == TPA_DK_STR) {
+        const tpa_lib_sin *x = (const tpa_lib_sin *)in;
+        if (tpa_lib_str_in(x->p, x->n, "key", &s) != 0) {
+            return -1;
+        }
+        *out = (tpa_dw)(uintptr_t)s;
+        return 0;
+    }
+    if (tpa_int_from_i64(*(const int64_t *)in, &k) != 0) {
+        return -1;
+    }
+    *out = (tpa_dw)k;
+    return 0;
+}
+
+static void tpa_lib_dict__key_drop(int kk, tpa_dw k)
+{
+    if (kk == TPA_DK_STR) {
+        tpa_str_release((tpa_str *)(uintptr_t)k);
+    }
+    else {
+        tpa_int_release((tpa_int)k);
+    }
+}
+
+/* The word of a boundary value (a new reference for TPA_DV_INT and TPA_DV_STR: the caller releases it). */
 static int tpa_lib_dict__word(int vk, const void *in, tpa_dw *out)
 {
     tpa_int v;
+    tpa_str *s;
     switch (vk) {
     case TPA_DV_INT:
         if (tpa_int_from_i64(*(const int64_t *)in, &v) != 0) {
@@ -1400,6 +1450,14 @@ static int tpa_lib_dict__word(int vk, const void *in, tpa_dw *out)
         }
         *out = (tpa_dw)v;
         return 0;
+    case TPA_DV_STR: {
+        const tpa_lib_sin *x = (const tpa_lib_sin *)in;
+        if (tpa_lib_str_in(x->p, x->n, "value", &s) != 0) {
+            return -1;
+        }
+        *out = (tpa_dw)(uintptr_t)s;
+        return 0;
+    }
     case TPA_DV_F64:
         *out = tpa_dict_f64(*(const double *)in);
         return 0;
@@ -1409,7 +1467,18 @@ static int tpa_lib_dict__word(int vk, const void *in, tpa_dw *out)
     }
 }
 
-/* A borrowed word as the boundary value; an int outside 64 bits is the ABI-level OverflowError `what` (nothing written). */
+static void tpa_lib_dict__word_drop(int vk, tpa_dw v)
+{
+    if (vk == TPA_DV_INT) {
+        tpa_int_release((tpa_int)v);
+    }
+    else if (vk == TPA_DV_STR) {
+        tpa_str_release((tpa_str *)(uintptr_t)v);
+    }
+}
+
+/* A borrowed word as the boundary value; an int outside 64 bits is the ABI-level OverflowError `what` (nothing
+ * written). A str value is copied out (the only step here that allocates, so it is the last one a caller takes). */
 static int tpa_lib_dict__value(int vk, tpa_dw w, void *out, const char *what)
 {
     int64_t x;
@@ -1420,6 +1489,14 @@ static int tpa_lib_dict__value(int vk, tpa_dw w, void *out, const char *what)
         }
         *(int64_t *)out = x;
         return 0;
+    case TPA_DV_STR: {
+        const tpa_lib_sout *o = (const tpa_lib_sout *)out;
+        if (tpa_lib_str_out((tpa_str *)(uintptr_t)w, o->p, o->n) != 0) {
+            tpa_lib_dict__sout_clear(out);
+            return -1;
+        }
+        return 0;
+    }
     case TPA_DV_F64:
         *(double *)out = tpa_dict_to_f64(w);
         return 0;
@@ -1433,72 +1510,89 @@ static int tpa_lib_dict__value(int vk, tpa_dw w, void *out, const char *what)
 #define TPA_LIB_DICT_KEY_FIT "the key of the dict does not fit in 64 bits"
 
 /* d[key] = value: a new key goes last, an existing key keeps its place and gets the value (insertdict). */
-static TPA_UNUSED int tpa_lib_dict_set(tpa_dict *d, int64_t key, const void *value)
+static TPA_UNUSED int tpa_lib_dict_set_kv(tpa_dict *d, const void *key, const void *value)
 {
-    tpa_int k;
-    tpa_dw v;
+    tpa_dw k, v;
     int rc;
     if (d == NULL) {
         return tpa_lib_null_dict("d");
     }
-    if (tpa_int_from_i64(key, &k) != 0) {
+    if (tpa_lib_dict__key_word(d->kk, key, &k) != 0) {
         return -1;
     }
     if (tpa_lib_dict__word(d->vk, value, &v) != 0) {
-        tpa_int_release(k);
+        tpa_lib_dict__key_drop(d->kk, k);
         return -1;
     }
-    rc = tpa_dict_setitem(d, (tpa_dw)k, 0, v);           /* borrows both */
-    if (d->vk == TPA_DV_INT) {
-        tpa_int_release((tpa_int)v);
-    }
-    tpa_int_release(k);
+    rc = tpa_dict_setitem(d, k, 0, v);                  /* borrows both */
+    tpa_lib_dict__word_drop(d->vk, v);
+    tpa_lib_dict__key_drop(d->kk, k);
     return rc;
+}
+
+static TPA_UNUSED int tpa_lib_dict_set(tpa_dict *d, int64_t key, const void *value)
+{
+    return tpa_lib_dict_set_kv(d, &key, value);
 }
 
 /* d[key] into *out: KeyError(key) when absent (CPython's message: the key's repr). */
-static TPA_UNUSED int tpa_lib_dict_get(const tpa_dict *d, int64_t key, void *out)
+static TPA_UNUSED int tpa_lib_dict_get_kv(const tpa_dict *d, const void *key, void *out)
 {
-    tpa_int k;
-    tpa_dw w;
+    tpa_dw k, w;
     int rc;
     if (d == NULL) {
-        return tpa_lib_null_dict("d");
+        rc = tpa_lib_null_dict("d");
     }
-    if (tpa_int_from_i64(key, &k) != 0) {
-        return -1;
+    else if (tpa_lib_dict__key_word(d->kk, key, &k) != 0) {
+        rc = -1;
     }
-    rc = tpa_dict_getitem(d, (tpa_dw)k, 0, &w);         /* a new reference in w */
-    tpa_int_release(k);
-    if (rc != 0) {
-        return rc;
+    else {
+        rc = tpa_dict_getitem(d, k, 0, &w);             /* a new reference in w */
+        tpa_lib_dict__key_drop(d->kk, k);
+        if (rc == 0) {
+            rc = tpa_lib_dict__value(d->vk, w, out, TPA_LIB_DICT_VALUE_FIT);
+            tpa_dict__value_release(d, w);
+            return rc;
+        }
     }
-    rc = tpa_lib_dict__value(d->vk, w, out, TPA_LIB_DICT_VALUE_FIT);
-    tpa_dict__value_release(d, w);
+    if (d != NULL && d->vk == TPA_DV_STR) {
+        tpa_lib_dict__sout_clear(out);
+    }
     return rc;
 }
 
-/* key in d: 1 or 0. */
-static TPA_UNUSED int tpa_lib_dict_contains(const tpa_dict *d, int64_t key)
+static TPA_UNUSED int tpa_lib_dict_get(const tpa_dict *d, int64_t key, void *out)
 {
-    tpa_int k;
+    return tpa_lib_dict_get_kv(d, &key, out);
+}
+
+/* key in d: 1 or 0. */
+static TPA_UNUSED int tpa_lib_dict_contains_kv(const tpa_dict *d, const void *key)
+{
+    tpa_dw k;
     int r;
     if (d == NULL) {
         return tpa_lib_null_dict("d");
     }
-    if (tpa_int_from_i64(key, &k) != 0) {
+    if (tpa_lib_dict__key_word(d->kk, key, &k) != 0) {
         return -1;
     }
-    r = tpa_dict_contains(d, (tpa_dw)k);
-    tpa_int_release(k);
+    r = tpa_dict_contains(d, k);
+    tpa_lib_dict__key_drop(d->kk, k);
     return r;
 }
 
-/* The items in insertion order: from entry *pos on, the next live entry; 1 with it and *pos past it, 0 at the end. A key
- * or value outside 64 bits is -1 with the OverflowError of the header, *pos past that entry, so the next call goes on. */
-static TPA_UNUSED int tpa_lib_dict_next(const tpa_dict *d, int64_t *pos, int64_t *key, void *value)
+static TPA_UNUSED int tpa_lib_dict_contains(const tpa_dict *d, int64_t key)
 {
-    int64_t i, k;
+    return tpa_lib_dict_contains_kv(d, &key);
+}
+
+/* The items in insertion order: from entry *pos on, the next live entry; 1 with it and *pos past it, 0 at the end. A key
+ * or value that cannot be handed out (outside 64 bits, a surrogate) is -1 with its error, *pos past that entry, so the
+ * next call goes on; nothing is then written, and a str out is NULL with length 0. */
+static TPA_UNUSED int tpa_lib_dict_next_kv(const tpa_dict *d, int64_t *pos, void *key, void *value)
+{
+    int64_t i, k = 0;
     union { int64_t i; double f; uint8_t b; } v;
     if (d == NULL) {
         return tpa_lib_null_dict("d");
@@ -1506,14 +1600,35 @@ static TPA_UNUSED int tpa_lib_dict_next(const tpa_dict *d, int64_t *pos, int64_t
     for (i = *pos < 0 ? 0 : *pos; i < d->nentries; i++) {
         if (d->e[i].live) {
             *pos = i + 1;
-            if (tpa_int_to_i64((tpa_int)d->e[i].key, &k) != 0) {
+            if (d->kk == TPA_DK_STR) {
+                tpa_lib_dict__sout_clear(key);
+            }
+            if (d->vk == TPA_DV_STR) {
+                tpa_lib_dict__sout_clear(value);
+            }
+            if (d->kk != TPA_DK_STR && tpa_int_to_i64((tpa_int)d->e[i].key, &k) != 0) {
                 return tpa_raise(TPA_OverflowError, TPA_LIB_DICT_KEY_FIT);
             }
-            if (tpa_lib_dict__value(d->vk, d->e[i].value, &v, TPA_LIB_DICT_VALUE_FIT) != 0) {
+            if (d->vk != TPA_DV_STR && tpa_lib_dict__value(d->vk, d->e[i].value, &v, TPA_LIB_DICT_VALUE_FIT) != 0) {
                 return -1;
             }
-            *key = k;
+            /* at most one of the key and the value is a str (the kinds of version 6): its copy is the one step
+             * that can still fail, taken before anything else is written */
+            if (d->vk == TPA_DV_STR && tpa_lib_dict__value(d->vk, d->e[i].value, value, TPA_LIB_DICT_VALUE_FIT) != 0) {
+                return -1;
+            }
+            if (d->kk == TPA_DK_STR) {
+                const tpa_lib_sout *o = (const tpa_lib_sout *)key;
+                if (tpa_lib_str_out((tpa_str *)(uintptr_t)d->e[i].key, o->p, o->n) != 0) {
+                    tpa_lib_dict__sout_clear(key);
+                    return -1;
+                }
+            }
+            else {
+                *(int64_t *)key = k;
+            }
             switch (d->vk) {
+            case TPA_DV_STR: break;
             case TPA_DV_INT: *(int64_t *)value = v.i; break;
             case TPA_DV_F64: *(double *)value = v.f; break;
             default: *(uint8_t *)value = v.b; break;
@@ -1523,6 +1638,11 @@ static TPA_UNUSED int tpa_lib_dict_next(const tpa_dict *d, int64_t *pos, int64_t
     }
     *pos = d->nentries;
     return 0;
+}
+
+static TPA_UNUSED int tpa_lib_dict_next(const tpa_dict *d, int64_t *pos, int64_t *key, void *value)
+{
+    return tpa_lib_dict_next_kv(d, pos, key, value);
 }
 #endif /* TPA_LIBRARY */
 

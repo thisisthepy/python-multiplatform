@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 /**
  * The Kotlin generator for a TypedPython AOT library (SPEC N-17, #458): `<prefix>.json` in, Kotlin text out.
  *
- * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 5) and holds
+ * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 6) and holds
  * every type of the boundary vocabulary: scalars, both lists, a tuple return, a None return, and parameter and
  * function names that are Kotlin hard keywords. The expected text is asserted on signatures, on the carrier
  * descriptor of each symbol, on the status check and exception path, and on the rules the desktop FFM code of this
@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  */
 class AotLibraryBindingsTest {
 
-    private fun description(abi: Int = 5, extraFunction: String = ""): String = """
+    private fun description(abi: Int = 6, extraFunction: String = ""): String = """
         {
           "prefix": "kit",
           "library": "libkit.dylib",
@@ -328,8 +328,8 @@ class AotLibraryBindingsTest {
 
     // --- dicts (abi_version 3, #443) --------------------------------------------------------------------
 
-    private fun dictEntry(type: String, value: String) = """
-        "$type": {"key": "i64", "value": "$value", "new": "kit_${type}_new", "set": "kit_${type}_set",
+    private fun dictEntry(type: String, value: String, key: String = "i64") = """
+        "$type": {"key": "$key", "value": "$value", "new": "kit_${type}_new", "set": "kit_${type}_set",
                   "get": "kit_${type}_get", "contains": "kit_${type}_contains", "next": "kit_${type}_next",
                   "len": "kit_${type}_len", "retain": "kit_${type}_retain", "release": "kit_${type}_release"}
     """.trimIndent()
@@ -420,6 +420,90 @@ class AotLibraryBindingsTest {
         assertFailsWith<GradleException> { parseAotLibraryDescription(wrong) }
         for (name in listOf("DictI64I64", "DictI64F64", "DictI64Bool")) {
             assertFailsWith<GradleException> { render(name = name) }
+        }
+    }
+
+    // --- dicts with a str key or value (abi_version 6) -----------------------------------------------------
+
+    private val strDictFunctions = ",\n" + """
+        {"name": "counts", "symbol": "kit_counts", "line": 51,
+         "params": [{"name": "xs", "type": "str_list"}], "returns": ["dict_str_i64"]},
+        {"name": "score", "symbol": "kit_score", "line": 52,
+         "params": [{"name": "d", "type": "dict_str_i64"}, {"name": "w", "type": "str"}], "returns": ["i64"]},
+        {"name": "scaled", "symbol": "kit_scaled", "line": 53,
+         "params": [{"name": "d", "type": "dict_str_f64"}], "returns": ["dict_str_f64"]},
+        {"name": "marks", "symbol": "kit_marks", "line": 54,
+         "params": [{"name": "d", "type": "dict_str_bool"}], "returns": ["i64"]},
+        {"name": "names", "symbol": "kit_names", "line": 55,
+         "params": [{"name": "n", "type": "i64"}], "returns": ["dict_i64_str"]}
+    """.trimIndent()
+
+    private fun withStrDicts(free: Boolean = true): String {
+        val plain = description(extraFunction = strDictFunctions)
+            .replace("\"lists\": {", "\"lists\": {\n$strListEntry,")
+            .let { if (free) it.replace("\"last_error\": \"kit_last_error\"}", "\"last_error\": \"kit_last_error\", \"free\": \"kit_free\"}") else it }
+        val end = Regex("""}\s*}\s*$""").find(plain) ?: error("the description does not end in two braces")
+        return plain.substring(0, end.range.first) + "},\n  \"dicts\": {\n" + listOf(
+            dictEntry("dict_str_i64", "i64", "str"), dictEntry("dict_str_f64", "f64", "str"),
+            dictEntry("dict_str_bool", "bool", "str"), dictEntry("dict_i64_str", "str"),
+        ).joinToString(",\n") + "\n  }\n}"
+    }
+
+    @Test
+    fun aStrKeyedOrStrValuedDictHasItsClassAndTwoCarriersPerStr() {
+        val files = render(json = withStrDicts())
+        assertEquals(
+            listOf("AotFfm.kt", "Kit.kt", "F64List.kt", "I64List.kt", "StrList.kt", "DictStrI64.kt", "DictStrF64.kt",
+                "DictStrBool.kt", "DictI64Str.kt"),
+            files.keys.toList(),
+        )
+        val kit = files.getValue("Kit.kt")
+        assertTrue(kit.contains("    fun counts(xs: StrList): DictStrI64 {"), kit)
+        assertTrue(kit.contains("    fun score(d: DictStrI64, w: String): Long {"), kit)
+        assertTrue(kit.contains("    fun names(n: Long): DictI64Str {"), kit)
+        for ((symbol, descriptor) in mapOf(
+            "kit_dict_str_i64_set" to "(JJJJ)I", "kit_dict_str_f64_set" to "(JJJD)I", "kit_dict_str_bool_set" to "(JJJB)I",
+            "kit_dict_str_i64_get" to "(JJJJ)I", "kit_dict_str_bool_contains" to "(JJJ)I",
+            "kit_dict_str_i64_next" to "(JJJJJ)I", "kit_dict_i64_str_set" to "(JJJJ)I", "kit_dict_i64_str_get" to "(JJJJ)I",
+            "kit_dict_i64_str_contains" to "(JJ)I", "kit_dict_i64_str_next" to "(JJJJJ)I", "kit_score" to "(JJJJ)I",
+        )) {
+            assertTrue(kit.contains("rt.downcall(\"$symbol\", \"$descriptor\")"), "$symbol should be bound as $descriptor:\n$kit")
+        }
+        val s = files.getValue("DictStrI64.kt")
+        assertTrue(s.contains("operator fun get(key: String): Long? {"), s)
+        assertTrue(s.contains("val __k = lib.rt.utf8(key)"), s)
+        assertTrue(s.contains("lib.dictStrI64Get.invokeExact(p, __k.address, __k.length, out) as Int"), s)
+        assertTrue(s.contains("lib.dictStrI64Contains.invokeExact(p, __k.address, __k.length) as Int"), s)
+        assertTrue(s.contains("java.lang.ref.Reference.reachabilityFence(__k)"), s)
+        assertTrue(s.contains("fun toMap(): Map<String, Long> {"), s)
+        assertTrue(s.contains("lib.dictStrI64Next.invokeExact(p, s, s + 8L, s + 16L, s + 24L) as Int"), s)
+        assertTrue(s.contains("val k: String = lib.rt.takeUtf8(lib.free, lib.rt.readLong(s + 8L), lib.rt.readLong(s + 8L + 8L))"), s)
+        assertTrue(s.contains("out[k] = lib.rt.readLong(s + 24L)"), s)
+        assertTrue(s.contains("fun of(items: Map<String, Long>): DictStrI64 {"), s)
+        assertTrue(s.contains("lib.dictStrI64Set.invokeExact(pointer, __k.address, __k.length, v) as Int"), s)
+        assertTrue(s.contains("`dict[str, int]`"), s)
+        val b = files.getValue("DictStrBool.kt")
+        assertTrue(b.contains("lib.dictStrBoolSet.invokeExact(pointer, __k.address, __k.length, (if (v) 1 else 0).toByte()) as Int"), b)
+        val v = files.getValue("DictI64Str.kt")
+        assertTrue(v.contains("operator fun get(key: Long): String? {"), v)
+        assertTrue(v.contains("lib.dictI64StrGet.invokeExact(p, key, out, out + 8L) as Int"), v)
+        assertTrue(v.contains("return lib.rt.takeUtf8(lib.free, lib.rt.readLong(out), lib.rt.readLong(out + 8L))"), v)
+        assertTrue(v.contains("lib.dictI64StrNext.invokeExact(p, s, s + 8L, s + 16L, s + 24L) as Int"), v)
+        assertTrue(v.contains("out[k] = lib.rt.takeUtf8(lib.free, lib.rt.readLong(s + 16L), lib.rt.readLong(s + 16L + 8L))"), v)
+        assertTrue(v.contains("lib.dictI64StrSet.invokeExact(pointer, k, __v.address, __v.length) as Int"), v)
+        assertFalse(v.contains(".invoke("), "no inexact invoke")
+        val withD = aotDowncallDescriptors(parseAotLibraryDescription(withStrDicts()))
+        assertTrue(AotForeignDescriptor("int", listOf("long", "long", "long", "double")) in withD, withD.toString())
+    }
+
+    @Test
+    fun aStrDictWithoutFreeOrWithTheWrongKeyFails() {
+        val e = assertFailsWith<GradleException> { parseAotLibraryDescription(withStrDicts(free = false)) }
+        assertTrue(e.message!!.contains("free"), e.message)
+        val wrong = withStrDicts().replace("\"dict_str_f64\": {\"key\": \"str\"", "\"dict_str_f64\": {\"key\": \"i64\"")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(wrong) }
+        for (name in listOf("DictStrI64", "DictI64Str")) {
+            assertFailsWith<GradleException> { render(json = withStrDicts(), name = name) }
         }
     }
 
@@ -605,14 +689,14 @@ class AotLibraryBindingsTest {
 
     @Test
     fun aWrongAbiVersionIsAClearFailure() {
-        // Versions 1 to 4 are rejected too: no library of an earlier version is deployed and the compiler writes 5 only.
-        for (wrong in listOf(1, 2, 3, 4, 6)) {
+        // Versions 1 to 5 are rejected too: no library of an earlier version is deployed and the compiler writes 6 only.
+        for (wrong in listOf(1, 2, 3, 4, 5, 7)) {
             val e = assertFailsWith<GradleException> { parseAotLibraryDescription(description(abi = wrong)) }
             assertTrue(e.message!!.contains("abi_version $wrong"), e.message)
-            assertTrue(e.message!!.contains("reads abi_version 5 only"), e.message)
+            assertTrue(e.message!!.contains("reads abi_version 6 only"), e.message)
         }
-        assertEquals(5, AOT_LIBRARY_ABI_VERSION)
-        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 5,", "")) }
+        assertEquals(6, AOT_LIBRARY_ABI_VERSION)
+        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 6,", "")) }
     }
 
     @Test

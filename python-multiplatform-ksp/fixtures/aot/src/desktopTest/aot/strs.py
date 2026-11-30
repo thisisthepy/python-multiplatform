@@ -1,4 +1,5 @@
-"""A small library for `AotLibraryCallTest`: str, list[str] and list[list[str]] across the boundary (ABI version 5, #443).
+"""A small library for `AotLibraryCallTest`: str, list[str] list[list[str]] (ABI version 5) and dicts with a str key or value
+(ABI version 6) across the boundary (#443).
 
 A str is UTF-8 bytes and a length at the C level (Kotlin: String, encoded and decoded strictly), and list[str] the counted
 handle StrList, whose items are under a per-list lock in the library. Compiled with `python -m typedpython aot-lib` and
@@ -42,4 +43,22 @@ def table(n: int) -> list[list[str]]:
     out: list[list[str]] = []
     for i in range(n):
         out.append([str(i), "x" * i])
+    return out
+
+
+def counts(xs: list[str]) -> dict[str, int]:
+    d: dict[str, int] = {}
+    for x in xs:
+        d[x] = d.get(x, 0) + 1
+    return d
+
+
+def score(d: dict[str, int], w: str) -> int:
+    return d[w]
+
+
+def names(n: int) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for i in range(n):
+        out[i * 3] = "n" + str(i) + "\u00e9"
     return out

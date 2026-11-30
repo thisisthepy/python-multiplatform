@@ -18,17 +18,19 @@ import org.gradle.api.GradleException
  */
 
 /**
- * The `abi_version` of the description this generator reads: 4, the only value, and every other value is rejected. There
+ * The `abi_version` of the description this generator reads: 6, the only value, and every other value is rejected. There
  * are no deployed libraries of an earlier version, and the compiler in this repository (`typedpython/aot/library.py`)
- * writes 4 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
+ * writes 6 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
  * (#465; leader decision 2026-11-16, not owner-confirmed); version 3 the dict types `dict_i64_i64`, `dict_i64_f64`,
  * `dict_i64_bool` and the `dicts` object (#443, tier S2b; agent proposal, not owner-confirmed); version 4 the
  * list-of-lists types `int_list_list`, `f64_list_list` and the `nested_lists` object (#443; the shape is a leader
  * decision of 2026-11-30, not owner-confirmed); version 5 the types `str` (two C arguments, UTF-8 bytes and their
  * length; a result is two out pointers and is freed with `runtime.free`) and `str_list` with its `lists` entry (leader
- * decision of 2026-11-30, not owner-confirmed).
+ * decision of 2026-11-30, not owner-confirmed); version 6 the dict types `dict_str_i64`, `dict_str_f64`,
+ * `dict_str_bool` and `dict_i64_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
+ * owner-confirmed).
  */
-const val AOT_LIBRARY_ABI_VERSION = 5
+const val AOT_LIBRARY_ABI_VERSION = 6
 
 /** Out pointers of one function the per-thread scratch block of the helper holds (16 slots of 8 bytes). */
 const val AOT_MAX_RETURNS = 16
@@ -37,6 +39,7 @@ const val AOT_MAX_RETURNS = 16
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
     "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
+    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str",
 )
 
 /** The six C symbols of the `str_list` type of ABI version 5: each item is copied in and out as UTF-8. */
@@ -49,8 +52,14 @@ val AOT_NESTED_ROW: Map<String, String> = linkedMapOf(
     "int_list_list" to "int_list", "f64_list_list" to "f64_list", "str_list_list" to "str_list",
 )
 
-/** The dict types of ABI version 3: the boundary type of the value of each (the keys are `i64`). */
-val AOT_DICT_VALUE: Map<String, String> = linkedMapOf("dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool")
+/** The dict types (ABI version 3, and version 6 for a str key or value): the boundary type of the value of each. */
+val AOT_DICT_VALUE: Map<String, String> = linkedMapOf(
+    "dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool",
+    "dict_str_i64" to "i64", "dict_str_f64" to "f64", "dict_str_bool" to "bool", "dict_i64_str" to "str",
+)
+
+/** The boundary type of the key of each dict type: `i64`, or `str` (ABI version 6). */
+val AOT_DICT_KEY: Map<String, String> = AOT_DICT_VALUE.keys.associateWith { it.split('_')[1] }
 
 data class AotParam(val name: String, val type: String)
 
@@ -141,8 +150,9 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
     for ((type, value) in AOT_DICT_VALUE) {
         val entry = rawDicts?.get(type) ?: continue
         val e = entry as? Map<*, *> ?: fail("\"$type\" under \"dicts\" is not an object")
-        if (text(e, "key", type) != "i64" || text(e, "value", type) != value) {
-            fail("\"$type\" under \"dicts\" has the key ${e["key"]} and the value ${e["value"]}, not i64 and $value")
+        val key = AOT_DICT_KEY.getValue(type)
+        if (text(e, "key", type) != key || text(e, "value", type) != value) {
+            fail("\"$type\" under \"dicts\" has the key ${e["key"]} and the value ${e["value"]}, not $key and $value")
         }
         dicts[type] = AotDictSymbols(
             type, text(e, "new", type), text(e, "set", type), text(e, "get", type), text(e, "contains", type),
@@ -208,6 +218,10 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         val types = f.params.map { it.type } + f.returns
         if (free == null && ("str" in types || "str_list" in types)) {
             fail("function `${f.name}` uses the type `${if ("str" in types) "str" else "str_list"}`, but the description has no \"free\" under \"runtime\"")
+        }
+        val strDict = types.firstOrNull { it in AOT_DICT_VALUE && (AOT_DICT_KEY[it] == "str" || AOT_DICT_VALUE[it] == "str") }
+        if (free == null && strDict != null) {
+            fail("function `${f.name}` uses the type `$strDict`, but the description has no \"free\" under \"runtime\"")
         }
         if (free == null && "str_list_list" in types) {
             fail("function `${f.name}` uses the type `str_list_list`, but the description has no \"free\" under \"runtime\"")
@@ -286,6 +300,23 @@ internal fun aotCarriers(type: String): String = if (type == "str") "JJ" else ao
 /** The 8-byte scratch slots of one result: a `str` has two (the address of its bytes and their length). */
 internal fun aotSlots(type: String): Int = if (type == "str") 2 else 1
 
+/**
+ * The descriptors of a dict type's `_set`, `_get`, `_contains` and `_next`: the handle, then the key (a str key is two
+ * carriers), the value (likewise), and for `_get` / `_next` one `J` per out slot. For the int-keyed kinds of version 3
+ * these are `(JJv)I`, `(JJJ)I`, `(JJ)I` and `(JJJJ)I`, as before.
+ */
+internal fun aotDictDescriptors(type: String): Map<String, String> {
+    val k = AOT_DICT_KEY.getValue(type)
+    val v = AOT_DICT_VALUE.getValue(type)
+    val outs = { t: String -> "J".repeat(aotSlots(t)) }
+    return linkedMapOf(
+        "set" to "(J${aotCarriers(k)}${aotCarriers(v)})I",
+        "get" to "(J${aotCarriers(k)}${outs(v)})I",
+        "contains" to "(J${aotCarriers(k)})I",
+        "next" to "(JJ${outs(k)}${outs(v)})I",
+    )
+}
+
 /** The descriptor of an exported function's symbol: its parameters, then one `J` per out pointer, returning the `I` status. */
 internal fun aotDescriptor(f: AotFunction): String =
     "(" + f.params.joinToString("") { aotCarriers(it.type) } + "J".repeat(f.returns.sumOf(::aotSlots)) + ")I"
@@ -326,10 +357,7 @@ fun aotDowncallDescriptors(d: AotLibraryDescription): List<AotForeignDescriptor>
     }
     for (s in d.dicts.values) {
         signatures += "()J"    // dict _new
-        signatures += "(JJ${aotCarrier(AOT_DICT_VALUE.getValue(s.type))})I"   // dict _set
-        signatures += "(JJJ)I" // dict _get
-        signatures += "(JJ)I"  // dict _contains
-        signatures += "(JJJJ)I" // dict _next
+        signatures += aotDictDescriptors(s.type).values
     }
     if (d.nestedLists.isNotEmpty()) {
         signatures += "()J"    // list of lists _new
@@ -570,12 +598,12 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
     }
     for (s in d.dicts.values) {
         val h = aotDictClassName(s.type).replaceFirstChar(Char::lowercaseChar)
-        val v = aotCarrier(AOT_DICT_VALUE.getValue(s.type))
+        val sig = aotDictDescriptors(s.type)
         line("        val ${h}New: MethodHandle = rt.downcall(\"${s.new}\", \"()J\")")
-        line("        val ${h}Set: MethodHandle = rt.downcall(\"${s.set}\", \"(JJ$v)I\")")
-        line("        val ${h}Get: MethodHandle = rt.downcall(\"${s.get}\", \"(JJJ)I\")")
-        line("        val ${h}Contains: MethodHandle = rt.downcall(\"${s.contains}\", \"(JJ)I\")")
-        line("        val ${h}Next: MethodHandle = rt.downcall(\"${s.next}\", \"(JJJJ)I\")")
+        line("        val ${h}Set: MethodHandle = rt.downcall(\"${s.set}\", \"${sig.getValue("set")}\")")
+        line("        val ${h}Get: MethodHandle = rt.downcall(\"${s.get}\", \"${sig.getValue("get")}\")")
+        line("        val ${h}Contains: MethodHandle = rt.downcall(\"${s.contains}\", \"${sig.getValue("contains")}\")")
+        line("        val ${h}Next: MethodHandle = rt.downcall(\"${s.next}\", \"${sig.getValue("next")}\")")
         line("        val ${h}Len: MethodHandle = rt.downcall(\"${s.len}\", \"(J)J\")")
         line("        val ${h}Retain: MethodHandle = rt.downcall(\"${s.retain}\", \"(J)V\")")
         line("        val ${h}Release: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
@@ -1066,33 +1094,48 @@ private fun renderAotDict(packageName: String, objectName: String, type: String)
     val cls = aotDictClassName(type)
     val h = cls.replaceFirstChar(Char::lowercaseChar)
     val value = AOT_DICT_VALUE.getValue(type)
+    val key = AOT_DICT_KEY.getValue(type)
     val kt = kotlinType(value)
-    val py = when (value) {
-        "i64" -> "int"
-        "f64" -> "float"
-        else -> "bool"
+    val kk = kotlinType(key)
+    val pyName = { t: String ->
+        when (t) {
+            "i64" -> "int"
+            "f64" -> "float"
+            "str" -> "str"
+            else -> "bool"
+        }
     }
-    val read = { at: String ->
-        when (value) {
+    val py = "${pyName(key)}, ${pyName(value)}"
+    val ver = if (key == "str" || value == "str") 6 else 3
+    // a str result is two slots (address, length), read and freed by takeUtf8
+    val read = { t: String, at: String ->
+        when (t) {
             "i64" -> "lib.rt.readLong($at)"
             "f64" -> "lib.rt.readDouble($at)"
+            "str" -> "lib.rt.takeUtf8(lib.free, lib.rt.readLong($at), lib.rt.readLong($at + 8L))"
             else -> "lib.rt.readByte($at).toInt() != 0"
         }
     }
     val carry = { v: String -> if (value == "bool") "(if ($v) 1 else 0).toByte()" else v }
+    // the key as call arguments: a str key is converted once (`__k`) and kept reachable until the call returns
+    val keyPrep = if (key == "str") "        val __k = lib.rt.utf8(key)\n" else ""
+    val keyArgs = if (key == "str") "__k.address, __k.length" else "key"
+    val keyFence = if (key == "str") "        java.lang.ref.Reference.reachabilityFence(__k)\n" else ""
+    val keySlots = aotSlots(key) * 8L
+    val valueAt = "s + ${8L + keySlots}L"
     val sb = StringBuilder()
     fun line(text: String = "") {
         sb.append(text).append('\n')
     }
     line(GENERATED)
     line("//")
-    line("// The Kotlin side of the library's counted `dict[int, $py]` handle (abi_version 3). Agent proposal, not owner-confirmed.")
+    line("// The Kotlin side of the library's counted `dict[$py]` handle (abi_version $ver). Agent proposal, not owner-confirmed.")
     line("@file:Suppress(\"unused\")")
     line()
     line("package $packageName")
     line()
     line("/**")
-    line(" * A `dict[int, $py]` of the compiled library, behind a counted handle: the items in their insertion order, as in Python.")
+    line(" * A `dict[$py]` of the compiled library, behind a counted handle: the items in their insertion order, as in Python.")
     line(" *")
     line(" * - Read-only here. Create one with `$cls.of(map)` (the items in the map's iteration order); a dict an exported function")
     line(" *   returns is wrapped as an owned handle. The library never writes a dict that crosses its boundary (a function that")
@@ -1121,36 +1164,43 @@ private fun renderAotDict(packageName: String, objectName: String, type: String)
     line("    val size: Int get() = Math.toIntExact(lib.${h}Len.invokeExact(pointer()) as Long)")
     line()
     line("    /** The value under [key], or null when there is none; `OverflowError` for an int value outside 64 bits. */")
-    line("    operator fun get(key: Long): $kt? {")
+    line("    operator fun get(key: $kk): $kt? {")
     line("        val p = pointer()")
+    sb.append(keyPrep)
     line("        val out = lib.rt.scratch()")
-    line("        val rc = lib.${h}Get.invokeExact(p, key, out) as Int")
+    line("        val rc = lib.${h}Get.invokeExact(p, $keyArgs, ${if (value == "str") "out, out + 8L" else "out"}) as Int")
+    sb.append(keyFence)
     line("        if (rc != 0) {")
     line("            val e = lib.rt.lastError(lib.lastError)")
     line("            if (e.className == \"KeyError\") return null")
     line("            throw e")
     line("        }")
-    line("        return ${read("out")}")
+    line("        return ${read(value, "out")}")
     line("    }")
     line()
     line("    /** `key in d`. */")
-    line("    fun containsKey(key: Long): Boolean {")
-    line("        val rc = lib.${h}Contains.invokeExact(pointer(), key) as Int")
+    line("    fun containsKey(key: $kk): Boolean {")
+    line("        val p = pointer()")
+    sb.append(keyPrep)
+    line("        val rc = lib.${h}Contains.invokeExact(p, $keyArgs) as Int")
+    sb.append(keyFence)
     line("        if (rc < 0) throw lib.rt.lastError(lib.lastError)")
     line("        return rc == 1")
     line("    }")
     line()
     line("    /** A copy of the items in their order; `OverflowError` if a key or value does not fit in 64 bits. */")
-    line("    fun toMap(): Map<Long, $kt> {")
+    line("    fun toMap(): Map<$kk, $kt> {")
     line("        val p = pointer()")
-    line("        val out = LinkedHashMap<Long, $kt>()")
+    line("        val out = LinkedHashMap<$kk, $kt>()")
     line("        val s = lib.rt.scratch()")
     line("        lib.rt.writeLong(s, 0L)")
     line("        while (true) {")
-    line("            val rc = lib.${h}Next.invokeExact(p, s, s + 8L, s + 16L) as Int")
+    val nextOuts = (listOf("s + 8L") + (1 until aotSlots(key) + aotSlots(value)).map { "s + ${8L + 8L * it}L" }).joinToString(", ")
+    line("            val rc = lib.${h}Next.invokeExact(p, s, $nextOuts) as Int")
     line("            if (rc == 0) return out")
     line("            if (rc != 1) throw lib.rt.lastError(lib.lastError)")
-    line("            out[lib.rt.readLong(s + 8L)] = ${read("s + 16L")}")
+    line("            val k: $kk = ${read(key, "s + 8L")}")
+    line("            out[k] = ${read(value, valueAt)}")
     line("        }")
     line("    }")
     line()
@@ -1164,16 +1214,22 @@ private fun renderAotDict(packageName: String, objectName: String, type: String)
     line()
     line("    companion object {")
     line("        /** A new dict holding the items of [items], in its iteration order. Needs the library loaded. */")
-    line("        fun of(items: Map<Long, $kt>): $cls {")
+    line("        fun of(items: Map<$kk, $kt>): $cls {")
     line("            val lib = $objectName.native()")
     line("            val pointer = lib.${h}New.invokeExact() as Long")
     line("            if (pointer == 0L) throw lib.rt.lastError(lib.lastError)")
     line("            val dict = $cls(lib, pointer)")
     line("            try {")
     line("                for (item in items) {")
-    line("                    val k: Long = item.key")
+    line("                    val k: $kk = item.key")
     line("                    val v: $kt = item.value")
-    line("                    val rc = lib.${h}Set.invokeExact(pointer, k, ${carry("v")}) as Int")
+    val setKey = if (key == "str") "__k.address, __k.length" else "k"
+    val setValue = if (value == "str") "__v.address, __v.length" else carry("v")
+    if (key == "str") line("                    val __k = lib.rt.utf8(k)")
+    if (value == "str") line("                    val __v = lib.rt.utf8(v)")
+    line("                    val rc = lib.${h}Set.invokeExact(pointer, $setKey, $setValue) as Int")
+    if (key == "str") line("                    java.lang.ref.Reference.reachabilityFence(__k)")
+    if (value == "str") line("                    java.lang.ref.Reference.reachabilityFence(__v)")
     line("                    if (rc != 0) throw lib.rt.lastError(lib.lastError)")
     line("                }")
     line("            } catch (e: Throwable) {")

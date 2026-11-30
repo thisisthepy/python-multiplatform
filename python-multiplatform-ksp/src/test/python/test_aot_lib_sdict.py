@@ -79,7 +79,10 @@ def name_of(d: dict[int, str], k: int) -> str:
 
 
 def joined(d: dict[int, str]) -> str:
-    return ",".join(d.values())
+    out = ""
+    for k in d:
+        out += d[k] + ","
+    return out
 
 
 def lone(n: int) -> dict[int, str]:

@@ -80,6 +80,7 @@ fun main() {
         },
         "aStrListIsReadAndWrittenByTheLibraryAndByKotlin" to { aStrListIsReadAndWrittenByTheLibraryAndByKotlin() },
         "oneStrListIsWrittenAndReadOnSeveralThreadsAtOnce" to { oneStrListIsWrittenAndReadOnSeveralThreadsAtOnce() },
+        "aDictWithAStrKeyOrAStrValueCrossesAsCPythonGivesIt" to { aDictWithAStrKeyOrAStrValueCrossesAsCPythonGivesIt() },
         "everyBoundMethodHandleDescriptorIsDeclaredInTheGeneratedReachabilityMetadata" to {
             everyBoundMethodHandleDescriptorIsDeclaredInTheGeneratedReachabilityMetadata()
         },

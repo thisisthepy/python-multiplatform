@@ -155,9 +155,10 @@ from typedpython.aot.program import _is_class_annotation, analyze
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
-              "int_list_list", "f64_list_list", "str", "str_list", "str_list_list")
+              "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
+              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str")
 _TYPE_NAME = {Type.I64: "i64", Type.F64: "f64", Type.BOOL: "bool", Type.F64_ARRAY: "f64_list",
               Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list"}
 _C_TYPE = {"i64": "int64_t", "f64": "double", "bool": "uint8_t"}
@@ -165,8 +166,15 @@ _PY_NAME = {"i64": "int", "f64": "float", "bool": "bool"}
 _ANN_TYPE = {"int": "i64", "float": "f64", "bool": "bool"}
 _LIST_ELEMENT = {"f64_list": "f64", "i64_list": "i64", "int_list": "int"}      # the runtime's name: tpa_<x>_list
 # tier S2b (ABI version 3): the dicts that cross the boundary, `dict[int, V]`: the value's boundary type and runtime kind
-_DICT_KINDS = {"dict_i64_i64": ("i64", "TPA_DV_INT"), "dict_i64_f64": ("f64", "TPA_DV_F64"),
-               "dict_i64_bool": ("bool", "TPA_DV_BOOL")}
+# (ABI version 6: str keys, and str values of int keys): kind -> (key type, value type, runtime key kind, value kind)
+_DICT_KINDS = {"dict_i64_i64": ("i64", "i64", "TPA_DK_INT", "TPA_DV_INT"),
+               "dict_i64_f64": ("i64", "f64", "TPA_DK_INT", "TPA_DV_F64"),
+               "dict_i64_bool": ("i64", "bool", "TPA_DK_INT", "TPA_DV_BOOL"),
+               "dict_str_i64": ("str", "i64", "TPA_DK_STR", "TPA_DV_INT"),
+               "dict_str_f64": ("str", "f64", "TPA_DK_STR", "TPA_DV_F64"),
+               "dict_str_bool": ("str", "bool", "TPA_DK_STR", "TPA_DV_BOOL"),
+               "dict_i64_str": ("i64", "str", "TPA_DK_INT", "TPA_DV_STR")}
+_PY_ANY = {**_PY_NAME, "str": "str"}
 # ABI version 4: the lists of lists that cross the boundary: the IR type, the row's boundary type and runtime kind
 _NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list_list": (Type.F64_LIST_LIST, "f64_list", "f64"),
                  "str_list_list": (Type.STR_LIST_LIST, "str_list", "str")}           # (str rows: ABI version 5)
@@ -193,9 +201,11 @@ def library_file_name(prefix: str) -> str:
 # --- the names and the exports ---------------------------------------------------------------------
 
 def _boundary_dict(kinds) -> bool:
-    """`dict[int, int | float | bool]`: the dicts of ABI version 3 (str, bool and tuple keys, str, dict and set values wait)."""
-    return (isinstance(kinds, tuple) and len(kinds) == 2 and kinds[0] is Type.I64
-            and kinds[1] in (Type.I64, Type.F64, Type.BOOL))
+    """`dict[int, int | float | bool]` (ABI version 3), `dict[str, int | float | bool]` and `dict[int, str]` (version 6);
+    bool and tuple keys, `str | None`, dict and set values and `dict[str, str]` wait."""
+    return (isinstance(kinds, tuple) and len(kinds) == 2 and all(isinstance(k, Type) for k in kinds)
+            and kinds[0] in _TYPE_NAME and kinds[1] in _TYPE_NAME
+            and f"dict_{_TYPE_NAME[kinds[0]]}_{_TYPE_NAME[kinds[1]]}" in _DICT_KINDS)
 
 
 # --- tier S2b: the library never writes a dict that crossed its boundary --------------------------------------------
@@ -413,8 +423,10 @@ def _scalar_or_list(ann: ast.expr | None) -> str | None:
     if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "dict"
             and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
             and all(isinstance(e, ast.Name) for e in ann.slice.elts)
-            and ann.slice.elts[0].id == "int" and ann.slice.elts[1].id in _ANN_TYPE):      # type: ignore[attr-defined]
-        return f"dict_i64_{_ANN_TYPE[ann.slice.elts[1].id]}"                            # type: ignore[attr-defined]
+            and ann.slice.elts[0].id in ("int", "str") and ann.slice.elts[1].id in (*_ANN_TYPE, "str")):  # type: ignore[attr-defined]
+        names = {**_ANN_TYPE, "str": "str"}
+        kind = f"dict_{names[ann.slice.elts[0].id]}_{names[ann.slice.elts[1].id]}"          # type: ignore[attr-defined]
+        return kind if kind in _DICT_KINDS else None
     return None
 
 
@@ -668,7 +680,8 @@ class _Export:
     @property
     def uses_str(self) -> bool:
         """ABI version 5: a str or a list[str] in the signature."""
-        return any(t in ("str", "str_list", "str_list_list") for t in [*(t for _, t in self.params), *self.returns])
+        return any(t in ("str", "str_list", "str_list_list") or (t in _DICT_KINDS and "str" in _DICT_KINDS[t][:2])
+                   for t in [*(t for _, t in self.params), *self.returns])
 
     def c_params(self, p: str) -> list[str]:
         """The C parameter list: the arguments, then the out pointers (a str is two of each: the UTF-8 bytes and
@@ -857,53 +870,66 @@ class _Export:
 
 def _dict_type(kinds) -> str:
     """The vocabulary name of a boundary dict's kinds (int keys; the front end and `_Plan.emit` refuse the others)."""
-    return f"dict_i64_{_TYPE_NAME[kinds[1]]}"
+    return f"dict_{_TYPE_NAME[kinds[0]]}_{_TYPE_NAME[kinds[1]]}"
 
 
 def _null_check(t: str) -> str:
     return "tpa_lib_null_dict" if t in _DICT_KINDS else "tpa_lib_null_handle"
 
 
+def _kv_in(t: str, name: str) -> str:
+    """A key or value argument of a dict function: a str is the UTF-8 bytes and their length (ABI version 6)."""
+    return f"const char *{name}, int64_t {name}_len" if t == "str" else f"{_C_TYPE[t]} {name}"
+
+
+def _kv_out(t: str, name: str) -> str:
+    return f"char **{name}, int64_t *{name}_len" if t == "str" else f"{_C_TYPE[t]} *{name}"
+
+
+def _dict_signatures(h: str, kind: str) -> dict[str, str]:
+    """The C declarations (without the export macro) of one dict kind's functions."""
+    kt, vt = _DICT_KINDS[kind][:2]
+    return {"new": f"{h} *{h}_new(void)",
+            "set": f"int {h}_set({h} *d, {_kv_in(kt, 'key')}, {_kv_in(vt, 'value')})",
+            "get": f"int {h}_get(const {h} *d, {_kv_in(kt, 'key')}, {_kv_out(vt, 'out')})",
+            "contains": f"int {h}_contains(const {h} *d, {_kv_in(kt, 'key')})",
+            "next": f"int {h}_next(const {h} *d, int64_t *pos, {_kv_out(kt, 'key')}, {_kv_out(vt, 'value')})",
+            "len": f"int64_t {h}_len(const {h} *d)",
+            "retain": f"void {h}_retain({h} *d)",
+            "release": f"void {h}_release({h} *d)"}
+
+
 def _dict_functions(p: str, kind: str) -> list[str]:
-    """The functions of one dict kind of ABI version 3; only a library whose signatures use the kind has them. They
-    forward to the runtime's TPA_LIBRARY block of tp_aot_dict.h with the C types of the kind."""
-    v, vk = _DICT_KINDS[kind]
-    ct, h = _C_TYPE[v], f"{p}_{kind}"
-    return [
-        f"TPA_EXPORT {h} *{h}_new(void)",
-        "{",
-        f"    return tpa_lib_dict_new({vk});",
-        "}",
-        f"TPA_EXPORT int {h}_set({h} *d, int64_t key, {ct} value)",
-        "{",
-        "    return tpa_lib_dict_set(d, key, &value);",
-        "}",
-        f"TPA_EXPORT int {h}_get(const {h} *d, int64_t key, {ct} *out)",
-        "{",
-        "    return tpa_lib_dict_get(d, key, out);",
-        "}",
-        f"TPA_EXPORT int {h}_contains(const {h} *d, int64_t key)",
-        "{",
-        "    return tpa_lib_dict_contains(d, key);",
-        "}",
-        f"TPA_EXPORT int {h}_next(const {h} *d, int64_t *pos, int64_t *key, {ct} *value)",
-        "{",
-        "    return tpa_lib_dict_next(d, pos, key, value);",
-        "}",
-        f"TPA_EXPORT int64_t {h}_len(const {h} *d)",
-        "{",
-        "    return d == NULL ? 0 : d->used;",
-        "}",
-        f"TPA_EXPORT void {h}_retain({h} *d)",
-        "{",
-        "    tpa_dict_retain(d);",
-        "}",
-        f"TPA_EXPORT void {h}_release({h} *d)",
-        "{",
-        "    tpa_dict_release(d);",
-        "}",
-        "",
-    ]
+    """The functions of one dict kind (ABI version 3, str keys and values version 6); only a library whose signatures
+    use the kind has them. They forward to the runtime's TPA_LIBRARY block of tp_aot_dict.h; a str key or value goes
+    through a `tpa_lib_sin` (in) or `tpa_lib_sout` (out) of its pointer and length."""
+    kt, vt, kk, vk = _DICT_KINDS[kind]
+    h = f"{p}_{kind}"
+    sig = _dict_signatures(h, kind)
+
+    def arg(t: str, name: str, out: bool) -> tuple[list[str], str]:
+        if t != "str":
+            return [], (name if out else f"&{name}")
+        st = "tpa_lib_sout" if out else "tpa_lib_sin"
+        return [f"    {st} {name}_ = {{ {name}, {name}_len }};"], f"&{name}_"
+    body: list[str] = []
+
+    def fn(op: str, lines: list[str]) -> None:
+        body.extend([f"TPA_EXPORT {sig[op]}", "{", *lines, "}"])
+    fn("new", [f"    return tpa_lib_dict_new_kv({kk}, {vk});"])
+    pk, k = arg(kt, "key", False)
+    pv, v = arg(vt, "value", False)
+    fn("set", [*pk, *pv, f"    return tpa_lib_dict_set_kv(d, {k}, {v});"])
+    po, o = arg(vt, "out", True)
+    fn("get", [*pk, *po, f"    return tpa_lib_dict_get_kv(d, {k}, {o});"])
+    fn("contains", [*pk, f"    return tpa_lib_dict_contains_kv(d, {k});"])
+    nk, k2 = arg(kt, "key", True)
+    nv, v2 = arg(vt, "value", True)
+    fn("next", [*nk, *nv, f"    return tpa_lib_dict_next_kv(d, pos, {k2}, {v2});"])
+    fn("len", ["    return d == NULL ? 0 : d->used;"])
+    fn("retain", ["    tpa_dict_retain(d);"])
+    fn("release", ["    tpa_dict_release(d);"])
+    return [*body, ""]
 
 
 def _nested_functions(p: str, kind: str) -> list[str]:
@@ -1431,7 +1457,7 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
     if int_list:
         out.append(f"typedef struct {p}_int_list {p}_int_list;    /* list[int] that may hold values outside 64 bits, opaque */")
     for k in dicts:
-        out.append(f"typedef struct {p}_{k} {p}_{k};    /* dict[int, {_PY_NAME[_DICT_KINDS[k][0]]}], opaque */")
+        out.append(f"typedef struct {p}_{k} {p}_{k};    /* dict[{_PY_ANY[_DICT_KINDS[k][0]]}, {_PY_ANY[_DICT_KINDS[k][1]]}], opaque */")
     for k in nested:
         py = _NESTED_PY[k]
         out.append(f"typedef struct {p}_{k} {p}_{k};    /* list[list[{py}]], opaque */")
@@ -1473,22 +1499,23 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
                 f"{up}_API void {p}_int_list_retain({p}_int_list *l);",
                 f"{up}_API void {p}_int_list_release({p}_int_list *l);", ""]
     for k in dicts:
-        h, ct = f"{p}_{k}", _C_TYPE[_DICT_KINDS[k][0]]
-        out += [f"/* dict[int, {_PY_NAME[_DICT_KINDS[k][0]]}]: an empty dict; NULL with a MemoryError record on failure */",
-                f"{up}_API {h} *{h}_new(void);",
+        h, sig = f"{p}_{k}", _dict_signatures(f"{p}_{k}", k)
+        py = f"dict[{_PY_ANY[_DICT_KINDS[k][0]]}, {_PY_ANY[_DICT_KINDS[k][1]]}]"
+        out += [f"/* {py}: an empty dict; NULL with a MemoryError record on failure */",
+                f"{up}_API {sig['new']};",
                 "/* d[key] = value: 0, or -1 with the error record */",
-                f"{up}_API int {h}_set({h} *d, int64_t key, {ct} value);",
+                f"{up}_API {sig['set']};",
                 "/* d[key] into *out: 0, or -1 with a KeyError (or an OverflowError for an int that does not fit) */",
-                f"{up}_API int {h}_get(const {h} *d, int64_t key, {ct} *out);",
+                f"{up}_API {sig['get']};",
                 "/* key in d: 1 or 0 (-1 for NULL) */",
-                f"{up}_API int {h}_contains(const {h} *d, int64_t key);",
+                f"{up}_API {sig['contains']};",
                 "/* the next item in insertion order from *pos (start at 0): 1, 0 at the end, or -1 (see Dicts above) */",
-                f"{up}_API int {h}_next(const {h} *d, int64_t *pos, int64_t *key, {ct} *value);",
+                f"{up}_API {sig['next']};",
                 "/* the number of items (0 for NULL) */",
-                f"{up}_API int64_t {h}_len(const {h} *d);",
+                f"{up}_API {sig['len']};",
                 "/* one more owner / one owner less (NULL is a no-op); the last release frees */",
-                f"{up}_API void {h}_retain({h} *d);",
-                f"{up}_API void {h}_release({h} *d);", ""]
+                f"{up}_API {sig['retain']};",
+                f"{up}_API {sig['release']};", ""]
     for k in nested:
         h, rh = f"{p}_{k}", f"{p}_{_NESTED_KINDS[k][1]}"
         py = _NESTED_PY[k]
@@ -1540,7 +1567,7 @@ def _description(p: str, exports: list[_Export]) -> dict:
            "functions": [e.description(p) for e in exports], "lists": lists}
     dicts = _dict_kinds_used(exports)
     if dicts:                           # ABI version 3: only the kinds a signature uses
-        out["dicts"] = {k: {"key": "i64", "value": _DICT_KINDS[k][0],
+        out["dicts"] = {k: {"key": _DICT_KINDS[k][0], "value": _DICT_KINDS[k][1],
                             **{op: f"{p}_{k}_{op}" for op in ("new", "set", "get", "contains", "next", "len", "retain",
                                                               "release")}} for k in dicts}
     if any(e.uses_str for e in exports):    # ABI version 5

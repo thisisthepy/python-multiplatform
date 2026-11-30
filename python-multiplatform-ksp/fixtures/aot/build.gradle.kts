@@ -84,7 +84,7 @@ val aotLibraries = listOf(
         prefix = "strs",
         objectName = "Strs",
         source = file("src/desktopTest/aot/strs.py"),
-        exports = "greet,measure,lone,upper_all,joined,put,widths,table",
+        exports = "greet,measure,lone,upper_all,joined,put,widths,table,counts,score,names",
     ),
 )
 
@@ -235,7 +235,7 @@ val aotJdk25 = javaToolchains.launcherFor {
 }
 val aotMainClass = "fixture.aot.AotNativeImageMainKt"
 // The scenarios of AotNativeImageMain.kt (its `scenarios` list); change both together.
-val aotScenarios = 34
+val aotScenarios = 35
 val aotNativeDir = layout.buildDirectory.dir("native/aot-fixture")
 
 tasks.register<JavaExec>("aotNativeJvm") {
