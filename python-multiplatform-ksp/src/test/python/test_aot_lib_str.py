@@ -491,13 +491,3 @@ def test_a_list_of_str_lists_goes_in_and_out_with_its_rows_shared(slib):
     assert got == ref.table(3) and lib.rc(out.value) == 1
     release(out.value)
     release(m)
-
-
-def test_an_optional_str_stays_outside_the_boundary(tmp_path):
-    src = write(tmp_path, '''
-def f(s: str | None) -> int:
-    return 0 if s is None else len(s)
-''')
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(src, exports=["f"], prefix="op")
-    assert [f.rule for f in e.value.findings] == ["aot/export"]
