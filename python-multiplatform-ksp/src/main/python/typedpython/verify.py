@@ -468,7 +468,7 @@ _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local m
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)    # AOT mode, tier S1/S2a: what a local
 #                                                                                   may also hold
 _STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)   # the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
-_AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST, Type.LIST_LIST,     # ... and a list[C] (tier S2a), a
+_AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST, *ir.LIST_LISTS,     # ... and a list[C] (tier S2a), a
                     Type.BYTES)                                                     # dict and a list of dicts (S2b),
 #                                                                                     a bytes (S2c)
 _LOCAL_TYPES = _VALUE_TYPES + (Type.INT,)       # an INT lives only in a local or a temporary (SPEC N-13)
@@ -481,7 +481,7 @@ _INT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLO
 _BITWISE_OPS = frozenset({BinOpKind.AND, BinOpKind.OR, BinOpKind.XOR})   # SPEC N-16
 _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY: Type.BOOL,
             Type.STR_LIST: Type.STR, Type.OBJ_LIST: Type.OBJ,     # (STR_LIST: tier S2a, the items of a list[str] method)
-            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.LIST_LIST: Type.I64_ARRAY}
+            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, **ir.ROW_TYPE}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
 }            # every other MathFunc: 1
@@ -2479,14 +2479,18 @@ class _Checker:
         if not isinstance(e.rows, tuple):
             self.error(STRUCTURE, "ListListDisplay has a tuple of rows")
             return e
+        row = ir.ROW_TYPE.get(e.type)
+        if row is None:
+            self.error(TYPE, f"ListListDisplay of type {getattr(e.type, 'value', e.type)}")
         for r in e.rows:
-            if self.list_of(r, "a row of a list[list[int]] display", state) is not Type.I64_ARRAY:
-                self.error(TYPE, f"row '{r}' of a list[list[int]] display is not a list[int]")
-        self.result(e, Type.LIST_LIST)
+            if self.list_of(r, "a row of a list of lists display", state) is not row:
+                self.error(TYPE, f"row '{r}' of a {getattr(e.type, 'value', '?')} display is not a "
+                                 f"{getattr(row, 'value', '?')}")
+        self.result(e, e.type)
         return e
 
     def e_ListListSlice(self, e: ListListSlice, state: _State) -> ir.Expr:
-        if self.list_of(e.src, "a slice", state) is not Type.LIST_LIST:
+        if self.list_of(e.src, "a slice", state) is not e.type or e.type not in ir.LIST_LISTS:
             self.error(TYPE, f"a slice of '{e.src}', which is not a list[list[int]]")
         bounds = []
         for b in (e.start, e.stop, e.step):
@@ -2496,17 +2500,19 @@ class _Checker:
             v = self.expr(b, state)
             self.slot(v, Type.I64, f"a bound of a slice of '{e.src}'")
             bounds.append(v)
-        self.result(e, Type.LIST_LIST)
+        self.result(e, e.type)
         return dataclasses.replace(e, start=bounds[0], stop=bounds[1], step=bounds[2])
 
     def e_ListRow(self, e: ListRow, state: _State) -> ir.Expr:
-        if not self.arr_here:
-            self.error(ESCAPE, f"the row of '{e.array}' is used other than as the value bound to a list[int] name")
-        if self.list_of(e.array, "a row read", state) is not Type.LIST_LIST:
-            self.error(TYPE, f"a row read of '{e.array}', which is not a list[list[int]]")
+        if not self.arr_here and e.type is not Type.STR_LIST:    # (a list[str] row is a value, retained by its name)
+            self.error(ESCAPE, f"the row of '{e.array}' is used other than as the value bound to a list name")
+        at = self.list_of(e.array, "a row read", state)
+        if at not in ir.LIST_LISTS or ir.ROW_TYPE[at] is not e.type:
+            self.error(TYPE, f"a row read of '{e.array}' ({getattr(at, 'value', at)}) gives "
+                             f"{getattr(e.type, 'value', e.type)}")
         index = self.expr(e.index, state)
         self.slot(index, Type.I64, f"index of a row of '{e.array}'")
-        self.result(e, Type.I64_ARRAY)
+        self.result(e, e.type)
         return dataclasses.replace(e, index=index)
 
     def e_DictListDisplay(self, e: DictListDisplay, state: _State) -> ir.Expr:
@@ -2526,7 +2532,7 @@ class _Checker:
 
     def e_DictListLen(self, e: DictListLen, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
-        if getattr(value, "type", None) is not Type.LIST_LIST:     # (tier S2c: the same count of a list of lists)
+        if getattr(value, "type", None) not in ir.LIST_LISTS:     # (tier S2c: the same count of a list of lists)
             self.slot(value, Type.DICT_LIST, "argument of len()")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
@@ -2712,9 +2718,9 @@ class _Checker:
 
     def s_ObjListStore(self, s: ObjListStore, state: _State):
         at = self.list_changed(s.array, "store", state)
-        if at is not None and at not in (Type.OBJ_LIST, Type.LIST_LIST):
+        if at is not None and at not in (Type.OBJ_LIST, *ir.LIST_LISTS):
             self.error(TYPE, f"ObjListStore into '{s.array}' ({at.value})")
-        if at is Type.LIST_LIST:                        # tier S2c: a row, a list[int] name the list shares
+        if at in ir.LIST_LISTS:                         # tier S2c: a row, a list name the list shares
             value = self.list_item(s.value, at, "store", s.array, state)
         else:
             value = self.expr(s.value, state)
@@ -2934,7 +2940,7 @@ class _Checker:
             # returns a list
             value = self.array_value(s.value, state)
             if type(value) not in (Local, Call, FieldGet, ListRow) \
-                    and not (type(value) is ListPop and self.scalars.get(value.array) is Type.LIST_LIST):
+                    and not (type(value) is ListPop and self.scalars.get(value.array) in ir.LIST_LISTS):
                 self.error(ESCAPE, f"local array '{target}' may be assigned a creation, a list name, a call or a field, "
                                    f"not {type(value).__name__}")
             elif getattr(value, "type", None) is not self.larrays[target]:
@@ -3000,7 +3006,7 @@ class _Checker:
         """The list type of `array`: an array (list[float] / list[int]) or a list[str] local or parameter."""
         if array in self.arrays or array in self.larrays:
             return self.array(array, node, state)
-        if self.scalars.get(array) in (*_STR_LISTS, Type.OBJ_LIST, Type.DICT_LIST, Type.LIST_LIST):
+        if self.scalars.get(array) in (*_STR_LISTS, Type.OBJ_LIST, Type.DICT_LIST, *ir.LIST_LISTS):
             if state is not None and array not in state:
                 self.error(DA, f"list '{array}' may be used ({node}) before it is assigned")
             return self.scalars[array]
@@ -3018,10 +3024,10 @@ class _Checker:
         return at
 
     def list_item(self, value: object, at: Type | None, node: str, array: str, state: _State) -> ir.Expr:
-        if at is Type.LIST_LIST:                    # tier S2c: a row is a list[int] name, shared by the list
+        if at in ir.LIST_LISTS:                     # tier S2c: a row is a list name, shared by the list
             v = self.array_value(value, state)
-            if type(v) is not Local or v.type is not Type.I64_ARRAY:
-                self.error(TYPE, f"item given to {node} of '{array}' is not a list[int] name")
+            if type(v) is not Local or v.type is not ir.ROW_TYPE[at]:
+                self.error(TYPE, f"item given to {node} of '{array}' is not a {ir.ROW_TYPE[at].value} name")
             return v
         v = self.expr(value, state)
         if at is not None:
@@ -3109,7 +3115,8 @@ class _Checker:
 
     def s_ListRemove(self, s: ListRemove, state: _State):
         at = self.list_changed(s.array, "remove", state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST) and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
+                and at is not None:
             self.error(TYPE, f"remove from '{s.array}' ({at.value}): only a list of int is searched")
         return dataclasses.replace(s, value=self.list_item(s.value, at, "remove", s.array, state)), state
 
@@ -3168,7 +3175,8 @@ class _Checker:
             self.error(UNKNOWN, "ListCompare is an AOT-mode node")
         a = self.list_of(e.left, "comparison", state)
         b = self.list_of(e.right, "comparison", state)
-        if a is not None and b is not None and (a is not b or a not in (Type.I64_ARRAY, *_STR_LISTS, Type.BOOL_ARRAY, Type.LIST_LIST)):
+        if a is not None and b is not None and (a is not b or a not in (Type.I64_ARRAY, *_STR_LISTS, Type.BOOL_ARRAY, Type.LIST_LIST,
+                                                                  Type.STR_LIST_LIST)):
             self.error(TYPE, f"comparison of '{e.left}' ({a.value}) and '{e.right}' ({b.value}): two lists of int or "
                              "two lists of str")
         if e.type is not Type.BOOL or type(e.op) is not CompareKind:
@@ -3178,7 +3186,7 @@ class _Checker:
     def e_ListStr(self, e: ListStr, state: _State) -> ir.Expr:
         if not self.aot:
             self.error(UNKNOWN, "ListStr is an AOT-mode node")
-        if self.scalars.get(e.array) is Type.LIST_LIST:
+        if self.scalars.get(e.array) in ir.LIST_LISTS:
             self.list_of(e.array, "str", state)            # tier S2c: a list[list[int]]
         else:
             self.array(e.array, "str", state)
@@ -3190,12 +3198,13 @@ class _Checker:
         if not self.aot:
             self.error(UNKNOWN, "ListSearch is an AOT-mode node")
         at = self.list_of(e.array, e.op, state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST) and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
+                and at is not None:
             self.error(TYPE, f"{e.op} of '{e.array}' ({at.value}): only a list of int or of str is searched")
         want = Type.BOOL if e.op == "in" else Type.I64
         if e.op not in ("index", "count", "in") or e.type is not want:
             self.error(TYPE, f"ListSearch {e.op!r} gives {want.value}, node says {getattr(e.type, 'value', e.type)}")
-        if at is Type.LIST_LIST:                    # tier S2c: a row, a list[int] name compared by value
+        if at in ir.LIST_LISTS:                     # tier S2c: a row, a list name compared by value
             return dataclasses.replace(e, value=self.list_item(e.value, at, e.op, e.array, state))
         v = self.expr(e.value, state)
         # (a list[bool] holds 0 and 1, searched for an int as CPython compares `2 in [True]`: tier S2c)
