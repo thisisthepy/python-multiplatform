@@ -1019,7 +1019,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   lowering, into the call of the lowered function with the mask as its `$default` argument; every
   declared default is omittable, and the bindings plugin puts the compiler plugin on the module's
   Kotlin/Native compilations whenever the artefact walker is configured (B3; owner decision
-  2026-11-19, python-multiplatform#191; compiled, not yet run on a device or in CI).
+  2026-11-19, python-multiplatform#191). It runs in CI on every full batch (`desktop.yml`): `:python-multiplatform-compose:fixtures:compose-native` `macosArm64Test` (job "Artifact walker fixture (desktop)") and `linuxX64Test` (job "Desktop Kotlin/Native Tests (Linux x86_64)"), whose `Text` and `Button` bindings go through it, and `notebook-native:macosArm64Test` (job "Notebook E2E", 21 tests, 21 passed in run 46334771810, 2026-11-30); mingwX64 is compiled only.
   Also declined, with reasons: members of a generic class, `suspend`, `@Deprecated`, `@PublishedApi`
   (including declarations inside an `@PublishedApi internal` class), a `@Composable` member function or
   getter, member extensions and context receivers, a member named like a property, data-class
@@ -1275,7 +1275,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   presented frame was drawn at the window's size. Each new text is checked absent before the cell
   that produces it. `Status: implemented` on macosArm64,
   `python-multiplatform-compose/fixtures/notebook-native/src/macosArm64Test/.../NotebookWindowTest.kt`: passed
-  locally on 2026-11-25 (12 frames, none at another size), and failed with an empty reader when the window's
+  locally on 2026-11-25 (12 frames, none at another size), and in CI (`desktop.yml` job "Notebook E2E", run 46334771810: 21 tests, 21 passed), and failed with an empty reader when the window's
   content was replaced by an empty composable. linuxX64 (`native-linux`) waits on the same icons klib as
   the rest of notebook-native; mingwX64 has no fork window layer yet (`native-windows`).
 - **B-11** (#192) The artifact walker skips every declaration whose package has an `internal` segment
