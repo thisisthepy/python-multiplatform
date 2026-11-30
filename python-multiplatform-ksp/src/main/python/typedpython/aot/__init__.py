@@ -147,7 +147,8 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         cls_analysis = classes_mod.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes},
                                                    tagged_fields)
         if not cls_analysis.findings:
-            rt = realtime_mod.check(proved, program, alloc_mod.analyze_alloc(proved, cls_analysis))
+            rt = realtime_mod.check(proved, program, alloc_mod.analyze_alloc(proved, cls_analysis),
+                                   None if library is None else set(library.reachable))
             if rt:
                 return None, rt
     return emit_fn(proved, program)

@@ -73,9 +73,9 @@ def _own_nodes(st):
         yield from _nodes(v)
 
 
-def check(module: ir.Module, program, plan) -> list[Finding]:
+def check(module: ir.Module, program, plan, only: set[str] | None = None) -> list[Finding]:
     """The `aot/realtime` findings of the marked functions of `program` in the verified `module`; `plan` is the
-    allocation plan (`alloc.analyze_alloc`)."""
+    allocation plan (`alloc.analyze_alloc`); `only` (a library: the functions it compiles) limits the marked roots."""
     if not program.realtime:
         return []
     fns = {f.name: f for f in module.functions}
@@ -105,6 +105,8 @@ def check(module: ir.Module, program, plan) -> list[Finding]:
                            f"`{root}` is marked @realtime, but{where} this line makes {what}", root))
 
     for root in sorted(program.realtime, key=program.realtime.get):
+        if only is not None and root not in only:
+            continue
         todo, done = [root], set()
         while todo:
             name = todo.pop()

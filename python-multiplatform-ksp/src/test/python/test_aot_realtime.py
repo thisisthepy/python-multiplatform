@@ -160,3 +160,24 @@ def step(n: int) -> int:
     return len(xs)
 ''' + MAIN)
     assert "aot/decorator" not in {f.rule for f in fs}
+
+
+def test_a_library_export_marked_realtime_is_checked(tmp_path):
+    src = write(tmp_path, HEAD + '''
+@realtime
+def step(n: int) -> int:
+    xs = [0] * n
+    return len(xs)
+
+
+@realtime
+def fine(n: int) -> float:
+    acc = 0.0
+    for i in range(n):
+        acc += float(i) * 0.5
+    return acc
+''')
+    with pytest.raises(aot.AotError) as e:
+        aot.generate_library(src, exports=["step", "fine"], prefix="rt")
+    assert [(f.rule, f.line) for f in e.value.findings] == [("aot/realtime", 7)]
+    aot.generate_library(src, exports=["fine"], prefix="rt")
