@@ -17,6 +17,7 @@ import fixture.aot.strs.DictI64Str
 import fixture.aot.strs.DictStrI64
 import fixture.aot.strs.StrList
 import fixture.aot.strs.StrListList
+import fixture.aot.strs.StrOptList
 import fixture.aot.strs.Strs
 import org.junit.Assume.assumeTrue
 import java.io.File
@@ -999,6 +1000,22 @@ class AotLibraryCallTest {
             assertEquals(null, d[4L])
         }
         DictI64Str.of(linkedMapOf(5L to "x\u0000y")).use { assertEquals("x\u0000y", it[5L]) }
+    }
+
+    // opt(None) is None, opt("") is "!", opt("\u00e9") is "\u00e9!"; holes(3) is ["0", None, "2"] (ABI version 6).
+    @Test
+    fun anOptionalStrAndAListOfThemCarryNoneAsNull() {
+        assertEquals(null, Strs.opt(null))
+        assertEquals("!", Strs.opt(""), "\"\" is a str, not None")
+        assertEquals("\u00e9!", Strs.opt("\u00e9"))
+        Strs.holes(3).use { h ->
+            assertEquals(listOf("0", null, "2"), h.toList())
+            h[0] = null
+            h[1] = ""
+            assertEquals(listOf(null, "", "2"), h.toList())
+        }
+        StrOptList(2).use { assertEquals(listOf(null, null), it.toList()) }
+        StrOptList.of(listOf("a", null)).use { assertEquals(null, it[-1]) }
     }
 
     /** The shared library's path: the directory of the `<prefix>.json` `aot-lib` wrote and the file name it names. */

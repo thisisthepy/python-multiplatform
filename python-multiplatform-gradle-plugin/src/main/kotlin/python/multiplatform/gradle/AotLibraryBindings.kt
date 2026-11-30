@@ -39,7 +39,7 @@ const val AOT_MAX_RETURNS = 16
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
     "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str",
+    "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list",
 )
 
 /** The six C symbols of the `str_list` type of ABI version 5: each item is copied in and out as UTF-8. */
@@ -103,6 +103,8 @@ data class AotLibraryDescription(
     val free: String? = null,
     /** Present only when some signature uses the type `str_list` (ABI version 5). */
     val strList: AotStrListSymbols? = null,
+    /** Present only when some signature uses the type `str_opt_list` (ABI version 6): a `list[str | None]`. */
+    val strOptList: AotStrListSymbols? = null,
 )
 
 private fun fail(message: String): Nothing = throw GradleException(message)
@@ -183,6 +185,15 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
             text(entry, "set", "str_list"), text(entry, "retain", "str_list"), text(entry, "release", "str_list"),
         )
     }
+    val strOptList = (lists["str_opt_list"] as? Map<*, *>)?.let { entry ->
+        if (text(entry, "element", "str_opt_list") != "str_opt") {
+            fail("\"str_opt_list\" under \"lists\" has the element ${entry["element"]}, not str_opt")
+        }
+        AotStrListSymbols(
+            text(entry, "new", "str_opt_list"), text(entry, "len", "str_opt_list"), text(entry, "get", "str_opt_list"),
+            text(entry, "set", "str_opt_list"), text(entry, "retain", "str_opt_list"), text(entry, "release", "str_opt_list"),
+        )
+    }
     val free = runtime["free"]?.let { it as? String ?: fail("\"free\" of \"runtime\" is not a string") }
 
     val rawFunctions = root["functions"] as? List<*> ?: fail("the AOT library description has no \"functions\" array")
@@ -219,6 +230,13 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         if (free == null && ("str" in types || "str_list" in types)) {
             fail("function `${f.name}` uses the type `${if ("str" in types) "str" else "str_list"}`, but the description has no \"free\" under \"runtime\"")
         }
+        val strOpt = types.firstOrNull { it == "str_opt" || it == "str_opt_list" }
+        if (free == null && strOpt != null) {
+            fail("function `${f.name}` uses the type `$strOpt`, but the description has no \"free\" under \"runtime\"")
+        }
+        if (strOptList == null && "str_opt_list" in types) {
+            fail("function `${f.name}` uses the type `str_opt_list`, but the description has no \"str_opt_list\" under \"lists\"")
+        }
         val strDict = types.firstOrNull { it in AOT_DICT_VALUE && (AOT_DICT_KEY[it] == "str" || AOT_DICT_VALUE[it] == "str") }
         if (free == null && strDict != null) {
             fail("function `${f.name}` uses the type `$strDict`, but the description has no \"free\" under \"runtime\"")
@@ -251,6 +269,7 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         nestedLists = nestedLists,
         free = free,
         strList = strList,
+        strOptList = strOptList,
     )
 }
 
@@ -277,6 +296,8 @@ private fun kotlinType(type: String): String = when (type) {
     "int_list" -> "IntList"
     "str" -> "String"
     "str_list" -> "StrList"
+    "str_opt" -> "String?"
+    "str_opt_list" -> "StrOptList"
     in AOT_DICT_VALUE -> aotDictClassName(type)
     in AOT_NESTED_ROW -> aotDictClassName(type)        // IntListList, F64ListList
     else -> fail("unknown boundary type `$type`")
@@ -288,17 +309,17 @@ internal fun aotDictClassName(type: String): String =
 
 /** The carrier letter of a parameter in the helper's descriptor strings: `J` long, `D` double, `B` byte (`uint8_t`). */
 internal fun aotCarrier(type: String): Char = when (type) {
-    "i64", "f64_list", "i64_list", "int_list", "str_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> 'J'
+    "i64", "f64_list", "i64_list", "int_list", "str_list", "str_opt_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> 'J'
     "f64" -> 'D'
     "bool" -> 'B'
     else -> fail("unknown boundary type `$type`")
 }
 
 /** The carriers of one parameter: a `str` is two (the address of its UTF-8 bytes and their length), the others one. */
-internal fun aotCarriers(type: String): String = if (type == "str") "JJ" else aotCarrier(type).toString()
+internal fun aotCarriers(type: String): String = if (type == "str" || type == "str_opt") "JJ" else aotCarrier(type).toString()
 
 /** The 8-byte scratch slots of one result: a `str` has two (the address of its bytes and their length). */
-internal fun aotSlots(type: String): Int = if (type == "str") 2 else 1
+internal fun aotSlots(type: String): Int = if (type == "str" || type == "str_opt") 2 else 1
 
 /**
  * The descriptors of a dict type's `_set`, `_get`, `_contains` and `_next`: the handle, then the key (a str key is two
@@ -364,8 +385,8 @@ fun aotDowncallDescriptors(d: AotLibraryDescription): List<AotForeignDescriptor>
         signatures += "(JJ)I"  // list of lists _append
         signatures += "(JJJ)I" // list of lists _get, _set
     }
-    if (d.strList != null) {
-        signatures += "(JJJJ)I" // str_list _get, _set
+    if (d.strList != null || d.strOptList != null) {
+        signatures += "(JJJJ)I" // str_list / str_opt_list _get, _set
     }
     for (f in d.functions) {
         signatures += aotDescriptor(f)
@@ -461,7 +482,7 @@ private fun validate(d: AotLibraryDescription, packageName: String, objectName: 
     if (!IDENTIFIER.matches(objectName) || objectName in KOTLIN_HARD_KEYWORDS) {
         fail("the object name `$objectName` is not a Kotlin identifier")
     }
-    if (objectName in setOf("F64List", "I64List", "IntList", "StrList", "AotFfm", "AotFfmRuntime", "TypedPythonAotException") ||
+    if (objectName in setOf("F64List", "I64List", "IntList", "StrList", "StrOptList", "AotFfm", "AotFfmRuntime", "TypedPythonAotException") ||
         objectName in AOT_DICT_VALUE.keys.map(::aotDictClassName) || objectName in AOT_NESTED_ROW.keys.map(::aotDictClassName)
     ) {
         fail("the object name `$objectName` is one of the generated helper classes")
@@ -508,6 +529,7 @@ fun renderAotLibraryBindings(d: AotLibraryDescription, packageName: String, obje
     )
     if (d.intList != null) files["IntList.kt"] = renderAotIntList(packageName, objectName)
     if (d.strList != null) files["StrList.kt"] = renderAotStrList(packageName, objectName)
+    if (d.strOptList != null) files["StrOptList.kt"] = renderAotStrOptList(packageName, objectName)
     for (type in d.dicts.keys) files["${aotDictClassName(type)}.kt"] = renderAotDict(packageName, objectName, type)
     for (type in d.nestedLists.keys) files["${aotDictClassName(type)}.kt"] = renderAotNestedList(packageName, objectName, type)
     return files
@@ -619,13 +641,14 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
         line("        val ${h}Release: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
     }
     d.free?.let { line("        val free: MethodHandle = rt.downcall(\"$it\", \"(J)V\")") }
-    d.strList?.let { s ->
-        line("        val strListNew: MethodHandle = rt.downcall(\"${s.new}\", \"(J)J\")")
-        line("        val strListLen: MethodHandle = rt.downcall(\"${s.len}\", \"(J)J\")")
-        line("        val strListGet: MethodHandle = rt.downcall(\"${s.get}\", \"(JJJJ)I\")")
-        line("        val strListSet: MethodHandle = rt.downcall(\"${s.set}\", \"(JJJJ)I\")")
-        line("        val strListRetain: MethodHandle = rt.downcall(\"${s.retain}\", \"(J)V\")")
-        line("        val strListRelease: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
+    for ((h, s) in listOf("strList" to d.strList, "strOptList" to d.strOptList)) {
+        if (s == null) continue
+        line("        val ${h}New: MethodHandle = rt.downcall(\"${s.new}\", \"(J)J\")")
+        line("        val ${h}Len: MethodHandle = rt.downcall(\"${s.len}\", \"(J)J\")")
+        line("        val ${h}Get: MethodHandle = rt.downcall(\"${s.get}\", \"(JJJJ)I\")")
+        line("        val ${h}Set: MethodHandle = rt.downcall(\"${s.set}\", \"(JJJJ)I\")")
+        line("        val ${h}Retain: MethodHandle = rt.downcall(\"${s.retain}\", \"(J)V\")")
+        line("        val ${h}Release: MethodHandle = rt.downcall(\"${s.release}\", \"(J)V\")")
     }
     for (f in d.functions) {
         line("        val f_${f.name}: MethodHandle = rt.downcall(\"${f.symbol}\", \"${aotDescriptor(f)}\")")
@@ -657,9 +680,10 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
         }
     }
     if (d.free != null) line("            \"free\" to free,")
-    if (d.strList != null) {
+    for ((h, s) in listOf("strList" to d.strList, "strOptList" to d.strOptList)) {
+        if (s == null) continue
         for (op in listOf("New", "Len", "Get", "Set", "Retain", "Release")) {
-            line("            \"strList$op\" to strList$op,")
+            line("            \"$h$op\" to $h$op,")
         }
     }
     for (f in d.functions) {
@@ -684,13 +708,13 @@ private fun renderAotFunction(f: AotFunction): String {
     }
     fun slot(k: Int): String = if (k == 0) "__out" else "__out + ${k * 8}L"
     val firstSlot = f.returns.runningFold(0) { k, t -> k + aotSlots(t) }
-    val strs = f.params.filter { it.type == "str" }.map { "__s_${it.name}" }
+    val strs = f.params.filter { it.type == "str" || it.type == "str_opt" }.map { "__s_${it.name}" }
     val args = f.params.map {
         val n = aotKotlinName(it.name)
         when (it.type) {
             "bool" -> "(if ($n) 1 else 0).toByte()"
-            "str" -> "__s_${it.name}.address, __s_${it.name}.length"
-            "f64_list", "i64_list", "int_list", "str_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> "$n.pointer()"
+            "str", "str_opt" -> "__s_${it.name}.address, __s_${it.name}.length"
+            "f64_list", "i64_list", "int_list", "str_list", "str_opt_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> "$n.pointer()"
             else -> n
         }
     } + (0 until f.returns.sumOf(::aotSlots)).map(::slot)
@@ -698,7 +722,9 @@ private fun renderAotFunction(f: AotFunction): String {
         val at = slot(firstSlot[i])
         when (t) {
             "str" -> "__h.rt.takeUtf8(__h.free, __h.rt.readLong($at), __h.rt.readLong(${slot(firstSlot[i] + 1)}))"
+            "str_opt" -> "__h.rt.takeUtf8Opt(__h.free, __h.rt.readLong($at), __h.rt.readLong(${slot(firstSlot[i] + 1)}))"
             "str_list" -> "StrList.owned(__h, __h.rt.readLong($at))"
+            "str_opt_list" -> "StrOptList.owned(__h, __h.rt.readLong($at))"
             "i64" -> "__h.rt.readLong($at)"
             "f64" -> "__h.rt.readDouble($at)"
             "bool" -> "__h.rt.readByte($at).toInt() != 0"
@@ -713,8 +739,9 @@ private fun renderAotFunction(f: AotFunction): String {
     sb.append("    /** `${f.name}`, the C symbol `${f.symbol}`. */\n")
     sb.append("    fun ${aotKotlinName(f.name)}($params)$result {\n")
     sb.append("        val __h = native()\n")
-    for (p in f.params.filter { it.type == "str" }) {
-        sb.append("        val __s_${p.name} = __h.rt.utf8(${aotKotlinName(p.name)})\n")
+    for (p in f.params.filter { it.type == "str" || it.type == "str_opt" }) {
+        val conv = if (p.type == "str_opt") "utf8Opt" else "utf8"
+        sb.append("        val __s_${p.name} = __h.rt.$conv(${aotKotlinName(p.name)})\n")
     }
     if (f.returns.isNotEmpty()) sb.append("        val __out = __h.rt.scratch()\n")
     sb.append("        val __rc = __h.f_${f.name}.invokeExact(${args.joinToString(", ")}) as Int\n")
@@ -1082,6 +1109,28 @@ private fun renderAotStrList(packageName: String, objectName: String): String {
     line("    }")
     line("}")
     return sb.toString()
+}
+
+/**
+ * `StrOptList.kt`: the Kotlin side of the `str_opt_list` handle, a `list[str | None]` (ABI version 6; leader decision of
+ * 2026-11-30, not owner-confirmed). The class of [renderAotStrList] with `String?` items: None is null, a new list holds
+ * Nones, and the items cross with `utf8Opt` / `takeUtf8Opt`.
+ */
+private fun renderAotStrOptList(packageName: String, objectName: String): String {
+    var t = renderAotStrList(packageName, objectName)
+    for ((a, b) in listOf(
+        "StrList" to "StrOptList", "strList" to "strOptList", "List<String>" to "List<String?>",
+        "operator fun get(index: Int): String {" to "operator fun get(index: Int): String? {",
+        "value: String)" to "value: String?)", "lib.rt.utf8(value)" to "lib.rt.utf8Opt(value)",
+        "lib.rt.takeUtf8(" to "lib.rt.takeUtf8Opt(", "`list[str]`" to "`list[str | None]`", "(abi_version 5)" to "(abi_version 6)",
+        "A list of [size] empty strings." to "A list of [size] Nones (null).", "(empty strings)" to "(all None)",
+        "[get] copies the item out as a Kotlin [String]; [set] copies a [String] in." to
+            "[get] copies the item out as a Kotlin [String], null for None; [set] copies a [String] or null in.",
+    )) {
+        check(a in t) { "StrOptList: `$a` is not in the StrList text" }
+        t = t.replace(a, b)
+    }
+    return t
 }
 
 /**

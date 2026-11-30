@@ -158,9 +158,10 @@ from typedpython.ir import Type
 ABI_VERSION = 6
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
               "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str")
+              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list")
 _TYPE_NAME = {Type.I64: "i64", Type.F64: "f64", Type.BOOL: "bool", Type.F64_ARRAY: "f64_list",
-              Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list"}
+              Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list",
+              Type.STR_OPT: "str_opt", Type.STR_OPT_LIST: "str_opt_list"}
 _C_TYPE = {"i64": "int64_t", "f64": "double", "bool": "uint8_t"}
 _PY_NAME = {"i64": "int", "f64": "float", "bool": "bool"}
 _ANN_TYPE = {"int": "i64", "float": "f64", "bool": "bool"}
@@ -180,10 +181,12 @@ _NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list
                  "str_list_list": (Type.STR_LIST_LIST, "str_list", "str")}           # (str rows: ABI version 5)
 _NESTED_PY = {"int_list_list": "int", "f64_list_list": "float", "str_list_list": "str"}
 _NESTED_OF_TYPE = {t: k for k, (t, _, _) in _NESTED_KINDS.items()}
-_HANDLE = (*_LIST_ELEMENT, *_DICT_KINDS, *_NESTED_KINDS, "str_list")     # the types passed as an opaque counted handle
-_RESERVED_EXPORTS = frozenset({"init", "shutdown", "last_error", "free", "f64_list", "i64_list", "int_list", "str_list",
+_HANDLE = (*_LIST_ELEMENT, *_DICT_KINDS, *_NESTED_KINDS, "str_list", "str_opt_list")
+_STRS = ("str", "str_opt")      # the scalars passed as UTF-8 bytes and a length (str_opt: NULL is None, ABI version 6)
+_STR_LISTS = ("str_list", "str_opt_list")       # the `tpa_str_list` handles     # the types passed as an opaque counted handle
+_RESERVED_EXPORTS = frozenset({"init", "shutdown", "last_error", "free", "f64_list", "i64_list", "int_list", "str_list", "str_opt_list",
                                *_DICT_KINDS})
-_RESERVED_EXPORT_PREFIXES = ("f64_list_", "i64_list_", "int_list_", "str_list_",
+_RESERVED_EXPORT_PREFIXES = ("f64_list_", "i64_list_", "int_list_", "str_list_", "str_opt_list_",
                              *(f"{k}_" for k in _DICT_KINDS))   # (covers *_list_list)
 _RESERVED_PREFIXES = ("tpa", "tpf", "tp")       # the runtime's own names (`tpa_...`, `tpf_...`, `tp_cleanup`)
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -402,6 +405,15 @@ def prefix_findings(prefix: str, rel: str) -> list[Finding]:
     return []
 
 
+def _is_str_opt(ann) -> bool:
+    """`str | None` or `None | str`."""
+    if not (isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr)):
+        return False
+    sides = (ann.left, ann.right)
+    return (any(isinstance(x, ast.Name) and x.id == "str" for x in sides)
+            and any(isinstance(x, ast.Constant) and x.value is None for x in sides))
+
+
 def _scalar_or_list(ann: ast.expr | None) -> str | None:
     """`int`, `float`, `bool`, `list[int]`, `list[float]`, `dict[int, int | float | bool]` as the vocabulary names; None for
     anything else."""
@@ -409,6 +421,11 @@ def _scalar_or_list(ann: ast.expr | None) -> str | None:
         return _ANN_TYPE[ann.id]
     if isinstance(ann, ast.Name) and ann.id == "str":
         return "str"                                                                    # ABI version 5
+    if _is_str_opt(ann):
+        return "str_opt"                                                                # ABI version 6
+    if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
+            and _is_str_opt(ann.slice)):
+        return "str_opt_list"                                                           # ABI version 6
     if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
             and isinstance(ann.slice, ast.Name) and ann.slice.id == "str"):
         return "str_list"                                                               # ABI version 5
@@ -680,7 +697,7 @@ class _Export:
     @property
     def uses_str(self) -> bool:
         """ABI version 5: a str or a list[str] in the signature."""
-        return any(t in ("str", "str_list", "str_list_list") or (t in _DICT_KINDS and "str" in _DICT_KINDS[t][:2])
+        return any(t in ("str", "str_list", "str_list_list", *_STRS, *_STR_LISTS) or (t in _DICT_KINDS and "str" in _DICT_KINDS[t][:2])
                    for t in [*(t for _, t in self.params), *self.returns])
 
     def c_params(self, p: str) -> list[str]:
@@ -688,13 +705,13 @@ class _Export:
         their length)."""
         out = []
         for name, t in self.params:
-            if t == "str":
+            if t in _STRS:
                 out += [f"const char *p_{mangle(name)}", f"int64_t p_{mangle(name)}_len"]
                 continue
             ct = f"{p}_{t} *" if t in _HANDLE else f"{_C_TYPE[t]} "
             out.append(f"{ct}p_{mangle(name)}")
         for nm, t in zip(self.out_names(), self.returns):
-            if t == "str":
+            if t in _STRS:
                 out += [f"char **{nm}", f"int64_t *{nm}_len"]
                 continue
             out.append(f"{p}_{t} **{nm}" if t in _HANDLE else f"{_C_TYPE[t]} *{nm}")
@@ -721,14 +738,14 @@ class _Export:
         for name, t in self.params:
             if name in self.tagged_params:
                 lines.append(f"    tpa_int a_{mangle(name)} TPA_UNUSED = TPA_INT_ZERO;")
-            elif t == "str":
+            elif t in _STRS:
                 lines.append(f"    tpa_str *a_{mangle(name)} = NULL;")
         for i, t in enumerate(self.returns):
-            if t == "str":
+            if t in _STRS:
                 lines.append(f"    tpa_str *r{i} = NULL;")
                 lines.append(f"    char *c{i} = NULL;")
                 lines.append(f"    int64_t n{i} = 0;")
-            elif t == "str_list":
+            elif t in _STR_LISTS:
                 lines.append(f"    tpa_str_list *r{i} = NULL;")
             elif t in _LIST_ELEMENT:
                 lines.append(f"    tpa_{_LIST_ELEMENT[t]}_list *r{i} = NULL;")
@@ -745,7 +762,7 @@ class _Export:
                 lines.append(f"    {_C_TYPE[t]} r{i} = 0;")
         outs = self.out_names()
         list_outs = [o for o, t in zip(outs, self.returns) if t in _HANDLE]
-        str_outs = [(o, i) for i, (o, t) in enumerate(zip(outs, self.returns)) if t == "str"]
+        str_outs = [(o, i) for i, (o, t) in enumerate(zip(outs, self.returns)) if t in _STRS]
 
         def failure(indent: str) -> list[str]:
             return ([f"{indent}*{o} = NULL;" for o in list_outs]
@@ -766,8 +783,9 @@ class _Export:
                 lines.append("        goto tp_done;")
                 lines.append("    }")
                 call_args.append(f"a_{mangle(name)}")
-            elif t == "str":
-                lines.append(f"    if (tpa_lib_str_in(p_{mangle(name)}, p_{mangle(name)}_len, \"{_c_escape(name)}\", "
+            elif t in _STRS:
+                fn_in = "tpa_lib_str_opt_in" if t == "str_opt" else "tpa_lib_str_in"
+                lines.append(f"    if ({fn_in}(p_{mangle(name)}, p_{mangle(name)}_len, \"{_c_escape(name)}\", "
                              f"&a_{mangle(name)}) != 0) {{")
                 lines.append("        rc = -1;")
                 lines += failure("        ")
@@ -789,7 +807,8 @@ class _Export:
             lines.append("        goto tp_done;")
             lines.append("    }")
         for o, i in str_outs:
-            lines.append(f"    if (tpa_lib_str_out(r{i}, &c{i}, &n{i}) != 0) {{")
+            fn_out = "tpa_lib_str_opt_out" if self.returns[i] == "str_opt" else "tpa_lib_str_out"
+            lines.append(f"    if ({fn_out}(r{i}, &c{i}, &n{i}) != 0) {{")
             lines.append("        rc = -1;")
             lines += failure("        ")
             lines.append("        goto tp_done;")
@@ -797,7 +816,7 @@ class _Export:
         for i, (o, t) in enumerate(zip(outs, self.returns)):
             if i in self.tagged_results:
                 lines.append(f"    *{o} = v{i};")
-            elif t == "str":
+            elif t in _STRS:
                 lines.append(f"    *{o} = c{i};")
                 lines.append(f"    *{o}_len = n{i};")
             elif t == "bool":
@@ -808,7 +827,7 @@ class _Export:
         for name, t in self.params:
             if name in self.tagged_params:
                 lines.append(f"    tpa_int_release(a_{mangle(name)});")
-            elif t == "str":
+            elif t in _STRS:
                 lines.append(f"    tpa_str_release(a_{mangle(name)});")
         for i in sorted(self.tagged_results):
             lines.append(f"    tpa_int_release(r{i});")
@@ -819,7 +838,7 @@ class _Export:
 
     def wrapper(self, p: str) -> list[str]:
         """The exported function: the null-handle checks, the call of the compiled function, the out values."""
-        if self.tagged_io or "str" in [*(t for _, t in self.params), *self.returns]:
+        if self.tagged_io or any(t in _STRS for t in [*(t for _, t in self.params), *self.returns]):
             return self.wrapper_tagged(p)       # (a str goes through conversions with one exit, as a TAGGED int)
         callee = f"tpf_{mangle(self.name)}"
         lines = [f"TPA_EXPORT int {p}_{mangle(self.name)}({', '.join(self.c_params(p)) or 'void'})", "{",
@@ -829,7 +848,7 @@ class _Export:
         for name, t in self.params:
             call_args.append(f"(p_{mangle(name)} != 0)" if t == "bool" else f"p_{mangle(name)}")
         for i, t in enumerate(self.returns):
-            if t == "str_list":
+            if t in _STR_LISTS:
                 lines.append(f"    tpa_str_list *r{i} = NULL;")
             elif t in _LIST_ELEMENT:
                 lines.append(f"    tpa_{_LIST_ELEMENT[t]}_list *r{i} = NULL;")
@@ -997,78 +1016,87 @@ def _nested_functions(p: str, kind: str) -> list[str]:
     ]
 
 
-def _str_functions(p: str, str_list: bool) -> list[str]:
-    """ABI version 5: `<p>_free` (only a library whose signatures use str or list[str] has it) and, where a signature
-    uses list[str], the `str_list` handle's functions: a `tpa_str_list` (its lock: tp_aot_str.h, Threads), each item
-    copied in and out as UTF-8."""
-    h = f"{p}_str_list"
+def _str_functions(p: str, kinds: list[str]) -> list[str]:
+    """ABI version 5: `<p>_free` (only a library whose signatures use a str has it) and, for each of `str_list` and
+    (ABI version 6) `str_opt_list` a signature uses, the handle's functions: a `tpa_str_list` (its lock: tp_aot_str.h,
+    Threads), each item copied in and out as UTF-8; in a `str_opt_list` a NULL item is None, and NULL in or out."""
     out = [
         f"TPA_EXPORT void {p}_free(void *p)",
         "{",
         "    free(p);",
         "}",
     ]
-    if not str_list:
-        return [*out, ""]
-    return [
-        *out,
-        f"TPA_EXPORT {h} *{h}_new(int64_t n)",
-        "{",
-        "    tpa_str_list *l = NULL;",
-        "    int64_t i;",
-        "    if (tpa_str_list__alloc(n < 0 ? 0 : n, &l) != 0) {",
-        "        return NULL;",
-        "    }",
-        "    for (i = 0; i < l->len; i++) {",
-        "        l->d[i] = &tpa_str__empty;           /* immortal: no count to take */",
-        "    }",
-        "    tpa_lib_clear_error();",
-        "    return l;",
-        "}",
-        f"TPA_EXPORT int64_t {h}_len(const {h} *l)",
-        "{",
-        "    return l == NULL ? 0 : l->len;",
-        "}",
-        f"TPA_EXPORT int {h}_get(const {h} *l, int64_t i, char **out, int64_t *out_len)",
-        "{",
-        "    tpa_str *s = NULL;",
-        "    int rc;",
-        "    *out = NULL;",
-        "    *out_len = 0;",
-        "    if (l == NULL) {",
-        '        return tpa_lib_null_handle("l");',
-        "    }",
-        f"    if (tpa_str_list_get(({h} *)l, i, &s) != 0) {{",
-        "        return -1;",
-        "    }",
-        "    rc = tpa_lib_str_out(s, out, out_len);",
-        "    tpa_str_release(s);",
-        "    return rc;",
-        "}",
-        f"TPA_EXPORT int {h}_set({h} *l, int64_t i, const char *s, int64_t s_len)",
-        "{",
-        "    tpa_str *v = NULL;",
-        "    int rc;",
-        "    if (l == NULL) {",
-        '        return tpa_lib_null_handle("l");',
-        "    }",
-        '    if (tpa_lib_str_in(s, s_len, "s", &v) != 0) {',
-        "        return -1;",
-        "    }",
-        "    rc = tpa_str_list_store(l, i, v);",
-        "    tpa_str_release(v);",
-        "    return rc;",
-        "}",
-        f"TPA_EXPORT void {h}_retain({h} *l)",
-        "{",
-        "    tpa_str_list_retain(l);",
-        "}",
-        f"TPA_EXPORT void {h}_release({h} *l)",
-        "{",
-        "    tpa_str_list_release(l);",
-        "}",
-        "",
-    ]
+    for kind in kinds:
+        opt = kind == "str_opt_list"
+        h = f"{p}_{kind}"
+        fill = "        l->d[i] = NULL;                     /* None */" if opt else \
+            "        l->d[i] = &tpa_str__empty;           /* immortal: no count to take */"
+        sin, sout = ("tpa_lib_str_opt_in", "tpa_lib_str_opt_out") if opt else ("tpa_lib_str_in", "tpa_lib_str_out")
+        out += [
+            f"TPA_EXPORT {h} *{h}_new(int64_t n)",
+            "{",
+            "    tpa_str_list *l = NULL;",
+            "    int64_t i;",
+            "    if (tpa_str_list__alloc(n < 0 ? 0 : n, &l) != 0) {",
+            "        return NULL;",
+            "    }",
+            "    for (i = 0; i < l->len; i++) {",
+            fill,
+            "    }",
+            "    tpa_lib_clear_error();",
+            "    return l;",
+            "}",
+            f"TPA_EXPORT int64_t {h}_len(const {h} *l)",
+            "{",
+            "    return l == NULL ? 0 : l->len;",
+            "}",
+            f"TPA_EXPORT int {h}_get(const {h} *l, int64_t i, char **out, int64_t *out_len)",
+            "{",
+            "    tpa_str *s = NULL;",
+            "    int rc;",
+            "    *out = NULL;",
+            "    *out_len = 0;",
+            "    if (l == NULL) {",
+            '        return tpa_lib_null_handle("l");',
+            "    }",
+            f"    if (tpa_str_list_get(({h} *)l, i, &s) != 0) {{",
+            "        return -1;",
+            "    }",
+            f"    rc = {sout}(s, out, out_len);",
+            "    tpa_str_release(s);",
+            "    return rc;",
+            "}",
+            f"TPA_EXPORT int {h}_set({h} *l, int64_t i, const char *s, int64_t s_len)",
+            "{",
+            "    tpa_str *v = NULL;",
+            "    int rc;",
+            "    if (l == NULL) {",
+            '        return tpa_lib_null_handle("l");',
+            "    }",
+            f'    if ({sin}(s, s_len, "s", &v) != 0) {{',
+            "        return -1;",
+            "    }",
+            "    rc = tpa_str_list_store(l, i, v);",
+            "    tpa_str_release(v);",
+            "    return rc;",
+            "}",
+            f"TPA_EXPORT void {h}_retain({h} *l)",
+            "{",
+            "    tpa_str_list_retain(l);",
+            "}",
+            f"TPA_EXPORT void {h}_release({h} *l)",
+            "{",
+            "    tpa_str_list_release(l);",
+            "}",
+        ]
+    return [*out, ""]
+
+
+def _str_lists_used(exports) -> list[str]:
+    """The `tpa_str_list` handles the signatures use: `str_list` (also as the rows of a `str_list_list`) and
+    `str_opt_list` (ABI version 6)."""
+    used = {t for e in exports for t in [*(t for _, t in e.params), *e.returns]}
+    return [k for k in _STR_LISTS if k in used or (k == "str_list" and "str_list_list" in used)]
 
 
 def _uses_str_list(exports) -> bool:
@@ -1191,8 +1219,7 @@ def _c_text(g, bodies: list[list[str]], exports: list[_Export], p: str) -> str:
     ]
     out += [f"typedef tpa_dict {p}_{k};" for k in _dict_kinds_used(exports)]     # tier S2b, ABI version 3
     out += [f"typedef tpa_obj_list {p}_{k};" for k in _nested_kinds_used(exports)]     # ABI version 4
-    if _uses_str_list(exports):
-        out.append(f"typedef tpa_str_list {p}_str_list;")                             # ABI version 5
+    out += [f"typedef tpa_str_list {p}_{k};" for k in _str_lists_used(exports)]     # ABI version 5 (6: str_opt_list)
     out += g.emit_str_lits()            # tier S1: the immortal literals of the functions' str values
     out += [g.prototype(f) for f in g.fns.values()]
     out.append("")
@@ -1208,7 +1235,7 @@ def _c_text(g, bodies: list[list[str]], exports: list[_Export], p: str) -> str:
     for k in _nested_kinds_used(exports):
         out += _nested_functions(p, k)
     if any(e.uses_str for e in exports):
-        out += _str_functions(p, _uses_str_list(exports))
+        out += _str_functions(p, _str_lists_used(exports))
     out += [
         f"TPA_EXPORT int {p}_init(void)",
         "{",
@@ -1401,6 +1428,12 @@ _HEADER_STR = """\
  *   allows and UTF-8 does not) fails the call with the UnicodeEncodeError of the source language. On failure *out is
  *   NULL and *out_len 0, and nothing needs freeing.
 """
+_HEADER_STR_OPT = """\
+ *   str | None (ABI version 6) is a str whose None is a NULL pointer with length 0: an argument NULL with s_len 0 is
+ *   None (any other pointer, also with length 0, is a str, so "" is a non-NULL pointer and length 0); a result None is
+ *   *out NULL and *out_len 0, and a str result is never NULL. list[str | None] is {name}_str_opt_list, with the
+ *   functions and the lock of list[str]; _new(n) makes n Nones, and _get / _set carry None as NULL in the same way.
+"""
 _HEADER_STR_LIST = """\
  *   list[str] is {name}_str_list, an opaque reference-counted handle with the ownership rules of the lists.
  *   _new(n) makes n empty strings (an empty list for n < 0) and clears the error record; _len(l) is the length (0 for
@@ -1433,10 +1466,13 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
         top = top.replace(_HEADER_LISTS_END, _HEADER_NESTED.format(name=p, kinds=", ".join(f"{p}_{k}" for k in nested))
                           + _HEADER_LISTS_END)
     strs = any(e.uses_str for e in exports)
-    str_list = _uses_str_list(exports)
-    if strs:                            # ABI version 5
-        top = top.replace(_HEADER_LISTS_END, _HEADER_STR.format(name=p, lists=f", {p}_str_list" if str_list else "")
-                          + (_HEADER_STR_LIST.format(name=p) if str_list else "") + _HEADER_LISTS_END)
+    str_lists = _str_lists_used(exports)
+    str_list = "str_list" in str_lists
+    str_opt_list = "str_opt_list" in str_lists
+    if strs:                            # ABI version 5 (6: str | None, list[str | None])
+        top = top.replace(_HEADER_LISTS_END, _HEADER_STR.format(name=p, lists="".join(f", {p}_{k}" for k in str_lists))
+                          + (_HEADER_STR_LIST.format(name=p) if str_list else "")
+                          + (_HEADER_STR_OPT.format(name=p) if str_opt_list else "") + _HEADER_LISTS_END)
     if tagged:
         assert _HEADER_INT_OLD in top
         top = top.replace(_HEADER_INT_OLD, _HEADER_INT_NEW)
@@ -1463,6 +1499,8 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
         out.append(f"typedef struct {p}_{k} {p}_{k};    /* list[list[{py}]], opaque */")
     if str_list:
         out.append(f"typedef struct {p}_str_list {p}_str_list;    /* list[str], opaque */")
+    if str_opt_list:
+        out.append(f"typedef struct {p}_str_opt_list {p}_str_opt_list;    /* list[str | None], opaque */")
     out.append("")
     for e in exports:
         returns = ", ".join(e.returns) or "None"
@@ -1548,6 +1586,20 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
                 "/* one more owner / one owner less (NULL is a no-op); the last release frees */",
                 f"{up}_API void {h}_retain({h} *l);",
                 f"{up}_API void {h}_release({h} *l);", ""]
+    if str_opt_list:
+        h = f"{p}_str_opt_list"
+        out += ["/* list[str | None]: n items, all None (an empty list for n < 0); NULL with a MemoryError record on failure */",
+                f"{up}_API {h} *{h}_new(int64_t n);",
+                "/* the length (0 for NULL) */",
+                f"{up}_API int64_t {h}_len(const {h} *l);",
+                "/* l[i] as UTF-8 into *out (free it with " + f"{p}_free" + "), or NULL with *out_len 0 for None: 0, or -1 with",
+                " * an IndexError or UnicodeEncodeError record (*out NULL then) */",
+                f"{up}_API int {h}_get(const {h} *l, int64_t i, char **out, int64_t *out_len);",
+                "/* l[i] = s, NULL with s_len 0 being None: 0, or -1 with an IndexError, UnicodeDecodeError or TypeError record */",
+                f"{up}_API int {h}_set({h} *l, int64_t i, const char *s, int64_t s_len);",
+                "/* one more owner / one owner less (NULL is a no-op); the last release frees */",
+                f"{up}_API void {h}_retain({h} *l);",
+                f"{up}_API void {h}_release({h} *l);", ""]
     out += ["#ifdef __cplusplus", "}", "#endif", "", f"#endif /* {guard} */", ""]
     return "\n".join(out)
 
@@ -1572,6 +1624,9 @@ def _description(p: str, exports: list[_Export]) -> dict:
                                                               "release")}} for k in dicts}
     if any(e.uses_str for e in exports):    # ABI version 5
         out["runtime"]["free"] = f"{p}_free"
+    if "str_opt_list" in _str_lists_used(exports):     # ABI version 6
+        lists["str_opt_list"] = {"element": "str_opt", **{op: f"{p}_str_opt_list_{op}" for op in (
+            "new", "len", "get", "set", "retain", "release")}}
     if _uses_str_list(exports):
         lists["str_list"] = {"element": "str", **{op: f"{p}_str_list_{op}" for op in ("new", "len", "get", "set", "retain",
                                                                                       "release")}}
@@ -1658,11 +1713,13 @@ class _Plan:
             ok = (all((isinstance(q, ir.Param) and q.type in CTYPE and q.cls is None)
                       or (isinstance(q, ir.Param) and q.type is Type.DICT and _boundary_dict(q.kinds))
                       or (isinstance(q, ir.Param) and q.type in _NESTED_OF_TYPE)
-                      or (isinstance(q, ir.Param) and q.type in (Type.STR, Type.STR_LIST))
+                      or (isinstance(q, ir.Param) and q.type in (Type.STR, Type.STR_LIST, Type.STR_OPT,
+                                                                  Type.STR_OPT_LIST))
                       or (isinstance(q, ir.ArrayParam) and q.type in LIST and q.buffer is None) for q in fn.params)
                   and (fn.returns in CTYPE or fn.returns in LIST or fn.returns is Type.NONE
                        or (fn.returns is Type.DICT and _boundary_dict(fn.return_kinds))
-                       or fn.returns in _NESTED_OF_TYPE or fn.returns in (Type.STR, Type.STR_LIST)
+                       or fn.returns in _NESTED_OF_TYPE
+                       or fn.returns in (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)
                        or (kinds is not None and all(k in CTYPE or k is Type.STR for k in kinds))))
             if not ok:
                 found.append(_finding(rel, node.lineno, "aot/export", name,
@@ -1697,10 +1754,10 @@ def _str_list_resize(fn: ir.Function, fns: dict) -> str | None:
     rule of a row of a boundary list of lists (`_row_read_only`: no resize, no other name, passed only to callees that
     keep it), and the parameter is not put into another list (a display or a store, which another name could resize)."""
     for i, q in enumerate(fn.params):
-        if not (isinstance(q, ir.Param) and q.type is Type.STR_LIST):
+        if not (isinstance(q, ir.Param) and q.type in (Type.STR_LIST, Type.STR_OPT_LIST)):
             continue
         if not _row_read_only(fns, fn.name, i, set()):
-            return f"the length of its list[str] parameter `{q.name}` may change"
+            return f"the length of its {q.type.value} parameter `{q.name}` may change"
         for parent, _, n in _all_nodes(fn):
             if isinstance(n, ir.ListListDisplay) and q.name in n.rows:
                 return f"its list[str] parameter `{q.name}` is put into another list"
