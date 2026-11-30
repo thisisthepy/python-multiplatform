@@ -1668,6 +1668,10 @@ fun iosTrustRemoveRoots(device: String) {
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
     val fixture = iosTrustFixtureDir
     environment("SIMCTL_CHILD_PMP_TLS_FIXTURE", fixture.absolutePath)
+    // In KGP's default standalone mode the test process is spawned without the simulator's own
+    // services, and SecTrustEvaluateWithError fails with errSecInternalComponent (-26276): trustd is
+    // not reachable. doFirst below boots the device, so the tests run on the booted simulator.
+    standalone.set(false)
     doFirst {
         val device = (this as org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest).device.get()
         runCatching { iosTrustRun("xcrun", "simctl", "boot", device) } // already booted is fine

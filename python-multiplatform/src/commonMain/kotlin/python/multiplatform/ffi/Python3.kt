@@ -52,6 +52,7 @@ object Python3 {
             // does its work at most once per process, so arriving here repeatedly is free.
             PythonPayload.installStagedRootsOnStartup()
             installBuiltinCompiledOnce()
+            python.multiplatform.env.SystemTrust.installOnce()
             PythonDevAgent.startIfRequested()
             return
         }
@@ -90,6 +91,8 @@ object Python3 {
         // `compiled` becomes a builtin name here (docs/SPEC.md N-7). Needs the GIL, so it comes
         // after the parking above and goes through exec()'s withPython/withGIL.
         installBuiltinCompiledOnce()
+        // iOS verifies TLS through Security.framework (#550); a no-op on every other platform.
+        python.multiplatform.env.SystemTrust.installOnce()
         // The consumer's own Python code goes on sys.path here: after Py_Initialize() built the
         // list (nothing can add to it before that point) and before this function returns, so
         // before any import a caller can reach. `PYTHONHOME` above is the *standard library* and
