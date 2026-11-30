@@ -525,3 +525,47 @@ jobs:
           -PpythonxComposeWheel="$WHEEL_DIR"
           -Porg.gradle.java.installations.paths="$GRAALVM_HOME"
           --console=plain
+
+  # #191 "sample/: one build per path": the sample app on the fork's two extra desktop paths (macOS).
+  # The JVM path is `:sample:run`; nothing else in CI builds :sample, so this job is also its compile check.
+  # Kotlin/Native: the macosArm64 executable in the fork's AppKit window. GraalVM: the same App() as a
+  # native image in the fork's AWT-free window (`-Psample.desktopOutput=NativeImage`), run for a few
+  # seconds with JAVA_HOME removed; it exits 0 only when Compose content was presented.
+  sample-desktop-paths:
+    name: Sample on the fork's desktop paths (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21 (Gradle)
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'zulu'
+          cache: 'gradle'
+
+      - name: Setup Liberica NIK 25
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'liberica'
+          set-java-home: 'false'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Kotlin/Native executable
+        run: ./gradlew :sample:linkDebugExecutableMacosArm64 --console=plain
+
+      - name: GraalVM native image (AWT-free window)
+        run: >
+          ./gradlew :sample:packageNativeImage
+          -Psample.desktopOutput=NativeImage
+          -Porg.gradle.java.installations.paths="$GRAALVM_HOME"
+          --console=plain
+
+      - name: Run the native image
+        run: |
+          image=$(find sample/build -type f -perm -u+x -path '*native*' ! -name '*.dylib' ! -name '*.so' | head -1)
+          test -n "$image" || { echo "no native image under sample/build"; exit 1; }
+          echo "image: $image"
+          env -u JAVA_HOME SAMPLE_RUN_SECONDS=5 "$image"
