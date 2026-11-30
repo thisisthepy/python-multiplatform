@@ -532,7 +532,6 @@ def test_a_view_does_not_cross_the_library_boundary(tmp_path, sig):
     assert {f.rule for f in e.value.findings} == {"aot/export"} and "(KeysView[int]) is outside" in found[0], found
 
 OUTSIDE = {
-    "str_str": "d: dict[str, str]) -> int:\n    return len(d)",
     "bool_key": "d: dict[bool, int]) -> int:\n    return len(d)",
     "dict_value": "d: dict[int, dict[int, int]]) -> int:\n    return len(d)",
     "set": "d: set[int]) -> int:\n    return len(d)",

@@ -545,7 +545,6 @@ def f(d: dict[int, str], k: int) -> None:
 
 
 OUTSIDE = {
-    "str_str": "d: dict[str, str]) -> int:\n    return len(d)",
     "str_opt_value": "d: dict[int, str | None]) -> int:\n    return len(d)",
     "str_list_value": "d: dict[str, list[int]]) -> int:\n    return len(d)",
     "bool_key": "d: dict[bool, str]) -> int:\n    return len(d)",

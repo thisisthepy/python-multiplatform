@@ -507,6 +507,32 @@ class AotLibraryBindingsTest {
         }
     }
 
+    @Test
+    fun aStrToStrDictCarriesTwoStrsBothWays() {
+        val json = withStrDicts()
+            .replace("\"dict_i64_str\": {", "\"dict_str_str\": {\"key\": \"str\", \"value\": \"str\", \"new\": \"kit_dict_str_str_new\", \"set\": \"kit_dict_str_str_set\", \"get\": \"kit_dict_str_str_get\", \"contains\": \"kit_dict_str_str_contains\", \"next\": \"kit_dict_str_str_next\", \"len\": \"kit_dict_str_str_len\", \"retain\": \"kit_dict_str_str_retain\", \"release\": \"kit_dict_str_str_release\"},\n    \"dict_i64_str\": {")
+            .replace("\"returns\": [\"dict_i64_str\"]}", "\"returns\": [\"dict_i64_str\"]},\n{\"name\": \"env\", \"symbol\": \"kit_env\", \"line\": 56, \"params\": [{\"name\": \"d\", \"type\": \"dict_str_str\"}, {\"name\": \"k\", \"type\": \"str\"}], \"returns\": [\"str\"]}")
+        val files = render(json = json)
+        assertTrue("DictStrStr.kt" in files.keys, files.keys.toString())
+        val kit = files.getValue("Kit.kt")
+        assertTrue(kit.contains("    fun env(d: DictStrStr, k: String): String {"), kit)
+        for ((symbol, descriptor) in mapOf(
+            "kit_dict_str_str_set" to "(JJJJJ)I", "kit_dict_str_str_get" to "(JJJJJ)I",
+            "kit_dict_str_str_contains" to "(JJJ)I", "kit_dict_str_str_next" to "(JJJJJJ)I", "kit_env" to "(JJJJJ)I",
+        )) {
+            assertTrue(kit.contains("rt.downcall(\"$symbol\", \"$descriptor\")"), "$symbol should be bound as $descriptor:\n$kit")
+        }
+        val s = files.getValue("DictStrStr.kt")
+        assertTrue(s.contains("operator fun get(key: String): String? {"), s)
+        assertTrue(s.contains("lib.dictStrStrGet.invokeExact(p, __k.address, __k.length, out, out + 8L) as Int"), s)
+        assertTrue(s.contains("lib.dictStrStrNext.invokeExact(p, s, s + 8L, s + 16L, s + 24L, s + 32L) as Int"), s)
+        assertTrue(s.contains("val k: String = lib.rt.takeUtf8(lib.free, lib.rt.readLong(s + 8L), lib.rt.readLong(s + 8L + 8L))"), s)
+        assertTrue(s.contains("out[k] = lib.rt.takeUtf8(lib.free, lib.rt.readLong(s + 24L), lib.rt.readLong(s + 24L + 8L))"), s)
+        assertTrue(s.contains("lib.dictStrStrSet.invokeExact(pointer, __k.address, __k.length, __v.address, __v.length) as Int"), s)
+        assertTrue(s.contains("`dict[str, str]`"), s)
+        assertFalse(s.contains(".invoke("), "no inexact invoke")
+    }
+
     // --- str | None and list[str | None] (abi_version 6) ------------------------------------------------
 
     private val strOptFunctions = ",\n" + """
