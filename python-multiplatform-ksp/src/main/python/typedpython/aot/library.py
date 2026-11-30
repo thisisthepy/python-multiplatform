@@ -158,7 +158,8 @@ from typedpython.ir import Type
 ABI_VERSION = 6
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
               "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
-              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str")
+              "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str",
+              "str_opt_list_list")
 _TYPE_NAME = {Type.I64: "i64", Type.F64: "f64", Type.BOOL: "bool", Type.F64_ARRAY: "f64_list",
               Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list",
               Type.STR_OPT: "str_opt", Type.STR_OPT_LIST: "str_opt_list"}
@@ -179,9 +180,15 @@ _DICT_KINDS = {"dict_i64_i64": ("i64", "i64", "TPA_DK_INT", "TPA_DV_INT"),
 _PY_ANY = {**_PY_NAME, "str": "str"}
 # ABI version 4: the lists of lists that cross the boundary: the IR type, the row's boundary type and runtime kind
 _NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list_list": (Type.F64_LIST_LIST, "f64_list", "f64"),
-                 "str_list_list": (Type.STR_LIST_LIST, "str_list", "str")}           # (str rows: ABI version 5)
-_NESTED_PY = {"int_list_list": "int", "f64_list_list": "float", "str_list_list": "str"}
+                 "str_list_list": (Type.STR_LIST_LIST, "str_list", "str"),           # (str rows: ABI version 5)
+                 "str_opt_list_list": (Type.STR_OPT_LIST_LIST, "str_opt_list", "str")}  # (ABI version 6)
+_NESTED_PY = {"int_list_list": "int", "f64_list_list": "float", "str_list_list": "str", "str_opt_list_list": "str | None"}
 _NESTED_OF_TYPE = {t: k for k, (t, _, _) in _NESTED_KINDS.items()}
+# the parameter types of the boundary as the aot/export refusal names them (VOCABULARY in source spelling)
+_BOUNDARY_SHOWN = ("int, float, bool, str, str | None, list[int], list[float], list[str], list[str | None], "
+                   "list[list[int]], list[list[float]], list[list[str]], list[list[str | None]], dict[int, int], "
+                   "dict[int, float], dict[int, bool], dict[int, str], dict[str, int], dict[str, float], "
+                   "dict[str, bool], dict[str, str]")
 _HANDLE = (*_LIST_ELEMENT, *_DICT_KINDS, *_NESTED_KINDS, "str_list", "str_opt_list")
 _STRS = ("str", "str_opt")      # the scalars passed as UTF-8 bytes and a length (str_opt: NULL is None, ABI version 6)
 _STR_LISTS = ("str_list", "str_opt_list")       # the `tpa_str_list` handles     # the types passed as an opaque counted handle
@@ -435,6 +442,10 @@ def _scalar_or_list(ann: ast.expr | None) -> str | None:
         return "i64_list" if ann.slice.id == "int" else "f64_list"
     if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
             and isinstance(ann.slice, ast.Subscript) and isinstance(ann.slice.value, ast.Name)
+            and ann.slice.value.id == "list" and _is_str_opt(ann.slice.slice)):
+        return "str_opt_list_list"                                                      # ABI version 6
+    if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
+            and isinstance(ann.slice, ast.Subscript) and isinstance(ann.slice.value, ast.Name)
             and ann.slice.value.id == "list" and isinstance(ann.slice.slice, ast.Name)
             and ann.slice.slice.id in ("int", "float", "str")):
         return {"int": "int_list_list", "float": "f64_list_list", "str": "str_list_list"}[ann.slice.slice.id]   # v4, v5
@@ -508,9 +519,8 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
         if problems:
             found.append(_finding(rel, fn.lineno, "aot/export", name,
                                   f"`{name}` cannot be exported: {', '.join(problems)} is outside the library "
-                                  "boundary (parameters int, float, bool, list[int], list[float], dict[int, int], "
-                                  "dict[int, float], dict[int, bool], list[list[int]], list[list[float]], str, list[str], list[list[str]]; the result None, one of "
-                                  "those, or a tuple of int, float, bool and str)", name))
+                                  f"boundary (parameters {_BOUNDARY_SHOWN}; the result None, one of those, or a tuple "
+                                  "of int, float, bool and str)", name))
             continue
         valid[name] = fn
     return found, valid
@@ -698,7 +708,7 @@ class _Export:
     @property
     def uses_str(self) -> bool:
         """ABI version 5: a str or a list[str] in the signature."""
-        return any(t in ("str", "str_list", "str_list_list", *_STRS, *_STR_LISTS) or (t in _DICT_KINDS and "str" in _DICT_KINDS[t][:2])
+        return any(t in ("str", "str_list", "str_list_list", "str_opt_list_list", *_STRS, *_STR_LISTS) or (t in _DICT_KINDS and "str" in _DICT_KINDS[t][:2])
                    for t in [*(t for _, t in self.params), *self.returns])
 
     def c_params(self, p: str) -> list[str]:
@@ -1097,11 +1107,11 @@ def _str_lists_used(exports) -> list[str]:
     """The `tpa_str_list` handles the signatures use: `str_list` (also as the rows of a `str_list_list`) and
     `str_opt_list` (ABI version 6)."""
     used = {t for e in exports for t in [*(t for _, t in e.params), *e.returns]}
-    return [k for k in _STR_LISTS if k in used or (k == "str_list" and "str_list_list" in used)]
+    return [k for k in _STR_LISTS if k in used or f"{k}_list" in used]      # (the rows of a list of them)
 
 
 def _uses_str_list(exports) -> bool:
-    return any(t in ("str_list", "str_list_list") for e in exports for t in [*(t for _, t in e.params), *e.returns])
+    return any(t in ("str_list", "str_list_list", "str_opt_list_list") for e in exports for t in [*(t for _, t in e.params), *e.returns])
 
 
 def _nested_kinds_used(exports) -> list[str]:

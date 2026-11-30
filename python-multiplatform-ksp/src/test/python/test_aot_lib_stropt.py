@@ -355,13 +355,3 @@ def f(xs: list[str | None]) -> None:
     with pytest.raises(aot.AotError) as e:
         aot.generate_library(src, exports=["f"], prefix="w")
     assert [f.rule for f in e.value.findings] == ["aot/library-resize"]
-
-
-def test_a_list_of_lists_of_optional_str_stays_outside(tmp_path):
-    src = write(tmp_path, '''
-def f(m: list[list[str | None]]) -> int:
-    return len(m)
-''')
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(src, exports=["f"], prefix="w")
-    assert {f.rule for f in e.value.findings} <= {"aot/export", "aot/library-str"}

@@ -185,3 +185,17 @@ def f(m: list[list[str | None]]) -> int:
     with pytest.raises(aot.AotError) as e:
         aot.generate_library(src, exports=["f"], prefix="w")
     assert [f.rule for f in e.value.findings] == ["aot/library-nested-write"]
+
+
+def test_the_export_refusal_names_every_boundary_type(tmp_path):
+    """The aot/export message lists the parameter types of ABI version 6, the VOCABULARY in source spelling."""
+    src = write(tmp_path, '''
+def f(b: bytes) -> int:
+    return len(b)
+''')
+    with pytest.raises(aot.AotError) as e:
+        aot.generate_library(src, exports=["f"], prefix="m")
+    msg = e.value.findings[0].message
+    for t in ("str | None", "list[str | None]", "list[list[str | None]]", "dict[int, str]", "dict[str, int]",
+              "dict[str, float]", "dict[str, bool]", "dict[str, str]", "list[list[str]]"):
+        assert t in msg, (t, msg)

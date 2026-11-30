@@ -735,6 +735,26 @@ class AotLibraryBindingsTest {
     }
 
     @Test
+    fun aListOfStrOptListsHasStrOptListRows() {
+        val withRows = withStrOpt().replace(
+            "{\"name\": \"echo\"",
+            "{\"name\": \"present\", \"symbol\": \"kit_present\", \"line\": 60, \"params\": [{\"name\": \"m\", \"type\": \"str_opt_list_list\"}], \"returns\": [\"i64\"]},\n        {\"name\": \"echo\"",
+        ).let {
+            val end = Regex("""}\s*}\s*$""").find(it) ?: error("no end")
+            it.substring(0, end.range.first) + "},\n  \"nested_lists\": {\n" + nestedEntry("str_opt_list_list", "str_opt_list") + "\n  }\n}"
+        }
+        val files = render(json = withRows)
+        assertTrue(files.containsKey("StrOptListList.kt"), files.keys.toString())
+        val l = files.getValue("StrOptListList.kt")
+        assertTrue(l.contains("operator fun get(index: Int): StrOptList {"), l)
+        assertTrue(l.contains("fun toList(): List<List<String?>> {"), l)
+        assertTrue(l.contains("fun of(rows: List<List<String?>>): StrOptListList {"), l)
+        assertTrue(l.contains("`list[list[str | None]]`"), l)
+        assertTrue(files.getValue("Kit.kt").contains("    fun present(m: StrOptListList): Long {"))
+        assertFailsWith<GradleException> { parseAotLibraryDescription(withRows.replace(strOptListEntry + ",", "")) }
+    }
+
+    @Test
     fun aListOfStrListsHasStrListRows() {
         val withRows = withStr().replace(
             "\"name\": \"upper_all\"",

@@ -1783,6 +1783,12 @@ typedef int (*tpa_row_cmp_fn)(const void *a, const void *b, int op);
 static TPA_UNUSED int tpa__row_repr_int(const void *r, tpa_str **out) { return tpa_int_list_repr((const tpa_int_list *)r, out); }
 static TPA_UNUSED int tpa__row_repr_f64(const void *r, tpa_str **out) { return tpa_f64_list_repr((const tpa_f64_list *)r, out); }
 static TPA_UNUSED int tpa__row_repr_str(const void *r, tpa_str **out) { return tpa_str_list_repr((tpa_str_list *)r, out); }
+static TPA_UNUSED int tpa_str_opt_list_repr(tpa_str_list *l, tpa_str **out);
+/* #443: a row of `str | None` items, None printed as None */
+static TPA_UNUSED int tpa__row_repr_str_opt(const void *r, tpa_str **out)
+{
+    return tpa_str_opt_list_repr((tpa_str_list *)r, out);
+}
 static TPA_UNUSED int tpa__row_cmp_int(const void *a, const void *b, int op)
 {
     return tpa_int_list_cmp((const tpa_int_list *)a, (const tpa_int_list *)b, op);

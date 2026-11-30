@@ -144,6 +144,9 @@ def _row_of_spelling(spelled: str) -> str | None:
     for t in ("int", "float", "str"):
         if s == f"list[list[{t}]]":
             return f"list[{t}]"
+    for o in ("str|None", "None|str", "Optional[str]", "typing.Optional[str]"):    # #443: rows of `str | None`
+        if s == f"list[list[{o}]]":
+            return "list[str | None]"
     return None
 
 
