@@ -234,11 +234,13 @@ val aotJdk25 = javaToolchains.launcherFor {
     vendor.set(JvmVendorSpec.BELLSOFT)
 }
 val aotMainClass = "fixture.aot.AotNativeImageMainKt"
+// The scenarios of AotNativeImageMain.kt (its `scenarios` list); change both together.
+val aotScenarios = 34
 val aotNativeDir = layout.buildDirectory.dir("native/aot-fixture")
 
 tasks.register<JavaExec>("aotNativeJvm") {
     group = "verification"
-    description = "Runs AotNativeImageMain on JDK 25: the 31 scenarios outside JUnit, before a native image is built from it."
+    description = "Runs AotNativeImageMain on JDK 25: the $aotScenarios scenarios outside JUnit, before a native image is built from it."
     onlyIf("AOT library: ${skipReason ?: "enabled"}") { skipReason == null }
     dependsOn(
         aotTestCompilation.compileTaskProvider,
@@ -297,7 +299,7 @@ val aotNativeCompile by tasks.registering(Exec::class) {
 
 tasks.register<Exec>("aotNativeRun") {
     group = "verification"
-    description = "Runs the AOT native image on its own (no JAVA_HOME, no PYTHONHOME) and requires 31 of 31 scenarios to pass and no libjvm or libpython."
+    description = "Runs the AOT native image on its own (no JAVA_HOME, no PYTHONHOME) and requires $aotScenarios of $aotScenarios scenarios to pass and no libjvm or libpython."
     onlyIf("AOT library: ${skipReason ?: "enabled"}") { skipReason == null }
     dependsOn(aotNativeCompile)
     val dir = aotNativeDir
@@ -315,7 +317,7 @@ tasks.register<Exec>("aotNativeRun") {
         val out = captured.toString()
         val summary = out.lineSequence().lastOrNull { it.startsWith("AOT_NATIVE_IMAGE:") }
             ?: throw GradleException("the native image printed no AOT_NATIVE_IMAGE summary")
-        if (summary != "AOT_NATIVE_IMAGE: 31 passed, 0 failed of 31") {
+        if (summary != "AOT_NATIVE_IMAGE: $aotScenarios passed, 0 failed of $aotScenarios") {
             throw GradleException("AOT fixture in the native image: $summary")
         }
         if ("mac" in System.getProperty("os.name").lowercase()) {
