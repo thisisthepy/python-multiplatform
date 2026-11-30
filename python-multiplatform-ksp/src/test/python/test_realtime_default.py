@@ -59,7 +59,7 @@ def test_a_tuple_is_refused_as_a_cpython_object(tmp_path):
     msg = refused(tmp_path, '''
         @compiled
         @realtime
-        def step(a: int, b: int) -> object:
+        def step(a: int, b: int) -> tuple[int, int]:
             return (a, b)
     ''')
     assert "m.py:8:" in msg and "CPython object" in msg, msg
@@ -67,7 +67,7 @@ def test_a_tuple_is_refused_as_a_cpython_object(tmp_path):
 
 def test_a_call_to_an_interpreted_function_is_refused(tmp_path):
     msg = refused(tmp_path, '''
-        def helper(x):
+        def helper(x: int) -> int:
             return x
 
 
@@ -101,6 +101,7 @@ def test_an_instance_of_a_compiled_class_is_refused(tmp_path):
         @compiled
         class P:
             __slots__ = ("x",)
+            x: float
 
             def __init__(self, x: float) -> None:
                 self.x = x
@@ -110,9 +111,9 @@ def test_an_instance_of_a_compiled_class_is_refused(tmp_path):
         @realtime
         def step(x: float) -> float:
             p = P(x)
-            return p.x
+            return x
     ''')
-    assert "m.py:16:" in msg and "`P`" in msg and "CPython object" in msg, msg
+    assert "m.py:17:" in msg and "`P`" in msg and "CPython object" in msg, msg
 
 
 def test_a_marked_function_left_interpreted_is_refused_with_the_reason(tmp_path):
@@ -132,7 +133,7 @@ def test_a_marked_function_left_interpreted_is_refused_with_the_reason(tmp_path)
 def test_a_module_without_the_marker_is_unchanged(tmp_path):
     r = build(tmp_path, '''
         @compiled
-        def step(n: int) -> object:
+        def step(n: int) -> tuple[int, int]:
             return (n, n)
     ''')
     assert r.extension is not None

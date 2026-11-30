@@ -73,19 +73,10 @@ def _own_nodes(st):
         yield from _nodes(v)
 
 
-def check(module: ir.Module, program, plan, only: set[str] | None = None) -> list[Finding]:
-    """The `aot/realtime` findings of the marked functions of `program` in the verified `module`; `plan` is the
-    allocation plan (`alloc.analyze_alloc`); `only` (a library: the functions it compiles) limits the marked roots."""
-    if not program.realtime:
-        return []
+def _walk(module: ir.Module, roots, bodies, classify, report) -> None:
+    """Walk the call tree of each root through `ir.Call.function`; `classify(fn_name, node)` gives what a node makes
+    (None: nothing refused); `report(line, root, fn_name, what)`."""
     fns = {f.name: f for f in module.functions}
-    bodies = program.bodies()
-    heap: dict[tuple[str, str], str] = {}          # (function, class) -> its heap strategy (the plan has no statement lines)
-    for s in plan.sites:
-        if s.strategy in ("heap-rc", "heap-gc") and heap.get((s.fn_name, s.cls_name)) != "heap-gc":
-            heap[(s.fn_name, s.cls_name)] = s.strategy
-    out: list[Finding] = []
-    seen: set[tuple[int, str]] = set()
 
     def line_of(fn_name: str, st) -> int:
         node = bodies.get(fn_name)
@@ -96,17 +87,7 @@ def check(module: ir.Module, program, plan, only: set[str] | None = None) -> lis
                 return stmts[number].lineno
         return fns[fn_name].source_line
 
-    def report(line: int, root: str, fn_name: str, what: str) -> None:
-        if (line, what) in seen:
-            return
-        seen.add((line, what))
-        where = "" if fn_name == root else f" in `{fn_name}`, which it calls,"
-        out.append(Finding(program.rel, line, "error", None, "aot/realtime", root,
-                           f"`{root}` is marked @realtime, but{where} this line makes {what}", root))
-
-    for root in sorted(program.realtime, key=program.realtime.get):
-        if only is not None and root not in only:
-            continue
+    for root in roots:
         todo, done = [root], set()
         while todo:
             name = todo.pop()
@@ -116,18 +97,105 @@ def check(module: ir.Module, program, plan, only: set[str] | None = None) -> lis
             for st in _top_statements(fns[name].body):
                 line = line_of(name, st)
                 for n in _own_nodes(st):
-                    kind = type(n).__name__
-                    if kind in _ALLOC:
-                        report(line, root, name, _ALLOC[kind])
-                    elif kind in _INTERPRETER:
-                        report(line, root, name, _INTERPRETER[kind])
-                    elif isinstance(n, ir.New):
-                        s = heap.get((name, n.cls))
-                        if s == "heap-gc":
-                            report(line, root, name, f"a `{n.cls}` on the heap, a cyclic-capable class (it links the "
-                                                     "cycle collector)")
-                        elif s is not None:
-                            report(line, root, name, f"a `{n.cls}` on the heap (neither virtual nor in a region)")
-                    elif isinstance(n, ir.Call):
-                        todo.append(n.function)
+                    what = classify(name, n)
+                    if what is not None:
+                        report(line, root, name, what)
+                    if isinstance(n, ir.Call):
+                        if n.function in fns:
+                            todo.append(n.function)
+                        else:
+                            report(line, root, name, "a call through the interpreter")
+
+
+def _reporter(out: list, emit):
+    seen: set[tuple[int, str]] = set()
+
+    def report(line: int, root: str, fn_name: str, what: str) -> None:
+        if (line, what) in seen:
+            return
+        seen.add((line, what))
+        where = "" if fn_name == root else f" in `{fn_name}`, which it calls,"
+        out.append(emit(line, root, f"`{root}` is marked @realtime, but{where} this line makes {what}"))
+    return report
+
+
+def check(module: ir.Module, program, plan, only: set[str] | None = None) -> list[Finding]:
+    """The `aot/realtime` findings of the marked functions of `program` in the verified `module`; `plan` is the
+    allocation plan (`alloc.analyze_alloc`); `only` (a library: the functions it compiles) limits the marked roots."""
+    if not program.realtime:
+        return []
+    heap: dict[tuple[str, str], str] = {}          # (function, class) -> its heap strategy (the plan has no statement lines)
+    for s in plan.sites:
+        if s.strategy in ("heap-rc", "heap-gc") and heap.get((s.fn_name, s.cls_name)) != "heap-gc":
+            heap[(s.fn_name, s.cls_name)] = s.strategy
+
+    def classify(name: str, n) -> str | None:
+        kind = type(n).__name__
+        if kind in _ALLOC:
+            return _ALLOC[kind]
+        if kind in _INTERPRETER:
+            return _INTERPRETER[kind]
+        if isinstance(n, ir.New):
+            s = heap.get((name, n.cls))
+            if s == "heap-gc":
+                return f"a `{n.cls}` on the heap, a cyclic-capable class (it links the cycle collector)"
+            if s is not None:
+                return f"a `{n.cls}` on the heap (neither virtual nor in a region)"
+        return None
+
+    out: list[Finding] = []
+    report = _reporter(out, lambda line, root, msg: Finding(program.rel, line, "error", None, "aot/realtime", root,
+                                                            msg, root))
+    roots = [r for r in sorted(program.realtime, key=program.realtime.get) if only is None or r in only]
+    _walk(module, roots, program.bodies(), classify, report)
     return out
+
+
+# The default mode (#587): the compiled code runs inside CPython, so a CPython object is refused too
+_OBJECT_OPS = {"Truth": "an object truth test (it may run Python code)",
+               "CompareObj": "an object comparison (it may run Python code)",
+               "ObjToFloat": "an object conversion (it may run Python code)",
+               "Contains": "an object membership test (it may run Python code)"}
+_CPYTHON_OBJECT = {"Box": "a CPython object (a boxed value)", "Tuple": "a CPython object (a tuple)",
+                   "GetItem": "a CPython object (an item read through CPython)"}
+
+
+def _default_classify(name: str, n) -> str | None:
+    kind = type(n).__name__
+    if kind in _ALLOC:
+        return _ALLOC[kind] + ", a CPython object"
+    if kind in _INTERPRETER:
+        return _INTERPRETER[kind]
+    if kind in _OBJECT_OPS:
+        return _OBJECT_OPS[kind]
+    if kind in _CPYTHON_OBJECT:
+        return _CPYTHON_OBJECT[kind]
+    if isinstance(n, ir.New):
+        return f"a `{n.cls}`, a CPython object"
+    if isinstance(n, (ir.BinOp, ir.UnaryOp)) and n.type in (ir.Type.OBJ, ir.Type.INT):
+        return ("a CPython object (object arithmetic)" if n.type is ir.Type.OBJ
+                else "a CPython object (an int that may grow past 64 bits)")
+    return None
+
+
+def check_default(module: ir.Module, tree: ast.Module, rel: str) -> list[str]:
+    """The default mode's real-time errors (`rel:line: message`) of the `@realtime` functions of the parsed source
+    `tree`, in the verified module (after the cost rule): a marked function left interpreted, and every CPython object,
+    heap allocation or interpreter call in the call tree of a compiled one."""
+    from typedpython import frontend
+    marked = frontend.realtime_functions(tree)
+    if not marked:
+        return []
+    out: list[tuple[int, str]] = []
+    compiled = {f.name for f in module.functions}
+    roots = []
+    for root, line in sorted(marked.items(), key=lambda kv: kv[1]):
+        if root in compiled:
+            roots.append(root)
+        else:
+            why = module.skipped.get(root, "it is not marked @compiled")
+            out.append((line, f"`{root}` is marked @realtime, but it is not compiled, so it runs in the interpreter: "
+                              f"{why}"))
+    bodies = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    _walk(module, roots, bodies, _default_classify, _reporter(out, lambda line, root, msg: (line, msg)))
+    return [f"{rel}:{line}: {msg}" for line, msg in sorted(out)]
