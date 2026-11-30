@@ -36,7 +36,7 @@ const val AOT_MAX_RETURNS = 16
 /** The boundary vocabulary of `typedpython.aot.library.VOCABULARY`. */
 val AOT_LIBRARY_TYPES: List<String> = listOf(
     "i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
-    "int_list_list", "f64_list_list", "str", "str_list",
+    "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
 )
 
 /** The six C symbols of the `str_list` type of ABI version 5: each item is copied in and out as UTF-8. */
@@ -45,7 +45,9 @@ data class AotStrListSymbols(
 )
 
 /** The list-of-lists types of ABI version 4: the boundary type of the rows of each. */
-val AOT_NESTED_ROW: Map<String, String> = linkedMapOf("int_list_list" to "int_list", "f64_list_list" to "f64_list")
+val AOT_NESTED_ROW: Map<String, String> = linkedMapOf(
+    "int_list_list" to "int_list", "f64_list_list" to "f64_list", "str_list_list" to "str_list",
+)
 
 /** The dict types of ABI version 3: the boundary type of the value of each (the keys are `i64`). */
 val AOT_DICT_VALUE: Map<String, String> = linkedMapOf("dict_i64_i64" to "i64", "dict_i64_f64" to "f64", "dict_i64_bool" to "bool")
@@ -207,8 +209,11 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         if (free == null && ("str" in types || "str_list" in types)) {
             fail("function `${f.name}` uses the type `${if ("str" in types) "str" else "str_list"}`, but the description has no \"free\" under \"runtime\"")
         }
-        if (strList == null && "str_list" in types) {
-            fail("function `${f.name}` uses the type `str_list`, but the description has no \"str_list\" under \"lists\"")
+        if (free == null && "str_list_list" in types) {
+            fail("function `${f.name}` uses the type `str_list_list`, but the description has no \"free\" under \"runtime\"")
+        }
+        if (strList == null && ("str_list" in types || "str_list_list" in types)) {
+            fail("function `${f.name}` uses the type `${if ("str_list" in types) "str_list" else "str_list_list"}`, but the description has no \"str_list\" under \"lists\"")
         }
     }
     if (intList == null) {
@@ -1196,7 +1201,12 @@ private fun renderAotNestedList(packageName: String, objectName: String, type: S
     val cls = aotDictClassName(type)
     val h = cls.replaceFirstChar(Char::lowercaseChar)
     val row = kotlinType(AOT_NESTED_ROW.getValue(type))
-    val (array, py) = if (type == "int_list_list") "LongArray" to "int" else "DoubleArray" to "float"
+    val (array, py) = when (type) {
+        "int_list_list" -> "LongArray" to "int"
+        "str_list_list" -> "List<String>" to "str"          // ABI version 5: StrList rows
+        else -> "DoubleArray" to "float"
+    }
+    val copy = if (type == "str_list_list") "toList" else "to$array"
     val sb = StringBuilder()
     fun line(text: String = "") {
         sb.append(text).append('\n')
@@ -1268,7 +1278,7 @@ private fun renderAotNestedList(packageName: String, objectName: String, type: S
     line("    /** A copy of the rows. */")
     line("    fun toList(): List<$array> {")
     line("        val out = ArrayList<$array>()")
-    line("        for (i in 0 until size) get(i).use { out.add(it.to$array()) }")
+    line("        for (i in 0 until size) get(i).use { out.add(it.$copy()) }")
     line("        return out")
     line("    }")
     line()

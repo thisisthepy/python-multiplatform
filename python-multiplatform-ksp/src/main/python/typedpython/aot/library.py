@@ -80,8 +80,8 @@ library never writes a list-of-lists parameter of an export (`aot/library-nested
 with these writes: a store, a method that changes the list's length or order, another name for it, a callee that writes it,
 and a row read from it, also through a list that shares its rows, whose length changes or that is passed to a callee that
 may change it); the rows' elements are written by the rules of their kind. A big-capable list[int] (so any int row) whose
-length the library changes is `aot/library-resize` (the growable int list has no element lock yet). `list[list[str]]`
-waits for the str ABI (`aot/library-str`).
+length the library changes is `aot/library-resize` (the growable int list has no element lock yet). Since ABI version 5
+`list[list[str]]` is `str_list_list`, rows `str_list` (their items under the per-list lock), with the same functions.
 
 Strings (#443, ABI version 5; strict UTF-8 both ways, copies and `<p>_free`, the per-list lock and one version: leader
 decision of 2026-11-30, not owner-confirmed; the names and messages are agent proposals, not owner-confirmed). A `str`
@@ -151,13 +151,13 @@ from typedpython.aot import AotError, LibraryFiles, _lower
 from typedpython.aot import emit as emit_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.emit import CTYPE, LIST, mangle
-from typedpython.aot.program import _is_class_annotation, _is_list_list_annotation, analyze
+from typedpython.aot.program import _is_class_annotation, analyze
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
 ABI_VERSION = 5
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
-              "int_list_list", "f64_list_list", "str", "str_list")
+              "int_list_list", "f64_list_list", "str", "str_list", "str_list_list")
 _TYPE_NAME = {Type.I64: "i64", Type.F64: "f64", Type.BOOL: "bool", Type.F64_ARRAY: "f64_list",
               Type.I64_ARRAY: "i64_list", Type.STR: "str", Type.STR_LIST: "str_list"}
 _C_TYPE = {"i64": "int64_t", "f64": "double", "bool": "uint8_t"}
@@ -168,7 +168,9 @@ _LIST_ELEMENT = {"f64_list": "f64", "i64_list": "i64", "int_list": "int"}      #
 _DICT_KINDS = {"dict_i64_i64": ("i64", "TPA_DV_INT"), "dict_i64_f64": ("f64", "TPA_DV_F64"),
                "dict_i64_bool": ("bool", "TPA_DV_BOOL")}
 # ABI version 4: the lists of lists that cross the boundary: the IR type, the row's boundary type and runtime kind
-_NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list_list": (Type.F64_LIST_LIST, "f64_list", "f64")}
+_NESTED_KINDS = {"int_list_list": (Type.LIST_LIST, "int_list", "int"), "f64_list_list": (Type.F64_LIST_LIST, "f64_list", "f64"),
+                 "str_list_list": (Type.STR_LIST_LIST, "str_list", "str")}           # (str rows: ABI version 5)
+_NESTED_PY = {"int_list_list": "int", "f64_list_list": "float", "str_list_list": "str"}
 _NESTED_OF_TYPE = {t: k for k, (t, _, _) in _NESTED_KINDS.items()}
 _HANDLE = (*_LIST_ELEMENT, *_DICT_KINDS, *_NESTED_KINDS, "str_list")     # the types passed as an opaque counted handle
 _RESERVED_EXPORTS = frozenset({"init", "shutdown", "last_error", "free", "f64_list", "i64_list", "int_list", "str_list",
@@ -288,6 +290,10 @@ def _row_write(fn: ir.Function, name: str, fns: dict) -> str | None:
             new = None
             if isinstance(n, ir.Assign) and isinstance(n.value, ir.ListRow) and n.value.array in nested:
                 new, into = n.target, rows
+            elif isinstance(n, ir.Assign) and isinstance(n.value, ir.Local) and n.value.name in rows:
+                new, into = n.target, rows                  # another name for a row (`r = _tp0`)
+            elif isinstance(n, ir.Assign) and isinstance(n.value, ir.Local) and n.value.name in nested:
+                new, into = n.target, nested
             elif isinstance(n, ir.Assign) and isinstance(n.value, ir.ListListSlice) and n.value.src in nested:
                 new, into = n.target, nested
             elif isinstance(n, ir.Assign) and isinstance(n.value, ir.ListListDisplay) and set(n.value.rows) & rows:
@@ -402,8 +408,8 @@ def _scalar_or_list(ann: ast.expr | None) -> str | None:
     if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
             and isinstance(ann.slice, ast.Subscript) and isinstance(ann.slice.value, ast.Name)
             and ann.slice.value.id == "list" and isinstance(ann.slice.slice, ast.Name)
-            and ann.slice.slice.id in ("int", "float")):
-        return "int_list_list" if ann.slice.slice.id == "int" else "f64_list_list"      # ABI version 4
+            and ann.slice.slice.id in ("int", "float", "str")):
+        return {"int": "int_list_list", "float": "f64_list_list", "str": "str_list_list"}[ann.slice.slice.id]   # v4, v5
     if (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "dict"
             and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
             and all(isinstance(e, ast.Name) for e in ann.slice.elts)
@@ -459,14 +465,6 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
             continue
         problems = []
         a = fn.args
-        str_at = [x for x in [*(arg.annotation for arg in a.args), fn.returns]
-                  if x is not None and _is_list_list_annotation(x) and ast.unparse(x) == "list[list[str]]"]
-        if str_at:
-            # design 4.3.1: the C-ABI string kind is a later step with its own ABI version
-            found.append(_finding(rel, fn.lineno, "aot/library-str", name,
-                                  f"`{name}` cannot be exported: a list[list[str]] parameter or result has no C-ABI "
-                                  "form yet (it follows the str ABI, version 5)", name))
-            continue
         class_names = {c.name for c in getattr(program, "classes", ())}
         for arg in a.args:
             if _scalar_or_list(arg.annotation) is None and not (
@@ -481,7 +479,7 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
             found.append(_finding(rel, fn.lineno, "aot/export", name,
                                   f"`{name}` cannot be exported: {', '.join(problems)} is outside the library "
                                   "boundary (parameters int, float, bool, list[int], list[float], dict[int, int], "
-                                  "dict[int, float], dict[int, bool], list[list[int]], list[list[float]], str, list[str]; the result None, one of "
+                                  "dict[int, float], dict[int, bool], list[list[int]], list[list[float]], str, list[str], list[list[str]]; the result None, one of "
                                   "those, or a tuple of int, float, bool and str)", name))
             continue
         valid[name] = fn
@@ -670,7 +668,7 @@ class _Export:
     @property
     def uses_str(self) -> bool:
         """ABI version 5: a str or a list[str] in the signature."""
-        return any(t in ("str", "str_list") for t in [*(t for _, t in self.params), *self.returns])
+        return any(t in ("str", "str_list", "str_list_list") for t in [*(t for _, t in self.params), *self.returns])
 
     def c_params(self, p: str) -> list[str]:
         """The C parameter list: the arguments, then the out pointers (a str is two of each: the UTF-8 bytes and
@@ -1048,7 +1046,7 @@ def _str_functions(p: str, str_list: bool) -> list[str]:
 
 
 def _uses_str_list(exports) -> bool:
-    return any("str_list" in [*(t for _, t in e.params), *e.returns] for e in exports)
+    return any(t in ("str_list", "str_list_list") for e in exports for t in [*(t for _, t in e.params), *e.returns])
 
 
 def _nested_kinds_used(exports) -> list[str]:
@@ -1345,7 +1343,8 @@ _HEADER_NESTED = """\
  * Lists of lists ({kinds})
  *   list[list[int]] is {name}_int_list_list, whose rows are {name}_int_list handles (an int row may hold values outside
  *   64 bits inside the library, so it is always that kind), and list[list[float]] is {name}_f64_list_list, whose rows
- *   are {name}_f64_list handles. They are opaque, reference-counted handles with the ownership rules of the lists.
+ *   are {name}_f64_list handles (and list[list[str]] is {name}_str_list_list, whose rows are {name}_str_list handles,
+ *   where the library uses it). They are opaque, reference-counted handles with the ownership rules of the lists.
  *   _new() makes an empty list and clears the error record. _append(l, row) adds row at the end, _set(l, i, row) is
  *   l[i] = row, _get(l, i, &row) is l[i]: the row itself, not a copy, as in the source language (the list holds a
  *   reference to each row, so a row you append or set may be released afterwards; one row may be in several places,
@@ -1434,7 +1433,7 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
     for k in dicts:
         out.append(f"typedef struct {p}_{k} {p}_{k};    /* dict[int, {_PY_NAME[_DICT_KINDS[k][0]]}], opaque */")
     for k in nested:
-        py = "int" if k == "int_list_list" else "float"
+        py = _NESTED_PY[k]
         out.append(f"typedef struct {p}_{k} {p}_{k};    /* list[list[{py}]], opaque */")
     if str_list:
         out.append(f"typedef struct {p}_str_list {p}_str_list;    /* list[str], opaque */")
@@ -1492,7 +1491,7 @@ def _header_text(p: str, module: str, exports: list[_Export], tagged: bool = Fal
                 f"{up}_API void {h}_release({h} *d);", ""]
     for k in nested:
         h, rh = f"{p}_{k}", f"{p}_{_NESTED_KINDS[k][1]}"
-        py = "int" if k == "int_list_list" else "float"
+        py = _NESTED_PY[k]
         out += [f"/* list[list[{py}]]: an empty list; NULL with a MemoryError record on failure */",
                 f"{up}_API {h} *{h}_new(void);",
                 "/* l.append(row), the row shared: 0, or -1 with the error record */",

@@ -570,6 +570,27 @@ class AotLibraryBindingsTest {
     }
 
     @Test
+    fun aListOfStrListsHasStrListRows() {
+        val withRows = withStr().replace(
+            "\"name\": \"upper_all\"",
+            "\"name\": \"widths\", \"symbol\": \"kit_widths\", \"line\": 44, \"params\": [{\"name\": \"m\", \"type\": \"str_list_list\"}], \"returns\": [\"i64\"]},\n        {\"name\": \"upper_all\"",
+        ).let {
+            val end = Regex("""}\s*}\s*$""").find(it) ?: error("no end")
+            it.substring(0, end.range.first) + "},\n  \"nested_lists\": {\n" + nestedEntry("str_list_list", "str_list") + "\n  }\n}"
+        }
+        val files = render(json = withRows)
+        assertTrue(files.containsKey("StrListList.kt"), files.keys.toString())
+        val l = files.getValue("StrListList.kt")
+        assertTrue(l.contains("operator fun get(index: Int): StrList {"), l)
+        assertTrue(l.contains("fun toList(): List<List<String>> {"), l)
+        assertTrue(l.contains("get(i).use { out.add(it.toList()) }"), l)
+        assertTrue(l.contains("fun of(rows: List<List<String>>): StrListList {"), l)
+        assertTrue(files.getValue("Kit.kt").contains("    fun widths(m: StrListList): Long {"))
+        val noList = withRows.replace(strListEntry + ",", "")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(noList) }
+    }
+
+    @Test
     fun aStrWithoutFreeOrAStrListWithoutItsEntryFails() {
         assertFalse(render().containsKey("StrList.kt"), "no StrList in a library without one")
         assertFalse(render().getValue("Kit.kt").contains("val free"), "no free in a library without str")

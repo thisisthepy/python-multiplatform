@@ -1625,7 +1625,7 @@ def test_a_list_of_lists_of_int(tmp_path: Path):
 
 def test_a_library_takes_a_list_of_lists_and_waits_for_the_str_abi_for_str_rows(tmp_path: Path):
     """ABI version 4 (test_aot_lib_nested.py): a library's program check accepts list[list[int]]; at the boundary a
-    list[list[str]] is aot/library-str until the str ABI. Agent proposal, not owner-confirmed."""
+    list[list[str]] crosses it since the str ABI (version 5). Agent proposal, not owner-confirmed."""
     from typedpython.aot import program
     src = tmp_path / "m.py"
     src.write_text("def f(m: list[list[int]]) -> int:\n    return len(m)\n")

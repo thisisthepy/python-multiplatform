@@ -14,6 +14,7 @@ import fixture.aot.errors.TripleResult
 import fixture.aot.errors.TypedPythonAotException
 import fixture.aot.nbody.Nbody
 import fixture.aot.strs.StrList
+import fixture.aot.strs.StrListList
 import fixture.aot.strs.Strs
 import org.junit.Assume.assumeTrue
 import java.io.File
@@ -929,6 +930,11 @@ class AotLibraryCallTest {
             assertEquals("list index out of range", g.message)
         }
         StrList(2).use { assertEquals(listOf("", ""), it.toList()) }
+        // widths([["a", "\u00e9"], [], ["\U0001F600"]]) is 3; table(3) is [["0", ""], ["1", "x"], ["2", "xx"]]
+        StrListList.of(listOf(listOf("a", "\u00e9"), listOf(), listOf("\uD83D\uDE00"))).use { m ->
+            assertEquals(3L, Strs.widths(m))
+        }
+        Strs.table(3).use { t -> assertEquals(listOf(listOf("0", ""), listOf("1", "x"), listOf("2", "xx")), t.toList()) }
         val closed = StrList(1)
         closed.close()
         closed.close()

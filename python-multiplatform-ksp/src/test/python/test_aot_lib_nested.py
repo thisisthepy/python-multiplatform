@@ -420,14 +420,14 @@ def f(n: int) -> list[list[int]]:
     assert "`f`" in e.value.findings[0].message and "tier T" in e.value.findings[0].message
 
 
-def test_a_list_of_str_lists_waits_for_the_str_abi(tmp_path):
+def test_a_list_of_str_lists_crosses_since_the_str_abi(tmp_path):
+    """It was aot/library-str until ABI version 5 (test_aot_lib_str.py calls it)."""
     src = write(tmp_path, '''
 def f(m: list[list[str]]) -> int:
     return len(m)
 ''')
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(src, exports=["f"], prefix="w")
-    assert [f.rule for f in e.value.findings] == ["aot/library-str"]
+    _, _, d = aot.generate_library(src, exports=["f"], prefix="w")
+    assert d["nested_lists"]["str_list_list"]["row"] == "str_list" and "str_list" in d["lists"]
 
 
 def test_a_row_passed_to_a_helper_that_only_reads_it_is_not_a_write(tmp_path):

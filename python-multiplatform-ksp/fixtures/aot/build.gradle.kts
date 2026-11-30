@@ -84,7 +84,7 @@ val aotLibraries = listOf(
         prefix = "strs",
         objectName = "Strs",
         source = file("src/desktopTest/aot/strs.py"),
-        exports = "greet,measure,lone,upper_all,joined,put",
+        exports = "greet,measure,lone,upper_all,joined,put,widths,table",
     ),
 )
 

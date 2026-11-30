@@ -69,11 +69,33 @@ def same(xs: list[str]) -> list[str]:
     return xs
 
 
+def widths(m: list[list[str]]) -> int:
+    n = 0
+    for row in m:
+        for s in row:
+            n += len(s)
+    return n
+
+
+def stamp(m: list[list[str]], s: str) -> None:
+    r = m[0]
+    r[0] = s
+
+
+def table(n: int) -> list[list[str]]:
+    out: list[list[str]] = []
+    for i in range(n):
+        out.append([str(i), "x" * i])
+    return out
+
+
 if __name__ == "__main__":
     print(greet("x"))
 '''
-EXPORTS = ["greet", "length", "upper_all", "joined", "count_of", "lone", "pair", "sort_in_place", "put", "words", "same"]
-CT = {"i64": ctypes.c_int64, "f64": ctypes.c_double, "bool": ctypes.c_uint8, "str_list": ctypes.c_void_p}
+EXPORTS = ["greet", "length", "upper_all", "joined", "count_of", "lone", "pair", "sort_in_place", "put", "words", "same",
+           "widths", "stamp", "table"]
+CT = {"i64": ctypes.c_int64, "f64": ctypes.c_double, "bool": ctypes.c_uint8, "str_list": ctypes.c_void_p,
+      "str_list_list": ctypes.c_void_p}
 VP = ctypes.c_void_p
 
 
@@ -421,14 +443,54 @@ def f(n: int) -> list[str]:
     assert d["functions"][0]["returns"] == ["str_list"]
 
 
-def test_a_list_of_str_lists_waits_for_the_next_step(tmp_path):
+def test_a_str_row_whose_length_the_library_changes_is_a_write(tmp_path):
     src = write(tmp_path, '''
 def f(m: list[list[str]]) -> int:
+    r = m[0]
+    r.append("x")
     return len(m)
 ''')
     with pytest.raises(aot.AotError) as e:
         aot.generate_library(src, exports=["f"], prefix="ls")
-    assert [f.rule for f in e.value.findings] == ["aot/library-str"]
+    assert [f.rule for f in e.value.findings] == ["aot/library-nested-write"]
+
+
+def test_a_list_of_str_lists_goes_in_and_out_with_its_rows_shared(slib):
+    lib, ref = slib.lib, slib.ref
+    d = slib.description
+    assert d["nested_lists"]["str_list_list"] == {
+        "row": "str_list", **{op: f"sl_str_list_list_{op}" for op in ("new", "append", "len", "get", "set", "retain",
+                                                                       "release")}}
+    assert "SL_API int sl_str_list_list_get(const sl_str_list_list *l, int64_t i, sl_str_list **row);" in slib.header
+    c = lib.cdll
+    new, append, get, release = (getattr(c, f"sl_str_list_list_{n}") for n in ("new", "append", "get", "release"))
+    new.restype, new.argtypes = VP, []
+    append.restype, append.argtypes = ctypes.c_int, [VP, VP]
+    get.restype, get.argtypes = ctypes.c_int, [VP, ctypes.c_int64, ctypes.POINTER(VP)]
+    release.restype, release.argtypes = None, [VP]
+    rows = [["a", "\u00e9"], [], ["\U0001F600"]]
+    m = new()
+    for r in rows:
+        h = lib.new(r)
+        assert append(m, h) == 0
+        lib.sl.release(h)
+    assert lib.call("widths", m) == (0, [ref.widths(rows)])
+    assert lib.call("stamp", m, "z") == (0, [])
+    ref.stamp(rows, "z")
+    rh = VP()
+    assert get(m, 0, ctypes.byref(rh)) == 0 and lib.items(rh.value) == rows[0]
+    lib.sl.release(rh.value)
+    out = VP()
+    fn, _ = lib.fn["table"]
+    assert fn(3, ctypes.byref(out)) == 0, lib.error()
+    got = []
+    for i in range(3):
+        assert get(out.value, i, ctypes.byref(rh)) == 0
+        got.append(lib.items(rh.value))
+        lib.sl.release(rh.value)
+    assert got == ref.table(3) and lib.rc(out.value) == 1
+    release(out.value)
+    release(m)
 
 
 def test_an_optional_str_stays_outside_the_boundary(tmp_path):
