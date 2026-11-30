@@ -1636,6 +1636,59 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimu
     environment("PYTHONHOME", pythonHome)
 }
 
+// #550: IosSystemTrustTest needs a TLS server whose root only the simulator trusts. Each run makes
+// a private root and a `localhost` leaf (openssl on the host, 30 days: SecTrust refuses server
+// certificates valid for longer than 398 days), adds the root to the simulator device only and
+// passes the leaf's directory in. The root is removed again afterwards, from the device's
+// trustd/private/TrustStore.sqlite3: `simctl keychain reset` does not remove an add-root-cert root
+// (checked 2026-11-30). doLast does not run when the test fails, so the next run removes the
+// previous run's root first.
+val iosTrustFixtureDir = layout.buildDirectory.dir("ios-trust-fixture").get().asFile
+val iosTrustRootSubject = "pmp550 IosSystemTrustTest root"
+
+fun iosTrustRun(vararg command: String): String {
+    val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+    val output = process.inputStream.bufferedReader().readText()
+    if (process.waitFor() != 0) throw GradleException("${command.joinToString(" ")} failed:\n$output")
+    return output
+}
+
+fun iosTrustRemoveRoots(device: String) {
+    val home = runCatching { iosTrustRun("xcrun", "simctl", "getenv", device, "HOME").trim() }.getOrNull() ?: return
+    val store = File(home, "private/var/protected/trustd/private/TrustStore.sqlite3")
+    val pem = File(iosTrustFixtureDir, "root.pem")
+    if (!store.isFile || !pem.isFile) return
+    iosTrustRun("openssl", "x509", "-in", pem.absolutePath, "-outform", "der", "-out", File(iosTrustFixtureDir, "root.der").absolutePath)
+    // `java` here is the Gradle extension, not the package, so the digest comes from openssl.
+    val sha = iosTrustRun("openssl", "dgst", "-sha256", "-r", File(iosTrustFixtureDir, "root.der").absolutePath)
+        .substringBefore(" ").trim().uppercase()
+    iosTrustRun("sqlite3", store.absolutePath, "delete from tsettings where hex(sha256)='$sha';")
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
+    val fixture = iosTrustFixtureDir
+    environment("SIMCTL_CHILD_PMP_TLS_FIXTURE", fixture.absolutePath)
+    doFirst {
+        val device = (this as org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest).device.get()
+        runCatching { iosTrustRun("xcrun", "simctl", "boot", device) } // already booted is fine
+        iosTrustRun("xcrun", "simctl", "bootstatus", device, "-b")
+        iosTrustRemoveRoots(device)
+        fixture.deleteRecursively(); fixture.mkdirs()
+        val d = fixture.absolutePath
+        iosTrustRun("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "$d/root.key", "-out", "$d/root.pem",
+            "-days", "30", "-subj", "/CN=$iosTrustRootSubject", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign")
+        iosTrustRun("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "$d/leaf.key", "-out", "$d/leaf.csr", "-subj", "/CN=localhost")
+        File(fixture, "leaf.ext").writeText("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
+        iosTrustRun("openssl", "x509", "-req", "-in", "$d/leaf.csr", "-CA", "$d/root.pem", "-CAkey", "$d/root.key",
+            "-CAcreateserial", "-out", "$d/leaf.pem", "-days", "30", "-extfile", "$d/leaf.ext")
+        iosTrustRun("xcrun", "simctl", "keychain", device, "add-root-cert", "$d/root.pem")
+    }
+    doLast {
+        iosTrustRemoveRoots((this as org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest).device.get())
+    }
+}
+
 // =================================================================================================
 // androidNative -- giving the target a test *run*, not just a test *link*.
 //
