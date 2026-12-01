@@ -15,7 +15,7 @@ from typedpython import aot
 
 
 def write(tmp_path: Path, src: str) -> Path:
-    p = tmp_path / "m.py"
+    p = tmp_path / "rt.py"
     p.write_text(textwrap.dedent(src))
     return p
 

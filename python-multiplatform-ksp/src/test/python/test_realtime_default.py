@@ -17,7 +17,7 @@ HEAD = "from typedpython import realtime\n\n\n"
 
 
 def build(tmp_path: Path, src: str):
-    p = tmp_path / "m.py"
+    p = tmp_path / "rt.py"
     p.write_text(HEAD + textwrap.dedent(src))
     return pipeline.compile_module(p, tmp_path / "out")
 
@@ -52,7 +52,7 @@ def test_a_new_list_is_refused_at_its_line(tmp_path):
             xs = [0.0] * n
             return xs[0]
     ''')
-    assert "m.py:8:" in msg and "`step` is marked @realtime" in msg and "a new list" in msg, msg
+    assert "rt.py:8:" in msg and "`step` is marked @realtime" in msg and "a new list" in msg, msg
 
 
 def test_a_tuple_is_refused_as_a_cpython_object(tmp_path):
@@ -62,7 +62,7 @@ def test_a_tuple_is_refused_as_a_cpython_object(tmp_path):
         def step(a: int, b: int) -> tuple[int, int]:
             return (a, b)
     ''')
-    assert "m.py:8:" in msg and "CPython object" in msg, msg
+    assert "rt.py:8:" in msg and "CPython object" in msg, msg
 
 
 def test_a_call_to_an_interpreted_function_is_refused(tmp_path):
@@ -77,7 +77,7 @@ def test_a_call_to_an_interpreted_function_is_refused(tmp_path):
             helper(n)
             return n
     ''')
-    assert "m.py:12:" in msg and "through the interpreter" in msg, msg
+    assert "rt.py:12:" in msg and "through the interpreter" in msg, msg
 
 
 def test_a_violation_in_a_compiled_callee_names_both(tmp_path):
@@ -93,7 +93,7 @@ def test_a_violation_in_a_compiled_callee_names_both(tmp_path):
         def step(n: int) -> float:
             return fill(n) + 1.0
     ''')
-    assert "m.py:7:" in msg and "`step` is marked @realtime" in msg and "in `fill`, which it calls," in msg, msg
+    assert "rt.py:7:" in msg and "`step` is marked @realtime" in msg and "in `fill`, which it calls," in msg, msg
 
 
 def test_an_instance_of_a_compiled_class_is_refused(tmp_path):
@@ -113,7 +113,7 @@ def test_an_instance_of_a_compiled_class_is_refused(tmp_path):
             p = P(x)
             return x
     ''')
-    assert "m.py:17:" in msg and "`P`" in msg and "CPython object" in msg, msg
+    assert "rt.py:17:" in msg and "`P`" in msg and "CPython object" in msg, msg
 
 
 def test_a_marked_function_left_interpreted_is_refused_with_the_reason(tmp_path):
@@ -127,7 +127,7 @@ def test_a_marked_function_left_interpreted_is_refused_with_the_reason(tmp_path)
         def other(n: int) -> int:
             return n * 2
     ''')
-    assert "m.py:6:" in msg and "`step` is marked @realtime" in msg and "not compiled" in msg, msg
+    assert "rt.py:6:" in msg and "`step` is marked @realtime" in msg and "not compiled" in msg, msg
 
 
 def test_a_module_without_the_marker_is_unchanged(tmp_path):
