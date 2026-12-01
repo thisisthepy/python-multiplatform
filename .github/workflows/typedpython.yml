@@ -109,6 +109,19 @@ jobs:
           name: typedpython-aot-measure-ubuntu
           path: benchmarks/typedpython/aot-measure-ubuntu.json
 
+      - name: Real-time latency (#587, recorded, no bounds)
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.shard == 'all' }}
+        run: |
+          ${{ matrix.venv_python }} ../benchmarks/typedpython/realtime/latency.py \
+            --json ../benchmarks/typedpython/realtime-latency-ubuntu.json
+
+      - name: Upload real-time latency artifact
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.shard == 'all' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: typedpython-realtime-latency-ubuntu
+          path: benchmarks/typedpython/realtime-latency-ubuntu.json
+
   sanitizers:
     # SPEC N-8: ASan/UBSan runs are the safety net outside the proof. Every extension TypedPython
     # builds in these tests is compiled with -fsanitize=address,undefined (TP_SANITIZE=1, see
