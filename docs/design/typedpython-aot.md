@@ -1030,6 +1030,72 @@ matches CPython.
      region reasons, `[gc: <why the class may form a cycle>]` (the mutating store outside `__init__`, or
      the `self` escape in `__init__`, as `aot/cycle-possible` named it).
 
+### 6.3.3 Real-time code: `@realtime` (#587, agent proposal, not owner-confirmed)
+
+This section is for users who run control loops. It states what the compiler guarantees for a function marked
+`@realtime`, what was measured, and what is not covered. The marker name is the issue's example.
+
+**The marker.** `from typedpython import realtime`, then `@realtime` on a module-level function (in the default mode
+together with `@compiled`). In CPython the marker is the identity, so the same source runs unchanged.
+
+**What is guaranteed (a compile error otherwise).** For the marked function and every compiled function it calls:
+
+- AOT mode (`aot/realtime`): no heap allocation other than a scope region or a virtual object (no new list, dict, set,
+  str, bytes or tuple key, no container that may grow); no object of a compiled class on the heap (`heap-rc`), and no
+  cyclic-capable class (`heap-gc`), so nothing in the call tree links or wakes the cycle collector; no call or
+  attribute read through the interpreter.
+- Default mode (`pipeline`, before any C is generated): all of the above, and no CPython object is created (no box, no
+  tuple, no object arithmetic, no int that may grow past 64 bits, no instance of a compiled class, which is a CPython
+  heap object), and no object operation that may run Python code (truth test, comparison, conversion, membership). The
+  marked function itself must be compiled: one the front end, the verifier or the cost rule leaves interpreted is
+  refused with the reason.
+
+Each error names the line, the marked function, and the callee the line is in.
+
+**What is not guaranteed.**
+
+- Default mode: an i64 operation that overflows deopts and redoes the function in the interpreter, which can create
+  objects and run CPython's collector. The check does not refuse checked i64 arithmetic (that would refuse almost
+  every loop); a loop whose values cannot overflow never takes that path.
+- Default mode: other threads still run CPython code, and on the free-threaded build (3.15t) CPython's collector stops
+  every thread, the marked one included, when it runs. The check makes the marked code create no garbage; it does
+  not stop the rest of the process from triggering a collection.
+- Both modes: the operating system. Scheduling, page faults on first touch, and timer resolution are outside the
+  compiler. The wake lateness below is that part.
+- Code outside the marked call tree (setup before the loop, the caller) may allocate freely, and its frees and
+  collections can land between two ticks.
+
+**Measured** (`benchmarks/typedpython/realtime/latency.py`, one local run on macOS arm64, Mac mini, results in
+`benchmarks/typedpython/results/2026-12-01-realtime-latency-macos-arm64.json`; Linux runs as a CI job and Android on a
+device are still to come). Every number is per tick, in microseconds.
+
+| Case | mean | p99.9 | max |
+|---|---|---|---|
+| 1 kHz control loop, `@realtime` step, AOT: step | 1.29 | 5.25 | 36.5 |
+| same, default mode (extension called from CPython): step | 2.76 | 12.5 | 49.5 |
+| wake lateness of the tick (OS), AOT / default | 19.0 / 23.3 | 3215 / 4011 | 6585 / 7279 |
+| cycle collector, 1,000 live tracked objects | 0.12 | 1.9 | 75.5 |
+| cycle collector, 10,000 | 0.12 | 1.2 | 749 |
+| cycle collector, 100,000 | 0.14 | 1.1 | 10449 |
+| freeing a reference-counted chain of 1,000 / 100,000 / 1,000,000 | 13.0 / 1287 / 13370 | | 14.2 / 1311 / 15500 |
+| one object on the heap (malloc and free, `heap-rc`) | 0.058 | 0.50 | 49.3 |
+| the same object kept virtual | 0.017 | 0.042 | 0.125 |
+
+What the numbers say:
+
+- The step itself is a few microseconds in both modes. Its rare maximum (tens of microseconds) is the same order as
+  the operating system's noise, which dominates the loop's worst case on a desktop OS.
+- The cycle collector's pause grows with the number of tracked objects alive (about 0.1 us each): a program with a
+  cyclic-capable class and 100,000 live tracked objects can pause about 10 ms. `@realtime` refuses such classes in
+  its call tree, but the collector can still run from code outside it.
+- Freeing a reference-counted structure costs about 13 ns per object, all at the moment the last reference goes, and
+  nothing splits a large free: dropping a 1,000,000-object chain is a 13 ms spike. Keep large structures alive across
+  the loop, or drop them outside it.
+- A heap object is about 3 times a virtual one on average, and its rare maximum is a malloc that went to the system.
+
+The AOT runtime's `time.perf_counter` on macOS now reads the same nanosecond clock as CPython; it read whole
+microseconds before, too coarse for these measurements.
+
 ### 6.4 Exceptions
 
 A function returns a status, as the generated C does today; the current exception (class id, message
