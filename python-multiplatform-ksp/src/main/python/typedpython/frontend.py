@@ -897,6 +897,17 @@ def _is_compiled_decorator(d: ast.expr) -> bool:
     )
 
 
+def _is_realtime_decorator(d: ast.expr) -> bool:
+    """`@realtime` (#587): the identity in CPython; `pipeline` checks the marked function's call tree."""
+    return isinstance(d, ast.Name) and d.id == "realtime"
+
+
+def realtime_functions(tree: ast.Module) -> dict[str, int]:
+    """The module-level functions marked `@realtime` (#587) -> the line of their `def`."""
+    return {n.name: n.lineno for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(_is_realtime_decorator(d) for d in n.decorator_list)}
+
+
 def _compiled_decorator_options(d: ast.expr) -> tuple[bool, bool, str | None]:
     """Parse `@compiled` or `@compiled(parallel=..., fastmath=...)` -> (parallel, fastmath, error_reason_or_None)."""
     if isinstance(d, ast.Name):
@@ -1188,7 +1199,7 @@ def _targets(
             line = info.bindings["compiled"][0][0]
             reason = (f"line {node.lineno}: `compiled` is bound in this module (line {line}), "
                       "so `@compiled` is not the builtin")
-        elif other := [d for d in node.decorator_list if d not in marked]:
+        elif other := [d for d in node.decorator_list if d not in marked and not _is_realtime_decorator(d)]:
             reason = (f"line {other[0].lineno}: decorator `@{_src(other[0])}` is not supported "
                       "(only `@compiled`)")
         else:

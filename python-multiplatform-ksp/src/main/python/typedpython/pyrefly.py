@@ -100,12 +100,47 @@ def command() -> list[str]:
     return [override] if override else [sys.executable, "-m", "pyrefly"]
 
 
+def _one_letter_aliases(files: list[str], work: Path) -> dict[str, str]:
+    """Windows only: a copy under a longer name of each top-level module whose name is one letter -> the original.
+
+    pyrefly 1.3.2 names its report file `<module>:<id>.json` (pyrefly/lib/report/pysa.rs:300); for a module `m` that is
+    `m:1000.json`, a path on drive M: to Windows, so creating it fails and pyrefly panics. The copy is checked instead
+    and every path, name and type in the report is mapped back (an upstream bug, not reported yet)."""
+    if not _WINDOWS:
+        return {}
+    aliases: dict[str, str] = {}
+    for f in files:
+        p = Path(f)
+        if len(p.stem) == 1 and not (p.parent / "__init__.py").exists():
+            d = work / "alias"
+            d.mkdir(exist_ok=True)
+            copy = d / f"{p.stem}{_ALIAS}{p.suffix}"
+            shutil.copyfile(p, copy)
+            aliases[str(copy.resolve())] = f
+    return aliases
+
+
+_ALIAS = "_tp_alias"
+_WINDOWS = os.name == "nt"
+
+
+def _unalias(text: str, aliases: dict[str, str]) -> str:
+    for copy, original in aliases.items():
+        text = text.replace(copy, original)
+        stem = Path(original).stem
+        text = re.sub(rf"\b{re.escape(stem + _ALIAS)}\b", stem, text)
+    return text
+
+
 def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
-    files = [str(Path(p).resolve()) for p in paths]
+    originals = [str(Path(p).resolve()) for p in paths]
     work = tempfile.mkdtemp(prefix="typedpython-")
     try:
+        aliases = _one_letter_aliases(originals, Path(work))
+        back = {o: c for c, o in aliases.items()}
+        files = [back.get(f, f) for f in originals]
         config = Path(work) / "pyrefly.toml"
-        config.write_text(_config([*search_paths, *import_roots(files), BUILTIN_STUBS]))
+        config.write_text(_config([*search_paths, *import_roots(originals), *import_roots(files), BUILTIN_STUBS]))
         report_dir = Path(work) / "pysa"
         argv = [
             *command(), "check", *files,
@@ -131,11 +166,15 @@ def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
             raise PyreflyError(f"unreadable pyrefly output: {result.stdout[:200]!r}") from e
 
         errors = [
-            Error(_resolve(e["path"]), e["line"], e["column"], e["name"], e["description"])
+            Error(_unalias(_resolve(e["path"]), aliases), e["line"], e["column"], e["name"],
+                  _unalias(e["description"], aliases))
             for e in raw_errors
         ]
         started = time.perf_counter()
         types = _expression_types(report_dir, set(files))
+        if aliases:
+            types = [AnyExpression(_unalias(t.path, aliases), t.line, t.column, t.stop_line, t.stop_column,
+                                   _unalias(t.type, aliases)) for t in types]
         report = Report(errors, _any_expressions(types), _types_by_start(types), _types_by_span(types))
         parsed = (time.perf_counter() - started) * 1000
         return report

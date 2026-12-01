@@ -3358,6 +3358,10 @@ static inline double tpa_time_perf_counter(void)
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
     return (double)counter.QuadPart / (double)freq.QuadPart;
+#elif defined(__APPLE__)
+    /* CPython's clock on macOS (mach_absolute_time, in nanoseconds); CLOCK_MONOTONIC there counts whole microseconds,
+     * too coarse for a latency measurement (#587) */
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 #elif defined(CLOCK_MONOTONIC)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
