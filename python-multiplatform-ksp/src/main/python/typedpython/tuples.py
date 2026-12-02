@@ -92,9 +92,12 @@ def shape_of(kind: str | None) -> tuple[str, ...] | None:
     items = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
     out = []
     for i in items:
-        if not (isinstance(i, ast.Name) and i.id in ELEMENT_KINDS):
+        if isinstance(i, ast.Name) and i.id in ELEMENT_KINDS:
+            out.append(i.id)
+        elif shape_of(ast.unparse(i)) is not None:
+            out.append(ast.unparse(i))      # #443 S2 step A: a nested tuple, an element local split by the next pass
+        else:
             return None
-        out.append(i.id)
     return tuple(out) or None
 
 
@@ -141,6 +144,24 @@ class _Problem(Exception):
         self.message = message
 
 
+def _nested(shape: tuple[str, ...] | None) -> bool:
+    return bool(shape) and any(k.startswith("tuple[") for k in shape)     # type: ignore[union-attr]
+
+
+def _leaves(base: str, kind: str) -> list[tuple[str, str]]:
+    """The leaf names and kinds of a tuple element `base` of `kind` as the later passes name them (`t__1` of
+    `tuple[int, str]` -> `t__1__0: int`, `t__1__1: str`); a scalar element is itself."""
+    shape = shape_of(kind)
+    if shape is None:
+        return [(base, kind)]
+    return [x for i, k in enumerate(shape) for x in _leaves(f"{base}{_SEQ}{i}", k)]
+
+
+def _flat_annotation(shape: tuple[str, ...]) -> ast.expr:
+    kinds = [k for i, k in enumerate(shape) for _, k in _leaves(f"_{i}", k)]
+    return ast.parse(f"tuple[{', '.join(kinds)}]", mode="eval").body
+
+
 def split(tree: ast.Module, kinds: Kinds) -> Split:
     """Rewrite every function of `tree` in place (module functions and methods) and return the element locals' kinds
     beside the others, and the functions this step cannot compile with the reason."""
@@ -168,6 +189,8 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
         original = copy.deepcopy(fn)
         try:
             work.run()
+            if _nested(returns.get(q)):
+                fn.returns = _flat_annotation(returns[q])          # type: ignore[arg-type]
             if q in lreturns:
                 fn.returns = ast.parse(f"tuple[{', '.join(f'list[{k}]' for k in lreturns[q])}]", mode="eval").body
         except _Problem as p:
@@ -384,12 +407,16 @@ def _same(x: ast.expr, y: ast.expr) -> bool:
     return False
 
 
-def _repr_pieces(elements: list[ast.expr]) -> list[ast.expr]:
-    """The f-string pieces of a tuple's repr: `(`, each element's repr joined by `, `, `,` for one element, `)`."""
+def _repr_pieces(elements: list[ast.expr], tuples: dict[str, tuple[str, ...]] | None = None) -> list[ast.expr]:
+    """The f-string pieces of a tuple's repr: `(`, each element's repr joined by `, `, `,` for one element, `)`. A
+    nested element (a tuple local in `tuples`, #443 S2 step A) is its own repr, element by element."""
     parts: list[ast.expr] = [ast.Constant("(")]
     for i, e in enumerate(elements):
         if i:
             parts.append(ast.Constant(", "))
+        if tuples and isinstance(e, ast.Name) and e.id in tuples:
+            parts += _repr_pieces([_name(f"{e.id}{_SEQ}{j}") for j in range(len(tuples[e.id]))], tuples)
+            continue
         parts.append(ast.FormattedValue(value=e, conversion=ord("r"), format_spec=None))
     parts.append(ast.Constant(",)" if len(elements) == 1 else ")"))
     return parts
@@ -520,6 +547,10 @@ class _Function:
                 raise _Problem(line, f"the element local `{self.elem(name, i)}` of the tuple `{name}` is a name of "
                                      "the function already")
         self.tuples[name] = shape
+        for i, k in enumerate(shape):                   # #443 S2 step A: a nested element is a tuple local itself
+            inner = shape_of(k)
+            if inner is not None:
+                self.claim(self.elem(name, i), inner, line)
 
     def claim_list(self, name: str, shape: tuple[str, ...], line: int) -> None:
         if name in self.lists and self.lists[name] != shape:
@@ -606,6 +637,8 @@ class _Function:
 
     def run(self) -> None:
         self.find()
+        for name, shape in list(self.tuples.items()):     # #443 S2 step A: each nested element a tuple local too
+            self.claim(name, shape, self.fn.lineno)
         if not self.tuples and not self.lists and self.q not in self.lreturns \
                 and not any(self.list_call(n) is not None for n in ast.walk(self.fn)) and not any(isinstance(n, ast.Tuple) for n in ast.walk(self.fn)) \
                 and not any(isinstance(n, ast.Attribute) and n.attr in (*self.fields, *self.lfields) for n in ast.walk(self.fn)):
@@ -632,8 +665,9 @@ class _Function:
                 if s is None:
                     args.append(a)
                     continue
-                args += [ast.copy_location(ast.arg(arg=self.elem(a.arg, i), annotation=_name(k)), a)
-                         for i, k in enumerate(s)]
+                # (#443 S2 step A: a nested element is its leaves, named as the nested tuple local's)
+                args += [ast.copy_location(ast.arg(arg=n, annotation=_name(lk)), a)
+                         for i, k in enumerate(s) for n, lk in _leaves(self.elem(a.arg, i), k)]
             self.fn.args.args = args
         self.fn.body = self.block(self.fn.body)
 
@@ -700,6 +734,9 @@ class _Function:
                 raise _Problem(line, f"`{ast.unparse(s)}`: a tuple field is stored by a single `o.p = value`")
             if isinstance(target, ast.Name) and target.id in self.tuples and value is not None:
                 return self.bind(target.id, value, line, annotated=isinstance(s, ast.AnnAssign))
+            if isinstance(s, ast.Assign) and isinstance(target, ast.Tuple) and value is not None \
+                    and any(isinstance(e, ast.Tuple) for e in target.elts):
+                return self.unpack_nested(target, value, line)              # #443 S2 step A: `a, (b, c) = t`
             if isinstance(s, ast.Assign) and isinstance(target, (ast.Tuple, ast.List)) and value is not None \
                     and all(isinstance(e, ast.Name) for e in target.elts):
                 names = [e.id for e in target.elts]                         # type: ignore[union-attr]
@@ -738,6 +775,8 @@ class _Function:
                     return self.assign_all(names, vals, line)
         if isinstance(s, ast.Return) and s.value is not None and self.q in self.lreturns:
             return self.return_list(s)
+        if isinstance(s, ast.Return) and s.value is not None and _nested(self.returns.get(self.q)):
+            return self.return_nested(s)
         if isinstance(s, ast.Return) and s.value is not None:
             shape = self.returns.get(self.q)
             if shape is not None and isinstance(s.value, ast.Name) and s.value.id in self.tuples:
@@ -745,6 +784,15 @@ class _Function:
                     raise _Problem(line, f"`return {s.value.id}` returns a `tuple[{', '.join(self.tuples[s.value.id])}]` "
                                          f"from a function declared `tuple[{', '.join(shape)}]`")
                 return [ast.Return(value=ast.Tuple(elts=self.elems(s.value.id), ctx=ast.Load()))]
+            if shape is not None and isinstance(s.value, ast.Subscript) \
+                    and _Exprs(self).tuple_source(s.value) is not None:
+                # #443 S2 step A: `return t[k]` whose element is a nested tuple: its elements
+                src = _Exprs(self).tuple_source(s.value)
+                assert src is not None
+                if src[1] != shape:
+                    raise _Problem(line, f"`return {ast.unparse(s.value)}` returns a `tuple[{', '.join(src[1])}]` "
+                                         f"from a function declared `tuple[{', '.join(shape)}]`")
+                return [ast.Return(value=ast.Tuple(elts=src[0], ctx=ast.Load()))]
             if shape is not None and self.static_tuple(s.value):
                 got_shape = _Exprs(self).kinds(s.value)
                 if got_shape != shape:
@@ -799,6 +847,73 @@ class _Function:
     def expr(self, e: ast.expr) -> ast.expr:
         return _Exprs(self).visit(e)
 
+    def flat_values(self, values: list[ast.expr], shape: tuple[str, ...], line: int) -> list[ast.expr]:
+        """#443 S2 step A: the leaf values of a nested tuple's elements: a tuple display is taken apart, a tuple element
+        local is its leaf names (bound by the next pass, which splits it)."""
+        out: list[ast.expr] = []
+        for e, k in zip(values, shape):
+            inner = shape_of(k)
+            if inner is None:
+                out.append(e)
+            elif isinstance(e, ast.Tuple) and len(e.elts) == len(inner) \
+                    and not any(isinstance(x, ast.Starred) for x in e.elts):
+                out += self.flat_values([self.expr(x) for x in e.elts], inner, line)
+            elif isinstance(e, ast.Name):
+                out += [_name(n) for n, _ in _leaves(e.id, k)]
+            else:
+                raise _Problem(line, f"`{ast.unparse(e)}` is a nested tuple given where this step takes a tuple display "
+                                     "or a name (bind it to a name first)")
+        return out
+
+    def return_nested(self, s: ast.Return) -> list[ast.stmt]:
+        """`return t` of a function declared to return a nested tuple: its leaves, in order (the declaration becomes
+        the flat tuple of leaves at the end of the pass; a caller binds the leaves by the next passes' names)."""
+        shape = self.returns[self.q]
+        assert s.value is not None
+        line = s.lineno
+        if isinstance(s.value, ast.Name) and s.value.id in self.tuples and self.tuples[s.value.id] == shape:
+            vals: list[ast.expr] = [_name(n) for n in self.elems_names(s.value.id)]
+        elif isinstance(s.value, ast.Tuple) and len(s.value.elts) == len(shape):
+            vals = list(s.value.elts)
+        else:
+            raise _Problem(line, f"`return {ast.unparse(s.value)}` of a nested tuple returns a tuple display or a "
+                                 "tuple name of the declared shape")
+        out = self.flat_values([v if isinstance(v, (ast.Tuple, ast.Name)) and shape_of(k) else self.expr(v)
+                                for v, k in zip(vals, shape)], shape, line)
+        return [ast.Return(value=ast.Tuple(elts=out, ctx=ast.Load()))]
+
+    def elems_names(self, name: str) -> list[str]:
+        return [self.elem(name, i) for i in range(len(self.tuples[name]))]
+
+    def unpack_nested(self, target: ast.Tuple, value: ast.expr, line: int) -> list[ast.stmt]:
+        """`a, (b, c) = t` of a tuple name, a nested element or a display of names and constants: each name is given
+        its leaf, left to right as CPython stores them (every value is a name or a constant, read before any store
+        only when no target is read by a later value)."""
+        pairs: list[tuple[str, ast.expr]] = []
+
+        def walk(tg: ast.expr, v: ast.expr) -> None:
+            if isinstance(tg, ast.Name):
+                if tg.id in self.tuples:
+                    raise _Problem(line, f"`{tg.id}` is a tuple name unpacked into; bind the element by name first")
+                pairs.append((tg.id, v))
+                return
+            if not isinstance(tg, ast.Tuple) or any(isinstance(x, ast.Starred) for x in tg.elts):
+                raise _Problem(line, f"`{ast.unparse(tg)}` is not a name or a tuple of names")
+            els = _Exprs(self).tuple_elements(v)
+            if els is None:
+                raise _Problem(line, f"`{ast.unparse(v)}` is unpacked as a tuple; this step unpacks a nested tuple from a "
+                                     "tuple name or a display")
+            if len(els) != len(tg.elts):
+                raise _Problem(line, f"`{ast.unparse(tg)}` unpacks {len(tg.elts)} names from a tuple of {len(els)}")
+            for t_, e in zip(tg.elts, els):
+                walk(t_, e)
+
+        walk(target, value)
+        if not all(_pure(v) or _item(v) for _, v in pairs):
+            raise _Problem(line, f"`{ast.unparse(target)} = {ast.unparse(value)}`: a nested unpacking takes names and "
+                                 "constants (bind the values to names first)")
+        return self.assign_all([n for n, _ in pairs], [v for _, v in pairs], line)
+
     def tuple_call(self, e: ast.expr) -> tuple[str, ...] | None:
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in self.returns \
                 and e.func.id not in self.locals:
@@ -817,6 +932,13 @@ class _Function:
             if value.id == name:
                 return [ast.Pass()]
             return self.assign_all(targets, self.elems(value.id), line, kinds=shape, annotated=annotated)
+        if isinstance(value, ast.Subscript) and _Exprs(self).tuple_source(value) is not None:
+            src = _Exprs(self).tuple_source(value)       # #443 S2 step A: `u = t[k]` of a nested element
+            assert src is not None
+            if src[1] != shape:
+                raise _Problem(line, f"`{ast.unparse(value)}` is a `tuple[{', '.join(src[1])}]`, but `{name}` is a "
+                                     f"`tuple[{', '.join(shape)}]`")
+            return self.assign_all(targets, src[0], line, kinds=shape, annotated=annotated)
         if self.static_tuple(value):
             got_shape = _Exprs(self).kinds(value)
             if got_shape != shape:
@@ -839,6 +961,14 @@ class _Function:
             return [ast.Assign(targets=[ast.Tuple(elts=[_name(t, ast.Store()) for t in targets], ctx=ast.Store())],
                                value=self.expr(value))]
         called = self.tuple_call(value)
+        if called is not None and _nested(called) and called == shape:
+            leaves = [x for i, k in enumerate(shape) for x in _leaves(self.elem(name, i), k)]
+            for i, k in enumerate(shape):
+                self.kinds.setdefault(self.elem(name, i), []).append((line, k))
+            for n, k in leaves:
+                self.kinds.setdefault(n, []).append((line, k))
+            return [ast.Assign(targets=[ast.Tuple(elts=[_name(n, ast.Store()) for n, _ in leaves], ctx=ast.Store())],
+                               value=self.expr(value))]
         if called is not None:
             if called != shape:
                 raise _Problem(line, f"`{ast.unparse(value)}` returns a `tuple[{', '.join(called)}]`, but `{name}` is "
@@ -879,10 +1009,25 @@ class _Function:
         an earlier target)."""
         read = [{n.id for n in ast.walk(v) if isinstance(n, ast.Name)} for v in values]
         clash = any(targets[i] in r for i in range(len(targets)) for r in read[i + 1:])
+        if any(t in self.tuples for t in targets):
+            # #443 S2 step A: a nested element is bound as a tuple (its own leaves); every value first
+            out: list[ast.stmt] = []
+            for i, (t, v) in enumerate(zip(targets, values)):
+                if t in self.tuples:
+                    out += self.bind(t, v, line, annotated)
+                else:
+                    out.append(ast.AnnAssign(target=_name(t, ast.Store()),
+                                             annotation=ast.parse(kinds[i], mode="eval").body, value=v, simple=1)
+                               if annotated and kinds else ast.Assign(targets=[_name(t, ast.Store())], value=v))
+            if clash:
+                raise _Problem(line, "a nested tuple assignment reads a name it assigns; bind the value to a new name "
+                                     "first")
+            return out
 
         def put(t: str, v: ast.expr, k: str | None) -> ast.stmt:
             if annotated and k is not None:
-                return ast.AnnAssign(target=_name(t, ast.Store()), annotation=_name(k), value=v, simple=1)
+                return ast.AnnAssign(target=_name(t, ast.Store()), annotation=ast.parse(k, mode="eval").body, value=v,
+                                     simple=1)
             return ast.Assign(targets=[_name(t, ast.Store())], value=v)
 
         if not clash:
@@ -1454,7 +1599,33 @@ class _Exprs(ast.NodeTransformer):
             shape = self.f.fields[e.attr]
             return [ast.Attribute(value=_name(e.value.id), attr=f"{e.attr}{_SEQ}{i}", ctx=ast.Load())
                     for i in range(len(shape))], shape
+        if isinstance(e, ast.Subscript) and isinstance(e.ctx, ast.Load) and not isinstance(e.slice, ast.Slice):
+            # #443 S2 step A: `t[k]` (k an int constant) whose element is a nested tuple: that element's own elements
+            k = e.slice.value if isinstance(e.slice, ast.Constant) else (
+                -e.slice.operand.value if isinstance(e.slice, ast.UnaryOp) and isinstance(e.slice.op, ast.USub)
+                and isinstance(e.slice.operand, ast.Constant) else None)
+            src = self.tuple_source(e.value)
+            if src is not None and isinstance(k, int) and not isinstance(k, bool) and -len(src[1]) <= k < len(src[1]):
+                inner = src[0][k]
+                if isinstance(inner, ast.Name) and inner.id in self.f.tuples:
+                    return self.tuple_source(inner)
         return None
+
+    def nested_item(self, e: ast.expr) -> bool:
+        """An element that is itself a tuple (a tuple local, or a display)."""
+        return (isinstance(e, ast.Name) and e.id in self.f.tuples) or isinstance(e, ast.Tuple) \
+            or self.tuple_source(e) is not None
+
+    def leaves_of(self, els: list[ast.expr], line: int, path: str = "") -> list[tuple[ast.expr, str]]:
+        """#443 S2 step A: the leaves of a tuple's elements with their positions in the tree."""
+        out: list[tuple[ast.expr, str]] = []
+        for i, e in enumerate(els):
+            inner = self.tuple_elements(e) if self.nested_item(e) else None
+            if inner is not None:
+                out += self.leaves_of(inner, line, f"{path}{i}.")
+            else:
+                out.append((e, f"{path}{i}"))
+        return out
 
     def tuple_slice(self, e: ast.expr) -> list[int] | None:
         """`t[a:b:c]` of a tuple name or field with constant bounds: the positions it takes (a tuple of a static shape,
@@ -1565,7 +1736,7 @@ class _Exprs(ast.NodeTransformer):
                                                       or self.tuple_slice(node.args[0]) is not None):
                 return ast.Constant(len(els))
             if els is not None and f.id in ("str", "repr"):
-                return ast.JoinedStr(values=_repr_pieces(els))
+                return ast.JoinedStr(values=_repr_pieces(els, self.f.tuples))
         if isinstance(f, ast.Name) and f.id == "print" and f.id not in self.f.locals:
             args = []
             for a in node.args:
@@ -1574,7 +1745,7 @@ class _Exprs(ast.NodeTransformer):
                     args.append(self.f.list_repr(made, node.lineno))
                     continue
                 els = self.tuple_elements(a)
-                args.append(ast.JoinedStr(values=_repr_pieces(els)) if els is not None else self.visit(a))
+                args.append(ast.JoinedStr(values=_repr_pieces(els, self.f.tuples)) if els is not None else self.visit(a))
             node.args = args
             node.keywords = [self.visit(k) for k in node.keywords]
             return node
@@ -1629,7 +1800,7 @@ class _Exprs(ast.NodeTransformer):
                 raise _Problem(node.lineno, f"`{ast.unparse(a)}` is passed to a `tuple[{', '.join(s)}]` parameter "
                                             f"of `{f}`; an AOT program passes a tuple name or a tuple display of "
                                             "that shape")
-            args += els
+            args += [e for e, _ in self.leaves_of(els, node.lineno)]      # (#443 S2 step A: nested: its leaves)
         node.args = args
         return node
 
@@ -1666,7 +1837,7 @@ class _Exprs(ast.NodeTransformer):
                     continue
                 els = self.tuple_elements(v.value)
                 if els is not None:
-                    values += _repr_pieces(els)
+                    values += _repr_pieces(els, self.f.tuples)
                     continue
             values.append(self.visit(v))
         node.values = values
@@ -1739,6 +1910,14 @@ class _Exprs(ast.NodeTransformer):
                 return node
             if els is None:
                 return self.generic_visit(node)
+            if key is not None or isinstance(left, ast.Tuple) or any(self.nested_item(e) for e in els):
+                # #443 S2 step A: a tuple searched among tuples: `==` with each item, as a tuple compare does (no
+                # float leaf: CPython's identity-first test then gives the same answer)
+                tests = [self.visit(ast.copy_location(ast.Compare(left=copy.deepcopy(left), ops=[ast.Eq()],
+                                                                  comparators=[e]), node)) for e in els]
+                found = ast.Constant(False) if not tests else tests[0] if len(tests) == 1 else ast.BoolOp(
+                    op=ast.Or(), values=tests)
+                return ast.UnaryOp(op=ast.Not(), operand=found) if isinstance(op, ast.NotIn) else found
             kinds = self.kinds(right)
             x = self.visit(left)
             if not _pure(x):
@@ -1758,6 +1937,16 @@ class _Exprs(ast.NodeTransformer):
             if a is not None or b is not None:
                 raise _Problem(line, f"`{ast.unparse(node)}` compares a tuple with something that is not a tuple")
             return self.generic_visit(node)
+        if any(self.nested_item(e) for e in a + b):
+            # #443 S2 step A: nested tuples of one structure compare as their leaves do, in order (a lexicographic
+            # compare of equal-length parts is the lexicographic compare of their concatenation)
+            fa, fb = self.leaves_of(a, line), self.leaves_of(b, line)
+            if [s_ for _, s_ in fa] != [s_ for _, s_ in fb]:
+                raise _Problem(line, f"`{ast.unparse(node)}` compares nested tuples of different structures, which "
+                                     "this step does not take apart")
+            a, b = [e for e, _ in fa], [e for e, _ in fb]
+            left = ast.Tuple(elts=a, ctx=ast.Load())
+            right = ast.Tuple(elts=b, ctx=ast.Load())
         if not all(_pure(e) or _item(e) or _field(e) for e in a + b):
             raise _Problem(line, f"`{ast.unparse(node)}`: an AOT program compares tuple names or displays of names and "
                                  "constants (bind the values to names first)")
