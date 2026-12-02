@@ -1107,8 +1107,8 @@ Each error names the line, the marked function, and the callee the line is in.
   collections can land between two ticks.
 
 **Measured** (`benchmarks/typedpython/realtime/latency.py`, one local run on macOS arm64, Mac mini, results in
-`benchmarks/typedpython/results/2026-12-01-realtime-latency-macos-arm64.json`; Linux runs as a CI job and Android on a
-device are still to come). Every number is per tick, in microseconds.
+`benchmarks/typedpython/results/2026-12-01-realtime-latency-macos-arm64.json`; Android on a device is still to come).
+Every number is per tick, in microseconds.
 
 | Case | mean | p99.9 | max |
 |---|---|---|---|
@@ -1133,6 +1133,28 @@ What the numbers say:
   nothing splits a large free: dropping a 1,000,000-object chain is a 13 ms spike. Keep large structures alive across
   the loop, or drop them outside it.
 - A heap object is about 3 times a virtual one on average, and its rare maximum is a malloc that went to the system.
+
+**Measured on Linux** (the same script as the CI job of the ubuntu TypedPython workflow, GitHub-hosted runner, Linux
+x86_64, Python 3.15.2, run 46951622934, results in
+`benchmarks/typedpython/results/2026-12-02-realtime-latency-linux-x86_64.json`). Microseconds per tick.
+
+| Case | mean | p99.9 | max |
+|---|---|---|---|
+| 1 kHz control loop, `@realtime` step, AOT: step | 0.83 | 1.00 | 1.10 |
+| same, default mode (extension called from CPython): step | 1.93 | 3.96 | 9.13 |
+| wake lateness of the tick (OS), AOT / default | 0.08 / 1.09 | 0.67 / 0.61 | 198 / 3944 |
+| cycle collector, 1,000 live tracked objects | 0.15 | 4.8 | 88.2 |
+| cycle collector, 10,000 | 0.16 | 2.2 | 807 |
+| cycle collector, 100,000 | 0.15 | 1.9 | 9358 |
+| freeing a reference-counted chain of 1,000 / 100,000 / 1,000,000 | 10.3 / 1087 / 10712 | | 10.4 / 1120 / 11530 |
+| one object on the heap (malloc and free, `heap-rc`) | 0.03 | 0.14 | 0.3 |
+| the same object kept virtual | 0.03 | 0.03 | 0.1 |
+
+The Linux run agrees with the macOS one: the AOT step's worst case stays near its mean (1.1 us), the collector's
+pause grows to about 9 ms at 100,000 tracked objects, and freeing a 1,000,000-object chain is an 11 ms spike. The
+operating system's wake lateness is far smaller on this runner than on the desktop Mac, but its rare maximum (about
+4 ms in the default-mode run) is still larger than any step. A shared CI runner is not a real-time system, so these
+maxima are an upper bound of what the runner did, not a guarantee.
 
 The AOT runtime's `time.perf_counter` on macOS now reads the same nanosecond clock as CPython; it read whole
 microseconds before, too coarse for these measurements.
