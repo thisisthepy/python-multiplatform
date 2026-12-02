@@ -69,7 +69,7 @@ LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "in
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)
-TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
+TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
 DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64"}
@@ -303,9 +303,14 @@ class _Gen:
             return "tpa_f64_list *"
         if fd.type is Type.I64_ARRAY:
             return "tpa_int_list *" if self.reps.field_list_big(cls, fd.name) else "tpa_i64_list *"
+        if fd.type is Type.BOOL_ARRAY:
+            return "tpa_i64_list *"                        # #443 S2: a list[bool] field, 0 and 1
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.uses_str = True
             return "tpa_str *"
+        if fd.type is Type.STR_LIST:
+            self.uses_str = True
+            return "tpa_str_list *"                        # #443 S2: a list[str] field
         if fd.type is Type.OBJ_LIST:
             return "tpa_obj_list *"                        # tier S2a: a list of instances (fd.cls their class)
         if fd.type is Type.DICT:
@@ -528,6 +533,10 @@ class _Gen:
             ptr, rel = "tpa_f64_list *", "tpa_f64_release"
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             ptr, rel = "tpa_str *", "tpa_str_release"
+        elif fd.type is Type.STR_LIST:
+            ptr, rel = "tpa_str_list *", "tpa_str_list_release"
+        elif fd.type is Type.BOOL_ARRAY:
+            ptr, rel = "tpa_i64_list *", "tpa_i64_release"
         elif fd.type is Type.OBJ_LIST:
             ptr, rel = "tpa_obj_list *", "tpa_obj_list_release"
         elif fd.type is Type.DICT:
@@ -557,6 +566,10 @@ class _Gen:
             out.append(f"{ind}tpa_f64_release(p->f_{mf});")
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             out.append(f"{ind}tpa_str_release(p->f_{mf});")
+        elif fd.type is Type.STR_LIST:
+            out.append(f"{ind}tpa_str_list_release(p->f_{mf});")
+        elif fd.type is Type.BOOL_ARRAY:
+            out.append(f"{ind}tpa_i64_release(p->f_{mf});")
         elif fd.type is Type.OBJ_LIST:
             out.append(f"{ind}tpa_obj_list_release(p->f_{mf});")
         elif fd.type is Type.DICT:
@@ -667,7 +680,8 @@ class _Gen:
         """Tier S2a: the list kinds ("f64", "i64", "int") some function changes the length of, sorted."""
         kinds = set()
         for f in self.fns.values():
-            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)}
+            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)
+                     or (isinstance(p, ir.Param) and p.type in STR_LISTS)}     # (a list[str] parameter grows too)
             types.update(f.locals)
             for s in f.body:
                 for n in rep_mod.walk(s):
@@ -2097,6 +2111,10 @@ class _Fn:
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
             self.emit(f"tpa_obj_list_set(&{t}, {obj}->f_{mf});")
             return t
+        if fd.type is Type.STR_LIST:
+            t = self.lslot()                               # #443 S2: a list of str, held as a list field is
+            self.emit(f"tpa_str_list_set(&{t}, {obj}->f_{mf});")
+            return t
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             # a field that may be rebound while the value is in use is held by a slot; an immutable field of an
             # object the function cannot drop is borrowed (as a list field, PR-O1 elision rule 3)
@@ -3073,6 +3091,9 @@ class _Fn:
         elif fd.type is Type.DICT_LIST:
             val = self.ev(s.value)
             self.emit(f"tpa_obj_list_set(&{lval}, {val});")    # tier S2b (the new reference first)
+        elif fd.type is Type.STR_LIST:
+            val = self.ev(s.value)
+            self.emit(f"tpa_str_list_set(&{lval}, {val});")    # #443 S2 (the new reference first)
         elif fd.type in LIST:
             kind = "f64" if fd.type is Type.F64_ARRAY else (
                 "int" if self.g.reps.field_list_big(s.cls, s.field) else "i64")

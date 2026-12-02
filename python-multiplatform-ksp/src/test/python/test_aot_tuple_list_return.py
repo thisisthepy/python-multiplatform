@@ -104,3 +104,241 @@ def test_a_list_of_tuples_result_used_as_an_operand_is_named(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(src)
     assert "bind the call's value to a name first" in str(raised.value)
+
+
+METHOD_PARAMS = """
+import sys
+
+
+class Acc:
+    __slots__ = ("total", "names")
+    total: int
+    names: str
+
+    def __init__(self, seed: list[tuple[int, str]]) -> None:
+        self.total = 0
+        self.names = ""
+        self.take(seed)
+
+    def take(self, ps: list[tuple[int, str]]) -> None:
+        for n, w in ps:
+            self.total = self.total + n
+            self.names = self.names + w
+        ps.append((self.total, "seen"))
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ps: list[tuple[int, str]] = []
+    for n in ns:
+        ps.append((n, str(n)))
+    a = Acc(ps)
+    a.take(ps)
+    print(a.total, a.names, ps)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_method_takes_a_list_of_tuples(tmp_path: Path):
+    """A list of tuples parameter of a method and of `__init__` is split as a module function's (#443 S2): the call
+    passes the element lists, so a change in the method is seen by the caller."""
+    _compare(tmp_path, METHOD_PARAMS, [["1"], ["3,1,2"], ["4000000000,-7"]])
+
+
+BOOL_ELEMENTS = """
+import sys
+
+
+def flags(ns: list[int]) -> list[tuple[int, bool]]:
+    ps: list[tuple[int, bool]] = []
+    for n in ns:
+        ps.append((n, n % 2 == 0))
+    return ps
+
+
+def count(ps: list[tuple[int, bool]]) -> int:
+    c = 0
+    for n, even in ps:
+        if even:
+            c = c + n
+    return c
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ps = flags(ns)
+    ps.append((99, True))
+    c = count(ps)
+    print(ps, len(ps), c)
+    a, b = ps[0]
+    print(a, b, ps[-1][1], (3, False) in ps)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_tuples_has_a_bool_element(tmp_path: Path):
+    """`list[tuple[..., bool]]` (#443 S2): the bool element list is a list[bool], printed as True and False."""
+    _compare(tmp_path, BOOL_ELEMENTS, [["1"], ["3,1,2"], ["4,4,-7,0"]])
+
+
+STR_FIELD = """
+import sys
+
+
+class Bag:
+    __slots__ = ("words", "n")
+    words: list[str]
+    n: int
+
+    def __init__(self, seed: list[str]) -> None:
+        self.words = seed
+        self.n = 0
+
+    def add(self, w: str) -> None:
+        ws: list[str] = self.words
+        ws.append(w)
+        self.n = self.n + len(w)
+
+    def first(self) -> str:
+        ws: list[str] = self.words
+        return ws[0]
+
+
+def main() -> None:
+    ws = sys.argv[1].split(",")
+    b = Bag(ws)
+    b.add("tail")
+    ws.append("alias")
+    ws[0] = "head"
+    f = b.first()
+    got: list[str] = b.words
+    print(got, ws, len(got), b.n, f)
+    b.words = ["new"]
+    got = b.words
+    print(got, ws)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_class_has_a_list_of_str_field(tmp_path: Path):
+    """A `list[str]` field (#443 S2) holds the same list object: a change through the field or an alias is seen by
+    the other, as in CPython."""
+    _compare(tmp_path, STR_FIELD, [["a"], ["x,y,z"]])
+
+
+TUPLE_FIELD = """
+import sys
+
+
+class Log:
+    __slots__ = ("rows", "flags")
+    rows: list[tuple[int, str]]
+    flags: list[tuple[float, bool]]
+
+    def __init__(self, rows: list[tuple[int, str]]) -> None:
+        self.rows = rows
+        self.flags = [(0.5, True)]
+
+    def add(self, n: int, w: str) -> None:
+        rs: list[tuple[int, str]] = self.rows
+        rs.append((n, w))
+        fs: list[tuple[float, bool]] = self.flags
+        fs.append((n * 0.25, n % 2 == 0))
+
+    def total(self) -> int:
+        rs: list[tuple[int, str]] = self.rows
+        t = 0
+        for n, _ in rs:
+            t = t + n
+        return t
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ps: list[tuple[int, str]] = []
+    for n in ns:
+        ps.append((n, str(n)))
+    g = Log(ps)
+    g.add(7, "seven")
+    ps.append((1, "alias"))
+    t = g.total()
+    got: list[tuple[int, str]] = g.rows
+    fs: list[tuple[float, bool]] = g.flags
+    print(got, ps, t, fs)
+    g.rows = [(2, "new")]
+    got = g.rows
+    print(got, ps)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_class_has_a_list_of_tuples_field(tmp_path: Path):
+    """A `list[tuple[...]]` field (#443 S2) is one list field per element: the same list objects, so a change through
+    the field or an alias is seen by the other."""
+    _compare(tmp_path, TUPLE_FIELD, [["1"], ["3,1,2"], ["4000000000,-7"]])
+
+
+def test_a_list_of_tuples_field_used_directly_is_named(tmp_path: Path):
+    src = _write(tmp_path, "class C:\n    __slots__ = ('ps',)\n    ps: list[tuple[int, str]]\n\n"
+                           "    def __init__(self, ps: list[tuple[int, str]]) -> None:\n        self.ps = ps\n\n"
+                           "    def n(self) -> int:\n        return len(self.ps)\n\n\n"
+                           "def main() -> None:\n    c = C([(1, 'a')])\n    print(c.n())\n\n\n"
+                           "if __name__ == \"__main__\":\n    main()\n")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(src)
+    assert "read by binding it to a local name" in str(raised.value)
+
+
+DISPLAY_ARG = """
+import sys
+
+
+def total(ps: list[tuple[int, str]], extra: int) -> int:
+    t = extra
+    for n, w in ps:
+        t = t + n + len(w)
+    ps.append((t, "end"))
+    return t
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    w = sys.argv[2]
+    print(total([(n, w), (2, "bb")], 1))
+    e: list[tuple[int, str]] = []
+    r = total(e, n)
+    print(r, e)
+    t = total([(n * 2, w + w)], 0)
+    print(t)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_tuples_display_is_passed_directly(tmp_path: Path):
+    """`f([(n, w), ...])` (#443 S2): the display is a new list, passed as its element lists."""
+    _compare(tmp_path, DISPLAY_ARG, [["1", "a"], ["4000000000", "xyz"]])
+
+
+def test_a_display_argument_with_a_call_item_is_named(tmp_path: Path):
+    src = _write(tmp_path, "def g(n: int) -> int:\n    return n\n\n\n"
+                           "def f(ps: list[tuple[int, str]]) -> int:\n    return len(ps)\n\n\n"
+                           "def main() -> None:\n    print(f([(g(1), 'a')]))\n\n\n"
+                           "if __name__ == \"__main__\":\n    main()\n")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(src)
+    assert "may raise or call" in str(raised.value)

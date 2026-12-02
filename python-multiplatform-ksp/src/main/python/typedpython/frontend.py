@@ -308,8 +308,9 @@ ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
 # the AOT mode BOOL_ARRAY is only a numpy bool buffer parameter
 AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
 # AOT mode, #443 S2: the element lists a function returning a list of tuples returns (typedpython/tuples.py)
-TUPLE_LIST_ELEMENT = {"list[int]": Type.I64_ARRAY, "list[float]": Type.F64_ARRAY, "list[str]": Type.STR_LIST}
-TUPLE_ELEMENTS = (*ir.SCALARS, Type.STR, Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+TUPLE_LIST_ELEMENT = {"list[int]": Type.I64_ARRAY, "list[float]": Type.F64_ARRAY, "list[str]": Type.STR_LIST,
+                      "list[bool]": Type.BOOL_ARRAY}
+TUPLE_ELEMENTS = (*ir.SCALARS, Type.STR, Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)
 # AOT mode, tier S2c: the lists of lists (ir.LIST_LISTS)
 LIST_LIST_KINDS = {"list[list[int]]": Type.LIST_LIST, "list[list[float]]": Type.F64_LIST_LIST,
                    "list[list[str]]": Type.STR_LIST_LIST, "list[list[str | None]]": Type.STR_OPT_LIST_LIST}
@@ -1005,6 +1006,10 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.STR_OPT)        # tier S2a
     if kind in ARRAY_KIND:
         return ir.FieldDecl(fname, ARRAY_KIND[kind])
+    if kind.replace(" ", "") == "list[bool]":
+        return ir.FieldDecl(fname, Type.BOOL_ARRAY)     # #443 S2: a list of bool (0 and 1 in an int64 list, as a local)
+    if kind.replace(" ", "") in ("list[str]", "List[str]", "typing.List[str]"):
+        return ir.FieldDecl(fname, Type.STR_LIST)       # #443 S2: a list of str (acyclic: a str holds nothing)
     # class or class | None (including string forward references)
     stripped = kind.strip("'\"")
     optional = False
@@ -1365,7 +1370,7 @@ def _tuple_annotation(annotation: ast.expr, aot: bool = False) -> tuple[tuple[Ty
     if any(isinstance(i, ast.Constant) and i.value is Ellipsis for i in items):
         return None, True
     if aot:
-        # (#443 S2: a list[int] / list[float] / list[str] element is an element list of a returned list of tuples)
+        # (#443 S2: a list[int] / list[float] / list[bool] / list[str] element is an element list of a returned list of tuples)
         return tuple(Type.STR if _annotation_kind(i) == "str" else TUPLE_LIST_ELEMENT.get(_annotation_kind(i))
                      or SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
     return tuple(SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
@@ -2916,6 +2921,9 @@ class _Lowerer:
     def dict_arg(self, p: object, a: ast.expr, callee: str) -> ir.Expr:
         """The argument `a` for the parameter `p` of `callee` (a method or `__init__`): a dict takes the parameter's
         kinds (dicts are invariant), anything else is its value."""
+        if self.info.aot and isinstance(p, ir.ArrayParam):
+            # (#443 S2: a list argument of a method, as of a module function: the list itself)
+            return self.array_expr(a, p.type, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.view is not None and p.kinds is not None:
             return self.view_arg(a, p.view, p.kinds, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.type is Type.DICT and p.kinds is not None:
@@ -4647,7 +4655,7 @@ class _Lowerer:
                                     f"`{sig.return_annotation}` declares {len(kinds)}")
         elements = []
         for kind, e_node in zip(kinds, node.elts):
-            if self.info.aot and kind in (Type.I64_ARRAY, Type.F64_ARRAY):
+            if self.info.aot and kind in (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY):
                 # #443 S2: an element list of a returned list of tuples, the list object itself
                 elements.append(self.array_expr(e_node, kind, "an element of the returned tuple"))
                 continue

@@ -412,9 +412,9 @@ raised by the same method of an empty `list[int]`, since an AOT program has no `
 `>`, `>=` of two such lists (`==` of each element list; an ordering finds the first index where the items differ, then
 compares the lengths there or the two items as tuples). A search or an ordering is computed before its statement like a
 repr, so the statement calls nothing else, a `while` condition may not hold one, and the tuple searched for is made of
-names and constants. Refused with the reason: a bool element (there is no list of bool yet), a float element in a search
+names and constants. Refused with the reason: a float element in a search
 or a comparison (CPython tests each pair by identity first, a NaN equals itself there: `aot/identity`), sorting (S2c) or
-returning such a list, and one in a field or a method parameter: these come with tuple objects.
+returning such a list: these come with tuple objects. A field of a list of tuples (#443 S2, agent proposal, not owner-confirmed) is one list field per element (`ps__0: list[int]`, `ps__1: list[str]`), stored by `o.ps = value` and read by binding it to a local (`xs: list[tuple[...]] = o.ps`), the same list objects; `list[str]` and `list[bool]` fields come with it. A list of tuples display passed straight to a list of tuples parameter (`f([(n, w)])`) is bound to a hidden list before the statement when every item is quiet (a name, a constant, or arithmetic that cannot raise); another is refused with the reason. A bool element (#443 S2, agent proposal, not owner-confirmed) is a list[bool] element list; a list with one is not sorted yet.
 The same change gives `xs: list[int] = []` and `list[float]` (the creation `[v] * 0`), and `words[i] = s` for a list of
 str (the new item held before the old one is released; `IndexError: list assignment index out of range`).
 `list[str | None]` (amendment 2026-11-23, agent proposal, not confirmed): the list[str] layout (`tpa_str_list`) with
@@ -453,8 +453,11 @@ through either seen through both). `return L`, `return f(...)` and any other lis
 `*`, a slice, bound to a hidden name first) are returned; an int element list is in one representation group with
 the list the caller binds (`aot/rep.py`, `RETURNED(i)`). The call is bound to a name or returned; any other use
 (`print(f(...))`, an operand) is refused as "bind the call's value to a name first", and the library boundary does
-not take one (aot/export). Still to come in S2a: tuple objects where a tuple must be one value (a list of tuples in a
-field or a method parameter; dict keys in S2b).
+not take one (aot/export). A list of tuples parameter of a method or of `__init__` is split as a module function's (#443 S2, agent
+proposal, not owner-confirmed): one list parameter per element, by the method name alone when every declaration of
+it in the program's classes is a method with the same parameter types (as a tuple parameter), and the call passes the
+element lists themselves, so a change in the method is seen by the caller. Still to come in S2a: tuple objects where a
+tuple must be one value (a list of tuples field, which needs `list[str]` fields first; dict keys in S2b).
 
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
 compact dict (an index table of slots and an entry array in insertion order, open addressing with CPython's

@@ -3288,15 +3288,15 @@ class _Checker:
         # #443 S2 (AOT): an element list of a returned list of tuples is a list name or a call returning one, handed
         # to the caller as a list return value is
         values = tuple(self.array_value(v, state) if self.aot and getattr(v, "type", None) in (
-            Type.I64_ARRAY, Type.F64_ARRAY) else self.expr(v, state) for v in s.values)
+            Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY) else self.expr(v, state) for v in s.values)
         for k, v in enumerate(values):
             t = getattr(v, "type", None)
-            if t in (Type.I64_ARRAY, Type.F64_ARRAY) and type(v) not in (Local, Call):
+            if t in (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY) and type(v) not in (Local, Call):
                 self.error(ESCAPE, f"value {k + 1} of ReturnTuple is a list that is not a name or a call")
             if t not in ir.SCALARS and t is not Type.STR and not (self.aot and t in (
-                    Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)):
+                    Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)):
                 self.error(TYPE, f"value {k + 1} of ReturnTuple is {getattr(t, 'value', '?')}, "
-                                 "not an i64, f64, bool or str (or, AOT, a list of int, float or str)")
+                                 "not an i64, f64, bool or str (or, AOT, a list of int, float, bool or str)")
         if self.fn.returns is not Type.OBJ:
             self.error(TYPE, f"ReturnTuple in a function returning {getattr(self.fn.returns, 'value', self.fn.returns)}")
         first = ir.aot_tuple_kinds(self.fn)
