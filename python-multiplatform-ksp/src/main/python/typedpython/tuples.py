@@ -145,7 +145,7 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
     """Rewrite every function of `tree` in place (module functions and methods) and return the element locals' kinds
     beside the others, and the functions this step cannot compile with the reason."""
     out = Split({q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()})
-    fields = _split_fields(tree)
+    fields, lfields = _split_fields(tree)
     functions: list[tuple[str, ast.FunctionDef, bool]] = []
     for s in tree.body:
         if isinstance(s, ast.FunctionDef):
@@ -161,10 +161,10 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
     lreturns = {q: s for q, fn, top in functions if top and (s := annotation_list_shape(fn.returns)) is not None}
     for q, fn, top in functions:
         if not top and not any(annotation_shape(a.annotation) or annotation_list_shape(a.annotation)
-                               for a in fn.args.args) and not _mentions_tuples(fn, out.kinds.get(q, {}), fields):
+                               for a in fn.args.args) and not _mentions_tuples(fn, out.kinds.get(q, {}), {**fields, **lfields}):
             continue
         work = _Function(q, fn, top, out.kinds.setdefault(q, {}), params, returns, lparams, fields, methods, inits,
-                         mreturns, lreturns, mlists, ilists)
+                         mreturns, lreturns, mlists, ilists, lfields)
         original = copy.deepcopy(fn)
         try:
             work.run()
@@ -177,7 +177,7 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
     return out
 
 
-def _split_fields(tree: ast.Module) -> dict[str, tuple[str, ...]]:
+def _split_fields(tree: ast.Module) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
     """Split every tuple field of a class into one field per element (`p: tuple[int, str]` -> `p__0: int`, `p__1:
     str`, also in `__slots__`) and return the attribute names split, with their shapes.
 
@@ -185,24 +185,34 @@ def _split_fields(tree: ast.Module) -> dict[str, tuple[str, ...]]:
     `o.p` is rewritten by name alone, so a name is split only when every declaration of it in the program's classes
     (a field or a method) is a tuple field of one shape: Pyrefly has checked that `o.p` names a declared attribute, and
     then every `o.p` is such a field. Another tuple field is left as written (the class is then refused with the
-    field's type)."""
+    field's type).
+
+    #443 S2: a list of tuples field (`ps: list[tuple[int, str]]`) is split the same way into one list field per element
+    (`ps__0: list[int]`, `ps__1: list[str]`); those names and shapes are the second dict returned."""
     classes = [c for c in tree.body if isinstance(c, ast.ClassDef)]
     decl: dict[str, set[object]] = {}
     for c in classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
-                decl.setdefault(st.target.id, set()).add(annotation_shape(st.annotation) or "other")
+                ls = annotation_list_shape(st.annotation)
+                decl.setdefault(st.target.id, set()).add(annotation_shape(st.annotation) or (
+                    ("list", ls) if ls is not None else "other"))
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decl.setdefault(st.name, set()).add("other")
     found: dict[str, tuple[str, ...]] = {}
+    lfound: dict[str, tuple[str, ...]] = {}
     for attr, shapes in decl.items():
         if len(shapes) != 1:
             continue
         [shape] = shapes
-        if isinstance(shape, tuple) and not any(f"{attr}{_SEQ}{i}" in decl for i in range(len(shape))):
+        if isinstance(shape, tuple) and len(shape) == 2 and shape[0] == "list" and isinstance(shape[1], tuple):
+            if all(k in LIST_ELEMENT_KINDS for k in shape[1]) \
+                    and not any(f"{attr}{_SEQ}{i}" in decl for i in range(len(shape[1]))):
+                lfound[attr] = shape[1]
+        elif isinstance(shape, tuple) and not any(f"{attr}{_SEQ}{i}" in decl for i in range(len(shape))):
             found[attr] = shape
-    if not found:
-        return found
+    if not found and not lfound:
+        return found, lfound
     for c in classes:
         body: list[ast.stmt] = []
         for st in c.body:
@@ -213,18 +223,27 @@ def _split_fields(tree: ast.Module) -> dict[str, tuple[str, ...]]:
                                                          annotation=_name(k), value=None, simple=1), st)
                          for i, k in enumerate(found[attr])]
                 continue
+            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.target.id in lfound \
+                    and st.value is None:
+                attr = st.target.id
+                body += [ast.copy_location(ast.AnnAssign(
+                    target=_name(f"{attr}{_SEQ}{i}", ast.Store()),
+                    annotation=ast.Subscript(value=_name("list"), slice=_name(k), ctx=ast.Load()),
+                    value=None, simple=1), st) for i, k in enumerate(lfound[attr])]
+                continue
             if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) \
                     and st.targets[0].id == "__slots__" and isinstance(st.value, (ast.Tuple, ast.List)):
                 elts: list[ast.expr] = []
                 for e in st.value.elts:
-                    if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value in found:
-                        elts += [ast.Constant(f"{e.value}{_SEQ}{i}") for i in range(len(found[e.value]))]
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str) and (e.value in found or e.value in lfound):
+                        n = len(found[e.value]) if e.value in found else len(lfound[e.value])
+                        elts += [ast.Constant(f"{e.value}{_SEQ}{i}") for i in range(n)]
                     else:
                         elts.append(e)
                 st.value.elts = elts
             body.append(st)
         c.body = body
-    return found
+    return found, lfound
 
 
 def _split_methods(tree: ast.Module, fields: dict[str, tuple[str, ...]]) -> tuple[
@@ -386,7 +405,9 @@ class _Function:
                  mreturns: dict[str, tuple[str, ...]] | None = None,
                  lreturns: dict[str, tuple[str, ...]] | None = None,
                  mlists: dict[str, list[tuple[str, ...] | None]] | None = None,
-                 ilists: dict[str, list[tuple[str, ...] | None]] | None = None) -> None:
+                 ilists: dict[str, list[tuple[str, ...] | None]] | None = None,
+                 lfields: dict[str, tuple[str, ...]] | None = None) -> None:
+        self.lfields = lfields or {}                        # (#443 S2: list of tuples fields -> their shapes)
         self.mlists, self.ilists = mlists or {}, ilists or {}  # (#443 S2: list of tuples parameters of methods)
         self.q, self.fn, self.top, self.kinds = qname, fn, top, kinds
         self.lreturns = lreturns or {}                      # module functions returning a list of tuples -> its shape
@@ -586,7 +607,7 @@ class _Function:
         self.find()
         if not self.tuples and not self.lists and self.q not in self.lreturns \
                 and not any(self.list_call(n) is not None for n in ast.walk(self.fn)) and not any(isinstance(n, ast.Tuple) for n in ast.walk(self.fn)) \
-                and not any(isinstance(n, ast.Attribute) and n.attr in self.fields for n in ast.walk(self.fn)):
+                and not any(isinstance(n, ast.Attribute) and n.attr in (*self.fields, *self.lfields) for n in ast.walk(self.fn)):
             return
         for name, shape in self.lists.items():            # every element list typed wherever the list is bound
             for line, k in self.kinds.get(name, []):
@@ -648,6 +669,10 @@ class _Function:
                                "indexed, stored into, deleted from, iterated, printed, measured with len, searched "
                                "(`in`, `index`, `count`, `remove`), compared, sorted, passed to a module function, or returned from a module "
                                "function declared `-> list[tuple[...]]`)")
+            if isinstance(n, ast.Attribute) and n.attr in self.lfields:
+                raise _Problem(getattr(n, "lineno", s.lineno),
+                               f"`{ast.unparse(n)}`: a list of tuples field is stored by `o.ps = value` and read by "
+                               "binding it to a local name (`xs: list[tuple[...]] = o.ps`)")
             if isinstance(n, ast.Name) and n.id in self.tuples:
                 raise _Problem(getattr(n, "lineno", s.lineno),
                                f"the tuple `{n.id}` is used where an AOT program has no tuple object yet (a tuple is "
@@ -905,6 +930,41 @@ class _Function:
             vals = [_name(t) for t in temps]
         return out, vals
 
+    def store_list_field(self, s: ast.Assign | ast.AnnAssign, target: ast.Attribute) -> list[ast.stmt]:
+        """`o.ps = value` of a split list of tuples field (#443 S2): the value is a list of tuples (a name, or a list
+        expression bound to a hidden name first), then each element list is stored into its field, the same list
+        objects, so an alias of the value sees a change made through the field."""
+        line = s.lineno
+        if isinstance(s, ast.AnnAssign) or not isinstance(target.value, ast.Name):
+            raise _Problem(line, f"`{ast.unparse(s)}`: a list of tuples field is stored by `o.ps = value` through a "
+                                 "local name")
+        shape = self.lfields[target.attr]
+        assert s.value is not None
+        saved, self.pre = self.pre, []
+        if isinstance(s.value, ast.Name) and s.value.id in self.lists:
+            src: str | None = s.value.id
+        else:
+            src = self.hidden_list(s.value, shape, line)
+        out = self.pre
+        self.pre = saved
+        if src is None or self.lists.get(src) != shape:
+            raise _Problem(line, f"`{ast.unparse(s)}`: the field `{target.attr}` is a `list[tuple[{', '.join(shape)}]]` "
+                                 "and is given a list of tuples of that shape")
+        return out + [ast.Assign(targets=[ast.Attribute(value=_name(target.value.id), attr=f"{target.attr}{_SEQ}{i}",
+                                                        ctx=ast.Store())], value=_name(self.elem(src, i)))
+                      for i in range(len(shape))]
+
+    def hidden_list(self, value: ast.expr, shape: tuple[str, ...], line: int) -> str:
+        """`value` bound to a new hidden list of tuples of `shape` before the statement (`pre`); its name."""
+        while True:
+            name = f"_tpf{self.temp_n}"
+            self.temp_n += 1
+            if name not in self.names and all(self.elem(name, i) not in self.names for i in range(len(shape))):
+                break
+        self.claim_list(name, shape, line)
+        self.pre += self.list_value(name, value, line)
+        return name
+
     def list_value(self, name: str, value: ast.expr, line: int) -> list[ast.stmt]:
         """`L = value` for a list of tuples `L`: one assignment per element list."""
         shape = self.lists[name]
@@ -937,6 +997,13 @@ class _Function:
                         for t, k, c in zip(targets, shape, cols)]
         elif other(value) is not None:
             cols = self.comps(value.id)                                         # type: ignore[union-attr]
+        elif isinstance(value, ast.Attribute) and value.attr in self.lfields and isinstance(value.value, ast.Name) \
+                and isinstance(value.ctx, ast.Load):
+            # #443 S2: `xs = o.ps` of a list of tuples field binds its element lists, the same list objects
+            if self.lfields[value.attr] != shape:
+                raise _Problem(line, f"the field `{value.attr}` is a list of tuples of another shape than `{name}`")
+            cols = [ast.Attribute(value=_name(value.value.id), attr=f"{value.attr}{_SEQ}{i}", ctx=ast.Load())
+                    for i in range(len(shape))]
         elif self.list_call(value) is not None:
             if self.list_call(value) != shape:
                 raise _Problem(line, f"`{ast.unparse(value)}` returns a list of tuples of another shape than `{name}`")
@@ -1003,6 +1070,8 @@ class _Function:
                 if s.value is None:
                     return [ast.Pass()]
                 return self.list_value(target.id, s.value, line)
+            if isinstance(target, ast.Attribute) and target.attr in self.lfields and s.value is not None:
+                return self.store_list_field(s, target)
             if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) \
                     and target.value.id in self.lists and s.value is not None:
                 name = target.value.id

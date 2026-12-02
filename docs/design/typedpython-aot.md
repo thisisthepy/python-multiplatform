@@ -414,7 +414,7 @@ compares the lengths there or the two items as tuples). A search or an ordering 
 repr, so the statement calls nothing else, a `while` condition may not hold one, and the tuple searched for is made of
 names and constants. Refused with the reason: a float element in a search
 or a comparison (CPython tests each pair by identity first, a NaN equals itself there: `aot/identity`), sorting (S2c) or
-returning such a list, and one in a field: these come with tuple objects. A bool element (#443 S2, agent proposal, not owner-confirmed) is a list[bool] element list; a list with one is not sorted yet.
+returning such a list: these come with tuple objects. A field of a list of tuples (#443 S2, agent proposal, not owner-confirmed) is one list field per element (`ps__0: list[int]`, `ps__1: list[str]`), stored by `o.ps = value` and read by binding it to a local (`xs: list[tuple[...]] = o.ps`), the same list objects; `list[str]` and `list[bool]` fields come with it. A bool element (#443 S2, agent proposal, not owner-confirmed) is a list[bool] element list; a list with one is not sorted yet.
 The same change gives `xs: list[int] = []` and `list[float]` (the creation `[v] * 0`), and `words[i] = s` for a list of
 str (the new item held before the old one is released; `IndexError: list assignment index out of range`).
 `list[str | None]` (amendment 2026-11-23, agent proposal, not confirmed): the list[str] layout (`tpa_str_list`) with

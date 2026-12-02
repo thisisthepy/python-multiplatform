@@ -1378,8 +1378,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:
-                if _is_tuple_annotation(st.annotation):
-                    continue                # tier S2a: one field per element (typedpython/tuples.py)
+                if _is_tuple_annotation(st.annotation) or _is_tuple_list_annotation(st.annotation):
+                    continue                # tier S2a / #443 S2: one field per element (typedpython/tuples.py)
                 checker.annotation(st.annotation, f"field `{c.name}.{st.target.id}`", st)
             elif isinstance(st, ast.FunctionDef):
                 checker.function(f"{c.name}.{st.name}", st, st.body, is_method=True, owner_class=c.name)

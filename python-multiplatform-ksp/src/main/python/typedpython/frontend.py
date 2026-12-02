@@ -1006,6 +1006,10 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.STR_OPT)        # tier S2a
     if kind in ARRAY_KIND:
         return ir.FieldDecl(fname, ARRAY_KIND[kind])
+    if kind.replace(" ", "") == "list[bool]":
+        return ir.FieldDecl(fname, Type.BOOL_ARRAY)     # #443 S2: a list of bool (0 and 1 in an int64 list, as a local)
+    if kind.replace(" ", "") in ("list[str]", "List[str]", "typing.List[str]"):
+        return ir.FieldDecl(fname, Type.STR_LIST)       # #443 S2: a list of str (acyclic: a str holds nothing)
     # class or class | None (including string forward references)
     stripped = kind.strip("'\"")
     optional = False
