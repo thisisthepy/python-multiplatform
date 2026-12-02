@@ -44,7 +44,7 @@ an operation that fails (IndexError, ValueError) fails on the first element list
 a display of tuple names or displays, `[]`, another such list, `+`, `*`, a slice, `list(M)`; `append`, `insert`,
 `extend`, `pop` (as a statement or bound to a tuple or unpacked), `clear`, `reverse`, `L[i] = t`, `del L[i]`, `del
 L[a:b]`, `L += M`; `len(L)`, `L[i]` bound, unpacked, indexed by a constant (`L[i][0]` is `L__0[i]`), printed or compared
-when `i` is a name or a constant; `for t in L` / `for a, b in L` (CPython's list iterator: the length is read at each
+when `i` is a name or a constant; `L.sort()` / `L.sort(reverse=r)` of int and str elements; `for t in L` / `for a, b in L` (CPython's list iterator: the length is read at each
 step); `print(L)` / `str` / `repr` / f-strings (the repr is built in a loop before the statement, so the statement may
 call nothing else); passing to a `list[tuple[...]]` parameter of a module function; `t in L`, `L.count(t)`,
 `L.index(t)`, `L.remove(t)` and `==` / `<` ... of two such lists with no float element (a search or an ordering is a loop
@@ -628,8 +628,8 @@ class _Function:
                                f"the list of tuples `{n.id}` is used where this step has no form for it (a list of "
                                "tuples is built, appended to, inserted into, extended, popped, cleared, reversed, "
                                "indexed, stored into, deleted from, iterated, printed, measured with len, searched "
-                               "(`in`, `index`, `count`, `remove`), compared, or passed to a module function; sorting "
-                               "one and returning one are not in this step)")
+                               "(`in`, `index`, `count`, `remove`), compared, sorted, or passed to a module function; returning one "
+                               "is not in this step)")
             if isinstance(n, ast.Name) and n.id in self.tuples:
                 raise _Problem(getattr(n, "lineno", s.lineno),
                                f"the tuple `{n.id}` is used where an AOT program has no tuple object yet (a tuple is "
@@ -1021,6 +1021,9 @@ class _Function:
             call = s.value
             name, m = call.func.value.id, call.func.attr                        # type: ignore[attr-defined]
             shape = self.lists[name]
+            if m == "sort" and not call.args and all(k.arg == "reverse" for k in call.keywords) \
+                    and len(call.keywords) <= 1:
+                return out + self.sort_list(name, call, line)
             if call.keywords:
                 return None
 
@@ -1053,6 +1056,32 @@ class _Function:
         if isinstance(s, ast.For) and isinstance(s.iter, ast.Name) and s.iter.id in self.lists:
             return self.for_list(s)
         return None
+
+    def sort_list(self, name: str, call: ast.Call, line: int) -> list[ast.stmt]:
+        """`L.sort()` / `L.sort(reverse=r)` of a list of tuples (S2c): the keyed sort whose keys are the items, each a
+        tuple compared element by element as CPython compares tuples; the keys are copies of the element lists, so
+        the sort reorders the element lists by them. `reverse` is evaluated first, as list_sort_impl does."""
+        shape = self.lists[name]
+        if any(k not in ("int", "str") for k in shape):
+            raise _Problem(line, f"`{ast.unparse(call)}`: a list of tuples with a float element is not sorted (NaN "
+                                 "breaks tuple comparison's equality step); sort with a key of int and str")
+        out: list[ast.stmt] = []
+        rev: ast.expr = ast.Constant(False)
+        if call.keywords:
+            rev = self.expr(call.keywords[0].value)
+            if not isinstance(rev, ast.Constant):
+                r = self.temp("bool", line)
+                out.append(ast.Assign(targets=[_name(r, ast.Store())], value=rev))
+                rev = _name(r)
+        keys = []
+        for c, k in zip(self.comps(name), shape):
+            t = self.temp(f"list[{k}]", line)
+            out.append(ast.Assign(targets=[_name(t, ast.Store())],
+                                  value=ast.Subscript(value=c, slice=ast.Slice(), ctx=ast.Load())))
+            keys.append(_name(t))
+        out.append(ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[ast.Tuple(elts=keys, ctx=ast.Load()), rev,
+                                                                       *self.comps(name)], keywords=[])))
+        return out
 
     def for_list(self, s: ast.For) -> list[ast.stmt]:
         """`for t in L` / `for a, b in L`: CPython's list iterator (the length read at each step, so items appended in
