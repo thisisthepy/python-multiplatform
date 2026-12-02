@@ -76,6 +76,18 @@ _SEQ = "__"                     # element locals are `<name>__<i>`
 Kinds = dict[str, dict[str, list[tuple[int, str]]]]
 
 
+# #443 S2 step B: the compiled classes of the program being split; an element may be an instance of one (a reference
+# to the same object). Set by `split` for the tree it rewrites.
+_CLASSES: set[str] = set()
+
+
+def _class_kind(i: ast.expr) -> str | None:
+    """`Box` or `prog.Box` (as Pyrefly spells it) of a compiled class -> "Box"."""
+    name = ast.unparse(i).strip("'\"")
+    last = name.rsplit(".", 1)[-1]
+    return last if last in _CLASSES else None
+
+
 def shape_of(kind: str | None) -> tuple[str, ...] | None:
     """`tuple[int, str]` -> ("int", "str"); None for anything else (a variable-length tuple, another element kind)."""
     if not kind:
@@ -94,6 +106,8 @@ def shape_of(kind: str | None) -> tuple[str, ...] | None:
     for i in items:
         if isinstance(i, ast.Name) and i.id in ELEMENT_KINDS:
             out.append(i.id)
+        elif _class_kind(i) is not None:
+            out.append(_class_kind(i))                  # type: ignore[arg-type]
         elif shape_of(ast.unparse(i)) is not None:
             out.append(ast.unparse(i))      # #443 S2 step A: a nested tuple, an element local split by the next pass
         else:
@@ -157,6 +171,10 @@ def _leaves(base: str, kind: str) -> list[tuple[str, str]]:
     return [x for i, k in enumerate(shape) for x in _leaves(f"{base}{_SEQ}{i}", k)]
 
 
+def _flat_kinds(shape: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [x for i, k in enumerate(shape) for x in _leaves(f"_{i}", k)]
+
+
 def _flat_annotation(shape: tuple[str, ...]) -> ast.expr:
     kinds = [k for i, k in enumerate(shape) for _, k in _leaves(f"_{i}", k)]
     return ast.parse(f"tuple[{', '.join(kinds)}]", mode="eval").body
@@ -165,6 +183,8 @@ def _flat_annotation(shape: tuple[str, ...]) -> ast.expr:
 def split(tree: ast.Module, kinds: Kinds) -> Split:
     """Rewrite every function of `tree` in place (module functions and methods) and return the element locals' kinds
     beside the others, and the functions this step cannot compile with the reason."""
+    _CLASSES.clear()
+    _CLASSES.update(c.name for c in tree.body if isinstance(c, ast.ClassDef))
     out = Split({q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()})
     fields, lfields = _split_fields(tree)
     functions: list[tuple[str, ast.FunctionDef, bool]] = []
@@ -555,7 +575,7 @@ class _Function:
     def claim_list(self, name: str, shape: tuple[str, ...], line: int) -> None:
         if name in self.lists and self.lists[name] != shape:
             raise _Problem(line, f"local `{name}` is given lists of tuples of two shapes")
-        if any(k not in LIST_ELEMENT_KINDS for k in shape):
+        if any(k not in LIST_ELEMENT_KINDS and k not in _CLASSES for k in shape):
             raise _Problem(line, f"`{name}` is a `list[tuple[{', '.join(shape)}]]`; a list of tuples holds int, float, "
                                  "bool and str elements")
         for i in range(len(shape)):
@@ -775,6 +795,10 @@ class _Function:
                     return self.assign_all(names, vals, line)
         if isinstance(s, ast.Return) and s.value is not None and self.q in self.lreturns:
             return self.return_list(s)
+        if isinstance(s, ast.Return) and s.value is not None and any(
+                k in _CLASSES for _, k in _flat_kinds(self.returns.get(self.q) or ())):
+            raise _Problem(line, f"`{ast.unparse(s)}`: a returned tuple holding a class instance is not compiled yet (it "
+                                 "needs an out slot owning the reference and the allocation analysis to see the escape)")
         if isinstance(s, ast.Return) and s.value is not None and _nested(self.returns.get(self.q)):
             return self.return_nested(s)
         if isinstance(s, ast.Return) and s.value is not None:

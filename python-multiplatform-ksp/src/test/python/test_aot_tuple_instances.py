@@ -1,0 +1,82 @@
+"""#443 S2 step B: a tuple holding class instances (design 4.3.2; agent proposal, leader approved 2026-12-03).
+
+An element that is an instance is a reference to the same object: identity of the instance is kept, a change through
+the tuple's element is seen through any other name. Red first.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from test_aot_tier_s1 import _compare, _write
+from typedpython import aot
+
+PROGRAM = """
+import sys
+
+
+class Box:
+    __slots__ = ("v",)
+    v: int
+
+    def __init__(self, v: int) -> None:
+        self.v = v
+
+
+def bump(t: tuple[Box, int]) -> int:
+    b: Box = t[0]
+    b.v = b.v + t[1]
+    return b.v
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    b = Box(n)
+    t = (b, 3)
+    r = bump(t)
+    c, k = t
+    print(r, b.v, c.v, k, c is b, t[0] is b)
+    ps: list[tuple[Box, int]] = [(b, 1), (Box(7), 2)]
+    ps.append(t)
+    tot = 0
+    for x, m in ps:
+        x.v = x.v + m
+        tot = tot + x.v
+    print(tot, b.v, len(ps))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_tuple_holds_the_same_instances(tmp_path: Path):
+    _compare(tmp_path, PROGRAM, [["1"], ["4000000000"]])
+
+
+def test_a_returned_tuple_with_an_instance_is_refused(tmp_path: Path):
+    """An instance leaving a function through a returned tuple needs an out slot that owns a reference and the
+    allocation analysis to see the escape; until then it is refused with the reason, never compiled differently."""
+    src = _write(tmp_path, "class B:\n    __slots__ = ('v',)\n    v: int\n\n    def __init__(self, v: int) -> None:\n"
+                           "        self.v = v\n\n\ndef f(i: int) -> tuple[B, int]:\n    return (B(i), i)\n\n\n"
+                           "def main() -> None:\n    b, n = f(1)\n    print(b.v, n)\n\n\n"
+                           "if __name__ == \"__main__\":\n    main()\n")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(src)
+    assert "returned tuple" in str(raised.value)
+
+
+CLS = "class B:\n    __slots__ = ('v',)\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
+
+
+@pytest.mark.parametrize("body", [
+    "def f(i: int) -> int:\n    t = (B(i), i)\n    print(t)\n    return 0\n",
+    "def f(i: int) -> bool:\n    t = (B(i), i)\n    u = (B(i), i)\n    return t < u\n",
+    "def f(i: int) -> int:\n    ps: list[tuple[B, int]] = [(B(i), i)]\n    ps.sort()\n    return 0\n",
+])
+def test_a_tuple_with_an_instance_is_not_printed_or_ordered(tmp_path: Path, body: str):
+    """The repr of an instance holds its address and ordering instances raises TypeError in CPython: refused."""
+    with pytest.raises(aot.AotError):
+        aot.generate(_write(tmp_path, CLS + body + "\n\ndef main() -> None:\n    print(f(1))\n\n\n"
+                                                    "if __name__ == \"__main__\":\n    main()\n"))

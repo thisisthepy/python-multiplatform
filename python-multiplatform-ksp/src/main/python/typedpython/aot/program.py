@@ -150,6 +150,10 @@ class _Checker:
         self.consts = program.consts
         self.shadow: set[str] = set()
         self.var_classes: dict[str, str] = {}
+        # #443 S2 step B: the class of each element of a tuple name / of a list of tuples name (None: not a class)
+        self.tuple_classes: dict[str, tuple[str | None, ...]] = {}
+        self.list_tuple_classes: dict[str, tuple[str | None, ...]] = {}
+        self.func_return_tuple: dict[str, tuple[str | None, ...]] = {}
 
     # -- one function (a def, or the entry block)
 
@@ -158,6 +162,7 @@ class _Checker:
         self.rep.function = name
         self.var_classes = {}
         self.list_classes = {}
+        self.tuple_classes, self.list_tuple_classes = {}, {}
         if node is not None:
             self.signature(node, is_method=is_method)
             self.shadow = _bound_names(node)
@@ -171,6 +176,7 @@ class _Checker:
                     lcls = _list_class_name(arg.annotation, self.class_names)
                     if lcls is not None:
                         self.list_classes[arg.arg] = lcls       # tier S2a
+                    self.note_tuple(arg.arg, arg.annotation)
         else:
             self.shadow = set()
             for s in body:
@@ -199,7 +205,42 @@ class _Checker:
                 return next(iter(found))
         return None
 
+    def note_tuple(self, name: str, ann: ast.expr | None) -> None:
+        """#443 S2 step B: remember the element classes of a tuple or list of tuples annotation."""
+        self.tuple_classes.pop(name, None)
+        self.list_tuple_classes.pop(name, None)
+        got = _tuple_classes(ann, self.class_names)
+        if got is not None:
+            self.tuple_classes[name] = got
+        elif isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list":
+            got = _tuple_classes(ann.slice, self.class_names)
+            if got is not None:
+                self.list_tuple_classes[name] = got
+
+    def _tuple_of(self, e: ast.expr) -> tuple[str | None, ...] | None:
+        """The element classes of a tuple value: a tuple name, a call of a function returning a tuple, a display."""
+        if isinstance(e, ast.Name):
+            return self.tuple_classes.get(e.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
+            return self.func_return_tuple.get(e.func.id)
+        if isinstance(e, ast.Tuple):
+            got = tuple(self._infer_expr_class(x) for x in e.elts)
+            return got if any(got) else None
+        return None
+
+    def unpack_classes(self, target: ast.Tuple, classes: tuple[str | None, ...] | None) -> None:
+        for i, t in enumerate(target.elts):
+            if isinstance(t, ast.Name):
+                if classes is not None and i < len(classes) and classes[i] is not None:
+                    self.var_classes[t.id] = classes[i]             # type: ignore[assignment]
+                else:
+                    self.var_classes.pop(t.id, None)
+
     def _infer_expr_class(self, e: ast.expr) -> str | None:
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id in self.tuple_classes \
+                and isinstance(e.slice, ast.Constant) and isinstance(e.slice.value, int):
+            got = self.tuple_classes[e.value.id]                     # #443 S2 step B: `t[k]` of a tuple
+            return got[e.slice.value] if -len(got) <= e.slice.value < len(got) else None
         if isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
             return self._infer_list_class(e.value)            # tier S2a: an element of a list[C]
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "pop":
@@ -247,7 +288,7 @@ class _Checker:
             return                          # tier S2a: list[C] of a compiled class
         elif _is_class_annotation(ann, self.class_names):
             return
-        elif allow_tuple and _is_tuple_annotation(ann):
+        elif allow_tuple and _is_tuple_annotation(ann, self.class_names):
             return
         elif _is_dict_annotation(ann):
             return                          # tier S2b: dict[K, V]
@@ -257,7 +298,7 @@ class _Checker:
             return                          # tier S2b: list[dict[K, V]]
         elif _is_view_annotation(ann):
             return                          # tier S2b: KeysView[K], ValuesView[V], ItemsView[K, V]
-        elif allow_tuple and _is_tuple_list_annotation(ann):
+        elif allow_tuple and _is_tuple_list_annotation(ann, self.class_names):
             return                          # tier S2a: one list per element (typedpython/tuples.py)
         else:
             more = (", a fixed tuple of int, float, bool and str, a list of such tuples"
@@ -329,7 +370,14 @@ class _Checker:
                     self.expr(a)
             else:
                 self.expr(s.value)
+            if len(s.targets) == 1 and isinstance(s.targets[0], ast.Tuple):
+                self.unpack_classes(s.targets[0], self._tuple_of(s.value))
             if len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+                got = self._tuple_of(s.value)
+                if got is not None:
+                    self.tuple_classes[s.targets[0].id] = got
+                else:
+                    self.tuple_classes.pop(s.targets[0].id, None)
                 lcls = self._infer_list_class(s.value)
                 if lcls is not None:
                     self.list_classes[s.targets[0].id] = lcls       # tier S2a
@@ -348,12 +396,13 @@ class _Checker:
                     self.var_classes[s.target.id] = cls
                 else:
                     self.var_classes.pop(s.target.id, None)
+                self.note_tuple(s.target.id, s.annotation)
                 lcls = _list_class_name(s.annotation, self.class_names)
                 if lcls is not None:
                     self.list_classes[s.target.id] = lcls        # tier S2a
             if s.value is not None and not (isinstance(s.value, ast.List) and not s.value.elts
                                             and (_is_str_list_annotation(s.annotation)
-                                                 or _is_tuple_list_annotation(s.annotation)
+                                                 or _is_tuple_list_annotation(s.annotation, self.class_names)
                                                  or _is_list_annotation(s.annotation)
                                                  or _is_dict_list_annotation(s.annotation)
                                                  or _is_list_list_annotation(s.annotation)
@@ -470,6 +519,11 @@ class _Checker:
             lcls = self._infer_list_class(it)
             if lcls is not None and isinstance(s.target, ast.Name):
                 self.var_classes[s.target.id] = lcls        # tier S2a: the variable of a loop over a list[C]
+            if isinstance(it, ast.Name) and it.id in self.list_tuple_classes:
+                if isinstance(s.target, ast.Tuple):         # #443 S2 step B: `for x, m in ps`
+                    self.unpack_classes(s.target, self.list_tuple_classes[it.id])
+                elif isinstance(s.target, ast.Name):
+                    self.tuple_classes[s.target.id] = self.list_tuple_classes[it.id]
         if not isinstance(s.target, ast.Name) and not (
                 isinstance(s.target, ast.Tuple) and s.target.elts and all(
                     isinstance(x, ast.Name) or (isinstance(x, ast.Tuple) and x.elts and i == 0
@@ -1120,22 +1174,32 @@ def _is_str_list_annotation(ann: ast.expr) -> bool:
             and ((isinstance(ann.slice, ast.Name) and ann.slice.id == "str") or _is_optional_str_annotation(ann.slice)))
 
 
-def _is_tuple_annotation(ann: ast.expr) -> bool:
+def _is_tuple_annotation(ann: ast.expr, classes: set[str] | frozenset[str] = frozenset()) -> bool:
     """`tuple[int, str, ...]` of at least one int, float, bool or str (no `...`; tier S2a adds str and the tuple as a
     parameter or local type, design 4.3.2)."""
     if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"):
         return False
     items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
     # (#443 S2 step A: an element may itself be such a tuple, split recursively by typedpython/tuples.py)
-    return bool(items) and all((isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str"))
-                               or _is_tuple_annotation(i) for i in items)
+    # (#443 S2 step B: or an instance of a compiled class, a reference to the same object)
+    return bool(items) and all((isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str" or i.id in classes))
+                               or _is_tuple_annotation(i, classes) for i in items)
 
 
-def _is_tuple_list_annotation(ann: ast.expr) -> bool:
+def _tuple_classes(ann: ast.expr | None, classes: set[str]) -> tuple[str | None, ...] | None:
+    """`tuple[Box, int]` -> ("Box", None); None when no element is a compiled class (#443 S2 step B)."""
+    if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"):
+        return None
+    items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    got = tuple(i.id if isinstance(i, ast.Name) and i.id in classes else None for i in items)
+    return got if any(got) else None
+
+
+def _is_tuple_list_annotation(ann: ast.expr, classes: set[str] | frozenset[str] = frozenset()) -> bool:
     """`list[tuple[int, str, ...]]` (tier S2a; typedpython/tuples.py refuses a bool element, there is no list of bool
     yet)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
-            and _is_tuple_annotation(ann.slice))
+            and _is_tuple_annotation(ann.slice, classes))
 
 
 def _op_symbol(op: ast.operator) -> str:
@@ -1363,6 +1427,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
         lcls = _list_class_name(f.returns, class_names)
         if lcls is not None:
             func_return_list_class[f.name] = lcls          # tier S2a: a function returning list[C]
+    func_return_tuple = {f.name: t for f in program.functions
+                         if (t := _tuple_classes(f.returns, class_names)) is not None}
     arity = {f.name: len(f.args.args) for f in program.functions}
     checker = _Checker(program, rep, arity, has_math, has_sys, has_time, library,
                        class_names=class_names, class_arity=class_arity,
@@ -1371,6 +1437,7 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                        method_return_class=method_return_class,
                        field_class=field_class)
     checker.func_return_list_class = func_return_list_class      # tier S2a
+    checker.func_return_tuple = func_return_tuple                # #443 S2 step B
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
@@ -1382,7 +1449,7 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:
-                if _is_tuple_annotation(st.annotation) or _is_tuple_list_annotation(st.annotation):
+                if _is_tuple_annotation(st.annotation, class_names) or _is_tuple_list_annotation(st.annotation, class_names):
                     continue                # tier S2a / #443 S2: one field per element (typedpython/tuples.py)
                 checker.annotation(st.annotation, f"field `{c.name}.{st.target.id}`", st)
             elif isinstance(st, ast.FunctionDef):
