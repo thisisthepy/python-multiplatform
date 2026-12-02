@@ -307,6 +307,9 @@ ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
 # AOT mode, tier S2c: a list[bool] is a native list too (BOOL_ARRAY: 0 and 1 in an int64 list, read as bools); outside
 # the AOT mode BOOL_ARRAY is only a numpy bool buffer parameter
 AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
+# AOT mode, #443 S2: the element lists a function returning a list of tuples returns (typedpython/tuples.py)
+TUPLE_LIST_ELEMENT = {"list[int]": Type.I64_ARRAY, "list[float]": Type.F64_ARRAY, "list[str]": Type.STR_LIST}
+TUPLE_ELEMENTS = (*ir.SCALARS, Type.STR, Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
 # AOT mode, tier S2c: the lists of lists (ir.LIST_LISTS)
 LIST_LIST_KINDS = {"list[list[int]]": Type.LIST_LIST, "list[list[float]]": Type.F64_LIST_LIST,
                    "list[list[str]]": Type.STR_LIST_LIST, "list[list[str | None]]": Type.STR_OPT_LIST_LIST}
@@ -540,7 +543,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     if aot:
         info.aot_tuples = {n: s.tuple_returns for n, s in signatures.items()
                            if s.tuple_returns is not None
-                           and all(t in ir.SCALARS or t is Type.STR for t in s.tuple_returns)     # (str: tier S2a)
+                           and all(t in TUPLE_ELEMENTS for t in s.tuple_returns)     # (str: S2a; lists: #443 S2)
                            and s.returns == Type.OBJ}
 
     for q, reason in tuple_problems.items():
@@ -1362,8 +1365,9 @@ def _tuple_annotation(annotation: ast.expr, aot: bool = False) -> tuple[tuple[Ty
     if any(isinstance(i, ast.Constant) and i.value is Ellipsis for i in items):
         return None, True
     if aot:
-        return tuple(Type.STR if _annotation_kind(i) == "str" else SCALAR_KIND.get(_annotation_kind(i), Type.OBJ)
-                     for i in items), False
+        # (#443 S2: a list[int] / list[float] / list[str] element is an element list of a returned list of tuples)
+        return tuple(Type.STR if _annotation_kind(i) == "str" else TUPLE_LIST_ELEMENT.get(_annotation_kind(i))
+                     or SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
     return tuple(SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
 
 
@@ -2497,7 +2501,11 @@ class _Lowerer:
             raise Skip(line, f"the call `{_src(value_node)}` is not a direct call of a program function")
         for n, kind in zip(names, kinds):
             if n in self.arrays:
-                raise Skip(line, f"`{n}` is a list, but `{fname}` returns a {TYPE_NAME[kind]} there")
+                # #443 S2: an element list of a returned list of tuples is bound to a local list of its type
+                if self.local_arrays.get(n) != kind:
+                    raise Skip(line, f"`{n}` is {'a list parameter' if n not in self.local_arrays else 'a list'}, "
+                                     f"but `{fname}` returns {TYPE_NAME[kind]} there")
+                continue
             t = self.local_type(n, line)
             if t != kind:
                 raise Skip(line, f"`{n}` is {TYPE_NAME[t]}, but `{fname}` returns {TYPE_NAME[kind]} there")
@@ -4639,13 +4647,17 @@ class _Lowerer:
                                     f"`{sig.return_annotation}` declares {len(kinds)}")
         elements = []
         for kind, e_node in zip(kinds, node.elts):
+            if self.info.aot and kind in (Type.I64_ARRAY, Type.F64_ARRAY):
+                # #443 S2: an element list of a returned list of tuples, the list object itself
+                elements.append(self.array_expr(e_node, kind, "an element of the returned tuple"))
+                continue
             e = self.value(e_node)
             if e.type in ir.SCALARS and kind in ir.SCALARS and e.type != kind:
                 raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the "
                                           f"return type `{sig.return_annotation}` declares "
                                           f"{TYPE_NAME[kind]} there")
             if self.info.aot:
-                if e.type != kind or (kind not in ir.SCALARS and kind is not Type.STR):
+                if e.type != kind or kind not in TUPLE_ELEMENTS:
                     raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the return type "
                                               f"`{sig.return_annotation}` declares {TYPE_NAME.get(kind, 'something else')} "
                                               "there (a tuple of ints, floats, bools and strs only)")

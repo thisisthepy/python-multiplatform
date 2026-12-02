@@ -46,7 +46,9 @@ a display of tuple names or displays, `[]`, another such list, `+`, `*`, a slice
 L[a:b]`, `L += M`; `len(L)`, `L[i]` bound, unpacked, indexed by a constant (`L[i][0]` is `L__0[i]`), printed or compared
 when `i` is a name or a constant; `L.sort()` / `L.sort(reverse=r)` of int and str elements; `for t in L` / `for a, b in L` (CPython's list iterator: the length is read at each
 step); `print(L)` / `str` / `repr` / f-strings (the repr is built in a loop before the statement, so the statement may
-call nothing else); passing to a `list[tuple[...]]` parameter of a module function; `t in L`, `L.count(t)`,
+call nothing else); passing to a `list[tuple[...]]` parameter of a module function; returning one from a module
+function declared `-> list[tuple[...]]` (#443 S2: `-> tuple[list[A], list[B]]`, each element list the list object
+itself, so aliases hold) and binding such a call's value to a name; `t in L`, `L.count(t)`,
 `L.index(t)`, `L.remove(t)` and `==` / `<` ... of two such lists with no float element (a search or an ordering is a loop
 before the statement too; `index` / `remove` raise CPython's ValueError through the same method of an empty list[int]).
 
@@ -155,18 +157,22 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
     params = {q: [annotation_shape(a.annotation) for a in fn.args.args] for q, fn, top in functions if top}
     lparams = {q: [annotation_list_shape(a.annotation) for a in fn.args.args] for q, fn, top in functions if top}
     returns = {q: annotation_shape(fn.returns) for q, fn, _ in functions}
+    # (#443 S2: a module function declared `-> list[tuple[...]]` returns its element lists, one out slot each)
+    lreturns = {q: s for q, fn, top in functions if top and (s := annotation_list_shape(fn.returns)) is not None}
     for q, fn, top in functions:
         if not top and not any(annotation_shape(a.annotation) or annotation_list_shape(a.annotation)
                                for a in fn.args.args) and not _mentions_tuples(fn, out.kinds.get(q, {}), fields):
             continue
         work = _Function(q, fn, top, out.kinds.setdefault(q, {}), params, returns, lparams, fields, methods, inits,
-                         mreturns)
+                         mreturns, lreturns)
         original = copy.deepcopy(fn)
         try:
             work.run()
+            if q in lreturns:
+                fn.returns = ast.parse(f"tuple[{', '.join(f'list[{k}]' for k in lreturns[q])}]", mode="eval").body
         except _Problem as p:
             # (the function is left as it was; the lowering is told not to compile it)
-            fn.args, fn.body = original.args, original.body
+            fn.args, fn.body, fn.returns = original.args, original.body, original.returns
             out.problems[q] = f"line {p.line}: {p.message}"
     return out
 
@@ -372,8 +378,10 @@ class _Function:
                  fields: dict[str, tuple[str, ...]] | None = None,
                  methods: dict[str, list[tuple[str, ...] | None]] | None = None,
                  inits: dict[str, list[tuple[str, ...] | None]] | None = None,
-                 mreturns: dict[str, tuple[str, ...]] | None = None) -> None:
+                 mreturns: dict[str, tuple[str, ...]] | None = None,
+                 lreturns: dict[str, tuple[str, ...]] | None = None) -> None:
         self.q, self.fn, self.top, self.kinds = qname, fn, top, kinds
+        self.lreturns = lreturns or {}                      # module functions returning a list of tuples -> its shape
         self.fields = fields or {}                          # tuple fields split by _split_fields -> their shapes
         self.methods = methods or {}                        # method names whose tuple parameters are split
         self.inits = inits or {}                            # class names whose `__init__` tuple parameters are split
@@ -567,7 +575,8 @@ class _Function:
 
     def run(self) -> None:
         self.find()
-        if not self.tuples and not self.lists and not any(isinstance(n, ast.Tuple) for n in ast.walk(self.fn)) \
+        if not self.tuples and not self.lists and self.q not in self.lreturns \
+                and not any(self.list_call(n) is not None for n in ast.walk(self.fn)) and not any(isinstance(n, ast.Tuple) for n in ast.walk(self.fn)) \
                 and not any(isinstance(n, ast.Attribute) and n.attr in self.fields for n in ast.walk(self.fn)):
             return
         for name, shape in self.lists.items():            # every element list typed wherever the list is bound
@@ -628,8 +637,8 @@ class _Function:
                                f"the list of tuples `{n.id}` is used where this step has no form for it (a list of "
                                "tuples is built, appended to, inserted into, extended, popped, cleared, reversed, "
                                "indexed, stored into, deleted from, iterated, printed, measured with len, searched "
-                               "(`in`, `index`, `count`, `remove`), compared, sorted, or passed to a module function; returning one "
-                               "is not in this step)")
+                               "(`in`, `index`, `count`, `remove`), compared, sorted, passed to a module function, or returned from a module "
+                               "function declared `-> list[tuple[...]]`)")
             if isinstance(n, ast.Name) and n.id in self.tuples:
                 raise _Problem(getattr(n, "lineno", s.lineno),
                                f"the tuple `{n.id}` is used where an AOT program has no tuple object yet (a tuple is "
@@ -689,6 +698,8 @@ class _Function:
                                              "values")
                     vals = [self.expr(e) for e in value.elts]
                     return self.assign_all(names, vals, line)
+        if isinstance(s, ast.Return) and s.value is not None and self.q in self.lreturns:
+            return self.return_list(s)
         if isinstance(s, ast.Return) and s.value is not None:
             shape = self.returns.get(self.q)
             if shape is not None and isinstance(s.value, ast.Name) and s.value.id in self.tuples:
@@ -917,6 +928,16 @@ class _Function:
                         for t, k, c in zip(targets, shape, cols)]
         elif other(value) is not None:
             cols = self.comps(value.id)                                         # type: ignore[union-attr]
+        elif self.list_call(value) is not None:
+            if self.list_call(value) != shape:
+                raise _Problem(line, f"`{ast.unparse(value)}` returns a list of tuples of another shape than `{name}`")
+            for t, k in zip(targets, shape):
+                if self.kind_of(t, line) is None:
+                    self.kinds.setdefault(t, []).append((line, f"list[{k}]"))
+            # (the element lists the callee returns are bound as they are: the same list objects, so aliases hold)
+            value._tp_bound = True                                              # type: ignore[attr-defined]
+            return out + [ast.Assign(targets=[ast.Tuple(elts=[_name(t, ast.Store()) for t in targets],
+                                                        ctx=ast.Store())], value=self.expr(value))]
         elif isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add) \
                 and all(isinstance(x, ast.List) or other(x) is not None for x in (value.left, value.right)) \
                 and not all(isinstance(x, ast.List) for x in (value.left, value.right)):
@@ -1056,6 +1077,44 @@ class _Function:
         if isinstance(s, ast.For) and isinstance(s.iter, ast.Name) and s.iter.id in self.lists:
             return self.for_list(s)
         return None
+
+    def list_call(self, e: ast.expr) -> tuple[str, ...] | None:
+        """The shape of the list of tuples a call of a program function returns (`f(...)`), else None."""
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in self.lreturns \
+                and e.func.id not in self.locals:
+            return self.lreturns[e.func.id]
+        return None
+
+    def return_list(self, s: ast.Return) -> list[ast.stmt]:
+        """`return L` from a function declared `-> list[tuple[...]]`: its element lists, the same list objects (so an
+        alias the caller holds is the callee's list, as in CPython); any other list of tuples value is bound to a
+        hidden list of tuples first, as `L = value` binds it."""
+        line = s.lineno
+        shape = self.lreturns[self.q]
+        value = s.value
+        assert value is not None
+        if isinstance(value, ast.Name) and value.id in self.lists:
+            if self.lists[value.id] != shape:
+                raise _Problem(line, f"`return {value.id}` returns a list of tuples of another shape than the "
+                                     f"declared `list[tuple[{', '.join(shape)}]]`")
+            return [ast.Return(value=ast.Tuple(elts=self.comps(value.id), ctx=ast.Load()))]
+        if self.list_call(value) is not None:
+            if self.list_call(value) != shape:
+                raise _Problem(line, f"`return {ast.unparse(value)}` returns a list of tuples of another shape")
+            temps = [self.temp(f"list[{k}]", line) for k in shape]
+            value._tp_bound = True                                              # type: ignore[attr-defined]
+            return [ast.Assign(targets=[ast.Tuple(elts=[_name(t, ast.Store()) for t in temps], ctx=ast.Store())],
+                               value=self.expr(value)),
+                    ast.Return(value=ast.Tuple(elts=[_name(t) for t in temps], ctx=ast.Load()))]
+        while True:
+            hidden = f"_tpr{self.temp_n}"
+            self.temp_n += 1
+            if hidden not in self.names:
+                break
+        self.names.add(hidden)
+        self.claim_list(hidden, shape, line)
+        return self.list_value(hidden, value, line) + [
+            ast.Return(value=ast.Tuple(elts=self.comps(hidden), ctx=ast.Load()))]
 
     def sort_list(self, name: str, call: ast.Call, line: int) -> list[ast.stmt]:
         """`L.sort()` / `L.sort(reverse=r)` of a list of tuples (S2c): the keyed sort whose keys are the items, each a
@@ -1404,6 +1463,9 @@ class _Exprs(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
         f = node.func
+        if self.f.list_call(node) is not None and not getattr(node, "_tp_bound", False):
+            raise _Problem(node.lineno, f"`{ast.unparse(node)}` returns a list of tuples, which is bound to a name or "
+                                        "returned in this step: bind the call's value to a name first")
         if isinstance(f, ast.Attribute) and f.attr in ("index", "count") and self.list_name(f.value) is not None \
                 and len(node.args) == 1 and not node.keywords:
             return self.f.list_find(f.value.id, node.args[0], node.lineno, f.attr, node)   # type: ignore[attr-defined]

@@ -445,7 +445,15 @@ elsewhere, a list of tuples field or method parameter. Classes cross the library
 field accessors, so a split field changes nothing there.
 A method declared `-> tuple[...]` returns its elements through out slots as a module function does; `a, b = o.m()`,
 `t = o.m()` and `return o.m()` take them, by the method name alone when every class declares `m` with that return.
-Still to come in S2a: tuple objects where a tuple must be one value (returning a list of tuples, a list of tuples in a
+A module function declared `-> list[tuple[...]]` returns its list of tuples (#443 S2, agent proposal, not
+owner-confirmed): the function returns every element list through an out slot, each a new reference to the list
+object itself, and the caller binds them to the element lists of its name (`ps = f(...)`), so an alias is the same
+list as in CPython (`qs = f(ps)` of a function that returns its parameter makes `qs` and `ps` one list, a change
+through either seen through both). `return L`, `return f(...)` and any other list of tuples value (a display, `+`,
+`*`, a slice, bound to a hidden name first) are returned; an int element list is in one representation group with
+the list the caller binds (`aot/rep.py`, `RETURNED(i)`). The call is bound to a name or returned; any other use
+(`print(f(...))`, an operand) is refused as "bind the call's value to a name first", and the library boundary does
+not take one (aot/export). Still to come in S2a: tuple objects where a tuple must be one value (a list of tuples in a
 field or a method parameter; dict keys in S2b).
 
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
