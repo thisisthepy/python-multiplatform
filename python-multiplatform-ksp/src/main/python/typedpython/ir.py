@@ -1980,6 +1980,8 @@ class Function:
     # AOT mode (SPEC N-17, #486): return class (C or C | None) and local variable classes.
     return_cls: str | None = None
     return_optional: bool = False
+    # #443 S2 step B: the class of each element of a returned fixed tuple (None: not an instance)
+    tuple_cls: tuple[str | None, ...] = ()
     local_classes: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # AOT mode, tier S2a: the element class of every OBJ_LIST local (a list of instances of that class)
     list_classes: dict[str, str] = field(default_factory=dict)

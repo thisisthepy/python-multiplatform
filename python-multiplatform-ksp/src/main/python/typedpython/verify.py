@@ -3293,6 +3293,8 @@ class _Checker:
             t = getattr(v, "type", None)
             if t in (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY) and type(v) not in (Local, Call):
                 self.error(ESCAPE, f"value {k + 1} of ReturnTuple is a list that is not a name or a call")
+            if t is Type.OBJ and self.aot and k < len(self.fn.tuple_cls) and self.fn.tuple_cls[k] is not None:
+                continue                # #443 S2 step B: an instance element (the back end checks its class)
             if t not in ir.SCALARS and t is not Type.STR and not (self.aot and t in (
                     Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)):
                 self.error(TYPE, f"value {k + 1} of ReturnTuple is {getattr(t, 'value', '?')}, "
@@ -3337,6 +3339,9 @@ class _Checker:
                 if kinds is not None and k < len(kinds) and kinds[k] is not Type.STR_LIST:
                     self.error(TYPE, f"Unpack target '{t}' is list[str] but '{s.call.function}' returns "
                                      f"{kinds[k].value} there")
+            elif self.aot and self.scalars.get(t) is Type.OBJ and callee is not None \
+                    and k < len(callee.tuple_cls) and callee.tuple_cls[k] is not None:
+                pass                    # #443 S2 step B: an instance element into an instance local
             elif self.scalars.get(t) not in ir.SCALARS and self.scalars.get(t) is not Type.STR:
                 self.error(TYPE, f"Unpack target '{t}' is not a declared scalar or str local")
             elif kinds is not None and k < len(kinds) and self.scalars[t] is not kinds[k]:

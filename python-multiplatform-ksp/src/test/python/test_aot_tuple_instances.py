@@ -55,18 +55,6 @@ def test_a_tuple_holds_the_same_instances(tmp_path: Path):
     _compare(tmp_path, PROGRAM, [["1"], ["4000000000"]])
 
 
-def test_a_returned_tuple_with_an_instance_is_refused(tmp_path: Path):
-    """An instance leaving a function through a returned tuple needs an out slot that owns a reference and the
-    allocation analysis to see the escape; until then it is refused with the reason, never compiled differently."""
-    src = _write(tmp_path, "class B:\n    __slots__ = ('v',)\n    v: int\n\n    def __init__(self, v: int) -> None:\n"
-                           "        self.v = v\n\n\ndef f(i: int) -> tuple[B, int]:\n    return (B(i), i)\n\n\n"
-                           "def main() -> None:\n    b, n = f(1)\n    print(b.v, n)\n\n\n"
-                           "if __name__ == \"__main__\":\n    main()\n")
-    with pytest.raises(aot.AotError) as raised:
-        aot.generate(src)
-    assert "returned tuple" in str(raised.value)
-
-
 CLS = "class B:\n    __slots__ = ('v',)\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
 
 
@@ -80,3 +68,49 @@ def test_a_tuple_with_an_instance_is_not_printed_or_ordered(tmp_path: Path, body
     with pytest.raises(aot.AotError):
         aot.generate(_write(tmp_path, CLS + body + "\n\ndef main() -> None:\n    print(f(1))\n\n\n"
                                                     "if __name__ == \"__main__\":\n    main()\n"))
+
+
+RETURN = """
+import sys
+
+
+class Box:
+    __slots__ = ("v",)
+    v: int
+
+    def __init__(self, v: int) -> None:
+        self.v = v
+
+
+def make(n: int) -> tuple[Box, int]:
+    return (Box(n), n + 1)
+
+
+def same(b: Box, n: int) -> tuple[Box, int]:
+    t = (b, n)
+    return t
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    b, k = make(n)
+    print(b.v, k)
+    c, m = same(b, 5)
+    c.v = c.v + m
+    print(b.v, c is b)
+    j = 0
+    for i in range(3):
+        d, j = make(i)
+        b = d
+    print(b.v, j)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_returned_tuple_holds_the_same_instance(tmp_path: Path):
+    """A tuple returned with an instance in it (#443 S2 step B): the caller gets the same object (a new reference
+    through the out slot), created on the heap since it leaves the function."""
+    _compare(tmp_path, RETURN, [["1"], ["4000000000"]])
