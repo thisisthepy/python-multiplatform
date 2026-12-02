@@ -778,7 +778,7 @@ def test_a_key_that_raises_leaves_the_list_as_it_was(tmp_path: Path):
     # the keys are int, float or str
     ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: (v, v / 2))\n    print(ys)\n", "float"),
     ("    xs = [1, 2]\n    m = min(xs, key=lambda v: (v, v))\n    print(m)\n", "tuple key"),
-    ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: v > 1)\n    print(ys)\n", "key"),
+    ("    xs = [1, 2]\n    ys = sorted(xs, key=lambda v: (v * 0.5, v))\n    print(ys)\n", "key"),
     # list.sort(key=...): CPython shows the key an empty list, which an item or a list name could reach
     ("    xs = [1, 2]\n    zs = xs\n    xs.sort(key=lambda v: len(zs))\n    print(xs)\n", "empty"),
     # min() / max() with a key, of items that have no placeholder
