@@ -1099,15 +1099,14 @@ together with `@compiled`). In CPython the marker is the identity, so the same s
   tuple, no object arithmetic, no int that may grow past 64 bits, no instance of a compiled class, which is a CPython
   heap object), and no object operation that may run Python code (truth test, comparison, conversion, membership). The
   marked function itself must be compiled: one the front end, the verifier or the cost rule leaves interpreted is
-  refused with the reason.
+  refused with the reason. An i64 operation the verifier cannot prove free of overflow (`+`, `-`, `*`, `//`, `<<`,
+  `**`, unary `-`) is refused too: on overflow it would redo the call in the interpreter, the fallback #587 forbids.
+  A loop counter of `range` and other operations proven in range are accepted. Unmarked functions keep the deopt.
 
 Each error names the line, the marked function, and the callee the line is in.
 
 **What is not guaranteed.**
 
-- Default mode: an i64 operation that overflows deopts and redoes the function in the interpreter, which can create
-  objects and run CPython's collector. The check does not refuse checked i64 arithmetic (that would refuse almost
-  every loop); a loop whose values cannot overflow never takes that path.
 - Default mode: other threads still run CPython code, and on the free-threaded build (3.15t) CPython's collector stops
   every thread, the marked one included, when it runs. The check makes the marked code create no garbage; it does
   not stop the rest of the process from triggering a collection.

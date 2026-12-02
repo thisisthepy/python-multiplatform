@@ -137,3 +137,38 @@ def test_a_module_without_the_marker_is_unchanged(tmp_path):
             return (n, n)
     ''')
     assert r.extension is not None
+
+
+def test_an_i64_op_that_can_overflow_is_refused(tmp_path):
+    msg = refused(tmp_path, '''
+        @compiled
+        @realtime
+        def step(a: int, b: int) -> int:
+            return a * b
+    ''')
+    assert "rt.py:8:" in msg and "`step` is marked @realtime" in msg, msg
+    assert "integer overflow" in msg and "interpreter" in msg, msg
+
+
+def test_an_i64_overflow_in_a_compiled_callee_is_refused(tmp_path):
+    msg = refused(tmp_path, '''
+        @compiled
+        def scale(a: int) -> int:
+            return -a
+
+
+        @compiled
+        @realtime
+        def step(a: int) -> int:
+            return scale(a)
+    ''')
+    assert "rt.py:7:" in msg and "in `scale`, which it calls," in msg and "integer overflow" in msg, msg
+
+
+def test_an_unmarked_function_keeps_its_overflow_deopt(tmp_path):
+    r = build(tmp_path, '''
+        @compiled
+        def step(a: int, b: int) -> int:
+            return a * b
+    ''')
+    assert r.extension is not None and r.module.functions[0].may_deopt

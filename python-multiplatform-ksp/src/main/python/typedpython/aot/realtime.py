@@ -160,6 +160,20 @@ _CPYTHON_OBJECT = {"Box": "a CPython object (a boxed value)", "Tuple": "a CPytho
                    "GetItem": "a CPython object (an item read through CPython)"}
 
 
+# I64 operations whose overflow deopts: the whole call is redone in the interpreter (#587 forbids that fallback).
+_I64_OVERFLOW_OPS = frozenset({ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL, ir.BinOpKind.FLOORDIV,
+                               ir.BinOpKind.LSHIFT, ir.BinOpKind.POW})
+
+
+def _i64_overflow_deopt(n) -> bool:
+    if isinstance(n, ir.BinOp):
+        return (n.op in _I64_OVERFLOW_OPS and not n.proven
+                and getattr(n.left, "type", None) is ir.Type.I64 and getattr(n.right, "type", None) is ir.Type.I64)
+    if isinstance(n, ir.UnaryOp):
+        return n.op is ir.UnaryOpKind.NEG and not n.proven and getattr(n.operand, "type", None) is ir.Type.I64
+    return False
+
+
 def _default_classify(name: str, n) -> str | None:
     kind = type(n).__name__
     if kind in _ALLOC:
@@ -172,6 +186,8 @@ def _default_classify(name: str, n) -> str | None:
         return _CPYTHON_OBJECT[kind]
     if isinstance(n, ir.New):
         return f"a `{n.cls}`, a CPython object"
+    if _i64_overflow_deopt(n):
+        return "an integer overflow check that falls back to the interpreter (an unproven 64-bit operation)"
     if isinstance(n, (ir.BinOp, ir.UnaryOp)) and n.type in (ir.Type.OBJ, ir.Type.INT):
         return ("a CPython object (object arithmetic)" if n.type is ir.Type.OBJ
                 else "a CPython object (an int that may grow past 64 bits)")
