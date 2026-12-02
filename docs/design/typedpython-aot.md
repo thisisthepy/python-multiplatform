@@ -471,9 +471,11 @@ reason, never answered differently from CPython: `is` (object identity), a float
 Instances in tuples (#443 S2 step B, agent proposal, leader approved 2026-12-03): an element may be an instance of a
 compiled class (`tuple[Box, int]`, `list[tuple[Box, int]]`). The element local (or the element list, a `list[Box]`)
 holds a reference to the same object, so `t[0] is b` and a change through the element are as in CPython. Covered:
-displays, `t[k]`, unpacking, a tuple parameter, a list of such tuples built, appended to and iterated. Refused with
-the reason: a function returning a tuple that holds an instance (it needs an out slot owning the reference and the
-allocation analysis to see the escape), printing one (an instance's repr holds its address), and ordering or sorting
+displays, `t[k]`, unpacking, a tuple parameter, a list of such tuples built, appended to and iterated, and a function
+returning such a tuple: the instance element has an out slot of its class pointer that the callee fills with a new
+reference (retained; the allocation analysis already counts a `ReturnTuple` value as escaping, so it is never a region
+object) and `a, b = f()` moves it into a heap local of that class (an unpack into a region, virtual or borrowed local
+is refused). Refused with the reason: printing one (an instance's repr holds its address), and ordering or sorting
 one (CPython raises TypeError).
 
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's

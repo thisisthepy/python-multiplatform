@@ -652,8 +652,10 @@ class _Gen:
             return None
         kinds = ir.aot_tuple_kinds(f)
         # (str: S2a; #443 S2: the element lists of a returned list of tuples)
-        return kinds if kinds is not None and all(k in CTYPE or k in TUPLE_LISTS or k is Type.STR for k in kinds) \
-            else None
+        return kinds if kinds is not None and all(
+            k in CTYPE or k in TUPLE_LISTS or k is Type.STR
+            or (k is Type.OBJ and i < len(f.tuple_cls) and f.tuple_cls[i] is not None)     # #443 S2 step B
+            for i, k in enumerate(kinds)) else None
 
     def tuple_list_kind(self, f: ir.Function, i: int, k: Type) -> str:
         """#443 S2: the kind of the list element `i` (of type `k`) of the tuple `f` returns."""
@@ -724,6 +726,8 @@ class _Gen:
         return ("pv_" if self.owned_param(f, p) else "v_") + mangle(p.name)       # type: ignore[attr-defined]
 
     def out_ctype(self, f: ir.Function, kind: Type, rep: str, i: int = 0) -> str:
+        if kind is Type.OBJ and i < len(f.tuple_cls) and f.tuple_cls[i] is not None:
+            return self.cls_ptr(f.tuple_cls[i])     # #443 S2 step B: an instance element, a new reference
         if kind is Type.STR_LIST:
             self.uses_str = True
             return "tpa_str_list *"                 # #443 S2: an element list, a new reference
@@ -3889,6 +3893,15 @@ class _Fn:
                 vals.append(("int", self.tagged(v)))
             elif v.type is Type.STR:
                 vals.append(("str", self.str_value(v, f"element {i} of the returned tuple")))
+            elif v.type is Type.OBJ:
+                # #443 S2 step B: an instance element; the allocation analysis keeps it off a region (it escapes)
+                cls = self.f.tuple_cls[i]
+                val = self.ev(v)
+                if cls is None or not self.no_region(v, f"element {i} of the returned tuple"):
+                    return
+                tmp = self.tmp(self.g.cls_ptr(cls), "NULL")
+                self.emit(f"{tmp} = {val};")
+                vals.append((f"tpa_cls_{mangle(cls)}_retain", tmp))
             else:
                 vals.append(("", self.ev(v)))
         for i, (held, v) in enumerate(vals):     # (every value evaluated first: nothing is written on a failure)
@@ -3923,6 +3936,11 @@ class _Fn:
                 outs.append((True, self.tslot()))
             elif k is Type.STR:
                 outs.append((False, self.pslot()))      # tier S2a: owns the element the callee writes (emptied now)
+            elif k is Type.OBJ:
+                # #443 S2 step B: the callee writes a new reference to an instance; it moves into the target name
+                t = self.tmp(self.g.out_ctype(callee, k, RAW, i).strip(), "NULL")
+                self.emit(f"{t} = NULL;")
+                outs.append((False, t))
             else:
                 outs.append((False, self.tmp(CTYPE[k])))
         for is_tagged, t in outs:
@@ -3932,6 +3950,17 @@ class _Fn:
         for i, (target, k, (is_tagged, t)) in enumerate(zip(s.targets, kinds, outs)):
             if self.types.get(target) is not k:
                 self.bad("aot/type", target, f"`{target}` is not a {k.value}, which `{call.function}` returns there")
+                continue
+            if k is Type.OBJ:
+                cls = callee.tuple_cls[i]
+                if self.f.local_classes.get(target, (None,))[0] != cls or self.is_region_local(target) \
+                        or self.is_virtual(target) or target in self.borrowed_locals:
+                    self.bad("aot/type", target, f"`{target}` is not a heap local of class `{cls}`, which "
+                             f"`{call.function}` returns there")
+                    continue
+                self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(target)});")      # type: ignore[arg-type]
+                self.emit(f"v_{mangle(target)} = {t};")
+                self.emit(f"{t} = NULL;")
                 continue
             if k in TUPLE_LISTS:
                 x = "str" if k is Type.STR_LIST else self.kind(target)

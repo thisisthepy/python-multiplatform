@@ -795,10 +795,6 @@ class _Function:
                     return self.assign_all(names, vals, line)
         if isinstance(s, ast.Return) and s.value is not None and self.q in self.lreturns:
             return self.return_list(s)
-        if isinstance(s, ast.Return) and s.value is not None and any(
-                k in _CLASSES for _, k in _flat_kinds(self.returns.get(self.q) or ())):
-            raise _Problem(line, f"`{ast.unparse(s)}`: a returned tuple holding a class instance is not compiled yet (it "
-                                 "needs an out slot owning the reference and the allocation analysis to see the escape)")
         if isinstance(s, ast.Return) and s.value is not None and _nested(self.returns.get(self.q)):
             return self.return_nested(s)
         if isinstance(s, ast.Return) and s.value is not None:

@@ -441,6 +441,7 @@ class _Signature:
     return_optional: bool = False
     return_kinds: "ir.DictKinds | None" = None     # AOT mode, tier S2b: `-> dict[K, V]`
     return_view: str | None = None                  # ... `-> KeysView[K]` (ValuesView, ItemsView): "keys", ...
+    tuple_cls: tuple[str | None, ...] = ()          # #443 S2 step B: the class of each returned tuple element
 
     @property
     def qname(self) -> str:
@@ -544,7 +545,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     if aot:
         info.aot_tuples = {n: s.tuple_returns for n, s in signatures.items()
                            if s.tuple_returns is not None
-                           and all(t in TUPLE_ELEMENTS for t in s.tuple_returns)     # (str: S2a; lists: #443 S2)
+                           and all(t in TUPLE_ELEMENTS or (t is Type.OBJ and s.tuple_cls and s.tuple_cls[i])
+                                   for i, t in enumerate(s.tuple_returns))     # (str: S2a; lists, instances: #443 S2)
                            and s.returns == Type.OBJ}
 
     for q, reason in tuple_problems.items():
@@ -560,7 +562,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         name: ir.Function(name=name, params=s.params, returns=s.returns, locals={}, body=(), pure=True,
                     may_deopt=False, source_line=s.node.lineno, owner=s.owner,
                     return_cls=s.return_cls, return_optional=s.return_optional, return_kinds=s.return_kinds,
-                    return_view=s.return_view)
+                    return_view=s.return_view, tuple_cls=s.tuple_cls)
         for name, s in signatures.items()
     }
     results: dict[str, ir.Function | str] = {}
@@ -1355,8 +1357,15 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
             ret_cls, ret_opt = rc
         elif info is not None and info.aot and (lc := _obj_list_class(_annotation_kind(fn.returns), classes)):
             returns, ret_cls = Type.OBJ_LIST, lc                             # tier S2a: list[C]
+    tuple_cls: tuple[str | None, ...] = ()
+    if elements is not None and classes and isinstance(fn.returns, ast.Subscript):
+        items = fn.returns.slice.elts if isinstance(fn.returns.slice, ast.Tuple) else [fn.returns.slice]
+        found = [_class_of(_annotation_kind(i), classes) for i in items]
+        # (an optional instance, `C | None`, is not a tuple element here: refused as an OBJ of no class)
+        tuple_cls = tuple(c[0] if c is not None and not c[1] else None for c in found)
     return _Signature(fn, tuple(params), returns, elements, ellipsis, _src(fn.returns), owner,
-                      return_cls=ret_cls, return_optional=ret_opt, return_kinds=ret_kinds, return_view=ret_view)
+                      return_cls=ret_cls, return_optional=ret_opt, return_kinds=ret_kinds, return_view=ret_view,
+                      tuple_cls=tuple_cls)
 
 
 def _tuple_annotation(annotation: ast.expr, aot: bool = False) -> tuple[tuple[Type, ...] | None, bool]:
@@ -1775,7 +1784,7 @@ class _Lowerer:
             name=self.sig.qname, params=params, returns=self.sig.returns, locals=locals_, body=body,
             pure=pure, may_deopt=self.deopts, source_line=self.fn.lineno,
             entry_globals=tuple(ir.Param(n, t) for n, t in self.entry_used.items()),
-            owner=self.sig.owner, return_cls=self.sig.return_cls,
+            owner=self.sig.owner, return_cls=self.sig.return_cls, tuple_cls=self.sig.tuple_cls,
             return_optional=self.sig.return_optional, local_classes=local_classes,
             list_classes={n: c for n, c in self.list_cls.items() if n in locals_},
             dict_kinds={**{n: k for n, k in self.dict_locals.items() if n in locals_},
@@ -4664,6 +4673,14 @@ class _Lowerer:
                 raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the "
                                           f"return type `{sig.return_annotation}` declares "
                                           f"{TYPE_NAME[kind]} there")
+            if self.info.aot and kind is Type.OBJ and sig.tuple_cls and sig.tuple_cls[len(elements)] is not None:
+                want = sig.tuple_cls[len(elements)]       # #443 S2 step B: an instance element, of the declared class
+                got = self.cls_of_expr(e)
+                if e.type is not Type.OBJ or got != want:
+                    raise Skip(e_node.lineno, f"`{_src(e_node)}` is not a `{want}` instance, which the return type "
+                                              f"`{sig.return_annotation}` declares there")
+                elements.append(e)
+                continue
             if self.info.aot:
                 if e.type != kind or kind not in TUPLE_ELEMENTS:
                     raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the return type "
