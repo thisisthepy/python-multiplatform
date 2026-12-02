@@ -468,6 +468,14 @@ parameter (one parameter per leaf) and a function declared to return one (its le
 reason, never answered differently from CPython: `is` (object identity), a float leaf in a comparison or a search
 (aot/identity), a comparison of two structures that differ, and a list of nested tuples (step B/C or later).
 
+Instances in tuples (#443 S2 step B, agent proposal, leader approved 2026-12-03): an element may be an instance of a
+compiled class (`tuple[Box, int]`, `list[tuple[Box, int]]`). The element local (or the element list, a `list[Box]`)
+holds a reference to the same object, so `t[0] is b` and a change through the element are as in CPython. Covered:
+displays, `t[k]`, unpacking, a tuple parameter, a list of such tuples built, appended to and iterated. Refused with
+the reason: a function returning a tuple that holds an instance (it needs an out slot owning the reference and the
+allocation analysis to see the escape), printing one (an instance's repr holds its address), and ordering or sorting
+one (CPython raises TypeError).
+
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
 compact dict (an index table of slots and an entry array in insertion order, open addressing with CPython's
 perturbation probe), so iteration order is insertion order, as CPython guarantees. The hash function is not CPython's:
