@@ -1810,3 +1810,44 @@ def test_rows_of_str_or_none_are_not_compared_or_searched(tmp_path: Path):
         src.write_text("def main() -> None:\n    m: list[list[str | None]] = [[\"a\", None]]\n" + line + "\n")
         with pytest.raises(aot.AotError):
             aot.generate_library(src, exports=["main"], prefix="r")
+
+
+TUPLE_LIST_SORT = """
+import sys
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ws = sys.argv[2].split(",")
+    ps: list[tuple[int, str]] = []
+    for i in range(len(ns)):
+        ps.append((ns[i], ws[i % len(ws)]))
+    qs = ps[:]
+    ps.sort()
+    print(ps)
+    qs.sort(reverse=len(ns) > 2)
+    print(qs)
+    rs: list[tuple[str, int]] = []
+    for w in ws:
+        rs.append((w, len(w)))
+    rs.sort(reverse=True)
+    print(rs)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_tuples_sorts_without_a_key(tmp_path: Path):
+    """`ps.sort()` / `ps.sort(reverse=r)` of a list of tuples of int and str (design 4.3.2, S2c) orders as CPython
+    compares tuples, element by element, equal items keeping their order. Agent proposal, not owner-confirmed."""
+    _compare(tmp_path, TUPLE_LIST_SORT, [["1", "a"], ["3,1,3,2,1,3", "b,a,ccc,a"], ["5,5,5,2,8", "x,y"]])
+
+
+def test_a_list_of_tuples_with_a_float_element_is_not_sorted(tmp_path: Path):
+    src = ("def f(i: int) -> int:\n    ps = [(i * 0.5, 'a')]\n    ps.sort()\n    return 0\n\n\n"
+           "def main() -> None:\n    print(f(1))\n\n\nif __name__ == \"__main__\":\n    main()\n")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(_write(tmp_path, src))
+    assert "float element" in str(raised.value)

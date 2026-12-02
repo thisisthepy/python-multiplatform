@@ -115,6 +115,11 @@ RAW = "raw"
 TAGGED = "tagged"
 BIG = "big-capable"        # the class of a list group that is not RAW (RAW is also the name of the other class)
 UNSET = -1                 # the statement of a local that no statement has assigned yet
+def RETURNED(i: int) -> str:
+    """#443 S2: the name of element `i` of a returned tuple when it is a list (an element list of a list of tuples)."""
+    return f"<return {i}>"
+
+
 RETURN = "<return>"        # the name of a function's returned list in a group (not an identifier, so no clash)
 
 
@@ -336,6 +341,9 @@ class Representation:
                     self.node((f.name, name), UNSET)
             if f.returns is Type.I64_ARRAY:
                 self.node((f.name, RETURN))
+            for i, k in enumerate(ir.aot_tuple_kinds(f) or ()):
+                if k is Type.I64_ARRAY:
+                    self.node((f.name, RETURNED(i)))
         for c in self.module.classes:
             for fd in c.field_decls:
                 if fd.type is Type.I64_ARRAY:
@@ -349,6 +357,22 @@ class Representation:
                         self.bind((f"<class:{n.cls}>", n.field), n.value, f, cur, "field assignment")
                     elif isinstance(n, ir.Return) and f.returns is Type.I64_ARRAY and n.value is not None:
                         self.bind((f.name, RETURN), n.value, f, cur, "return")
+                    elif isinstance(n, ir.ReturnTuple):
+                        for i, v in enumerate(n.values):        # #443 S2: an element list of a list of tuples
+                            if (f.name, RETURNED(i)) in self._parent:
+                                self.bind((f.name, RETURNED(i)), v, f, cur, "return")
+                    elif isinstance(n, ir.Unpack):
+                        callee = self.fns.get(n.call.function)
+                        for i, t in enumerate(n.targets):
+                            if (f.name, t) not in self._parent:
+                                continue
+                            if callee is not None and (callee.name, RETURNED(i)) in self._parent:
+                                if self._first[(f.name, t)][1] == UNSET:
+                                    self._first[(f.name, t)] = (f.name, cur)
+                                self.union((f.name, t), (callee.name, RETURNED(i)), f.name, cur,
+                                           f"element {i} of the call result of `{n.call.function}` and the list it returns")
+                            else:
+                                self.mark_big((f.name, t), f.name, cur, f"element {i} of `{n.call.function}`")
                     elif isinstance(n, ir.Call):
                         self.bind_call(n, f, cur)
                     elif isinstance(n, ir.ListListDisplay):

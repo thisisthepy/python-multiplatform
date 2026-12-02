@@ -59,7 +59,7 @@ from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
-from typedpython.aot.rep import RAW, TAGGED
+from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
@@ -68,7 +68,8 @@ CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
+STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)
+TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
 DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64"}
@@ -637,7 +638,17 @@ class _Gen:
         if f.returns is not Type.OBJ:
             return None
         kinds = ir.aot_tuple_kinds(f)
-        return kinds if kinds is not None and all(k in CTYPE or k is Type.STR for k in kinds) else None     # (str: S2a)
+        # (str: S2a; #443 S2: the element lists of a returned list of tuples)
+        return kinds if kinds is not None and all(k in CTYPE or k in TUPLE_LISTS or k is Type.STR for k in kinds) \
+            else None
+
+    def tuple_list_kind(self, f: ir.Function, i: int, k: Type) -> str:
+        """#443 S2: the kind of the list element `i` (of type `k`) of the tuple `f` returns."""
+        if k is Type.STR_LIST:
+            return "str"
+        if k is Type.I64_ARRAY:
+            return "int" if self.reps.list_big(f.name, RETURNED(i)) else "i64"
+        return LIST[k][0]
 
     def obj_list_wrappers(self) -> list[str]:
         """Tier S2a: the `void *` retain / release a list of each element class carries."""
@@ -698,7 +709,12 @@ class _Gen:
         """The C name of a parameter (`pv_` for the borrowed original of an owned one)."""
         return ("pv_" if self.owned_param(f, p) else "v_") + mangle(p.name)       # type: ignore[attr-defined]
 
-    def out_ctype(self, f: ir.Function, kind: Type, rep: str) -> str:
+    def out_ctype(self, f: ir.Function, kind: Type, rep: str, i: int = 0) -> str:
+        if kind is Type.STR_LIST:
+            self.uses_str = True
+            return "tpa_str_list *"                 # #443 S2: an element list, a new reference
+        if kind in LIST:
+            return list_ptr(self.tuple_list_kind(f, i, kind))
         if kind is Type.STR:
             self.uses_str = True
             return "tpa_str *"                      # tier S2a: a str element of a returned tuple, a new reference
@@ -750,7 +766,7 @@ class _Gen:
             self.uses_str = self.uses_dict = True
             params.append("tpa_obj_list **out")                               # tier S2b, a new reference
         elif kinds is not None:
-            params += [f"{self.out_ctype(f, k, self.reps.element(f.name, i))} *out{i}" for i, k in enumerate(kinds)]
+            params += [f"{self.out_ctype(f, k, self.reps.element(f.name, i), i)} *out{i}" for i, k in enumerate(kinds)]
         elif f.returns in CTYPE:
             params.append(f"{self.out_ctype(f, f.returns, self.reps.returns(f.name))} *out")
         return f"static int tpf_{mangle(f.name)}({', '.join(params) or 'void'})"
@@ -3836,7 +3852,19 @@ class _Fn:
             return
         vals = []
         for i, v in enumerate(s.values):
-            if v.type is Type.I64 and self.g.reps.element(self.f.name, i) == TAGGED:
+            if v.type in LIST:
+                # #443 S2: an element list of a returned list of tuples, the list object itself
+                x = self.g.tuple_list_kind(self.f, i, v.type)
+                if isinstance(v, ir.Local) and not self.kinds_agree(v, x, f"element {i} of the returned tuple"):
+                    return
+                val, owned = self.list_value(v, v.type)
+                vals.append(("" if owned else lfn(x, "retain"), val))
+            elif v.type is Type.STR_LIST:
+                if not isinstance(v, ir.Local):
+                    self.bad("aot/type", "return", "a list[str] element of a returned tuple is a name")
+                    return
+                vals.append(("tpa_str_list_retain", self.ev(v)))
+            elif v.type is Type.I64 and self.g.reps.element(self.f.name, i) == TAGGED:
                 vals.append(("int", self.tagged(v)))
             elif v.type is Type.STR:
                 vals.append(("str", self.str_value(v, f"element {i} of the returned tuple")))
@@ -3847,6 +3875,8 @@ class _Fn:
                 self.emit(f"tpa_int_retain({v});")
             elif held == "str":
                 self.emit(f"tpa_str_retain({v});")                         # the caller gets its own reference
+            elif held:
+                self.emit(f"{held}({v});")                                 # #443 S2: a list, the caller's reference
             self.emit(f"*out{i} = {v};")
         self.leave()
 
@@ -3863,7 +3893,12 @@ class _Fn:
             return
         outs = []
         for i, k in enumerate(kinds):
-            if k is Type.I64 and self.g.reps.element(callee.name, i) == TAGGED:
+            if k in TUPLE_LISTS:
+                # #443 S2: the callee writes a new reference to an element list; it moves into the target name
+                t = self.tmp(self.g.out_ctype(callee, k, RAW, i).strip(), "NULL")
+                self.emit(f"{t} = NULL;")
+                outs.append((False, t))
+            elif k is Type.I64 and self.g.reps.element(callee.name, i) == TAGGED:
                 outs.append((True, self.tslot()))
             elif k is Type.STR:
                 outs.append((False, self.pslot()))      # tier S2a: owns the element the callee writes (emptied now)
@@ -3873,9 +3908,20 @@ class _Fn:
             if is_tagged:
                 self.emit(f"tpa_int_clear(&{t});")
         self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
-        for target, k, (is_tagged, t) in zip(s.targets, kinds, outs):
+        for i, (target, k, (is_tagged, t)) in enumerate(zip(s.targets, kinds, outs)):
             if self.types.get(target) is not k:
                 self.bad("aot/type", target, f"`{target}` is not a {k.value}, which `{call.function}` returns there")
+                continue
+            if k in TUPLE_LISTS:
+                x = "str" if k is Type.STR_LIST else self.kind(target)
+                if x != self.g.tuple_list_kind(callee, i, k):
+                    self.bad("aot/type", target, f"the list `{target}` and element {i} of `{call.function}` differ in "
+                             "kind (the representation did not converge)")
+                    continue
+                rel = "tpa_str_list_release" if k is Type.STR_LIST else lfn(x, "release")
+                self.emit(f"{rel}(v_{mangle(target)});")
+                self.emit(f"v_{mangle(target)} = {t};")
+                self.emit(f"{t} = NULL;")
                 continue
             if self.tagged_name(target):
                 if is_tagged:

@@ -445,7 +445,15 @@ elsewhere, a list of tuples field or method parameter. Classes cross the library
 field accessors, so a split field changes nothing there.
 A method declared `-> tuple[...]` returns its elements through out slots as a module function does; `a, b = o.m()`,
 `t = o.m()` and `return o.m()` take them, by the method name alone when every class declares `m` with that return.
-Still to come in S2a: tuple objects where a tuple must be one value (returning a list of tuples, a list of tuples in a
+A module function declared `-> list[tuple[...]]` returns its list of tuples (#443 S2, agent proposal, not
+owner-confirmed): the function returns every element list through an out slot, each a new reference to the list
+object itself, and the caller binds them to the element lists of its name (`ps = f(...)`), so an alias is the same
+list as in CPython (`qs = f(ps)` of a function that returns its parameter makes `qs` and `ps` one list, a change
+through either seen through both). `return L`, `return f(...)` and any other list of tuples value (a display, `+`,
+`*`, a slice, bound to a hidden name first) are returned; an int element list is in one representation group with
+the list the caller binds (`aot/rep.py`, `RETURNED(i)`). The call is bound to a name or returned; any other use
+(`print(f(...))`, an operand) is refused as "bind the call's value to a name first", and the library boundary does
+not take one (aot/export). Still to come in S2a: tuple objects where a tuple must be one value (a list of tuples in a
 field or a method parameter; dict keys in S2b).
 
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
@@ -578,7 +586,7 @@ is applied (its body binds nothing and makes no function). As `list_sort_impl` d
 then every key, left to right, into a hidden list (a key that raises stops the sort before any item moved), then
 CPython's listsort orders (key, position) pairs by key only (`TPA__DEF_KEYSORT`, the same `TPA__DEF_SORT`, so the
 pairs move as CPython moves its keys and values together) and each list is moved by the positions (one list, or
-every element list of a list of tuples). Keys are int (raw or big), float or str, or (sorted() and list.sort() only) a tuple of int and str elements: the hidden list of keys is then a list of tuples, its element lists are the sort's columns, and `tpa_tuple_keysort` compares them as CPython compares tuples, the first column whose items differ deciding (agent proposal, not owner-confirmed). A float element is refused (NaN is not equal to itself, which tuple comparison's equality step depends on), and so is a tuple key of min() / max(). While
+every element list of a list of tuples). Keys are int (raw or big), float or str, or (sorted() and list.sort() only) a tuple of int and str elements: the hidden list of keys is then a list of tuples, its element lists are the sort's columns, and `tpa_tuple_keysort` compares them as CPython compares tuples, the first column whose items differ deciding (agent proposal, not owner-confirmed). A list of tuples of int and str is sorted without a key too (`ps.sort()`, `ps.sort(reverse=r)`): its keys are copies of its element lists, compared as tuples, `reverse` evaluated first; a float element is refused (NaN) (agent proposal, not owner-confirmed). A float element is refused (NaN is not equal to itself, which tuple comparison's equality step depends on), and so is a tuple key of min() / max(). While
 CPython computes the keys of `xs.sort` the list is empty, so a key that reaches `xs` sees `[]`: `xs.sort(key=k)` is
 refused unless its items are int, float, str, bool, bytes, `str | None` or tuples of them and every name the key
 reads that the function binds holds one of those (sort a copy with sorted() otherwise). Without a key it is in (agent proposal, not confirmed): `xs.sort(reverse=r)` of a list of int,
