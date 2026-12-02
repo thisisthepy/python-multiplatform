@@ -426,6 +426,7 @@ class _Function:
         self.tuples: dict[str, tuple[str, ...]] = {}
         self.lists: dict[str, tuple[str, ...]] = {}         # list[tuple[...]] names -> the element shape
         self.pre: list[ast.stmt] = []                       # statements the current statement needs first
+        self.quiet_pre: list[ast.stmt] = []                 # such statements whose move is unobservable (#443 S2)
         self.temp_n = 0
 
     # -- which names are tuples
@@ -644,7 +645,10 @@ class _Function:
                 isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "len")) and not (
                 isinstance(n.func, ast.Attribute) and n.func.attr in ("index", "count", "remove")
                 and isinstance(n.func.value, ast.Name) and n.func.value.id in self.lists)]
+            quiet, self.quiet_pre = self.quiet_pre, []
             new = self.stmt(s)
+            new = self.quiet_pre + new
+            self.quiet_pre = quiet
             if self.pre:
                 if calls:
                     raise _Problem(s.lineno, f"`{ast.unparse(calls[0])}` is called in a statement that prints, "
@@ -1606,6 +1610,9 @@ class _Exprs(ast.NodeTransformer):
         f = fname
         args = []
         for a, s, ls in zip(node.args, shapes, lshapes):
+            if ls is not None and isinstance(a, ast.List):
+                args += self.display_columns(a, ls, f, node.lineno)
+                continue
             if ls is not None:
                 if self.list_name(a) is None or self.f.lists[a.id] != ls:          # type: ignore[attr-defined]
                     raise _Problem(node.lineno, f"`{ast.unparse(a)}` is passed to a `list[tuple[{', '.join(ls)}]]` "
@@ -1625,6 +1632,28 @@ class _Exprs(ast.NodeTransformer):
             args += els
         node.args = args
         return node
+
+    def display_columns(self, a: ast.List, ls: tuple[str, ...], f: str, line: int) -> list[ast.expr]:
+        """`f([(x, y), ...])` (#443 S2): a list of tuples display argument is bound to a hidden list before the
+        statement and passed as its element lists, a new list as CPython's display is. Moving the display before the
+        statement is unobservable only when every item is quiet (names, constants and arithmetic that cannot raise:
+        no call, index, division or power), which is required."""
+        rows = a.elts
+        if not all(isinstance(r, ast.Tuple) and len(r.elts) == len(ls)
+                   and not any(isinstance(e, ast.Starred) for e in r.elts) for r in rows):
+            raise _Problem(line, f"`{ast.unparse(a)}` is passed to a `list[tuple[{', '.join(ls)}]]` parameter of `{f}`; "
+                                 "a list display passed there holds tuple displays of that shape")
+        quiet = (ast.Name, ast.Constant, ast.BinOp, ast.UnaryOp, ast.Load, ast.Add, ast.Sub, ast.Mult, ast.USub,
+                 ast.UAdd, ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert)
+        if not all(isinstance(n, quiet) for r in rows for e in r.elts for n in ast.walk(e)):   # type: ignore[attr-defined]
+            raise _Problem(line, f"`{ast.unparse(a)}`: a list of tuples display passed to `{f}` holds an item that may "
+                                 "raise or call (the display is made before the statement), so bind the list to a "
+                                 "name first")
+        saved, self.f.pre = self.f.pre, []
+        name = self.f.hidden_list(a, ls, line)
+        self.f.quiet_pre += self.f.pre
+        self.f.pre = saved
+        return self.f.comps(name)
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.expr:
         values: list[ast.expr] = []

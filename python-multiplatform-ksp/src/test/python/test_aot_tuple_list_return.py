@@ -299,3 +299,46 @@ def test_a_list_of_tuples_field_used_directly_is_named(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(src)
     assert "read by binding it to a local name" in str(raised.value)
+
+
+DISPLAY_ARG = """
+import sys
+
+
+def total(ps: list[tuple[int, str]], extra: int) -> int:
+    t = extra
+    for n, w in ps:
+        t = t + n + len(w)
+    ps.append((t, "end"))
+    return t
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    w = sys.argv[2]
+    print(total([(n, w), (2, "bb")], 1))
+    e: list[tuple[int, str]] = []
+    r = total(e, n)
+    print(r, e)
+    t = total([(n * 2, w + w)], 0)
+    print(t)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_tuples_display_is_passed_directly(tmp_path: Path):
+    """`f([(n, w), ...])` (#443 S2): the display is a new list, passed as its element lists."""
+    _compare(tmp_path, DISPLAY_ARG, [["1", "a"], ["4000000000", "xyz"]])
+
+
+def test_a_display_argument_with_a_call_item_is_named(tmp_path: Path):
+    src = _write(tmp_path, "def g(n: int) -> int:\n    return n\n\n\n"
+                           "def f(ps: list[tuple[int, str]]) -> int:\n    return len(ps)\n\n\n"
+                           "def main() -> None:\n    print(f([(g(1), 'a')]))\n\n\n"
+                           "if __name__ == \"__main__\":\n    main()\n")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(src)
+    assert "may raise or call" in str(raised.value)

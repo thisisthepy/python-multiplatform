@@ -680,7 +680,8 @@ class _Gen:
         """Tier S2a: the list kinds ("f64", "i64", "int") some function changes the length of, sorted."""
         kinds = set()
         for f in self.fns.values():
-            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)}
+            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)
+                     or (isinstance(p, ir.Param) and p.type in STR_LISTS)}     # (a list[str] parameter grows too)
             types.update(f.locals)
             for s in f.body:
                 for n in rep_mod.walk(s):
