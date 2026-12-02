@@ -476,6 +476,17 @@ the reason: a function returning a tuple that holds an instance (it needs an out
 allocation analysis to see the escape), printing one (an instance's repr holds its address), and ordering or sorting
 one (CPython raises TypeError).
 
+Variable-length tuples (#443 S2 step C, agent proposal, leader approved 2026-12-03): a `tuple[T, ...]` of int, float,
+bool or str is never changed, so it is a `list[T]` that nothing changes (`typedpython/vartuples.py`, before the fixed
+tuples are split): aliases sharing the list see what aliases of one tuple see. The annotation becomes `list[T]`,
+`tuple(xs)` a copy `xs[:]`, a display where such a tuple is wanted a list display, and its text (print, `str`,
+`repr`, an f-string field) is `(` + the list's repr without its brackets + `,` for one item + `)`. A slice or a `+` of
+such tuples that is not the whole value of an assignment is bound to a hidden name first, only in a statement that
+calls nothing else (otherwise the reason asks to bind the call first). Covered: parameters, locals, returns,
+`tuple(xs)`, displays, indexing, slices, `+`, `len`, `in`, iteration, `==` / `<` of two such tuples. Refused with the
+reason, never answered differently: `is` (object identity), comparing such a tuple with a list (never equal in
+CPython), a search for a tuple in a container, a float element in `==` (identity first: aot/identity, as for a list).
+
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
 compact dict (an index table of slots and an entry array in insertion order, open addressing with CPython's
 perturbation probe), so iteration order is insertion order, as CPython guarantees. The hash function is not CPython's:

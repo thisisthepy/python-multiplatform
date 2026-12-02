@@ -40,6 +40,7 @@ LIST_ELEMENTS = ("int", "float", "bool")     # `list[int]`, `list[float]` and (t
 # builtin names a program must not rebind: the AOT mode compiles a call of each of these as the builtin
 BUILTINS_USED = frozenset({"print", "float", "range", "len", "abs", "min", "max", "int", "bool", "list",
                            "str", "repr", "ord", "chr",        # (str ... chr: tier S1)
+                           "tuple",                             # (#443 S2 step C: tuple(xs), typedpython/vartuples.py)
                            "enumerate", "zip", "reversed",      # (tier S2c: the iterable of a loop)
                            "sum", "any", "all", "sorted"})      # (tier S2c: the loop over an iterable)
 RESERVED_PREFIX = "__tp_"
@@ -288,6 +289,8 @@ class _Checker:
             return                          # tier S2a: list[C] of a compiled class
         elif _is_class_annotation(ann, self.class_names):
             return
+        elif allow_tuple and _is_var_tuple_annotation(ann):
+            return                          # #443 S2 step C: tuple[T, ...] (typedpython/vartuples.py)
         elif allow_tuple and _is_tuple_annotation(ann, self.class_names):
             return
         elif _is_dict_annotation(ann):
@@ -926,6 +929,12 @@ class _Checker:
                     self.rep.error(c, "aot/builtin", n, "`dict()` is only supported as `dict(d)` of a dict in the AOT "
                                    "mode")
                 return                      # tier S2b: `dict(d)`, a copy (the front end checks d is a dict)
+            elif n == "tuple":
+                if not (len(c.args) == 1 and not c.keywords):
+                    self.rep.error(c, "aot/builtin", n, "`tuple()` is only supported as `tuple(xs)` in the AOT mode")
+                for x in c.args:
+                    self.expr(x)
+                return                      # #443 S2 step C: a copy (typedpython/vartuples.py checks the rest)
             elif n == "print":
                 self.rep.error(c, "aot/print-use", "print", "print is only supported as a statement of its own")
             elif n == "range":
@@ -1193,6 +1202,15 @@ def _tuple_classes(ann: ast.expr | None, classes: set[str]) -> tuple[str | None,
     items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
     got = tuple(i.id if isinstance(i, ast.Name) and i.id in classes else None for i in items)
     return got if any(got) else None
+
+
+def _is_var_tuple_annotation(ann: ast.expr) -> bool:
+    """`tuple[T, ...]` of int, float, bool or str (#443 S2 step C)."""
+    return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"
+            and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
+            and isinstance(ann.slice.elts[1], ast.Constant) and ann.slice.elts[1].value is Ellipsis
+            and isinstance(ann.slice.elts[0], ast.Name) and (ann.slice.elts[0].id in SCALAR_NAMES
+                                                             or ann.slice.elts[0].id == "str"))
 
 
 def _is_tuple_list_annotation(ann: ast.expr, classes: set[str] | frozenset[str] = frozenset()) -> bool:
