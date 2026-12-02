@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples
+from typedpython import comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -489,6 +489,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
             + [n for h in if_hoists for n, _ in h.loads.values()]
         early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types,
                                       loops.sites(every) + typed_by_span, loop_types)
+        # #443 S2 step C: a `tuple[T, ...]` is a list nothing changes (typedpython/vartuples.py)
+        vartuple_problems = vartuples.rewrite(every, early_kinds)
         for h in if_hoists:
             whole = h.whole_type(loop_types)
             if whole is not None:
@@ -511,7 +513,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
         split = tuples.split(tree, rewritten.kinds)
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
-                                                    **rewritten.problems}
+                                                    **rewritten.problems, **vartuple_problems}
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
     skipped.update(class_skips)
