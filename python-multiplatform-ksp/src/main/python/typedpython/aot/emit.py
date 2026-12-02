@@ -69,7 +69,7 @@ LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "in
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)
-TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
+TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
 DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64"}

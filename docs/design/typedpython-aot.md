@@ -412,9 +412,9 @@ raised by the same method of an empty `list[int]`, since an AOT program has no `
 `>`, `>=` of two such lists (`==` of each element list; an ordering finds the first index where the items differ, then
 compares the lengths there or the two items as tuples). A search or an ordering is computed before its statement like a
 repr, so the statement calls nothing else, a `while` condition may not hold one, and the tuple searched for is made of
-names and constants. Refused with the reason: a bool element (there is no list of bool yet), a float element in a search
+names and constants. Refused with the reason: a float element in a search
 or a comparison (CPython tests each pair by identity first, a NaN equals itself there: `aot/identity`), sorting (S2c) or
-returning such a list, and one in a field or a method parameter: these come with tuple objects.
+returning such a list, and one in a field: these come with tuple objects. A bool element (#443 S2, agent proposal, not owner-confirmed) is a list[bool] element list; a list with one is not sorted yet.
 The same change gives `xs: list[int] = []` and `list[float]` (the creation `[v] * 0`), and `words[i] = s` for a list of
 str (the new item held before the old one is released; `IndexError: list assignment index out of range`).
 `list[str | None]` (amendment 2026-11-23, agent proposal, not confirmed): the list[str] layout (`tpa_str_list`) with

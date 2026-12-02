@@ -35,7 +35,7 @@ What is rewritten, with CPython's meaning kept:
 * a parameter `p: tuple[int, str]` of a module-level function is one parameter per element, and every call of that
   function passes a tuple name or a tuple display as the elements.
 
-A `list[tuple[int, str]]` (elements int, float or str; there is no list of bool yet) is split the same way, into one
+A `list[tuple[int, str]]` (elements int, float, bool or str) is split the same way, into one
 list per element position, `L__0: list[int]` and `L__1: list[str]`: a tuple read out of a list is an immutable value
 with no identity in this subset, so the parallel lists hold exactly what CPython's list holds, and every alias of the
 list (a name, a parameter) holds the same parallel list objects, so a change through one is seen through all. Each list
@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from typedpython.comprehensions import KEYSORT
 
 ELEMENT_KINDS = ("int", "float", "bool", "str")
-LIST_ELEMENT_KINDS = ("int", "float", "str")    # (a list of tuples: one list per element; no list of bool yet)
+LIST_ELEMENT_KINDS = ("int", "float", "bool", "str")    # (a list of tuples: one list per element)
 TUPLE_INDEX = "__tp_tuple_index"   # `t[i]`: TUPLE_INDEX(i, t__0, t__1, ...), lowered to ir.TupleIndex
 _SEQ = "__"                     # element locals are `<name>__<i>`
 
@@ -503,8 +503,8 @@ class _Function:
         if name in self.lists and self.lists[name] != shape:
             raise _Problem(line, f"local `{name}` is given lists of tuples of two shapes")
         if any(k not in LIST_ELEMENT_KINDS for k in shape):
-            raise _Problem(line, f"`{name}` is a `list[tuple[{', '.join(shape)}]]`; a list of tuples holds int, float "
-                                 "and str elements in this step (there is no list of bool yet)")
+            raise _Problem(line, f"`{name}` is a `list[tuple[{', '.join(shape)}]]`; a list of tuples holds int, float, "
+                                 "bool and str elements")
         for i in range(len(shape)):
             if self.elem(name, i) in self.names:
                 raise _Problem(line, f"the element list `{self.elem(name, i)}` of `{name}` is a name of the function "
@@ -1131,8 +1131,9 @@ class _Function:
         the sort reorders the element lists by them. `reverse` is evaluated first, as list_sort_impl does."""
         shape = self.lists[name]
         if any(k not in ("int", "str") for k in shape):
-            raise _Problem(line, f"`{ast.unparse(call)}`: a list of tuples with a float element is not sorted (NaN "
-                                 "breaks tuple comparison's equality step); sort with a key of int and str")
+            raise _Problem(line, f"`{ast.unparse(call)}`: a list of tuples with a float element (NaN breaks "
+                                 "tuple comparison's equality step) or a bool element is not sorted in this step; "
+                                 "sort with a key of int and str")
         out: list[ast.stmt] = []
         rev: ast.expr = ast.Constant(False)
         if call.keywords:

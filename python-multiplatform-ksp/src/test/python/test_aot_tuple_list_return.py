@@ -146,3 +146,42 @@ def test_a_method_takes_a_list_of_tuples(tmp_path: Path):
     """A list of tuples parameter of a method and of `__init__` is split as a module function's (#443 S2): the call
     passes the element lists, so a change in the method is seen by the caller."""
     _compare(tmp_path, METHOD_PARAMS, [["1"], ["3,1,2"], ["4000000000,-7"]])
+
+
+BOOL_ELEMENTS = """
+import sys
+
+
+def flags(ns: list[int]) -> list[tuple[int, bool]]:
+    ps: list[tuple[int, bool]] = []
+    for n in ns:
+        ps.append((n, n % 2 == 0))
+    return ps
+
+
+def count(ps: list[tuple[int, bool]]) -> int:
+    c = 0
+    for n, even in ps:
+        if even:
+            c = c + n
+    return c
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ps = flags(ns)
+    ps.append((99, True))
+    c = count(ps)
+    print(ps, len(ps), c)
+    a, b = ps[0]
+    print(a, b, ps[-1][1], (3, False) in ps)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_list_of_tuples_has_a_bool_element(tmp_path: Path):
+    """`list[tuple[..., bool]]` (#443 S2): the bool element list is a list[bool], printed as True and False."""
+    _compare(tmp_path, BOOL_ELEMENTS, [["1"], ["3,1,2"], ["4,4,-7,0"]])
