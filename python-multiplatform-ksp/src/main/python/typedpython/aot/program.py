@@ -450,7 +450,9 @@ class _Checker:
     def target_ok(self, t: ast.expr) -> bool:
         if isinstance(t, ast.Name) or self.subscript_target(t) or self.slice_target(t) or self.attribute_target(t):
             return True
-        return isinstance(t, (ast.Tuple, ast.List)) and bool(t.elts) and all(isinstance(e, ast.Name) for e in t.elts)
+        # (#443 S2 step A: `a, (b, c) = t` unpacks a nested tuple, typedpython/tuples.py)
+        return isinstance(t, (ast.Tuple, ast.List)) and bool(t.elts) and all(
+            isinstance(e, ast.Name) or (isinstance(e, ast.Tuple) and self.target_ok(e)) for e in t.elts)
 
     def for_stmt(self, s: ast.For) -> None:
         it = s.iter
@@ -1124,7 +1126,9 @@ def _is_tuple_annotation(ann: ast.expr) -> bool:
     if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"):
         return False
     items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
-    return bool(items) and all(isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str") for i in items)
+    # (#443 S2 step A: an element may itself be such a tuple, split recursively by typedpython/tuples.py)
+    return bool(items) and all((isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str"))
+                               or _is_tuple_annotation(i) for i in items)
 
 
 def _is_tuple_list_annotation(ann: ast.expr) -> bool:

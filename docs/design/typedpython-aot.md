@@ -459,6 +459,15 @@ it in the program's classes is a method with the same parameter types (as a tupl
 element lists themselves, so a change in the method is seen by the caller. Still to come in S2a: tuple objects where a
 tuple must be one value (a list of tuples field, which needs `list[str]` fields first; dict keys in S2b).
 
+Nested tuples (#443 S2 step A, agent proposal, leader approved 2026-12-03): a tuple element may itself be a fixed
+tuple (`tuple[int, tuple[int, str]]`). It has no identity in the accepted subset either, so it is split recursively:
+the nested element is a tuple local named as an element (`t__1`), itself split into its leaves (`t__1__0`,
+`t__1__1`). Covered: displays, `t[k]` of a nested element (bound, printed, compared, returned), printing and
+f-strings, `==` / `<` ... and `in` (leaf by leaf, the two sides of one structure), `a, (b, c) = t`, a nested tuple
+parameter (one parameter per leaf) and a function declared to return one (its leaves, in order). Refused with the
+reason, never answered differently from CPython: `is` (object identity), a float leaf in a comparison or a search
+(aot/identity), a comparison of two structures that differ, and a list of nested tuples (step B/C or later).
+
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
 compact dict (an index table of slots and an entry array in insertion order, open addressing with CPython's
 perturbation probe), so iteration order is insertion order, as CPython guarantees. The hash function is not CPython's:
