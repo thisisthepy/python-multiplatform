@@ -104,3 +104,45 @@ def test_a_list_of_tuples_result_used_as_an_operand_is_named(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(src)
     assert "bind the call's value to a name first" in str(raised.value)
+
+
+METHOD_PARAMS = """
+import sys
+
+
+class Acc:
+    __slots__ = ("total", "names")
+    total: int
+    names: str
+
+    def __init__(self, seed: list[tuple[int, str]]) -> None:
+        self.total = 0
+        self.names = ""
+        self.take(seed)
+
+    def take(self, ps: list[tuple[int, str]]) -> None:
+        for n, w in ps:
+            self.total = self.total + n
+            self.names = self.names + w
+        ps.append((self.total, "seen"))
+
+
+def main() -> None:
+    ns = [int(t) for t in sys.argv[1].split(",")]
+    ps: list[tuple[int, str]] = []
+    for n in ns:
+        ps.append((n, str(n)))
+    a = Acc(ps)
+    a.take(ps)
+    print(a.total, a.names, ps)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_a_method_takes_a_list_of_tuples(tmp_path: Path):
+    """A list of tuples parameter of a method and of `__init__` is split as a module function's (#443 S2): the call
+    passes the element lists, so a change in the method is seen by the caller."""
+    _compare(tmp_path, METHOD_PARAMS, [["1"], ["3,1,2"], ["4000000000,-7"]])

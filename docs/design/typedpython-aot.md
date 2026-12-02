@@ -453,8 +453,11 @@ through either seen through both). `return L`, `return f(...)` and any other lis
 `*`, a slice, bound to a hidden name first) are returned; an int element list is in one representation group with
 the list the caller binds (`aot/rep.py`, `RETURNED(i)`). The call is bound to a name or returned; any other use
 (`print(f(...))`, an operand) is refused as "bind the call's value to a name first", and the library boundary does
-not take one (aot/export). Still to come in S2a: tuple objects where a tuple must be one value (a list of tuples in a
-field or a method parameter; dict keys in S2b).
+not take one (aot/export). A list of tuples parameter of a method or of `__init__` is split as a module function's (#443 S2, agent
+proposal, not owner-confirmed): one list parameter per element, by the method name alone when every declaration of
+it in the program's classes is a method with the same parameter types (as a tuple parameter), and the call passes the
+element lists themselves, so a change in the method is seen by the caller. Still to come in S2a: tuple objects where a
+tuple must be one value (a list of tuples field, which needs `list[str]` fields first; dict keys in S2b).
 
 **dict and set (S2b).** `dict[K, V]` with K int, str, bool or a tuple of those; V any S2 type. The layout is CPython's
 compact dict (an index table of slots and an entry array in insertion order, open addressing with CPython's

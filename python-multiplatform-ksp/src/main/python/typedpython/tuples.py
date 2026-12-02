@@ -152,7 +152,7 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
             functions.append((s.name, s, True))
         elif isinstance(s, ast.ClassDef):
             functions += [(f"{s.name}.{m.name}", m, False) for m in s.body if isinstance(m, ast.FunctionDef)]
-    methods, inits = _split_methods(tree, fields)
+    methods, inits, mlists, ilists = _split_methods(tree, fields)
     mreturns = _method_returns(tree, fields)
     params = {q: [annotation_shape(a.annotation) for a in fn.args.args] for q, fn, top in functions if top}
     lparams = {q: [annotation_list_shape(a.annotation) for a in fn.args.args] for q, fn, top in functions if top}
@@ -164,7 +164,7 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
                                for a in fn.args.args) and not _mentions_tuples(fn, out.kinds.get(q, {}), fields):
             continue
         work = _Function(q, fn, top, out.kinds.setdefault(q, {}), params, returns, lparams, fields, methods, inits,
-                         mreturns, lreturns)
+                         mreturns, lreturns, mlists, ilists)
         original = copy.deepcopy(fn)
         try:
             work.run()
@@ -228,14 +228,17 @@ def _split_fields(tree: ast.Module) -> dict[str, tuple[str, ...]]:
 
 
 def _split_methods(tree: ast.Module, fields: dict[str, tuple[str, ...]]) -> tuple[
+        dict[str, list[tuple[str, ...] | None]], dict[str, list[tuple[str, ...] | None]],
         dict[str, list[tuple[str, ...] | None]], dict[str, list[tuple[str, ...] | None]]]:
     """The methods whose tuple parameters are split, one parameter per element, as a module function's are: the method
     names (a call `o.m(...)` is rewritten by the name alone, so every declaration of `m` in the program's classes is a
     method with the same parameter types, as `_split_fields` requires of a field) and the classes whose `__init__` is
     split (a call `C(...)` names its class). Each maps to the tuple shape of every parameter after `self` (None for
-    another type). A method with a list of tuples parameter is not split (refused with the reason)."""
+    another type); the last two map the same names to the list of tuples shape of every parameter (#443 S2)."""
     seen: dict[str, list[object]] = {}
     inits: dict[str, list[tuple[str, ...] | None]] = {}
+    ilists: dict[str, list[tuple[str, ...] | None]] = {}
+    mlists: dict[str, list[tuple[str, ...] | None]] = {}
     for c in tree.body:
         if not isinstance(c, ast.ClassDef):
             continue
@@ -247,22 +250,24 @@ def _split_methods(tree: ast.Module, fields: dict[str, tuple[str, ...]]) -> tupl
                 continue
             args = st.args.args[1:]
             shapes = [annotation_shape(a.annotation) for a in args]
-            ok = not any(annotation_list_shape(a.annotation) is not None for a in args)
+            lshapes = [annotation_list_shape(a.annotation) for a in args]      # (#443 S2: list of tuples parameters)
             if st.name == "__init__":
-                if ok and any(x is not None for x in shapes):
+                if any(x is not None for x in shapes + lshapes):
                     inits[c.name] = shapes
+                    ilists[c.name] = lshapes
                 continue
             seen.setdefault(st.name, []).append(
-                (tuple(ast.unparse(a.annotation) if a.annotation is not None else "" for a in args), tuple(shapes))
-                if ok else "other")
+                (tuple(ast.unparse(a.annotation) if a.annotation is not None else "" for a in args), tuple(shapes),
+                 tuple(lshapes)))
     methods: dict[str, list[tuple[str, ...] | None]] = {}
     for name, decls in seen.items():
         if name in fields or len(set(decls)) != 1 or not isinstance(decls[0], tuple):
             continue
-        shapes = list(decls[0][1])
-        if any(x is not None for x in shapes):
+        shapes, lshapes = list(decls[0][1]), list(decls[0][2])
+        if any(x is not None for x in shapes + lshapes):
             methods[name] = shapes
-    return methods, inits
+            mlists[name] = lshapes
+    return methods, inits, mlists, ilists
 
 
 def _method_returns(tree: ast.Module, fields: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
@@ -379,7 +384,10 @@ class _Function:
                  methods: dict[str, list[tuple[str, ...] | None]] | None = None,
                  inits: dict[str, list[tuple[str, ...] | None]] | None = None,
                  mreturns: dict[str, tuple[str, ...]] | None = None,
-                 lreturns: dict[str, tuple[str, ...]] | None = None) -> None:
+                 lreturns: dict[str, tuple[str, ...]] | None = None,
+                 mlists: dict[str, list[tuple[str, ...] | None]] | None = None,
+                 ilists: dict[str, list[tuple[str, ...] | None]] | None = None) -> None:
+        self.mlists, self.ilists = mlists or {}, ilists or {}  # (#443 S2: list of tuples parameters of methods)
         self.q, self.fn, self.top, self.kinds = qname, fn, top, kinds
         self.lreturns = lreturns or {}                      # module functions returning a list of tuples -> its shape
         self.fields = fields or {}                          # tuple fields split by _split_fields -> their shapes
@@ -436,7 +444,7 @@ class _Function:
                 s = annotation_shape(n.annotation)
                 if s is not None:
                     self.claim(n.target.id, s, n.lineno)
-        if self.top:
+        if self.top or self.split_params:
             for a in self.fn.args.args:
                 s = annotation_list_shape(a.annotation)
                 if s is not None:
@@ -471,10 +479,11 @@ class _Function:
             self.claim(name, s, entries[0][0])
         if not self.top:
             for a in self.fn.args.args:
-                if annotation_list_shape(a.annotation) is not None:
-                    raise _Problem(self.fn.lineno, f"parameter `{a.arg}` of the method `{self.q}` is a list of tuples; "
-                                                   "such a parameter is split only for a module-level function in "
-                                                   "this step")
+                if annotation_list_shape(a.annotation) is not None and not self.split_params:
+                    raise _Problem(self.fn.lineno, f"parameter `{a.arg}` of the method `{self.q}` is a list of tuples, "
+                                                   f"and another declaration of `{self.fn.name}` in the program's "
+                                                   "classes differs, so a call `o."
+                                                   f"{self.fn.name}(...)` cannot be split by its name")
                 if annotation_shape(a.annotation) is not None and not self.split_params:
                     raise _Problem(self.fn.lineno, f"parameter `{a.arg}` of the method `{self.q}` is a tuple, and "
                                                    f"another declaration of `{self.fn.name}` in the program's classes "
@@ -1502,7 +1511,8 @@ class _Exprs(ast.NodeTransformer):
             return self.split_args(node, f.id, self.f.params[f.id], self.f.lparams[f.id])
         if isinstance(f, ast.Name) and f.id in self.f.inits and f.id not in self.f.locals \
                 and len(node.args) == len(self.f.inits[f.id]) and not node.keywords:
-            return self.split_args(node, f.id, self.f.inits[f.id], [None] * len(node.args))
+            return self.split_args(node, f.id, self.f.inits[f.id],
+                                   self.f.ilists.get(f.id) or [None] * len(node.args))
         if isinstance(f, ast.Attribute) and f.attr in ("get", "pop", "setdefault") and f.attr not in self.f.methods \
                 and node.args and self.tuple_source(node.args[0]) is not None:
             # tier S2b: a tuple name as the key of a dict method is its display
@@ -1515,7 +1525,8 @@ class _Exprs(ast.NodeTransformer):
         if isinstance(f, ast.Attribute) and f.attr in self.f.methods and len(node.args) == len(self.f.methods[f.attr]) \
                 and not node.keywords:
             node.func = self.visit(f)
-            return self.split_args(node, f.attr, self.f.methods[f.attr], [None] * len(node.args))
+            return self.split_args(node, f.attr, self.f.methods[f.attr],
+                                   self.f.mlists.get(f.attr) or [None] * len(node.args))
         return self.generic_visit(node)
 
     def split_args(self, node: ast.Call, fname: str, shapes: list[tuple[str, ...] | None],

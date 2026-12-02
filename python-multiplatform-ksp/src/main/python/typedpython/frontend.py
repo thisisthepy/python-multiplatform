@@ -2916,6 +2916,9 @@ class _Lowerer:
     def dict_arg(self, p: object, a: ast.expr, callee: str) -> ir.Expr:
         """The argument `a` for the parameter `p` of `callee` (a method or `__init__`): a dict takes the parameter's
         kinds (dicts are invariant), anything else is its value."""
+        if self.info.aot and isinstance(p, ir.ArrayParam):
+            # (#443 S2: a list argument of a method, as of a module function: the list itself)
+            return self.array_expr(a, p.type, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.view is not None and p.kinds is not None:
             return self.view_arg(a, p.view, p.kinds, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.type is Type.DICT and p.kinds is not None:
