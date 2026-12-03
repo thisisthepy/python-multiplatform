@@ -3101,7 +3101,8 @@ class _Checker:
         self.slot(reverse, Type.BOOL, f"reverse of the keyed sort of '{s.keys[0] if s.keys else ''}'")
         if not s.keys:
             self.error(TYPE, "keyed sort with no keys")
-        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(s.keys) > 1 else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        allowed = (Type.I64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) if len(s.keys) > 1 \
+            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)   # #443 S2: bool keys are 0 and 1
         for k in s.keys:
             kt = self.list_of(k, "keyed sort", state)
             if kt not in allowed and kt is not None:
