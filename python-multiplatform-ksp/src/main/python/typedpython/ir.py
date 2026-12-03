@@ -75,6 +75,7 @@ class Type(Enum):
     BYTES = "bytes"         # AOT mode only (tier S2c): a Python bytes, a counted `tpa_str` of kind 1 whose code points
     #                         are the bytes (runtime/tp_aot_str.h); a local, a parameter or a return value
     STR_OPT_LIST = "list[str | None]"  # AOT mode only (tier S2a): a `tpa_str_list` whose items may be NULL (None)
+    BYTES_LIST = "list[bytes]"  # AOT mode only (#443 S2): a `tpa_str_list` whose items are bytes (kind-1 `tpa_str`)
     OBJ_LIST = "list[obj]"  # AOT mode only (tier S2a): a list of instances of one compiled class, a counted
     #                         `tpa_obj_list`; the element class is the `cls` of the Param / FieldDecl / return, or
     #                         `Function.list_classes[name]` for a local

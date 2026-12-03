@@ -132,7 +132,7 @@ Interval = tuple[int, int] | None  # None: no value at all (not yet known to be 
 TYPE_NAME = {
     Type.I64: "int", Type.F64: "float", Type.BOOL: "bool", Type.NONE: "None", Type.OBJ: "object",
     Type.INT: "int", Type.STR: "str", Type.STR_LIST: "list[str]", Type.STR_OPT: "str | None",
-    Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes",
+    Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes", Type.BYTES_LIST: "list[bytes]",
     Type.OBJ_LIST: "list of a compiled class", Type.DICT: "dict", Type.DICT_LIST: "list of dicts",
     Type.LIST_LIST: "list[list[int]]", Type.F64_LIST_LIST: "list[list[float]]", Type.STR_LIST_LIST: "list[list[str]]",
     Type.STR_OPT_LIST_LIST: "list[list[str | None]]",
@@ -142,6 +142,7 @@ SCALAR_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL}
 # AOT mode (tier S1, PR-S1a): what an annotation names beside the scalars. The default mode never reads it.
 AOT_KIND = {**SCALAR_KIND, "str": Type.STR, "list[str]": Type.STR_LIST, "list[str | None]": Type.STR_OPT_LIST,
             "bytes": Type.BYTES,                                       # tier S2c
+            "list[bytes]": Type.BYTES_LIST,                            # #443 S2
             # tier S2a: the spellings of `str | None`
             "str | None": Type.STR_OPT, "None | str": Type.STR_OPT, "Optional[str]": Type.STR_OPT,
             "typing.Optional[str]": Type.STR_OPT, "str|None": Type.STR_OPT, "None|str": Type.STR_OPT}
@@ -284,7 +285,7 @@ def _kname(k: "Type | tuple[Type, ...]") -> str:
 def _vname(v: "Type | ir.DictKinds") -> str:
     """The name of the value type `v` of a dict (a dict's own kinds for a dict held as a value)."""
     return _dict_name(v) if isinstance(v, tuple) else TYPE_NAME[v]
-STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)      # AOT mode: the two `tpa_str_list` types (tier S1b, S2a)
+STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # AOT mode: the `tpa_str_list` types (S1b, S2a, #443)
 # AOT mode, tier S2a: the list methods called as statements (they return None)
 LIST_STMT_METHODS = frozenset({"append", "insert", "extend", "clear", "reverse", "remove"})
 # AOT mode, tier S2b: the set methods called as statements (they return None), and every set method name
@@ -1894,6 +1895,8 @@ class _Lowerer:
                 continue        # tier S1b: a list of str is a STR_LIST value, not a native array
             if self.info.aot and all(_aot_kind(k) == "list[str | None]" for _, k in kinds):
                 continue        # tier S2a: a list of `str | None` is a STR_OPT_LIST value
+            if self.info.aot and all(_aot_kind(k) == "list[bytes]" for _, k in kinds):
+                continue        # #443 S2: a list of bytes is a BYTES_LIST value
             distinct = sorted({k for _, k in kinds})
             if len(distinct) > 1:
                 where = next(line for line, k in kinds if k != kinds[0][1])
@@ -2627,6 +2630,10 @@ class _Lowerer:
                 raise Skip(line, f"the slice `{_src(node)}` of a list of str is tier S2 (lists that change and new "
                                  "lists from old ones)")
             return ir.StrListIndex(Type.STR, value, self.str_int(self.value(node.slice), node.slice, "the index"))
+        if value.type is Type.BYTES_LIST:                                     # #443 S2: a bytes item
+            if isinstance(node.slice, ast.Slice):
+                raise Skip(line, f"the slice `{_src(node)}` of a list is read from a list name in an AOT program")
+            return ir.StrListIndex(Type.BYTES, value, self.str_int(self.value(node.slice), node.slice, "the index"))
         if value.type is Type.STR_OPT_LIST:                                   # tier S2a: an item may be None
             if isinstance(node.slice, ast.Slice):
                 raise Skip(line, f"the slice `{_src(node)}` of a list is read from a list name in an AOT program")
@@ -3760,7 +3767,7 @@ class _Lowerer:
 
     def list_elem(self, array: str) -> Type:
         t = self.list_type(array)
-        return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT,
+        return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT, Type.BYTES_LIST: Type.BYTES,
                 Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT, Type.BOOL_ARRAY: Type.BOOL,
                 **ir.ROW_TYPE}.get(t, Type.I64)
 
@@ -3864,7 +3871,8 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: reverse= is a bool in an AOT program, not "
                                  f"{TYPE_NAME.get(reverse.type, reverse.type.value)}")
         t = self.list_type(array)
-        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY):
+        # (#443 S2: a list[bytes] sorts by its code points, which are the bytes: bytes order)
+        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY, Type.BYTES_LIST):
             raise Skip(line, f"`{_src(node)}`: `{array}` is a {TYPE_NAME.get(t, t.value)}; an AOT program sorts a list "
                              "of int, float or str (a None item, or a class instance, has no order in CPython)")
         self.hoist_ok = False
@@ -3955,6 +3963,8 @@ class _Lowerer:
             return self.list_item(array, node, f"the instance searched in `{array}`")     # identity, as object.__eq__
         if self.list_type(array) == Type.STR_LIST:
             return self.coerce(self.value(node), Type.STR, node, f"the str searched in `{array}`")
+        if self.list_type(array) == Type.BYTES_LIST:       # #443 S2: bytes by content
+            return self.coerce(self.value(node), Type.BYTES, node, f"the bytes searched in `{array}`")
         if self.list_type(array) == Type.STR_OPT_LIST:     # tier S2a: None equals only None (no identity question)
             return self.coerce(self.value(node), Type.STR_OPT, node, f"the value searched in `{array}`")
         if self.arrays[array] == Type.F64_ARRAY:
@@ -4449,6 +4459,21 @@ class _Lowerer:
             return pre + [ir.ForStr(var, it, body)]
         if it.type is Type.BYTES:
             return self.for_bytes(node, var, it)                        # tier S2c: the items are ints
+        if it.type is Type.BYTES_LIST:                                  # #443 S2: the items are bytes
+            if var in self.arrays or var in self.params:
+                raise Skip(line, f"loop variable `{var}` is a list or a parameter")
+            t = self.types.get(var) or self.local_type(var, line)
+            if t not in (Type.BYTES, Type.OBJ):
+                raise Skip(line, f"loop variable `{var}` is {TYPE_NAME.get(t, t.value)}, but a loop over a list of "
+                                 "bytes binds bytes")
+            self.types[var] = Type.BYTES
+            pre = self.take()
+            killed = _stored_names(node.body) | {var}
+            head = {k: v for k, v in self.refined.items() if k not in killed}
+            self.refined = head
+            body = self.block(node.body)
+            self.refined = dict(head)
+            return pre + [ir.ForStr(var, it, body)]
         if it.type not in (Type.STR, Type.STR_LIST):
             raise Skip(line, f"`for {var} in {_src(node.iter)}`: an AOT program iterates `range(...)`, a str and a list "
                              "of str (the other containers arrive with tier S2)")
@@ -4783,7 +4808,8 @@ class _Lowerer:
         if isinstance(node, ast.Name):
             return self.name(node)
         if self.info.aot and isinstance(node, (ast.BinOp, ast.Subscript, ast.Call)):
-            made = self.list_make(node, Type.STR_LIST) or self.list_make(node, Type.STR_OPT_LIST)  # tier S2a
+            made = (self.list_make(node, Type.STR_LIST) or self.list_make(node, Type.STR_OPT_LIST)  # tier S2a
+                    or self.list_make(node, Type.BYTES_LIST))                                # #443 S2
             if made is not None:
                 return made
         if isinstance(node, ast.BinOp) and self.info.aot and self.is_dict_node(node.left) \
@@ -4852,6 +4878,8 @@ class _Lowerer:
                 return ir.DictListDisplay(Type.DICT_LIST, next(iter(kinds)), elts)
             if all(e.type is Type.STR for e in elts):
                 return ir.StrListDisplay(Type.STR_LIST, elts)      # tier S1b
+            if all(e.type is Type.BYTES for e in elts):
+                return ir.StrListDisplay(Type.BYTES_LIST, elts)    # #443 S2: a list of bytes
             if all(e.type in (Type.STR, Type.STR_OPT) or (isinstance(e, ir.Const) and e.value is None) for e in elts):
                 return ir.StrListDisplay(Type.STR_OPT_LIST, tuple(    # tier S2a: str and None items
                     ir.Const(Type.STR_OPT, None) if isinstance(e, ir.Const) and e.value is None else e for e in elts))

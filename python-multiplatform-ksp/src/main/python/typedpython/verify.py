@@ -465,9 +465,9 @@ _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call
                             ObjListIndex, ListPop})      # (tier S2a: a new reference to an item of a list[C])
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
-_AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)    # AOT mode, tier S1/S2a: what a local
+_AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
 #                                                                                   may also hold
-_STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)   # the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
+_STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # (#443 S2: list[bytes]) the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
 _AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST, *ir.LIST_LISTS,     # ... and a list[C] (tier S2a), a
                     Type.BYTES)                                                     # dict and a list of dicts (S2b),
 #                                                                                     a bytes (S2c)
@@ -481,7 +481,7 @@ _INT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLO
 _BITWISE_OPS = frozenset({BinOpKind.AND, BinOpKind.OR, BinOpKind.XOR})   # SPEC N-16
 _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY: Type.BOOL,
             Type.STR_LIST: Type.STR, Type.OBJ_LIST: Type.OBJ,     # (STR_LIST: tier S2a, the items of a list[str] method)
-            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, **ir.ROW_TYPE}
+            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.BYTES_LIST: Type.BYTES, **ir.ROW_TYPE}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
 }            # every other MathFunc: 1
@@ -2355,13 +2355,14 @@ class _Checker:
             for x in elts:
                 self.slot(x, Type.STR_OPT, "element of a list of str | None")
         else:
-            elts = tuple(self.str_operand(x, state, "element of a list of str") for x in e.elts)
+            want = Type.BYTES if e.type is Type.BYTES_LIST else Type.STR        # (#443 S2: a list of bytes)
+            elts = tuple(self.str_operand(x, state, "element of a list of str", want) for x in e.elts)
         self.result(e, e.type if e.type in _STR_LISTS else Type.STR_LIST)
         return dataclasses.replace(e, elts=elts)
 
     def e_StrListLen(self, e: StrListLen, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
-        if getattr(value, "type", None) is not Type.STR_OPT_LIST:
+        if getattr(value, "type", None) not in (Type.STR_OPT_LIST, Type.BYTES_LIST):     # (#443 S2: list[bytes])
             self.slot(value, Type.STR_LIST, "argument of len()")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
@@ -2369,10 +2370,11 @@ class _Checker:
     def e_StrListIndex(self, e: StrListIndex, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
         opt = getattr(value, "type", None) is Type.STR_OPT_LIST            # tier S2a: an item may be None
-        if not opt:
+        byt = getattr(value, "type", None) is Type.BYTES_LIST              # #443 S2: a bytes item
+        if not opt and not byt:
             self.slot(value, Type.STR_LIST, "indexed list of str")
         index = self.int_operand(e.index, state, "index of a list of str")
-        self.result(e, Type.STR_OPT if opt else Type.STR)
+        self.result(e, Type.STR_OPT if opt else Type.BYTES if byt else Type.STR)
         return dataclasses.replace(e, value=value, index=index)
 
     # --- AOT mode, tier S2b: dict[K, V] (ir.py "dict[K, V]") ---
@@ -2775,7 +2777,7 @@ class _Checker:
         if vt not in (Type.STR, *_STR_LISTS):
             self.error(TYPE, "ForStr iterates a str or a list of str")
         var = s.var
-        want = Type.STR_OPT if vt is Type.STR_OPT_LIST else Type.STR     # tier S2a: the items of a list[str | None]
+        want = Type.STR_OPT if vt is Type.STR_OPT_LIST else Type.BYTES if vt is Type.BYTES_LIST else Type.STR  # (S2a, #443)
         if not isinstance(var, str) or self.scalars.get(var) is not want:
             self.error(TYPE, f"ForStr target {var!r} must be a declared {want.value} local")
         if var in self.entry:
@@ -3092,7 +3094,8 @@ class _Checker:
         reverse = self.expr(s.reverse, state)
         self.slot(reverse, Type.BOOL, f"reverse of the sort of '{s.array}'")
         at = self.list_changed(s.array, "sort", state)
-        if at not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) and at is not None:
+        if at not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY, Type.BYTES_LIST) \
+                and at is not None:
             self.error(TYPE, f"sort of '{s.array}' ({at.value}): only a list of int, float or str is sorted")
         return dataclasses.replace(s, reverse=reverse), state
 
