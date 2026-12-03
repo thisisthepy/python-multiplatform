@@ -1404,10 +1404,9 @@ class _Function:
         tuple compared element by element as CPython compares tuples; the keys are copies of the element lists, so
         the sort reorders the element lists by them. `reverse` is evaluated first, as list_sort_impl does."""
         shape = tuple(_leaf_kinds(self.lists[name]))    # (#443 S2: a nested tuple compares as its leaves, in order)
-        if any(k not in ("int", "str") for k in shape):
+        if any(k not in ("int", "str", "bool") for k in shape):
             raise _Problem(line, f"`{ast.unparse(call)}`: a list of tuples with a float element (NaN breaks "
-                                 "tuple comparison's equality step) or a bool element is not sorted in this step; "
-                                 "sort with a key of int and str")
+                                 "tuple comparison's equality step) is not sorted; sort with a key of int, str and bool")
         out: list[ast.stmt] = []
         rev: ast.expr = ast.Constant(False)
         if call.keywords:

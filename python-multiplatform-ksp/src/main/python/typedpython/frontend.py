@@ -3876,8 +3876,9 @@ class _Lowerer:
         keys, rev, *lists = node.args
         kn = keys.elts if isinstance(keys, ast.Tuple) else [keys]
         assert kn and all(isinstance(k, ast.Name) for k in kn) and lists and all(isinstance(a, ast.Name) for a in lists)
-        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(kn) > 1 or isinstance(keys, ast.Tuple) \
-            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        # (#443 S2: a list[bool] column holds 0 and 1, ordered as CPython orders False and True)
+        allowed = (Type.I64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) if len(kn) > 1 or isinstance(keys, ast.Tuple) \
+            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)
         for k in kn:
             kt = self.list_type(k.id)                                       # type: ignore[attr-defined]
             if kt not in allowed:
