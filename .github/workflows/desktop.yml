@@ -604,6 +604,14 @@ jobs:
           echo "-----"
           grep -vE '^\s+at ' "$log" | tail -80
 
+      - name: Upload native-image log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sample-native-image-log
+          path: sample/build/tmp/packageNativeImage/native-image.log
+          if-no-files-found: ignore
+
       - name: Run the native image
         run: |
           image=$(find sample/build/compose/native-image -type f -perm -u+x ! -name '*.dylib' ! -name '*.so' | head -1)
