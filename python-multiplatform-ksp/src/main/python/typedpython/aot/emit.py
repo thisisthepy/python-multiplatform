@@ -3060,7 +3060,7 @@ class _Fn:
         for fd in decl.field_decls:
             if fd.type is Type.I64 and self.g.reps.field(cls, fd.name) == TAGGED:
                 self.emit(f"{t}->f_{mangle(fd.name)} = TPA_INT_ZERO;")
-            elif fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST):
+            elif fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST, Type.BYTES):   # (#443 S2: a bytes field)
                 self.emit(f"{t}->f_{mangle(fd.name)} = NULL;")      # (region memory is not zeroed)
         self._emit_init_stores(cls, e, init_fn, eval_args, lambda fname: f"{t}->f_{mangle(fname)}", True)
         return t

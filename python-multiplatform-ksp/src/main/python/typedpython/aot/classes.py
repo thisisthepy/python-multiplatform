@@ -276,7 +276,8 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
     def _is_ref_field(cname: str, fd: ir.FieldDecl) -> bool:
         if fd.type == Type.OBJ:
             return True
-        if fd.type in ir.ARRAYS or fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST, Type.DICT):   # (S1b; S2a; S2b)
+        if fd.type in ir.ARRAYS or fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST, Type.DICT,   # (S1b; S2a; S2b)
+                                               Type.BYTES):                                       # (#443 S2)
             return True
         if fd.type == Type.I64 and (cname, fd.name) in tagged:
             return True
