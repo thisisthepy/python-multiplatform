@@ -345,6 +345,14 @@ compose.desktop {
         if (awtFreeImage) {
             output = org.jetbrains.compose.desktop.application.dsl.ApplicationOutput.NativeImage
             windowing = org.jetbrains.compose.desktop.application.dsl.ApplicationWindowing.AwtFree
+            // As in the fork's hello-awtfree. CORE_EXTENDED: a compose-multiplatform-core-extended
+            // checkout, whose extended/window C and Objective-C sources the image links. SKIKO_STATIC:
+            // the output of its extended/skiko/build-skiko-static-jvm.sh --no-jawt for this platform,
+            // since a single executable cannot load Skia from a file.
+            nativeImage {
+                providers.environmentVariable("CORE_EXTENDED").orNull?.let { windowSourcesDirectory.set(file(it)) }
+                providers.environmentVariable("SKIKO_STATIC").orNull?.let { skikoStaticDirectory.set(file(it)) }
+            }
         }
 
         nativeDistributions {

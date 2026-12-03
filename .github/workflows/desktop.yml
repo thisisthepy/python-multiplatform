@@ -559,7 +559,35 @@ jobs:
       - name: Kotlin/Native executable
         run: ./gradlew :sample:linkDebugExecutableMacosArm64 --console=plain
 
+      # The image links the fork's window layer from its C and Objective-C sources and Skia as a static
+      # archive (nativeImage.windowSourcesDirectory and skikoStaticDirectory). Both come from
+      # compose-multiplatform-core-extended at the tag of compose-libraries, as the fork's own
+      # native-image workflow builds them.
+      - name: compose-multiplatform-core-extended (window sources, skiko static script)
+        uses: actions/checkout@v7
+        with:
+          repository: thisisthepy/compose-multiplatform-core-extended
+          ref: v1.11.1-ext.4
+          path: core-extended
+          sparse-checkout: |
+            extended/window
+            extended/skiko
+
+      - name: skiko static archive cache (no JAWT)
+        id: skiko-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/skiko-static-nojawt
+          key: skiko-static-nojawt-macos-arm64-v1.11.1-ext.4
+
+      - name: Build skiko static archive (no JAWT)
+        if: steps.skiko-cache.outputs.cache-hit != 'true'
+        run: bash core-extended/extended/skiko/build-skiko-static-jvm.sh --no-jawt "$RUNNER_TEMP/skiko-static-nojawt"
+
       - name: GraalVM native image (AWT-free window)
+        env:
+          CORE_EXTENDED: ${{ github.workspace }}/core-extended
+          SKIKO_STATIC: ${{ runner.temp }}/skiko-static-nojawt/out/macos-arm64
         run: >
           ./gradlew :sample:packageNativeImage
           -Psample.desktopOutput=NativeImage
@@ -568,7 +596,7 @@ jobs:
 
       - name: Run the native image
         run: |
-          image=$(find sample/build -type f -perm -u+x -path '*native*' ! -name '*.dylib' ! -name '*.so' | head -1)
+          image=$(find sample/build/compose/native-image -type f -perm -u+x ! -name '*.dylib' ! -name '*.so' | head -1)
           test -n "$image" || { echo "no native image under sample/build"; exit 1; }
           echo "image: $image"
           env -u JAVA_HOME SAMPLE_RUN_SECONDS=5 "$image"
