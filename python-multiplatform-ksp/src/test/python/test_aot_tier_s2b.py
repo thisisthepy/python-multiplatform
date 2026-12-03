@@ -925,10 +925,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    d: dict[str, dict[str, float]] = {'a': {}}\n    print(d == {'a': {}})\n", "aot/identity"),
     ("    d: dict[str, dict[str, int]] = {'a': {}}\n    d['a'] += 1\n    print(d)\n", "held by a dict"),
     # a list of dicts: searched by value (identity first) is not in yet; lists are invariant
-    ("    ds = [{'a': 1}]\n    print(ds.index({'a': 1}))\n", "searching a list of dicts"),
-    ("    ds = [{'a': 1}]\n    print({'a': 1} in ds)\n", "searching a list of dicts"),
     ("    ds = [{'a': 1}]\n    es: list[dict[str, float]] = ds\n    print(es)\n", "invariant"),
-    ("    ds = [{'a': 1}]\n    es = [{'b': 2}]\n    print(ds == es)\n", "comparing lists of dicts"),
     # a tuple key: exactly its elements' types (a tuple keeps a bool as it came), given as a tuple; no float element
     ("    d: dict[tuple[int, int], str] = {}\n    d[True, 1] = 'x'\n    print(d)\n", "exactly its elements' types"),
     ("    d: dict[tuple[int, int], str] = {(1, 2): 'x'}\n    print(d[3])\n", "gives a tuple key as a display"),

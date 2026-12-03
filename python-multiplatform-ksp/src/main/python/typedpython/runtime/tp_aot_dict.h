@@ -1017,6 +1017,67 @@ static TPA_UNUSED int tpa_dict_eq(const tpa_dict *a, const tpa_dict *b)
     return 1;
 }
 
+/* #443 S2: a list of dicts searched (`in`, list.index, list.count, list.remove) and compared (`==`, `!=`) as CPython does
+ * (Objects/listobject.c with PyObject_RichCompareBool): each pair by identity first, then dict_equal. The dicts of one
+ * list share their kinds (the front end checks the searched dict's, and refuses float values: aot/identity). Dict
+ * equality runs no program code, so the list cannot change during the scan. */
+static TPA_UNUSED int tpa_dict_list_contains(const tpa_obj_list *l, const tpa_dict *v)
+{
+    int64_t i;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_dict_eq((const tpa_dict *)l->d[i], v)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static TPA_UNUSED int tpa_dict_list_index(const tpa_obj_list *l, const tpa_dict *v, int64_t *out)
+{
+    int64_t i;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_dict_eq((const tpa_dict *)l->d[i], v)) {
+            *out = i;
+            return 0;
+        }
+    }
+    return tpa_raise(TPA_ValueError, "list.index(x): x not in list");
+}
+
+static TPA_UNUSED int64_t tpa_dict_list_count(const tpa_obj_list *l, const tpa_dict *v)
+{
+    int64_t i, k = 0;
+    for (i = 0; i < l->len; i++) {
+        k += tpa_dict_eq((const tpa_dict *)l->d[i], v);
+    }
+    return k;
+}
+
+static TPA_UNUSED int tpa_dict_list_remove(tpa_obj_list *l, const tpa_dict *v)
+{
+    int64_t i;
+    void *got = NULL;
+    for (i = 0; i < l->len; i++) {
+        if (tpa_dict_eq((const tpa_dict *)l->d[i], v)) {
+            tpa_obj_list_pop(l, 1, i, &got);
+            l->rel(got);
+            return 0;
+        }
+    }
+    return tpa_raise(TPA_ValueError, "list.remove(x): x not in list");
+}
+
+/* a == b (op 0) or a != b (op 1) of two lists of dicts (list_richcompare: the lengths, then every pair) */
+static TPA_UNUSED int tpa_dict_list_cmp(const tpa_obj_list *a, const tpa_obj_list *b, int op)
+{
+    int64_t i;
+    int eq = a->len == b->len;
+    for (i = 0; eq && i < a->len; i++) {
+        eq = tpa_dict_eq((const tpa_dict *)a->d[i], (const tpa_dict *)b->d[i]);
+    }
+    return op == 0 ? eq : !eq;
+}
+
 /* repr(d): "{1: 'a', 'b': 2.5}", "{}". */
 static TPA_UNUSED int tpa_dict_repr(const tpa_dict *d, tpa_str **out)
 {

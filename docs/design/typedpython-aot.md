@@ -533,7 +533,7 @@ reads the dict and the key once, then `d[k]`, then the value, as CPython. A `lis
 counted dicts (the runtime's list of owned references), as a local, a parameter, a return and a field; displays (`[]`
 where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse`, `xs[i]` (the dict itself) and
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
-dicts by value with an identity test first, and is refused until it is done; so is `==` of two lists of dicts. Tuple
+dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError). Tuple
 keys follow (`dict[tuple[int, str], V]`, elements int, str or bool): a key tuple is a counted runtime tuple made from
 its elements in order (`d[a, b]`, `d[t]`, `t in d`, `get` / `pop` / `setdefault`), with CPython's equality and repr
 (`(1, 'a')`, `KeyError: (5, 0)`); a loop or `popitem` binds the key to a tuple name (split into its element locals, as

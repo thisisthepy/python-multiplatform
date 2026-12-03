@@ -3348,7 +3348,7 @@ class _Fn:
             return self.opt_str_value(value, f"the value searched in `{name}`")
         if kind == "str":
             return self.str_value(value, f"the str searched in `{name}`")
-        if kind == "obj":
+        if kind in ("obj", "dict"):
             return self.ev(value)
         if kind == "i64" and not (value.type is Type.I64 and self.rep(value) == TAGGED):
             return self.ev(value)
@@ -3368,7 +3368,8 @@ class _Fn:
             return
         v = self.search_value(s.value, found[1], s.array)
         if v is not None:
-            fn = "tpa_str_opt_list_remove" if self.types.get(s.array) is Type.STR_OPT_LIST else self.lop(found[1], "remove")
+            fn = "tpa_str_opt_list_remove" if self.types.get(s.array) is Type.STR_OPT_LIST else (
+                "tpa_dict_list_remove" if found[1] == "dict" else self.lop(found[1], "remove"))
             self.emit(f"if ({fn}({found[0]}, {v})) {self.fail()}")
 
     def index_c(self, e: ir.Expr, convert: str = "tpa_int_to_ssize") -> str:
@@ -3475,6 +3476,8 @@ class _Fn:
         b = self.grow_list(e.right, "a comparison")
         if a is None or b is None:
             return "0"
+        if a[1] == b[1] == "dict" and e.op.name in ("EQ", "NE"):   # #443 S2: the dicts by value, identity first
+            return f"tpa_dict_list_cmp({a[0]}, {b[0]}, {0 if e.op.name == 'EQ' else 1})"
         if a[1] != b[1] or a[1] not in ("i64", "int", "str"):
             self.bad("aot/type", e.left, f"`{e.left}` and `{e.right}` are lists of two kinds (the list classification "
                      "did not merge them)")
@@ -3518,6 +3521,7 @@ class _Fn:
         if v is None:
             return "0"
         op = (lambda m: f"tpa_str_opt_list_{m}") if self.types.get(e.array) is Type.STR_OPT_LIST else (
+            (lambda m: f"tpa_dict_list_{m}") if kind == "dict" else     # #443 S2: dicts by value, identity first
             lambda m: self.lop(kind, m))                         # tier S2a: None items compare as None
         if e.op == "count":
             return f"{op('count')}({found[0]}, {v})"

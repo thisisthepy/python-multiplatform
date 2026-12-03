@@ -3116,8 +3116,8 @@ class _Checker:
 
     def s_ListRemove(self, s: ListRemove, state: _State):
         at = self.list_changed(s.array, "remove", state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
-                and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST,
+                      Type.DICT_LIST) and at is not None:     # (#443 S2: dicts by value, identity first)
             self.error(TYPE, f"remove from '{s.array}' ({at.value}): only a list of int is searched")
         return dataclasses.replace(s, value=self.list_item(s.value, at, "remove", s.array, state)), state
 
@@ -3177,7 +3177,8 @@ class _Checker:
         a = self.list_of(e.left, "comparison", state)
         b = self.list_of(e.right, "comparison", state)
         if a is not None and b is not None and (a is not b or a not in (Type.I64_ARRAY, *_STR_LISTS, Type.BOOL_ARRAY, Type.LIST_LIST,
-                                                                  Type.STR_LIST_LIST)):
+                                                                  Type.STR_LIST_LIST, Type.DICT_LIST)
+                                                    or a is Type.DICT_LIST and e.op.name not in ("EQ", "NE")):
             self.error(TYPE, f"comparison of '{e.left}' ({a.value}) and '{e.right}' ({b.value}): two lists of int or "
                              "two lists of str")
         if e.type is not Type.BOOL or type(e.op) is not CompareKind:
@@ -3199,8 +3200,8 @@ class _Checker:
         if not self.aot:
             self.error(UNKNOWN, "ListSearch is an AOT-mode node")
         at = self.list_of(e.array, e.op, state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
-                and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST,
+                      Type.DICT_LIST) and at is not None:     # (#443 S2: dicts by value, identity first)
             self.error(TYPE, f"{e.op} of '{e.array}' ({at.value}): only a list of int or of str is searched")
         want = Type.BOOL if e.op == "in" else Type.I64
         if e.op not in ("index", "count", "in") or e.type is not want:
