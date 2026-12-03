@@ -594,6 +594,16 @@ jobs:
           -Porg.gradle.java.installations.paths="$GRAALVM_HOME"
           --console=plain
 
+      # Gradle prints only the tail of native-image's output (a stack trace); the cause is earlier.
+      - name: native-image log (on failure)
+        if: failure()
+        run: |
+          log=sample/build/tmp/packageNativeImage/native-image.log
+          test -f "$log" || exit 0
+          grep -nE "Error:|Fatal error|UnsupportedFeature|Detected|Caused by|was not found|cannot be" "$log" | head -60 || true
+          echo "-----"
+          grep -vE '^\s+at ' "$log" | tail -80
+
       - name: Run the native image
         run: |
           image=$(find sample/build/compose/native-image -type f -perm -u+x ! -name '*.dylib' ! -name '*.so' | head -1)
