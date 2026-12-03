@@ -2638,6 +2638,36 @@ static TPA_UNUSED int tpa_bytes_repr(tpa_str *b, tpa_str **out)
     return 0;
 }
 
+/* #443 S2: repr of a list[bytes] (a tpa_str_list whose items are kind-1 bytes): "[b'a', b'\\xe9']", each item as
+ * repr(b). A list[bytes] stays inside an executable (no library handle), so it is not pinned. */
+static TPA_UNUSED int tpa_bytes_list_repr(tpa_str_list *l, tpa_str **out)
+{
+    int64_t i, k = 0, n = l->len == 0 ? 1 : 2 * l->len + 1;
+    tpa_str **parts = (tpa_str **)calloc((size_t)n + 1, sizeof(tpa_str *));
+    int rc = 0;
+    if (parts == NULL) {
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    parts[k++] = &tpa_str__latin1['['].h;
+    for (i = 0; i < l->len && rc == 0; i++) {
+        if (i > 0) {
+            rc = tpa_str_from_ascii(", ", 2, &parts[k++]);
+        }
+        if (rc == 0) {
+            rc = tpa_bytes_repr(l->d[i], &parts[k++]);
+        }
+    }
+    parts[k++] = &tpa_str__latin1[']'].h;
+    if (rc == 0) {
+        rc = tpa_str_join(parts, (size_t)k, out);
+    }
+    for (i = 0; i < k; i++) {
+        tpa_str_release(parts[i]);
+    }
+    free(parts);
+    return rc;
+}
+
 /* s.encode() / s.encode("utf-8"): strict, so the first surrogate raises CPython's UnicodeEncodeError, whose range is
  * the run of consecutive surrogates it starts (unicode_encode_utf8, the strict handler). */
 static TPA_UNUSED int tpa_str_encode(tpa_str *s, tpa_str **out)

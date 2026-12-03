@@ -648,7 +648,8 @@ range(0, 256)`), iteration (ints: the bytes held, an index loop), truth, `print`
 (`b'...'`, PyBytes_Repr's smart quotes and escapes), `bytes()`, `bytes(n)` (`ValueError: negative count`),
 `bytes(xs)` of a list[int] and `bytes([...])` (`ValueError: bytes must be in range(0, 256)`). A fuzz of the C
 decoder, encoder and repr against CPython 3.15.0rc1 (60,004 byte strings of up to 8 bytes) found no difference.
-Refused, each with its reason: a bytes in a list, a dict, a class field or across the library boundary, `bytes ==
+A list of bytes (#443 S2, agent proposal, not owner-confirmed) is `Type.BYTES_LIST`, a `tpa_str_list` whose items are kind-1 `tpa_str`: displays, `append`, indexing, slices, `sort()` (code point order, which is the bytes' order), `in` / `count` / `index`, `==` of two lists of bytes, iteration, a parameter and a result of a program function, and printing (`tpa_bytes_list_repr`, each item `b'...'`). Mixing it with a list of str (`==`, `in`, `str.join`) and the library boundary are refused with the reason.
+Refused, each with its reason: a bytes in a dict, a class field or across the library boundary, `bytes ==
 str` (never equal in CPython), an encoding other than utf-8, `errors=`, the other bytes methods, `bytes(s, enc)`
 and `%` formatting.
 
