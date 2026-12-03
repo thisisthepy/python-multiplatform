@@ -527,11 +527,14 @@ class _Checker:
                     self.unpack_classes(s.target, self.list_tuple_classes[it.id])
                 elif isinstance(s.target, ast.Name):
                     self.tuple_classes[s.target.id] = self.list_tuple_classes[it.id]
+        def names(t: ast.expr) -> bool:
+            return isinstance(t, ast.Name) or isinstance(t, ast.Tuple) and bool(t.elts) and all(names(y) for y in t.elts)
+
         if not isinstance(s.target, ast.Name) and not (
                 isinstance(s.target, ast.Tuple) and s.target.elts and all(
-                    isinstance(x, ast.Name) or (isinstance(x, ast.Tuple) and x.elts and i == 0
-                                                and all(isinstance(y, ast.Name) for y in x.elts))
-                    for i, x in enumerate(s.target.elts))):
+                    isinstance(x, ast.Name) or (isinstance(x, ast.Tuple) and names(x))
+                    for x in s.target.elts)):
+            # (#443 S2: `for a, (b, w) in L` of a list of nested tuples, at any position; tuples.py checks the shape)
             # (tier S2b: `for (a, b), v in d.items()`, a tuple key bound element by element)
             # (tier S2a: names for the elements of a list of tuples, which typedpython/tuples.py checks)
             self.rep.error(s, "aot/statement", "for", "the loop target must be one name, or names for the elements of "

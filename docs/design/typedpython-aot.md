@@ -466,7 +466,15 @@ the nested element is a tuple local named as an element (`t__1`), itself split i
 f-strings, `==` / `<` ... and `in` (leaf by leaf, the two sides of one structure), `a, (b, c) = t`, a nested tuple
 parameter (one parameter per leaf) and a function declared to return one (its leaves, in order). Refused with the
 reason, never answered differently from CPython: `is` (object identity), a float leaf in a comparison or a search
-(aot/identity), a comparison of two structures that differ, and a list of nested tuples (step B/C or later).
+(aot/identity), and a comparison of two structures that differ.
+
+A list of nested tuples (#443 S2, agent proposal, not owner-confirmed; `list[tuple[int, tuple[int, str]]]`) is split
+as a list of tuples is, one element list per leaf in order, so a nested tuple compares, sorts and is searched leaf by
+leaf, which is CPython's order and equality for two items of one structure. Covered: displays, `append`, `insert`,
+`pop`, `remove`, `reverse`, `L[i] = t`, `+`, slices, `==`, `sort()`, `in` / `count` / `index` with a display of
+names or a tuple name, `p = L[i]`, `for a, (b, w) in L`, `for t in L`, printing the list, a parameter and a function
+returning one. An item read in place (`print(L[i])`, `L[i][k]`) is refused with "bind it to a name first", and a
+float leaf in a sort or a search is refused as for a flat list (aot/identity).
 
 Instances in tuples (#443 S2 step B, agent proposal, leader approved 2026-12-03): an element may be an instance of a
 compiled class (`tuple[Box, int]`, `list[tuple[Box, int]]`). The element local (or the element list, a `list[Box]`)

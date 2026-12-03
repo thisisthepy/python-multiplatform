@@ -61,7 +61,7 @@ def test_is_between_nested_tuples_is_refused(tmp_path: Path):
 
 @pytest.mark.parametrize("body, words", [
     ("def f(i: int) -> bool:\n    x = i * 0.5\n    t = (1, (x, 2))\n    u = (1, (x, 2))\n    return t == u\n", "aot/identity"),
-    ("def f(i: int) -> int:\n    ps: list[tuple[int, tuple[int, str]]] = []\n    return 0\n", "a list of tuples holds"),
+    ("def f(i: int) -> int:\n    ps = [(i, (i, 'a'))]\n    print(ps[0])\n    return 0\n", "bind it to a name first"),
     ("def f(i: int) -> bool:\n    t = (i, (i, 'a'))\n    return t == (i, i, 'a')\n", "different structures"),
 ])
 def test_a_nested_tuple_use_with_another_result_is_refused(tmp_path: Path, body: str, words: str):
