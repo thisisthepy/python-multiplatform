@@ -122,10 +122,22 @@ SOURCE = textwrap.dedent('''\
     def noisy(d: int) -> object:
         print("unknown code")
         return check(make(d))
+
+
+    @compiled
+    def tested(d: int) -> int:
+        t = make(d)
+        if t is None:
+            return 0
+        return check(t)
 ''')
 
 HOSTS = ("tree_sum", "repeat")                       # must open a region
-NOT_HOSTS = ("escapes", "keeps", "prints", "ident", "same", "mixed", "noisy", "make", "check")
+# `mixed` (`t = make(d); return check(make(d)) + check(t)`) was a non-host under N-12b, which allowed
+# only the same-statement form. N-12c step 1 (#440) proves the local form: `t` is assigned once from a
+# producer and read only as a consumer's region argument, so it is a host now (test below). `tested`
+# (`t is None`, an identity comparison on the local) takes its place in the escape mutation test.
+NOT_HOSTS = ("escapes", "keeps", "prints", "ident", "same", "tested", "noisy", "make", "check")
 
 
 def region_of(fn) -> tuple:
@@ -198,19 +210,30 @@ def test_the_region_node_set_holds_no_unknown_code(built):
 
 def test_mutation_disabling_the_escape_check_turns_the_escaping_cases_into_hosts(built, monkeypatch):
     """The escape check (`verify._RegionScan.fail`: every way a region value or unknown code can get
-    into a function) is what keeps `mixed` (a producer result held in a local) out of a region. With the
-    check disabled it becomes a host. (`noisy`, an impure function that prints, stays a non-host even
+    into a function) is what keeps `tested` (a producer result held in a local and compared by identity)
+    out of a region. With the check disabled it becomes a host. (Before N-12c step 1 the subject was
+    `mixed`, which is a legitimate host now.) (`noisy`, an impure function that prints, stays a non-host even
     then: an impure caller's calls carry `redo`, which is not the shape of a region site either.)
 
     The earlier version of this test mutated `verify._REGION_OK` with CallObject and expected `prints` to
     become a host. That cannot be expressed: `prints` is impure, the front end does not compile it at
     all (`check(n)` is an object in an impure function), and the host rule also requires purity, which
     is not a node-set property. `mixed` is compiled, so the mutation is observable."""
-    assert "mixed" in built.fns and region_of(built.fns["mixed"]) == ()
+    assert "tested" in built.fns and region_of(built.fns["tested"]) == ()
     monkeypatch.setattr(verify._RegionScan, "fail", lambda self: None)
     mutated, _ = verify.verify(frontend.lower(built.path))
-    got = {f.name: region_of(f) for f in mutated.functions if f.name == "mixed"}
-    assert got == {"mixed": ("make",)}, got
+    got = {f.name: region_of(f) for f in mutated.functions if f.name == "tested"}
+    assert got == {"tested": ("make",)}, got
+
+
+def test_mixed_is_a_host_with_two_regions_per_call(built):
+    """N-12c step 1: the same-statement site and the region local each own a region."""
+    assert region_of(built.fns["mixed"]) == ("make",)
+    stats = built.m.__typedpython_region_stats__
+    o0, f0, n0 = stats()
+    assert built.m.mixed(5) == built.ref.mixed(5) == 2 * nodes(5)
+    o1, f1, n1 = stats()
+    assert (o1 - o0, f1 - f0, n1 - n0) == (2, 2, 2 * nodes(5))
 
 
 # --- the generated C ------------------------------------------------------------------------------------
