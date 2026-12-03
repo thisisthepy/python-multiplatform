@@ -89,9 +89,10 @@ def test_a_list_of_tuples_is_returned_as_the_same_list(tmp_path: Path):
                                      ["4000000000,-7", "big"]])
 
 
-def test_a_library_does_not_export_a_list_of_tuples_result(tmp_path: Path):
-    """The library boundary keeps the signature as written: a list of tuples does not cross it (`aot/export`)."""
-    src = _write(tmp_path, "def f(n: int) -> list[tuple[int, str]]:\n    return [(n, 'a')]\n\n\ndef g(n: int) -> int:\n    return n\n")
+def test_a_library_does_not_export_a_list_of_tuples_result_with_a_bool(tmp_path: Path):
+    """A list of tuples crosses the library boundary one list per element (ABI version 7), but list[bool] does not,
+    so a bool element is the named `aot/export` finding."""
+    src = _write(tmp_path, "def f(n: int) -> list[tuple[int, bool]]:\n    return [(n, True)]\n\n\ndef g(n: int) -> int:\n    return n\n")
     with pytest.raises(aot.AotError) as raised:
         aot.generate_library(src, exports=["f", "g"], prefix="tl")
     assert "aot/export" in str(raised.value)
