@@ -43,6 +43,15 @@ SIZES = {
     "wordfreq": ("wordfreq.py", "100000"),
 }
 
+# name -> the hot functions #41 requires to compile ("nbody, spectral-norm and fannkuch actually
+# compile their hot functions"); a missing one fails, so a compile-set regression like #209's
+# silent loss of nbody cannot pass unnoticed. Extra compiled functions are allowed.
+HOT = {
+    "nbody": {"advance", "energy", "offset_momentum"},
+    "spectral-norm": {"eval_a", "mul_av", "mul_atv"},
+    "fannkuch-redux": {"fannkuch"},
+}
+
 
 def run_main(module, name: str, size: str) -> str:
     old = sys.argv
@@ -84,6 +93,8 @@ def test_compiled_benchmark_output_equals_the_interpreter(tmp_path, name):
         # interpreter against interpreter, so it is reported, not counted as a pass
         assert compiled == []
         pytest.skip(f"{name}: no function compiled on this build, nothing to compare")
+    missing = HOT.get(name, set()) - set(compiled)
+    assert not missing, f"{name}: hot functions no longer compiled: {sorted(missing)}"
 
     module = pipeline.load(result)
     before = getattr(module, "__typedpython_deopts__", None)
