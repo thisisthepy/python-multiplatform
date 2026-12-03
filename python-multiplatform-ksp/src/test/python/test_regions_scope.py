@@ -92,14 +92,16 @@ SOURCE = textwrap.dedent('''\
             if i % 3 == 1:
                 continue
             acc += check(t)
-            if i == 7:
+            if i == 8:
                 break
         return acc
 
 
     @compiled
-    def peek(node: Node) -> int:
-        return id(node) * 0
+    def peek(node: Node, other: Node) -> int:
+        if node is other:
+            return 1
+        return 0
 
 
     @compiled
@@ -118,7 +120,7 @@ SOURCE = textwrap.dedent('''\
     @compiled
     def passed(d: int) -> int:
         t = make(d)
-        return check(t) + peek(t)
+        return check(t) + peek(t, t)
 
 
     @compiled
@@ -137,6 +139,13 @@ SOURCE = textwrap.dedent('''\
 
 
     @compiled
+    def alias(d: int) -> int:
+        t = make(d)
+        u = t
+        return check(u)
+
+
+    @compiled
     def aliased(d: int) -> int:
         t = make(d)
         if t is None:
@@ -145,7 +154,10 @@ SOURCE = textwrap.dedent('''\
 ''')
 
 HOSTS = ("local_sum", "local_twice", "local_mid", "local_div", "local_loop")
-NOT_HOSTS = ("ret_local", "stored", "passed", "renewed", "after_loop", "aliased")
+NOT_HOSTS = ("ret_local", "passed", "renewed", "alias", "aliased")
+# Refused before the region rule: the front end does not lower a list display (`stored`), and the
+# verifier drops a function that may read an unbound local (`after_loop`); both stay interpreted.
+NOT_COMPILED = ("stored", "after_loop")
 
 
 def nodes(d: int) -> int:
@@ -182,17 +194,19 @@ def test_the_local_form_is_a_host(built):
 
 def test_the_negative_locals_are_not_hosts(built):
     for name in NOT_HOSTS:
-        assert regions(built.fns, name) == (), name
+        assert name in built.fns and regions(built.fns, name) == (), name
+    for name in NOT_COMPILED:
+        assert name not in built.fns, name
 
 
 def test_mutation_disabling_the_region_local_rule_turns_negatives_into_hosts(built, monkeypatch):
-    """`_RegionScan.lfail` refuses a local that is assigned from a non-producer or read where it may be
-    unbound. Disabled, `renewed` and `after_loop` become hosts, which would read a tree that was never
-    built or build a real node into a region: the negative test above is what catches it."""
+    """`_RegionScan.lfail` refuses a local that is assigned from anything but a producer call (a `New`,
+    another local) or read where it may be unbound. Disabled, `renewed` (a real node assigned to the
+    local) becomes a host, which would put a real node's fields into a region pointer: the negative test
+    above is what catches it."""
     monkeypatch.setattr(verify._RegionScan, "lfail", lambda self: None)
     mutated, _ = verify.verify(frontend.lower(built.path))
     got = {f.name: tuple(f.regions) for f in mutated.functions}
-    assert got.get("after_loop") == ("make",), got.get("after_loop")
     assert got.get("renewed") == ("make",), got.get("renewed")
 
 
@@ -217,6 +231,8 @@ def test_results_equal_the_interpreter(built):
         for n in (0, 1, 2, 5, 8, 20):
             assert built.m.local_loop(d, n) == built.ref.local_loop(d, n)
     assert built.m.renewed(3) == built.ref.renewed(3)
+    assert built.m.passed(3) == built.ref.passed(3) == nodes(3) + 1
+    assert built.m.alias(3) == built.ref.alias(3)
     assert built.m.after_loop(3, 2) == built.ref.after_loop(3, 2)
     with pytest.raises(UnboundLocalError):
         built.m.after_loop(3, 0)
@@ -273,7 +289,7 @@ def test_a_loop_resets_per_iteration_and_grows_once(built):
     assert m.local_loop(5, 20) == built.ref.local_loop(5, 20)
     o1, f1, n1 = stats()
     a1, c1 = chunks()
-    assert (o1 - o0, f1 - f0, n1 - n0) == (8, 8, 8 * nodes(5))     # break at i == 7; continue resets too
+    assert (o1 - o0, f1 - f0, n1 - n0) == (9, 9, 9 * nodes(5))     # break at i == 8; continue resets too
     assert (a1 - a0, c1 - c0) == (1, 1)                              # one 4 KiB chunk, reused, freed once
 
 

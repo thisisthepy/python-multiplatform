@@ -180,3 +180,35 @@ classes with object-typed fields. Those are real losses, not an absence of work;
    that the main loop calls. `run.py` takes its benchmarks from the hard-coded `BENCHMARKS` table, not from
    a directory listing, so the extra file changes no output of `run.py verify` or `measure` until someone
    registers it; no CI workflow or test reads the directory (`test_frontend*.py` name their files).
+
+## 11. N-12c step 1: scope-bump regions (implemented, agent proposal, not owner-confirmed)
+
+SPEC N-12c (#440) widens the host form from `check(make(d))` in one statement to a local:
+`t = make(d); ... check(t)`.
+
+- **Proof rule** (`_RegionScan.init_rlocals` and the consumer-argument case of `_RegionScan.call`, role
+  "h"; recomputed by the verifier, a forged `regions` entry is still `verify/region-escape`). A host's OBJ
+  local is a region local only when: every assignment to it is a plain `Assign` of a producer `Call`
+  (all producers of one region class); every read of it is the region argument of a consumer call (no
+  return, store, alias to another local, `is`, non-consumer call, unknown code: each of those already
+  fails the scan); every read follows a definite assignment (both branches of an `If`, never only a loop
+  body); and the host holds no entry-global snapshot, no continuation (`resumes`) and no virtual object,
+  so no path writes the local back to an interpreter frame. Otherwise the function is an ordinary compiled
+  function and the local holds real objects. The front end already refuses list and tuple displays, and
+  the verifier already drops a function that may read an unbound local; the region rule repeats the
+  definite-assignment check so it does not depend on either.
+- **Codegen.** Each region local `t` is a `tp_rptr l_t` (never a counted reference, never released) with
+  its own `tp_region tp_rglN`. `t = make(args)` evaluates the producer arguments first, then
+  `tp_region_end` (counted, idempotent) and `tp_region_open` (rewinds the chunks), then calls
+  `tp_rimpl_make(..., &tp_rglN, args, &l_t)`. A consumer call passes `l_t` without opening anything. The
+  common `tp_exit` block calls `tp_region_free(&tp_rglN)`, so every edge (return mid-scope, an exception
+  between the producer and the consumer, `break`, `continue`, deopt) frees it. The scope that owns the
+  region is the host body: it is reset at each assignment of the local (so a loop reuses one chunk per
+  iteration) and freed at the host's exit.
+- **Deopt.** Unchanged from section 6: the host is pure, so a deopt anywhere after `t` is built frees the
+  region and redoes the whole host call interpreted from its arguments; the interpreter never needs the
+  tree.
+- **`mixed`** (`t = make(d); return check(make(d)) + check(t)`) was a non-host under N-12b and is a host
+  now, with two regions per call (one for the same-statement site, one for `t`).
+- Tests: `test_regions_scope.py` (hosts, negatives, a mutant of `lfail`, counters on every exit edge, a
+  loop that grows one chunk, `sys.getrefcount` and `gc.get_referrers` unchanged around host calls).
