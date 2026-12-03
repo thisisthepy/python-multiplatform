@@ -175,6 +175,31 @@ def _flat_kinds(shape: tuple[str, ...]) -> list[tuple[str, str]]:
     return [x for i, k in enumerate(shape) for x in _leaves(f"_{i}", k)]
 
 
+def _leaf_kinds(shape: tuple[str, ...]) -> list[str]:
+    """#443 S2: the kinds of a shape's leaves, in order (a list of nested tuples has one element list per leaf)."""
+    return [k for _, k in _flat_kinds(shape)]
+
+
+def _nested_pieces(cells: list[ast.expr], shape: tuple[str, ...]) -> list[ast.expr]:
+    """#443 S2: the f-string pieces of the repr of a nested tuple given as its leaf values, in order."""
+    it = iter(cells)
+
+    def build(sh: tuple[str, ...]) -> list[ast.expr]:
+        parts: list[ast.expr] = [ast.Constant("(")]
+        for i, k in enumerate(sh):
+            if i:
+                parts.append(ast.Constant(", "))
+            inner = shape_of(k)
+            if inner is not None:
+                parts += build(inner)
+            else:
+                parts.append(ast.FormattedValue(value=next(it), conversion=ord("r"), format_spec=None))
+        parts.append(ast.Constant(",)" if len(sh) == 1 else ")"))
+        return parts
+
+    return build(shape)
+
+
 def _flat_annotation(shape: tuple[str, ...]) -> ast.expr:
     kinds = [k for i, k in enumerate(shape) for _, k in _leaves(f"_{i}", k)]
     return ast.parse(f"tuple[{', '.join(kinds)}]", mode="eval").body
@@ -212,7 +237,7 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
             if _nested(returns.get(q)):
                 fn.returns = _flat_annotation(returns[q])          # type: ignore[arg-type]
             if q in lreturns:
-                fn.returns = ast.parse(f"tuple[{', '.join(f'list[{k}]' for k in lreturns[q])}]", mode="eval").body
+                fn.returns = ast.parse(f"tuple[{', '.join(f'list[{k}]' for k in _leaf_kinds(lreturns[q]))}]", mode="eval").body
         except _Problem as p:
             # (the function is left as it was; the lowering is told not to compile it)
             fn.args, fn.body, fn.returns = original.args, original.body, original.returns
@@ -575,17 +600,17 @@ class _Function:
     def claim_list(self, name: str, shape: tuple[str, ...], line: int) -> None:
         if name in self.lists and self.lists[name] != shape:
             raise _Problem(line, f"local `{name}` is given lists of tuples of two shapes")
-        if any(k not in LIST_ELEMENT_KINDS and k not in _CLASSES for k in shape):
+        if any(k not in LIST_ELEMENT_KINDS and k not in _CLASSES for k in _leaf_kinds(shape)):
             raise _Problem(line, f"`{name}` is a `list[tuple[{', '.join(shape)}]]`; a list of tuples holds int, float, "
                                  "bool and str elements")
-        for i in range(len(shape)):
+        for i in range(len(_leaf_kinds(shape))):
             if self.elem(name, i) in self.names:
                 raise _Problem(line, f"the element list `{self.elem(name, i)}` of `{name}` is a name of the function "
                                      "already")
         self.lists[name] = shape
 
     def comps(self, name: str) -> list[ast.expr]:
-        return [_name(self.elem(name, i)) for i in range(len(self.lists[name]))]
+        return [_name(self.elem(name, i)) for i in range(len(_leaf_kinds(self.lists[name])))]
 
     def index_temp(self, e: ast.expr, line: int, out: list[ast.stmt]) -> ast.expr:
         """`e` evaluated once, now: a constant as it is, anything else through an int temporary."""
@@ -605,7 +630,7 @@ class _Function:
             if called != shape:
                 raise _Problem(line, f"`{ast.unparse(e)}` returns a `tuple[{', '.join(called)}]` for {what} of "
                                      f"`tuple[{', '.join(shape)}]`")
-            temps = [self.temp(k, line) for k in shape]
+            temps = [self.temp(k, line) for k in _leaf_kinds(shape)]
             out.append(ast.Assign(targets=[ast.Tuple(elts=[_name(t, ast.Store()) for t in temps], ctx=ast.Store())],
                                   value=self.expr(e)))
             return [_name(t) for t in temps]
@@ -620,10 +645,13 @@ class _Function:
         if els is None or len(els) != len(shape) or (given is not None and given != shape):
             raise _Problem(line, f"`{ast.unparse(e)}` is {what}, which takes a tuple name, a tuple display or a "
                                  f"tuple-returning call of the shape `tuple[{', '.join(shape)}]`")
+        if _nested(shape):                              # #443 S2: a list of nested tuples takes the leaves
+            els = self.flat_values([x if isinstance(x, (ast.Tuple, ast.Name)) and shape_of(k) else x
+                                    for x, k in zip(els, shape)], shape, line)
         if all(_pure(x) for x in els):
             return els
         got = []
-        for x, k in zip(els, shape):
+        for x, k in zip(els, _leaf_kinds(shape)):
             if _pure(x):
                 got.append(x)
                 continue
@@ -666,7 +694,7 @@ class _Function:
         for name, shape in self.lists.items():            # every element list typed wherever the list is bound
             for line, k in self.kinds.get(name, []):
                 if list_shape_of(k) is not None:
-                    for i, ek in enumerate(shape):
+                    for i, ek in enumerate(_leaf_kinds(shape)):
                         self.kinds.setdefault(self.elem(name, i), []).append((line, f"list[{ek}]"))
         for name, shape in self.tuples.items():           # every element local typed wherever the tuple is bound
             for line, k in self.kinds.get(name, []):
@@ -680,7 +708,7 @@ class _Function:
                 ls = self.lists.get(a.arg) if annotation_list_shape(a.annotation) is not None else None
                 if ls is not None:
                     args += [ast.copy_location(ast.arg(arg=self.elem(a.arg, i), annotation=ast.Subscript(
-                        value=_name("list"), slice=_name(k), ctx=ast.Load())), a) for i, k in enumerate(ls)]
+                        value=_name("list"), slice=_name(k), ctx=ast.Load())), a) for i, k in enumerate(_leaf_kinds(ls))]
                     continue
                 if s is None:
                     args.append(a)
@@ -974,6 +1002,14 @@ class _Function:
         got = self.list_read(value, shape, line)
         if got is not None:
             out, vals = got
+            if _nested(shape):                          # #443 S2: an item of a list of nested tuples: its leaves
+                leaves = [x for i, k in enumerate(shape) for x in _leaves(self.elem(name, i), k)]
+                for i, k in enumerate(shape):
+                    self.kinds.setdefault(self.elem(name, i), []).append((line, k))
+                for n, k in leaves:
+                    self.kinds.setdefault(n, []).append((line, k))
+                return out + self.assign_all([n for n, _ in leaves], vals, line, kinds=tuple(k for _, k in leaves),
+                                             annotated=annotated)
             return out + self.assign_all(targets, vals, line, kinds=shape, annotated=annotated)
         if _popitem(value) and len(shape) == 2:
             # tier S2b: `t = d.popitem()` is `t__0, t__1 = d.popitem()` (the lowering checks that the receiver is a
@@ -1094,7 +1130,7 @@ class _Function:
                                      args=[copy.deepcopy(k)] if k is not None else [], keywords=[]))
         if op == "pop" and len(vals) > 1:
             # (every pop is a value of its own: bind them in order, each element list loses its item together)
-            temps = [self.temp(kd, line) for kd in self.lists[name]]
+            temps = [self.temp(kd, line) for kd in _leaf_kinds(self.lists[name])]
             out += [ast.Assign(targets=[_name(t, ast.Store())], value=v) for t, v in zip(temps, vals)]
             vals = [_name(t) for t in temps]
         return out, vals
@@ -1121,14 +1157,14 @@ class _Function:
                                  "and is given a list of tuples of that shape")
         return out + [ast.Assign(targets=[ast.Attribute(value=_name(target.value.id), attr=f"{target.attr}{_SEQ}{i}",
                                                         ctx=ast.Store())], value=_name(self.elem(src, i)))
-                      for i in range(len(shape))]
+                      for i in range(len(_leaf_kinds(shape)))]
 
     def hidden_list(self, value: ast.expr, shape: tuple[str, ...], line: int) -> str:
         """`value` bound to a new hidden list of tuples of `shape` before the statement (`pre`); its name."""
         while True:
             name = f"_tpf{self.temp_n}"
             self.temp_n += 1
-            if name not in self.names and all(self.elem(name, i) not in self.names for i in range(len(shape))):
+            if name not in self.names and all(self.elem(name, i) not in self.names for i in range(len(_leaf_kinds(shape)))):
                 break
         self.claim_list(name, shape, line)
         self.pre += self.list_value(name, value, line)
@@ -1137,7 +1173,7 @@ class _Function:
     def list_value(self, name: str, value: ast.expr, line: int) -> list[ast.stmt]:
         """`L = value` for a list of tuples `L`: one assignment per element list."""
         shape = self.lists[name]
-        targets = [self.elem(name, i) for i in range(len(shape))]
+        targets = [self.elem(name, i) for i in range(len(_leaf_kinds(shape)))]
         out: list[ast.stmt] = []
 
         def other(e: ast.expr) -> str | None:
@@ -1159,11 +1195,11 @@ class _Function:
         cols: list[ast.expr]
         if isinstance(value, ast.List):
             rows = [self.values_once(e, shape, line, out, f"an item of the list `{name}`") for e in value.elts]
-            cols = [ast.List(elts=[r[i] for r in rows], ctx=ast.Load()) for i in range(len(shape))]
+            cols = [ast.List(elts=[r[i] for r in rows], ctx=ast.Load()) for i in range(len(_leaf_kinds(shape)))]
             if not rows:
                 return [ast.AnnAssign(target=_name(t, ast.Store()), annotation=ast.Subscript(
                     value=_name("list"), slice=_name(k), ctx=ast.Load()), value=c, simple=1)
-                        for t, k, c in zip(targets, shape, cols)]
+                        for t, k, c in zip(targets, _leaf_kinds(shape), cols)]
         elif other(value) is not None:
             cols = self.comps(value.id)                                         # type: ignore[union-attr]
         elif isinstance(value, ast.Attribute) and value.attr in self.lfields and isinstance(value.value, ast.Name) \
@@ -1172,11 +1208,11 @@ class _Function:
             if self.lfields[value.attr] != shape:
                 raise _Problem(line, f"the field `{value.attr}` is a list of tuples of another shape than `{name}`")
             cols = [ast.Attribute(value=_name(value.value.id), attr=f"{value.attr}{_SEQ}{i}", ctx=ast.Load())
-                    for i in range(len(shape))]
+                    for i in range(len(_leaf_kinds(shape)))]
         elif self.list_call(value) is not None:
             if self.list_call(value) != shape:
                 raise _Problem(line, f"`{ast.unparse(value)}` returns a list of tuples of another shape than `{name}`")
-            for t, k in zip(targets, shape):
+            for t, k in zip(targets, _leaf_kinds(shape)):
                 if self.kind_of(t, line) is None:
                     self.kinds.setdefault(t, []).append((line, f"list[{k}]"))
             # (the element lists the callee returns are bound as they are: the same list objects, so aliases hold)
@@ -1206,7 +1242,7 @@ class _Function:
             raise _Problem(line, f"the list of tuples `{name}` is bound to `{ast.unparse(value)}`; it comes from a list "
                                  "display of tuples, another list of tuples, `+`, `*`, a slice or `list(...)` in this "
                                  "step")
-        for t, k in zip(targets, shape):        # (an annotated binding is not probed: its kinds are written here)
+        for t, k in zip(targets, _leaf_kinds(shape)):        # (an annotated binding is not probed: its kinds are written here)
             if self.kind_of(t, line) is None:
                 self.kinds.setdefault(t, []).append((line, f"list[{k}]"))
         return out + [ast.Assign(targets=[_name(t, ast.Store())], value=c) for t, c in zip(targets, cols)]
@@ -1223,7 +1259,7 @@ class _Function:
         rows = [self.values_once(x, shape, line, out, f"an item of a list joined to `{name}`") for x in e.elts]
         if not rows:
             raise _Problem(line, f"an empty display joined to the list of tuples `{name}` has no element type here")
-        temps = [self.temp(f"list[{k}]", line) for k in shape]     # (`+` and `+=` take list names)
+        temps = [self.temp(f"list[{k}]", line) for k in _leaf_kinds(shape)]     # (`+` and `+=` take list names)
         out += [ast.Assign(targets=[_name(t, ast.Store())], value=ast.List(elts=[r[i] for r in rows], ctx=ast.Load()))
                 for i, t in enumerate(temps)]
         return [_name(t) for t in temps]
@@ -1310,10 +1346,10 @@ class _Function:
                     and call.args[0].id in self.lists and self.lists[call.args[0].id] == shape:
                 return each("extend", [[c] for c in self.comps(call.args[0].id)])
             if m in ("clear", "reverse") and not call.args:
-                return each(m, [[] for _ in shape])
+                return each(m, [[] for _ in _leaf_kinds(shape)])
             if m == "pop" and len(call.args) <= 1:
                 k = self.index_temp(call.args[0], line, out) if call.args else None
-                return out + each("pop", [[copy.deepcopy(k)] if k is not None else [] for _ in shape])
+                return out + each("pop", [[copy.deepcopy(k)] if k is not None else [] for _ in _leaf_kinds(shape)])
             if m == "remove" and len(call.args) == 1:
                 saved, self.pre = self.pre, []
                 at = self.list_find(name, call.args[0], line, "remove", call)
@@ -1348,7 +1384,7 @@ class _Function:
         if self.list_call(value) is not None:
             if self.list_call(value) != shape:
                 raise _Problem(line, f"`return {ast.unparse(value)}` returns a list of tuples of another shape")
-            temps = [self.temp(f"list[{k}]", line) for k in shape]
+            temps = [self.temp(f"list[{k}]", line) for k in _leaf_kinds(shape)]
             value._tp_bound = True                                              # type: ignore[attr-defined]
             return [ast.Assign(targets=[ast.Tuple(elts=[_name(t, ast.Store()) for t in temps], ctx=ast.Store())],
                                value=self.expr(value)),
@@ -1367,7 +1403,7 @@ class _Function:
         """`L.sort()` / `L.sort(reverse=r)` of a list of tuples (S2c): the keyed sort whose keys are the items, each a
         tuple compared element by element as CPython compares tuples; the keys are copies of the element lists, so
         the sort reorders the element lists by them. `reverse` is evaluated first, as list_sort_impl does."""
-        shape = self.lists[name]
+        shape = tuple(_leaf_kinds(self.lists[name]))    # (#443 S2: a nested tuple compares as its leaves, in order)
         if any(k not in ("int", "str", "bool") for k in shape):
             raise _Problem(line, f"`{ast.unparse(call)}`: a list of tuples with a float element (NaN breaks "
                                  "tuple comparison's equality step) is not sorted; sort with a key of int, str and bool")
@@ -1404,22 +1440,45 @@ class _Function:
         cell = [ast.Subscript(value=c, slice=_name(idx), ctx=ast.Load()) for c in self.comps(name)]
         t = s.target
         # (a loop target is not one of the probed assignments: its element kinds are written here, at the loop's line)
+        leaf_kinds = tuple(_leaf_kinds(shape))
+
+        def target_names(tg: ast.expr, sh: tuple[str, ...]) -> list[str] | None:
+            # (#443 S2: `for a, (b, w) in L` of a list of nested tuples: a name per leaf, matched to the structure)
+            if not isinstance(tg, (ast.Tuple, ast.List)) or len(tg.elts) != len(sh):
+                return None
+            got: list[str] = []
+            for e, k in zip(tg.elts, sh):
+                inner = shape_of(k)
+                if isinstance(e, ast.Name) and inner is None and e.id not in self.tuples and e.id not in self.lists:
+                    got.append(e.id)
+                elif inner is not None and isinstance(e, (ast.Tuple, ast.List)):
+                    sub = target_names(e, inner)
+                    if sub is None:
+                        return None
+                    got += sub
+                else:
+                    return None
+            return got
+
         if isinstance(t, ast.Name) and t.id not in self.lists:
             if t.id not in self.tuples:
                 self.claim(t.id, shape, line)
             elif self.tuples[t.id] != shape:
                 raise _Problem(line, f"`for {t.id} in {name}`: `{t.id}` is a tuple of another shape")
-            names = [self.elem(t.id, i) for i in range(len(shape))]
-        elif isinstance(t, (ast.Tuple, ast.List)) and all(isinstance(e, ast.Name) for e in t.elts) \
-                and len(t.elts) == len(shape) \
-                and not any(e.id in self.tuples or e.id in self.lists for e in t.elts):  # type: ignore[attr-defined]
-            names = [e.id for e in t.elts]                                  # type: ignore[attr-defined]
+            if _nested(shape):
+                for i, k in enumerate(shape):
+                    self.kinds.setdefault(self.elem(t.id, i), []).append((line, k))
+                names = [n for i, k in enumerate(shape) for n, _ in _leaves(self.elem(t.id, i), k)]
+            else:
+                names = [self.elem(t.id, i) for i in range(len(_leaf_kinds(shape)))]
+        elif target_names(t, shape) is not None:
+            names = target_names(t, shape)                                  # type: ignore[assignment]
         else:
             raise _Problem(line, f"`for {ast.unparse(t)} in {name}`: the target is a tuple name or names for each "
                                  f"of the {len(shape)} elements")
-        for n, k in zip(names, shape):
+        for n, k in zip(names, leaf_kinds):
             self.kinds.setdefault(n, []).append((line, k))
-        heads = self.assign_all(names, cell, line, kinds=shape)
+        heads = self.assign_all(names, cell, line, kinds=leaf_kinds)
         step = ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(), value=ast.Constant(1))
         for n in [*heads, step]:
             ast.copy_location(n, s)
@@ -1455,11 +1514,11 @@ class _Function:
         while True:
             name = f"_tpt{self.temp_n}"
             self.temp_n += 1
-            if name not in self.names and all(self.elem(name, i) not in self.names for i in range(len(shape))):
+            if name not in self.names and all(self.elem(name, i) not in self.names for i in range(len(_leaf_kinds(shape)))):
                 break
         self.names.add(name)
         self.claim_list(name, shape, line)
-        for i, k in enumerate(shape):
+        for i, k in enumerate(_leaf_kinds(shape)):
             self.names.add(self.elem(name, i))
             self.kinds.setdefault(self.elem(name, i), []).append((line, f"list[{k}]"))
         self.pre += self.list_value(name, e, line)
@@ -1471,13 +1530,19 @@ class _Function:
         each item with `x` element by element (CPython's tuple `==`; no float element, whose NaN would need object
         identity). `index` and `remove` raise CPython's ValueError by calling the same method of an empty list[int]."""
         shape = self.lists[name]
-        if "float" in shape:
+        if "float" in _leaf_kinds(shape):
             raise _Problem(line, f"`{ast.unparse(src)}`: searching a list of tuples with a float element tests each "
                                  "pair by identity first in CPython (a NaN equals itself there), which an AOT program "
                                  "does not have (aot/identity)")
         els = _Exprs(self).tuple_elements(x)
         if els is None:
             raise _Problem(line, f"`{ast.unparse(src)}`: a list of tuples is searched for a tuple name or a tuple display")
+        if _nested(shape):                  # #443 S2: a list of nested tuples is searched leaf by leaf
+            if len(els) != len(shape):
+                raise _Problem(line, f"`{ast.unparse(src)}`: a list of `tuple[{', '.join(shape)}]` is searched for a "
+                                     "tuple of another structure")
+            els = self.flat_values(els, shape, line)
+            shape = tuple(_leaf_kinds(shape))
         if not all(_pure(e) for e in els):
             raise _Problem(line, f"`{ast.unparse(src)}`: an AOT program searches a list of tuples for a tuple of names "
                                  "and constants (bind the values to names first)")
@@ -1541,7 +1606,7 @@ class _Function:
         loop = ast.While(
             test=ast.Compare(left=_name(idx), ops=[ast.Lt()], comparators=[
                 ast.Call(func=_name("len"), args=[self.comps(name)[0]], keywords=[])]),
-            body=[sep, add(ast.JoinedStr(values=_repr_pieces(cell))),
+            body=[sep, add(ast.JoinedStr(values=_nested_pieces(cell, shape))),
                   ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(), value=ast.Constant(1))],
             orelse=[])
         self.pre += [ast.Assign(targets=[_name(acc, ast.Store())], value=ast.Constant("[")),
@@ -1599,6 +1664,9 @@ class _Exprs(ast.NodeTransformer):
             return [self.visit(x) for x in e.elts]
         if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id in self.f.lists \
                 and not isinstance(e.slice, ast.Slice):
+            if _nested(self.f.lists[e.value.id]):
+                raise _Problem(e.lineno, f"`{ast.unparse(e)}`: an item of a list of nested tuples is used here only "
+                                         "through a name (bind it to a name first)")
             k = self.visit(e.slice)
             if not _pure(k):
                 raise _Problem(e.lineno, f"`{ast.unparse(e)}`: an item of a list of tuples is read here by a name or a "
@@ -1684,6 +1752,9 @@ class _Exprs(ast.NodeTransformer):
         if isinstance(inner, ast.Subscript) and isinstance(inner.value, ast.Name) and inner.value.id in self.f.lists \
                 and not isinstance(inner.slice, ast.Slice) and isinstance(node.ctx, ast.Load):
             shape = self.f.lists[inner.value.id]          # `L[i][k]`: the element list k at i
+            if _nested(shape):
+                raise _Problem(node.lineno, f"`{ast.unparse(node)}`: an item of a list of nested tuples is used here "
+                                            "only through a name (bind it to a name first)")
             k = node.slice
             v = k.value if isinstance(k, ast.Constant) and type(k.value) is int else (
                 -k.operand.value if isinstance(k, ast.UnaryOp) and isinstance(k.op, ast.USub)
@@ -1873,7 +1944,7 @@ class _Exprs(ast.NodeTransformer):
             raise _Problem(line, f"`{ast.unparse(node)}` compares a list of tuples with something that is not a list of "
                                  "tuples of its shape")
         shape = self.f.lists[a]
-        if "float" in shape:
+        if "float" in _leaf_kinds(shape):
             raise _Problem(line, f"`{ast.unparse(node)}`: comparing lists of tuples with a float element tests each pair "
                                  "by identity first in CPython (a NaN equals itself there), which an AOT program does not "
                                  "have (aot/identity)")
