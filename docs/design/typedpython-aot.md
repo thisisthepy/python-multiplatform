@@ -648,7 +648,8 @@ range(0, 256)`), iteration (ints: the bytes held, an index loop), truth, `print`
 (`b'...'`, PyBytes_Repr's smart quotes and escapes), `bytes()`, `bytes(n)` (`ValueError: negative count`),
 `bytes(xs)` of a list[int] and `bytes([...])` (`ValueError: bytes must be in range(0, 256)`). A fuzz of the C
 decoder, encoder and repr against CPython 3.15.0rc1 (60,004 byte strings of up to 8 bytes) found no difference.
-Refused, each with its reason: a bytes in a list, a dict, a class field or across the library boundary, `bytes ==
+A class field annotated `bytes` (#443 S2, agent proposal, not owner-confirmed) is an owned reference, as a str field is (acyclic: a bytes holds nothing); it is read, stored and released as a str field.
+Refused, each with its reason: a bytes in a list, a dict or across the library boundary, `bytes ==
 str` (never equal in CPython), an encoding other than utf-8, `errors=`, the other bytes methods, `bytes(s, enc)`
 and `%` formatting.
 

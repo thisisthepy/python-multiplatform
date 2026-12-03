@@ -1008,6 +1008,8 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.STR)            # tier S1b: an owned str (acyclic: a str holds nothing)
     if AOT_KIND.get(_aot_kind(kind)) is Type.STR_OPT:
         return ir.FieldDecl(fname, Type.STR_OPT)        # tier S2a
+    if kind.strip("'\"") == "bytes":
+        return ir.FieldDecl(fname, Type.BYTES)          # #443 S2: an owned bytes (acyclic: a bytes holds nothing)
     if kind in ARRAY_KIND:
         return ir.FieldDecl(fname, ARRAY_KIND[kind])
     if kind.replace(" ", "") == "list[bool]":
