@@ -420,6 +420,30 @@ false sharing on `dirty` and the data; static partition because iterations are u
 (non-uniform bodies, e.g. data-dependent inner trip counts, get dynamic micro-chunk stealing in a later
 version). Partitioning cannot affect the result, only speed, because of §3.2.
 
+### 8.1 Measurement: arm64 Android (#278, 2026-12-04)
+
+`benchmarks/typedpython/par_threshold.py android-kit` on a Galaxy Z Flip4 (SM-F721N, Snapdragon 8+ Gen 1,
+3.15t from release `cpython-3.15.0t-mobile`, NDK 27.1 clang, API 24, `adb shell` load 0.4 to 1.0, USB power).
+The `adb shell` affinity mask is `0x3f` (cpu0 to cpu5, four little and two big cores; the prime core 7 and
+big core 6 are not schedulable from the shell), so `nproc` is 6 and the series is 1, 2, 4, 6 threads.
+Built with `TP_PAR_MIN_WORK=0`, `TP_PAR_MIN_CHUNK=1`. Raw rows and analysis:
+`benchmarks/typedpython/results/2026-12-04-par-threshold-android-arm64.json`.
+
+| kernel (weight) | 1 thread, ns/elem at n=2^22 | speedup T=2 / 4 / 6 at n=2^22 | start+join at n=16 (T=2 / 6) | crossover n* |
+|---|---|---|---|---|
+| compute (35) | 44.0 | 0.89 / 0.80 / 0.57 | 111 us / 146 us | none up to 2^22 |
+| stream (5) | 41.7 | 0.88 / 0.70 / 0.62 | 147 us / 162 us | none up to 2^22 |
+
+Reading: on `list[float]` no trip count up to 2^22 runs faster on threads than sequentially, for either
+kernel. The sequential cost is about 40 ns per element for both kernels alike, so it is the list
+copy-in and `PyFloat` write-back on the calling thread (this section, second input above), not the
+arithmetic; the threaded part is too small a share to pay for the start and join (about 0.1 to 0.15 ms).
+Consequence for the constants: there is no measured `TP_PAR_MIN_WORK` on this device for these shapes; the
+current placeholder 65536 would let both kernels run on threads from n = 1873 (compute) and n = 13108
+(stream), which this table shows to be a slowdown up to 1.75x. The thread cap candidate is 2 (more threads
+only lose). The decision on the values (raise `TP_PAR_MIN_WORK`, disable threads for list write-back
+loops, or a per-platform default) is the leader's; this records the data only.
+
 ## 9. Verifier and back end plan (for the implementation issue)
 
 - `ir.py`: `ForRange.par: ParInfo | None = None`, set only by `verify`, with `kind` (`map` or

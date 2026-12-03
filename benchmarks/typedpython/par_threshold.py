@@ -106,6 +106,11 @@ print(json.dumps({"so": so, "weights": weights}))
 DRIVER = r'''
 import importlib.machinery, importlib.util, json, math, os, statistics, sys, time
 path, sizes, out = sys.argv[1], [int(x) for x in sys.argv[2].split(",")], sys.argv[3]
+import builtins
+if not hasattr(builtins, "compiled"):  # what PMP initialisation installs (SPEC L-8): the identity decorator
+    def compiled(f=None, /, **opts):
+        return f if f is not None else (lambda g: g)
+    builtins.compiled = compiled
 loader = importlib.machinery.ExtensionFileLoader("par_kernels", path)
 spec = importlib.util.spec_from_file_location("par_kernels", path, loader=loader)
 m = importlib.util.module_from_spec(spec)
