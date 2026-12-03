@@ -49,16 +49,20 @@ def fsum(xs: list[tuple[float, int]]) -> float:
 
 
 def make_pairs(n: int) -> list[tuple[int, str]]:
-    out: list[tuple[int, str]] = []
+    one: list[tuple[int, str]] = [(0, "")]
+    out = one * n
     for i in range(n):
-        out.append((i * i, "x" * i))
+        out[i] = (i * i, "x" * i)
     return out
 
 
 def scaled(xs: list[tuple[float, int]], f: float) -> list[tuple[float, int]]:
-    out: list[tuple[float, int]] = []
+    one: list[tuple[float, int]] = [(0.0, 0)]
+    out = one * len(xs)
+    i = 0
     for x, k in xs:
-        out.append((x * f, k + 1))
+        out[i] = (x * f, k + 1)
+        i += 1
     return out
 
 

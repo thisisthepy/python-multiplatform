@@ -93,6 +93,15 @@ copy), `_set`, `_retain`, `_release`), a `tpa_str_list` whose items are under a 
 (tp_aot_str.h, Threads); the library never changes the length of a list[str] parameter (`aot/library-resize`). The JSON
 gets "free" under "runtime" and the "str_list" entry under "lists" only where a signature uses them.
 
+Tuples (#443 S2 item 5, ABI version 7; the shape is the leader's decision (A)+(B) of 2026-12-03, not owner-confirmed; the
+names, the JSON keys and the messages are agent proposals, not owner-confirmed). A tuple parameter `p: tuple[A, B]`
+(elements int, float, bool, str) is one C parameter per element, `p__0`, `p__1`, each as its type crosses alone; its
+"params" entries carry "tuple": "p" and "index": i. A `list[tuple[A, B]]` (elements int, float, str) parameter or result
+is one list handle per element position, as the program holds it (typedpython/tuples.py); a parameter's entries carry
+"tuple" and "index", a function returning one has "returns_tuple_list": true. The element lists of an argument must be
+distinct and of one length (else the ABI-level TypeError). A nested tuple, another element kind, and a bool element of
+a list of tuples are `aot/export` refusals with the reason.
+
 The exported ABI (every name is `<prefix>_...`; C linkage; default visibility, everything else hidden):
 
   int <p>_<f>(<params>, <out pointers>)        one per export; 0 on success, -1 on failure
@@ -146,7 +155,7 @@ import re
 import sys
 from pathlib import Path
 
-from typedpython import ir, resume, tuples
+from typedpython import ir, resume
 from typedpython.aot import AotError, LibraryFiles, _lower
 from typedpython.aot import emit as emit_mod
 from typedpython.aot import unicode as unicode_mod
@@ -155,7 +164,7 @@ from typedpython.aot.program import _is_class_annotation, analyze
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
-ABI_VERSION = 6
+ABI_VERSION = 7
 VOCABULARY = ("i64", "f64", "bool", "f64_list", "i64_list", "int_list", "dict_i64_i64", "dict_i64_f64", "dict_i64_bool",
               "int_list_list", "f64_list_list", "str", "str_list", "str_list_list",
               "dict_str_i64", "dict_str_f64", "dict_str_bool", "dict_i64_str", "str_opt", "str_opt_list", "dict_str_str",
@@ -459,6 +468,40 @@ def _scalar_or_list(ann: ast.expr | None) -> str | None:
     return None
 
 
+def _tuple_items(ann: ast.expr | None) -> list[ast.expr] | None:
+    if isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple":
+        return list(ann.slice.elts) if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    return None
+
+
+def _tuple_boundary(ann: ast.expr | None, param: bool) -> tuple[str | None, str | None] | None:
+    """ABI version 7 (#443 S2 item 5, agent proposal, not owner-confirmed): a tuple parameter (`param`) or a list of
+    tuples (parameter or result). None when `ann` is neither; ("tuple" | "list", None) when it crosses the boundary;
+    (None, reason) when it does not."""
+    items = _tuple_items(ann)
+    kind = "tuple"
+    allowed: tuple[str, ...] = ("int", "float", "bool", "str")
+    if items is None:
+        if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"):
+            return None
+        items = _tuple_items(ann.slice)
+        if items is None:
+            return None
+        kind, allowed = "list", ("int", "float", "str")
+    elif not param:
+        return None                                         # (a tuple result: `_return_types`)
+    for e in items:
+        if _tuple_items(e) is not None:
+            return None, "a nested tuple does not cross the library boundary"
+        if kind == "list" and isinstance(e, ast.Name) and e.id == "bool":
+            return None, ("a list of tuples crosses as one list per element, and a list[bool] does not cross the "
+                          "library boundary")
+        if not (isinstance(e, ast.Name) and e.id in allowed):
+            return None, (f"the tuple element `{ast.unparse(e)}` does not cross the library boundary (elements "
+                          f"{', '.join(allowed)})")
+    return kind, None
+
+
 def _return_types(ann: ast.expr | None) -> list[str] | None:
     """The out pointers a return annotation gives: [] for None, one type, or the elements of a tuple of scalars."""
     if isinstance(ann, ast.Constant) and ann.value is None:
@@ -508,11 +551,20 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
         a = fn.args
         class_names = {c.name for c in getattr(program, "classes", ())}
         for arg in a.args:
+            shape = _tuple_boundary(arg.annotation, True)
+            if shape is not None:
+                if shape[1] is not None:
+                    problems.append(f"parameter `{arg.arg}` ({ast.unparse(arg.annotation)}: {shape[1]})")
+                continue
             if _scalar_or_list(arg.annotation) is None and not (
                     arg.annotation is not None and _is_class_annotation(arg.annotation, class_names)):
                 shown = ast.unparse(arg.annotation) if arg.annotation is not None else "no annotation"
                 problems.append(f"parameter `{arg.arg}` ({shown})")
-        if _return_types(fn.returns) is None and not (
+        shape = _tuple_boundary(fn.returns, False)
+        if shape is not None:
+            if shape[1] is not None:
+                problems.append(f"the return ({ast.unparse(fn.returns)}: {shape[1]})")
+        elif _return_types(fn.returns) is None and not (
                 fn.returns is not None and _is_class_annotation(fn.returns, class_names)):
             shown = ast.unparse(fn.returns) if fn.returns is not None else "no annotation"
             problems.append(f"the return ({shown})")
@@ -520,7 +572,8 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
             found.append(_finding(rel, fn.lineno, "aot/export", name,
                                   f"`{name}` cannot be exported: {', '.join(problems)} is outside the library "
                                   f"boundary (parameters {_BOUNDARY_SHOWN}; the result None, one of those, or a tuple "
-                                  "of int, float, bool and str)", name))
+                                  "of int, float, bool and str; a tuple of those as a parameter, a list of tuples of "
+                                  "int, float and str as either)", name))
             continue
         valid[name] = fn
     return found, valid
@@ -655,8 +708,20 @@ def static_data_findings(c_text: str, rel: str) -> list[Finding]:
 
 class _Export:
     def __init__(self, name: str, node: ast.FunctionDef, fn: ir.Function, kinds: tuple[Type, ...] | None,
-                 reps=None) -> None:
+                 reps=None, tuple_lists: list[str] | None = None) -> None:
         self.name = name
+        # ABI version 7: the element parameters of a tuple or list-of-tuples parameter, `<p>__<i>` -> (p, i), and
+        # whether the result is a list of tuples (one list per element, `tuple_lists` their kinds)
+        self.tuple_of: dict[str, tuple[str, int]] = {}
+        self.tuple_groups: dict[str, list[str]] = {}
+        for arg in node.args.args:
+            shape = _tuple_boundary(arg.annotation, True)
+            if shape is not None and shape[0] is not None:
+                n = len(_tuple_items(arg.annotation) or _tuple_items(arg.annotation.slice))   # type: ignore[union-attr]
+                self.tuple_of.update({f"{arg.arg}__{i}": (arg.arg, i) for i in range(n)})
+                if shape[0] == "list":
+                    self.tuple_groups[arg.arg] = [f"{arg.arg}__{i}" for i in range(n)]
+        self.returns_tuple_list = tuple_lists is not None
         self.node = node
         self.fn = fn
         # a list[int] is `int_list` where its group is big-capable (aot/rep.py), `i64_list` where it is raw
@@ -672,6 +737,8 @@ class _Export:
         elif fn.returns in _TYPE_NAME:
             self.returns = ["int_list" if fn.returns is Type.I64_ARRAY and reps is not None and reps.return_big(name)
                             else _TYPE_NAME[fn.returns]]
+        elif tuple_lists is not None:
+            self.returns = list(tuple_lists)
         elif kinds is not None:
             self.returns = [_TYPE_NAME[k] for k in kinds]
         else:
@@ -684,7 +751,7 @@ class _Export:
                                   if isinstance(p, ir.Param) and p.type is Type.I64 and reps.name(name, p.name) == "tagged"}
             if fn.returns is Type.I64 and reps.returns(name) == "tagged":
                 self.tagged_results = {0}
-            elif kinds is not None:
+            elif kinds is not None and tuple_lists is None:
                 self.tagged_results = {i for i, k in enumerate(kinds) if k is Type.I64 and reps.element(name, i) == "tagged"}
 
     @property
@@ -733,6 +800,28 @@ class _Export:
                                                      or self.fn.returns in _NESTED_OF_TYPE)
                 else f"out{i}"
                 for i in range(len(self.returns))]
+
+    def tuple_list_checks(self, failure: list[str]) -> list[str]:
+        """ABI version 7: the element lists of a list-of-tuples parameter have one length and are distinct lists (the
+        program holds them as the parallel lists of one list, typedpython/tuples.py); else the ABI-level TypeError."""
+        lines: list[str] = []
+        types = dict(self.params)
+        for arg, names in self.tuple_groups.items():
+            for j, nm in enumerate(names[1:], 1):
+                lines.append(f"    if (p_{mangle(nm)}->len != p_{mangle(names[0])}->len) {{")
+                lines += failure
+                lines.append(f"        return tpa_raise(TPA_TypeError, \"the element lists of argument "
+                             f"'{_c_escape(arg)}' differ in length\");")
+                lines.append("    }")
+            for j, a in enumerate(names):
+                for b in names[j + 1:]:
+                    if types[a] == types[b]:
+                        lines.append(f"    if ((const void *)p_{mangle(a)} == (const void *)p_{mangle(b)}) {{")
+                        lines += failure
+                        lines.append(f"        return tpa_raise(TPA_TypeError, \"the element lists of argument "
+                                     f"'{_c_escape(arg)}' are one list\");")
+                        lines.append("    }")
+        return lines
 
     def signature_text(self) -> str:
         returns = ast.unparse(self.node.returns) if self.node.returns is not None else "None"
@@ -785,6 +874,7 @@ class _Export:
                 lines += failure("        ")
                 lines.append(f"        return {_null_check(t)}(\"{_c_escape(name)}\");")
                 lines.append("    }")
+        lines += self.tuple_list_checks(failure("        "))
         call_args: list[str] = []
         for name, t in self.params:
             if name in self.tagged_params:
@@ -883,6 +973,7 @@ class _Export:
                 lines += failure()
                 lines.append(f"        return {_null_check(t)}(\"{_c_escape(name)}\");")
                 lines.append("    }")
+        lines += self.tuple_list_checks(failure())
         lines.append(f"    rc = {callee}({', '.join(call_args + temps)});")
         lines.append("    if (rc != 0) {")
         lines += failure()
@@ -894,8 +985,17 @@ class _Export:
         return lines
 
     def description(self, p: str) -> dict:
-        return {"name": self.name, "symbol": f"{p}_{mangle(self.name)}", "line": self.node.lineno,
-                "params": [{"name": n, "type": t} for n, t in self.params], "returns": list(self.returns)}
+        params = []
+        for n, t in self.params:
+            e: dict = {"name": n, "type": t}
+            if n in self.tuple_of:                      # ABI version 7
+                e["tuple"], e["index"] = self.tuple_of[n]
+            params.append(e)
+        out = {"name": self.name, "symbol": f"{p}_{mangle(self.name)}", "line": self.node.lineno,
+               "params": params, "returns": list(self.returns)}
+        if self.returns_tuple_list:
+            out["returns_tuple_list"] = True
+        return out
 
 
 def _dict_type(kinds) -> str:
@@ -1704,6 +1804,16 @@ class _Plan:
                         if isinstance(q, ir.ArrayParam) and q.type in LIST}
             if fn.returns in LIST:
                 boundary.add(g.ret_kind(fn))
+            kinds = g.tuple_kinds(fn)
+            list_result = _tuple_boundary(node.returns, False) is not None
+            tuple_lists = None
+            if list_result and kinds is not None and all(k in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+                                                          for k in kinds):
+                # ABI version 7: a list of tuples is returned as one list per element (`-> tuple[list[A], ...]` inside)
+                lk = [g.tuple_list_kind(fn, i, k) for i, k in enumerate(kinds)]
+                boundary.update(k for k in lk if k != "str")
+                tuple_lists = [{"int": "int_list", "i64": "i64_list", "f64": "f64_list", "str": "str_list"}[k]
+                               for k in lk]
             resized = sorted(boundary & g.grown)
             if resized:
                 found.append(_finding(
@@ -1712,15 +1822,8 @@ class _Plan:
                     "(append, insert, extend, pop, clear, remove): a list that crosses the boundary keeps its length "
                     "until tier T adds per-list locking (another thread or a `_data` pointer may be reading it)", name))
                 continue
-            split = [a.arg for a in node.args.args if tuples.annotation_shape(a.annotation) is not None]
-            if split:
-                # tier S2a: a tuple parameter is one parameter per element inside the program (typedpython/tuples.py);
-                # the library boundary keeps the signature as written, so it does not export one yet
-                found.append(_finding(rel, node.lineno, "aot/export", name,
-                                      f"`{name}` cannot be exported: its parameter `{split[0]}` is a tuple, which does "
-                                      "not cross the library boundary in tier S2a (pass the elements)", name))
-                continue
-            kinds = g.tuple_kinds(fn)
+            # ABI version 7: a tuple parameter is one parameter per element inside the program (typedpython/tuples.py),
+            # and so at the boundary (`<p>__<i>`, the description names the tuple and the index)
             ok = (all((isinstance(q, ir.Param) and q.type in CTYPE and q.cls is None)
                       or (isinstance(q, ir.Param) and q.type is Type.DICT and _boundary_dict(q.kinds))
                       or (isinstance(q, ir.Param) and q.type in _NESTED_OF_TYPE)
@@ -1731,7 +1834,8 @@ class _Plan:
                        or (fn.returns is Type.DICT and _boundary_dict(fn.return_kinds))
                        or fn.returns in _NESTED_OF_TYPE
                        or fn.returns in (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)
-                       or (kinds is not None and all(k in CTYPE or k is Type.STR for k in kinds))))
+                       or tuple_lists is not None
+                       or (kinds is not None and not list_result and all(k in CTYPE or k is Type.STR for k in kinds))))
             if not ok:
                 found.append(_finding(rel, node.lineno, "aot/export", name,
                                       f"`{name}` cannot be exported: its lowered signature is outside the library "
@@ -1748,7 +1852,7 @@ class _Plan:
             if writes:
                 found += writes
                 continue
-            exports.append(_Export(name, node, fn, kinds, g.reps))
+            exports.append(_Export(name, node, fn, kinds, g.reps, tuple_lists))
         if found:
             return None, found
         c_text = _c_text(g, fn_bodies, exports, self.prefix)
