@@ -1116,7 +1116,7 @@ Each error names the line, the marked function, and the callee the line is in.
   collections can land between two ticks.
 
 **Measured** (`benchmarks/typedpython/realtime/latency.py`, one local run on macOS arm64, Mac mini, results in
-`benchmarks/typedpython/results/2026-12-01-realtime-latency-macos-arm64.json`; Android on a device is still to come).
+`benchmarks/typedpython/results/2026-12-01-realtime-latency-macos-arm64.json`; Linux and Android below).
 Every number is per tick, in microseconds.
 
 | Case | mean | p99.9 | max |
@@ -1164,6 +1164,30 @@ pause grows to about 9 ms at 100,000 tracked objects, and freeing a 1,000,000-ob
 operating system's wake lateness is far smaller on this runner than on the desktop Mac, but its rare maximum (about
 4 ms in the default-mode run) is still larger than any step. A shared CI runner is not a real-time system, so these
 maxima are an upper bound of what the runner did, not a guarantee.
+
+**Measured on Android** (`benchmarks/typedpython/realtime/latency_android.py`: the same AOT programs, cross-compiled
+with the NDK's clang for aarch64 with `aot.build`'s flags and run over adb; Galaxy Z Flip4 SM-F721N, Android 16,
+on USB power, screen state not controlled, 2026-12-03, results in
+`benchmarks/typedpython/results/2026-12-03-realtime-latency-android-arm64.json`). The default-mode case is not run
+there (it needs CPython on the device). Microseconds per tick.
+
+| Case | mean | p99.9 | max |
+|---|---|---|---|
+| 1 kHz control loop, `@realtime` step, AOT: step | 5.95 | 58.7 | 328 |
+| wake lateness of the tick (OS) | 5.58 | 1024 | 1378 |
+| cycle collector, 1,000 live tracked objects | 0.34 | 25.2 | 209 |
+| cycle collector, 10,000 | 0.36 | 10.2 | 1723 |
+| cycle collector, 100,000 | 0.44 | 2.7 | 30721 |
+| freeing a reference-counted chain of 1,000 / 100,000 / 1,000,000 | 36.3 / 3213 / 35424 | | 59.0 / 4131 / 36458 |
+| one object on the heap (malloc and free, `heap-rc`) | 0.11 | 0.36 | 2.5 |
+| the same object kept virtual | 0.06 | 0.11 | 0.26 |
+
+On the phone everything costs about 3 to 7 times the desktop, and the step's own worst case is no longer near its
+mean: the same 200-iteration step took up to 328 us, which is the scheduler moving or pausing the process (an
+unpinned process on a big.LITTLE CPU with power management), not the code, since nothing in the step allocates or
+collects. The collector's pause at 100,000 tracked objects reaches about 31 ms and freeing a 1,000,000-object chain
+about 36 ms, so on a phone the rules above (no cyclic-capable class in the loop, no large structure dropped in it)
+matter more than on a desktop. Pinning the thread to a big core or a real-time scheduling class was not tried.
 
 The AOT runtime's `time.perf_counter` on macOS now reads the same nanosecond clock as CPython; it read whole
 microseconds before, too coarse for these measurements.
