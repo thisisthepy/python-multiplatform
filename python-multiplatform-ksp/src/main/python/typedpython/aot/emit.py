@@ -72,8 +72,9 @@ STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: 
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
-DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64"}
-DICT_VK = {Type.I64: "TPA_DV_INT", Type.F64: "TPA_DV_F64", Type.BOOL: "TPA_DV_BOOL", Type.STR: "TPA_DV_STR",
+DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64",
+           Type.BYTES: "(TPA_DK_STR | TPA_D_BYTES)"}           # (#443 S2: held as a str, printed as bytes)
+DICT_VK = {Type.BYTES: "(TPA_DV_STR | TPA_D_BYTES)", Type.I64: "TPA_DV_INT", Type.F64: "TPA_DV_F64", Type.BOOL: "TPA_DV_BOOL", Type.STR: "TPA_DV_STR",
            Type.STR_OPT: "TPA_DV_STR", Type.DICT: "TPA_DV_DICT", Type.NONE: "TPA_DV_BOOL"}   # (NONE: a set, every
 #                                                                                           value 1, never read)
 
@@ -1098,7 +1099,7 @@ class _Fn:
             self.emit(f'    if (tpa_dtup_new("{_tup_kinds(kt)}", {len(words)}, w_, &{t})) {self.fail()}')
             self.emit("}")
             return f"(tpa_dw)(uintptr_t){t}", "0"
-        if kt is Type.STR:
+        if kt in (Type.STR, Type.BYTES):
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict key')})"), "0"
         if kt is Type.BOOL:
             if e.type is not Type.BOOL:
@@ -1119,7 +1120,7 @@ class _Fn:
             return self.word(f"tpa_dict_f64({self.ev(e)})")
         if vt is Type.BOOL:
             return self.word(f"(tpa_dw)({self.ev(e)})")
-        if vt is Type.STR:
+        if vt in (Type.STR, Type.BYTES):
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict value')})")
         return self.word(f"(tpa_dw)(uintptr_t)({self.opt_str_value(e, 'a dict value')})")
 

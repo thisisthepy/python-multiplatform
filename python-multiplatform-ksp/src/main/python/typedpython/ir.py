@@ -105,8 +105,8 @@ ROW_TYPE = {Type.LIST_LIST: Type.I64_ARRAY, Type.F64_LIST_LIST: Type.F64_ARRAY, 
 # dict, whose own kinds stand in the value's place: `dict[str, dict[int, int]]` is (STR, (I64, I64)). (A dict held by a
 # dict cannot hold that dict back, its type is a part of the outer type: no cycle, so plain reference counts free it.)
 DictKinds = tuple[Type, "Type | DictKinds"]
-DICT_KEYS = (Type.I64, Type.STR, Type.BOOL)
-DICT_VALUES = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT)
+DICT_KEYS = (Type.I64, Type.STR, Type.BOOL, Type.BYTES)        # (#443 S2: bytes, held as a str, printed as bytes)
+DICT_VALUES = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES)
 
 
 def dict_vtype(v: "Type | DictKinds") -> Type:

@@ -163,8 +163,9 @@ def _aot_kind(kind: str) -> str:
 
 _OPT_STR_SPELLINGS = ("str|None", "None|str", "Optional[str]", "typing.Optional[str]")
 # AOT mode, tier S2b: what a `dict[K, V]` may hold (ir.DICT_KEYS, ir.DICT_VALUES)
-_DICT_KEY_KIND = {"int": Type.I64, "str": Type.STR, "bool": Type.BOOL}
-_DICT_VALUE_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL, "str": Type.STR}
+_DICT_KEY_KIND = {"int": Type.I64, "str": Type.STR, "bool": Type.BOOL, "bytes": Type.BYTES}   # (#443 S2)
+_DICT_VALUE_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL, "str": Type.STR,
+                    "bytes": Type.BYTES}                               # (#443 S2: held as a str, printed as bytes)
 DICT_METHOD_NAMES = frozenset({"get", "pop", "popitem", "setdefault", "copy", "keys", "values", "items", "update",
                                "clear"})
 
@@ -200,6 +201,8 @@ def _tuple_key_kinds(key: str) -> tuple[Type, ...] | None:
         return None
     parts = [x.strip() for x in m.group(1).split(",")]
     kinds = tuple(_DICT_KEY_KIND.get(x) for x in parts)
+    if Type.BYTES in kinds:
+        return None                     # (#443 S2: a bytes element of a tuple key is not in the AOT mode yet)
     return kinds if parts and all(k is not None for k in kinds) else None      # type: ignore[return-value]
 
 

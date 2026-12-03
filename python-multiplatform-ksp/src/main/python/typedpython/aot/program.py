@@ -1135,8 +1135,10 @@ def _is_dict_annotation(ann: ast.expr) -> bool:
         items = k.slice.elts if isinstance(k.slice, ast.Tuple) else [k.slice]
         if items and all(isinstance(x, ast.Name) and x.id in ("int", "str", "bool") for x in items):
             k = ast.Name(id="int")                  # (tier S2b: a tuple key of ints, strs and bools)
-    return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool")
-            and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str")) or _is_optional_str_annotation(v)
+    # (#443 S2: a bytes key or value, held as a str and printed as bytes)
+    return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool", "bytes")
+            and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str", "bytes"))
+                 or _is_optional_str_annotation(v)
                  or _is_dict_annotation(v)))         # (a dict as a value: tier S2b)
 
 
