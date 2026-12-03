@@ -649,7 +649,8 @@ range(0, 256)`), iteration (ints: the bytes held, an index loop), truth, `print`
 `bytes(xs)` of a list[int] and `bytes([...])` (`ValueError: bytes must be in range(0, 256)`). A fuzz of the C
 decoder, encoder and repr against CPython 3.15.0rc1 (60,004 byte strings of up to 8 bytes) found no difference.
 A list of bytes (#443 S2, agent proposal, not owner-confirmed) is `Type.BYTES_LIST`, a `tpa_str_list` whose items are kind-1 `tpa_str`: displays, `append`, indexing, slices, `sort()` (code point order, which is the bytes' order), `in` / `count` / `index`, `==` of two lists of bytes, iteration, a parameter and a result of a program function, and printing (`tpa_bytes_list_repr`, each item `b'...'`). Mixing it with a list of str (`==`, `in`, `str.join`) and the library boundary are refused with the reason.
-Refused, each with its reason: a bytes in a dict, a class field or across the library boundary, `bytes ==
+A dict or set with bytes keys or values (#443 S2, agent proposal, not owner-confirmed) holds them as it holds strs (`TPA_DK_STR` / `TPA_DV_STR`: a kind-1 `tpa_str` hashes and compares the same way); the flag `TPA_D_BYTES` given to `tpa_dict_new` marks them (`kbytes` / `vbytes`, in the bytes the `int16_t` kinds used, so the layout's size is unchanged) and only the repr reads it (`b'...'`, also in a KeyError). Looking a bytes dict up with a str, comparing it with a dict of str, and a bytes element of a tuple key are refused with the reason.
+Refused, each with its reason: a bytes in a class field, a tuple key or across the library boundary, `bytes ==
 str` (never equal in CPython), an encoding other than utf-8, `errors=`, the other bytes methods, `bytes(s, enc)`
 and `%` formatting.
 
