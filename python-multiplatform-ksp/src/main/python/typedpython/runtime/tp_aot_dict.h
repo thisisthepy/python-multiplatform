@@ -49,6 +49,9 @@
 #define TPA_DV_INT 3     /* a TAGGED tpa_int, owned */
 #define TPA_DV_STR 4     /* a tpa_str *, owned; NULL is None (a `str | None` value) */
 #define TPA_DV_DICT 5    /* a tpa_dict *, owned (a dict held as a value) */
+/* #443 S2: a flag on the kk / vk given to tpa_dict_new: the str keys / values are bytes (kind-1 tpa_str whose code
+ * points are the bytes). They hash, compare and are held as strs; only their repr differs (b'...'). */
+#define TPA_D_BYTES 0x40
 
 typedef uint64_t tpa_dw;
 
@@ -73,10 +76,14 @@ typedef struct tpa_dict {
     int64_t usable;      /* dk_usable */
     int64_t nentries;    /* dk_nentries */
     int32_t log2;        /* 0: CPython's empty keys (no table, `index` and `e` NULL) */
-    int16_t kk, vk;
+    int8_t kk, vk;       /* the kinds (TPA_DK_*, TPA_DV_*) */
+    uint8_t kbytes, vbytes;  /* #443 S2: the str keys / values are bytes (repr only); the layout's size is unchanged */
     int64_t *index;      /* 2**log2 slots */
     tpa_dict_entry *e;   /* USABLE_FRACTION(2**log2) entries */
 } tpa_dict;
+/* the kinds of `d` with its bytes flags, as tpa_dict_new and tpa_dict__repr_word take them */
+#define TPA__DKK(d) ((d)->kk | ((d)->kbytes ? TPA_D_BYTES : 0))
+#define TPA__DVK(d) ((d)->vk | ((d)->vbytes ? TPA_D_BYTES : 0))
 
 /* A tuple key (`dict[tuple[int, str], V]`): an immutable counted tuple of words whose kinds are a static string, one
  * letter an element: 'i' a TAGGED tpa_int (owned), 's' a tpa_str * (owned), 'b' a bool (0 or 1). A dict's tuple keys
@@ -231,6 +238,9 @@ static TPA_UNUSED int tpa_dtup_repr(const tpa_dtup *t, tpa_str **out);
 /* repr of a key (`kbool`: the key is a bool) or of a value, as a new str. */
 static int tpa_dict__repr_word(int is_key, int kind, int kbool, tpa_dw w, tpa_str **out)
 {
+    if (kind & TPA_D_BYTES) {                /* #443 S2: a bytes key or value */
+        return tpa_bytes_repr((tpa_str *)(uintptr_t)w, out);
+    }
     if (is_key && kind == TPA_DK_TUP) {
         return tpa_dtup_repr((const tpa_dtup *)(uintptr_t)w, out);
     }
@@ -268,7 +278,7 @@ static int tpa_dict__key_error(const tpa_dict *d, tpa_dw k, int kbool)
     char m[sizeof tpa_exc.msg];
     size_t n = 0;
     int64_t i;
-    if (tpa_dict__repr_word(1, d->kk, kbool, k, &r)) {
+    if (tpa_dict__repr_word(1, TPA__DKK(d), kbool, k, &r)) {
         return -1;
     }
     for (i = 0; i < r->len; i++) {
@@ -580,8 +590,10 @@ static TPA_UNUSED int tpa_dict_new(int kk, int vk, int64_t presize, tpa_dict **o
         return tpa_raise(TPA_MemoryError, "");
     }
     d->rc = 1;
-    d->kk = (int16_t)kk;
-    d->vk = (int16_t)vk;
+    d->kk = (int8_t)(kk & ~TPA_D_BYTES);
+    d->vk = (int8_t)(vk & ~TPA_D_BYTES);
+    d->kbytes = (uint8_t)((kk & TPA_D_BYTES) != 0);
+    d->vbytes = (uint8_t)((vk & TPA_D_BYTES) != 0);
     if (presize > TPA_DICT_USABLE(TPA_DICT_MINSIZE)) {
         int log2 = presize > TPA_DICT_USABLE((int64_t)1 << 17) ? 17 : tpa_dict__log2_estimate(presize);
         if (tpa_dict__alloc_table(log2, &d->index, &d->e, &d->usable)) {
@@ -894,7 +906,7 @@ static TPA_UNUSED int tpa_dict_update(tpa_dict *d, const tpa_dict *o)
 static TPA_UNUSED int tpa_dict_copy(const tpa_dict *d, tpa_dict **out)
 {
     tpa_dict *c = NULL;
-    if (tpa_dict_new(d->kk, d->vk, 0, &c)) {
+    if (tpa_dict_new(TPA__DKK(d), TPA__DVK(d), 0, &c)) {
         return -1;
     }
     if (d->used != 0) {
@@ -1096,13 +1108,13 @@ static TPA_UNUSED int tpa_dict_repr(const tpa_dict *d, tpa_str **out)
             rc = tpa_str_from_ascii(", ", 2, &parts[k++]);
         }
         if (rc == 0) {
-            rc = tpa_dict__repr_word(1, d->kk, d->e[i].kbool, d->e[i].key, &parts[k++]);
+            rc = tpa_dict__repr_word(1, TPA__DKK(d), d->e[i].kbool, d->e[i].key, &parts[k++]);
         }
         if (rc == 0) {
             rc = tpa_str_from_ascii(": ", 2, &parts[k++]);
         }
         if (rc == 0) {
-            rc = tpa_dict__repr_word(0, d->vk, 0, d->e[i].value, &parts[k++]);
+            rc = tpa_dict__repr_word(0, TPA__DVK(d), 0, d->e[i].value, &parts[k++]);
         }
     }
     parts[k++] = &tpa_str__latin1['}'].h;
@@ -1164,13 +1176,13 @@ static TPA_UNUSED int tpa_dict_view_repr(const tpa_dict *d, int which, tpa_str *
             rc = tpa_str_from_ascii("(", 1, &parts[k++]);
         }
         if (rc == 0 && which != 1) {
-            rc = tpa_dict__repr_word(1, d->kk, ep->kbool, ep->key, &parts[k++]);
+            rc = tpa_dict__repr_word(1, TPA__DKK(d), ep->kbool, ep->key, &parts[k++]);
         }
         if (rc == 0 && which == 2) {
             rc = tpa_str_from_ascii(", ", 2, &parts[k++]);
         }
         if (rc == 0 && which != 0) {
-            rc = tpa_dict__repr_word(0, d->vk, 0, ep->value, &parts[k++]);
+            rc = tpa_dict__repr_word(0, TPA__DVK(d), 0, ep->value, &parts[k++]);
         }
         if (rc == 0 && which == 2) {
             rc = tpa_str_from_ascii(")", 1, &parts[k++]);
@@ -1210,7 +1222,7 @@ static TPA_UNUSED int tpa_set_discard(tpa_dict *s, tpa_dw k, int kbool)
 /* A new empty set of the kinds of `a`. */
 static int tpa_set__new_like(const tpa_dict *a, tpa_dict **out)
 {
-    return tpa_dict_new(a->kk, a->vk, 0, out);
+    return tpa_dict_new(TPA__DKK(a), TPA__DVK(a), 0, out);
 }
 
 /* `a | b`: a copy of a, then b's elements added (set_or: copy, then update). */
