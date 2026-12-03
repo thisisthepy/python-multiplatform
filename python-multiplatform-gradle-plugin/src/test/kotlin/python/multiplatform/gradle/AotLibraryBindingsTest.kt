@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 /**
  * The Kotlin generator for a TypedPython AOT library (SPEC N-17, #458): `<prefix>.json` in, Kotlin text out.
  *
- * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 6) and holds
+ * The description below is written by hand in the format of `typedpython/aot/library.py` (abi_version 7) and holds
  * every type of the boundary vocabulary: scalars, both lists, a tuple return, a None return, and parameter and
  * function names that are Kotlin hard keywords. The expected text is asserted on signatures, on the carrier
  * descriptor of each symbol, on the status check and exception path, and on the rules the desktop FFM code of this
@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  */
 class AotLibraryBindingsTest {
 
-    private fun description(abi: Int = 6, extraFunction: String = ""): String = """
+    private fun description(abi: Int = 7, extraFunction: String = ""): String = """
         {
           "prefix": "kit",
           "library": "libkit.dylib",
@@ -786,18 +786,89 @@ class AotLibraryBindingsTest {
         assertFailsWith<GradleException> { render(name = "StrList") }
     }
 
+    // --- tuples and lists of tuples (abi_version 7, #443 S2 item 5) -----------------------------------------
+
+    private val tupleFunctions = ",\n" + """
+        {"name": "tsum", "symbol": "kit_tsum", "line": 51,
+         "params": [{"name": "k", "type": "i64"}, {"name": "p__0", "type": "i64", "tuple": "p", "index": 0},
+                    {"name": "p__1", "type": "str", "tuple": "p", "index": 1}], "returns": ["i64"]},
+        {"name": "total", "symbol": "kit_total", "line": 52,
+         "params": [{"name": "xs__0", "type": "f64_list", "tuple": "xs", "index": 0},
+                    {"name": "xs__1", "type": "str_list", "tuple": "xs", "index": 1}], "returns": ["f64"]},
+        {"name": "make_pairs", "symbol": "kit_make_pairs", "line": 53,
+         "params": [{"name": "n", "type": "i64"}], "returns": ["i64_list", "str_list"], "returns_tuple_list": true}
+    """.trimIndent()
+
+    private fun withTuples(functions: String = tupleFunctions): String =
+        description(extraFunction = functions)
+            .replace("\"last_error\": \"kit_last_error\"}", "\"last_error\": \"kit_last_error\", \"free\": \"kit_free\"}")
+            .replace("\"lists\": {", "\"lists\": {\n$strListEntry,")
+
+    @Test
+    fun aTupleParameterIsOneKotlinParameterOfADataClass() {
+        val d = parseAotLibraryDescription(withTuples())
+        val tsum = d.functions.single { it.name == "tsum" }
+        assertEquals(AotParam("p__1", "str", "p", 1), tsum.params[2])
+        assertFalse(tsum.returnsTupleList)
+        val kit = render(json = withTuples()).getValue("Kit.kt")
+        assertTrue(kit.contains("data class TsumPTuple(val v0: Long, val v1: String)"), kit)
+        assertTrue(kit.contains("    fun tsum(k: Long, p: TsumPTuple): Long {"), kit)
+        assertTrue(kit.contains("        val __s_p__1 = __h.rt.utf8(p.v1)"), kit)
+        assertTrue(kit.contains("f_tsum.invokeExact(k, p.v0, __s_p__1.address, __s_p__1.length, __out) as Int"), kit)
+        assertTrue(kit.contains("rt.downcall(\"kit_tsum\", \"(JJJJJ)I\")"), kit)
+    }
+
+    @Test
+    fun aListOfTuplesParameterIsBuiltAsOneListPerElementAndClosed() {
+        val kit = render(json = withTuples()).getValue("Kit.kt")
+        assertTrue(kit.contains("data class TotalXsTuple(val v0: Double, val v1: String)"), kit)
+        assertTrue(kit.contains("    fun total(xs: List<TotalXsTuple>): Double {"), kit)
+        assertTrue(kit.contains("val __l_xs__0 = F64List.of(DoubleArray(xs.size) { xs[it].v0 })"), kit)
+        assertTrue(kit.contains("val __l_xs__1 = StrList.of(xs.map { it.v1 })"), kit)
+        assertTrue(kit.contains("__h.f_total.invokeExact(__l_xs__0.pointer(), __l_xs__1.pointer(), __out) as Int"), kit)
+        assertTrue(kit.contains("__l_xs__1.close()") && kit.contains("__l_xs__0.close()"), kit)
+        assertTrue(kit.indexOf("__l_xs__1.close()") < kit.indexOf("__l_xs__0.close()"), "closed in reverse order:\n$kit")
+        assertTrue(kit.contains("rt.downcall(\"kit_total\", \"(JJJ)I\")"), kit)
+    }
+
+    @Test
+    fun aListOfTuplesResultIsZippedFromItsElementLists() {
+        val kit = render(json = withTuples()).getValue("Kit.kt")
+        assertTrue(kit.contains("data class MakePairsResult(val v0: Long, val v1: String)"), kit)
+        assertTrue(kit.contains("    fun make_pairs(n: Long): List<MakePairsResult> {"), kit)
+        assertTrue(kit.contains("val __e0 = I64List.owned(__h, __h.rt.readLong(__out)).use { it.toLongArray() }"), kit)
+        assertTrue(kit.contains("val __e1 = StrList.owned(__h, __h.rt.readLong(__out + 8L)).use { it.toList() }"), kit)
+        assertTrue(kit.contains("return List(__e0.size) { __i -> MakePairsResult(__e0[__i], __e1[__i]) }"), kit)
+    }
+
+    @Test
+    fun malformedTupleEntriesAreClearFailures() {
+        val gap = tupleFunctions.replace("\"tuple\": \"p\", \"index\": 1", "\"tuple\": \"p\", \"index\": 2")
+        val e = assertFailsWith<GradleException> { parseAotLibraryDescription(withTuples(gap)) }
+        assertTrue(e.message!!.contains("tuple parameter `p` of `tsum`"), e.message)
+        val half = tupleFunctions.replace(", \"tuple\": \"p\", \"index\": 0", ", \"tuple\": \"p\"")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(withTuples(half)) }
+        val mixed = tupleFunctions.replace("{\"name\": \"xs__1\", \"type\": \"str_list\"", "{\"name\": \"xs__1\", \"type\": \"str\"")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(withTuples(mixed)) }
+        val badResult = tupleFunctions.replace("\"returns\": [\"i64_list\", \"str_list\"]", "\"returns\": [\"i64\", \"str_list\"]")
+        val r = assertFailsWith<GradleException> { parseAotLibraryDescription(withTuples(badResult)) }
+        assertTrue(r.message!!.contains("make_pairs"), r.message)
+        val clash = tupleFunctions.replace("{\"name\": \"k\", \"type\": \"i64\"}", "{\"name\": \"p\", \"type\": \"i64\"}")
+        assertFailsWith<GradleException> { parseAotLibraryDescription(withTuples(clash)) }
+    }
+
     // --- task failures --------------------------------------------------------------------------------
 
     @Test
     fun aWrongAbiVersionIsAClearFailure() {
-        // Versions 1 to 5 are rejected too: no library of an earlier version is deployed and the compiler writes 6 only.
-        for (wrong in listOf(1, 2, 3, 4, 5, 7)) {
+        // Versions 1 to 6 are rejected too: no library of an earlier version is deployed and the compiler writes 7 only.
+        for (wrong in listOf(1, 2, 3, 4, 5, 6, 8)) {
             val e = assertFailsWith<GradleException> { parseAotLibraryDescription(description(abi = wrong)) }
             assertTrue(e.message!!.contains("abi_version $wrong"), e.message)
-            assertTrue(e.message!!.contains("reads abi_version 6 only"), e.message)
+            assertTrue(e.message!!.contains("reads abi_version 7 only"), e.message)
         }
-        assertEquals(6, AOT_LIBRARY_ABI_VERSION)
-        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 6,", "")) }
+        assertEquals(7, AOT_LIBRARY_ABI_VERSION)
+        assertFailsWith<GradleException> { parseAotLibraryDescription(description().replace("\"abi_version\": 7,", "")) }
     }
 
     @Test

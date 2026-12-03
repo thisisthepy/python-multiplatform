@@ -18,9 +18,9 @@ import org.gradle.api.GradleException
  */
 
 /**
- * The `abi_version` of the description this generator reads: 6, the only value, and every other value is rejected. There
+ * The `abi_version` of the description this generator reads: 7, the only value, and every other value is rejected. There
  * are no deployed libraries of an earlier version, and the compiler in this repository (`typedpython/aot/library.py`)
- * writes 6 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
+ * writes 7 only, so no reader of an earlier version is kept. Version 2 added the type `int_list` and its `lists` entry
  * (#465; leader decision 2026-11-16, not owner-confirmed); version 3 the dict types `dict_i64_i64`, `dict_i64_f64`,
  * `dict_i64_bool` and the `dicts` object (#443, tier S2b; agent proposal, not owner-confirmed); version 4 the
  * list-of-lists types `int_list_list`, `f64_list_list` and the `nested_lists` object (#443; the shape is a leader
@@ -28,9 +28,12 @@ import org.gradle.api.GradleException
  * length; a result is two out pointers and is freed with `runtime.free`) and `str_list` with its `lists` entry (leader
  * decision of 2026-11-30, not owner-confirmed); version 6 the dict types `dict_str_i64`, `dict_str_f64`,
  * `dict_str_bool`, `dict_i64_str` and `dict_str_str`, whose str keys or values cross as a str does (leader decision of 2026-11-30, not
- * owner-confirmed).
+ * owner-confirmed); version 7 tuples (#443 S2 item 5; leader decision (A)+(B) of 2026-12-03, not owner-confirmed; the
+ * names are agent proposals): a parameter entry may carry "tuple" and "index" (one entry per element of a tuple
+ * parameter, or one list per element of a `list[tuple[...]]` parameter), and a function "returns_tuple_list" (its
+ * results are the element lists of one returned `list[tuple[...]]`).
  */
-const val AOT_LIBRARY_ABI_VERSION = 6
+const val AOT_LIBRARY_ABI_VERSION = 7
 
 /** Out pointers of one function the per-thread scratch block of the helper holds (16 slots of 8 bytes). */
 const val AOT_MAX_RETURNS = 16
@@ -64,9 +67,24 @@ val AOT_DICT_VALUE: Map<String, String> = linkedMapOf(
 /** The boundary type of the key of each dict type: `i64`, or `str` (ABI version 6). */
 val AOT_DICT_KEY: Map<String, String> = AOT_DICT_VALUE.keys.associateWith { it.split('_')[1] }
 
-data class AotParam(val name: String, val type: String)
+/** [tuple] and [index] (ABI version 7): this C parameter is element [index] of the tuple (or list of tuples) parameter [tuple]. */
+data class AotParam(val name: String, val type: String, val tuple: String? = null, val index: Int? = null)
 
-data class AotFunction(val name: String, val symbol: String, val params: List<AotParam>, val returns: List<String>)
+/** [returnsTupleList] (ABI version 7): [returns] are the element lists of one returned `list[tuple[...]]`. */
+data class AotFunction(
+    val name: String,
+    val symbol: String,
+    val params: List<AotParam>,
+    val returns: List<String>,
+    val returnsTupleList: Boolean = false,
+)
+
+/** The list types an element of a list of tuples crosses as (ABI version 7), and the Kotlin type of that element. */
+val AOT_TUPLE_LIST_ELEMENT: Map<String, String> =
+    mapOf("i64_list" to "Long", "int_list" to "Long", "f64_list" to "Double", "str_list" to "String")
+
+/** The scalar types an element of a tuple parameter crosses as (ABI version 7). */
+val AOT_TUPLE_ELEMENT: Set<String> = setOf("i64", "f64", "bool", "str")
 
 /** The five C symbols of one list type. */
 data class AotListSymbols(val new: String, val len: String, val data: String, val retain: String, val release: String)
@@ -209,7 +227,10 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
             if (type !in AOT_LIBRARY_TYPES) {
                 fail("function `$name` has a parameter of type `$type`, which is outside the boundary vocabulary $AOT_LIBRARY_TYPES")
             }
-            AotParam(text(pm, "name", "a parameter of `$name`"), type)
+            val tuple = pm["tuple"]?.let { it as? String ?: fail("\"tuple\" of a parameter of `$name` is not a string") }
+            val index = pm["index"]?.let { (it as? Number)?.toInt() ?: fail("\"index\" of a parameter of `$name` is not a number") }
+            if ((tuple == null) != (index == null)) fail("a parameter of `$name` has only one of \"tuple\" and \"index\"")
+            AotParam(text(pm, "name", "a parameter of `$name`"), type, tuple, index)
         }
         val returns = (f["returns"] as? List<*> ?: fail("function `$name` has no \"returns\" array")).map { r ->
             val type = r as? String ?: fail("a return type of function `$name` is not a string")
@@ -218,7 +239,9 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
             }
             type
         }
-        AotFunction(name, text(f, "symbol", "function `$name`"), params, returns)
+        val tupleList = f["returns_tuple_list"]?.let { it as? Boolean ?: fail("\"returns_tuple_list\" of `$name` is not a boolean") } ?: false
+        checkTuples(name, params, returns, tupleList)
+        AotFunction(name, text(f, "symbol", "function `$name`"), params, returns, tupleList)
     }
     for (f in functions) {
         val missing = (f.params.map { it.type } + f.returns).firstOrNull { it in AOT_DICT_VALUE && it !in dicts }
@@ -278,6 +301,47 @@ fun parseAotLibraryDescription(json: String): AotLibraryDescription {
         strOptList = strOptList,
     )
 }
+
+/**
+ * ABI version 7: the element entries of one tuple parameter are adjacent, indexed 0, 1, ... in order, and all scalars
+ * of [AOT_TUPLE_ELEMENT] (a tuple) or all lists of [AOT_TUPLE_LIST_ELEMENT] (a list of tuples); the tuple's name is not
+ * another parameter's. A list-of-tuples result is one or more lists of [AOT_TUPLE_LIST_ELEMENT].
+ */
+private fun checkTuples(name: String, params: List<AotParam>, returns: List<String>, tupleList: Boolean) {
+    val groups = aotParamGroups(params)
+    val names = mutableSetOf<String>()
+    for (g in groups) {
+        val tuple = g.first().tuple
+        val label = tuple ?: g.first().name
+        if (!names.add(label)) fail("function `$name` has two parameters named `$label`")
+        if (tuple == null) continue
+        if (g.map { it.index } != g.indices.toList()) {
+            fail("the elements of the tuple parameter `$tuple` of `$name` are not adjacent and indexed 0, 1, ... in order")
+        }
+        val lists = g.all { it.type in AOT_TUPLE_LIST_ELEMENT }
+        if (!lists && !g.all { it.type in AOT_TUPLE_ELEMENT }) {
+            fail("the tuple parameter `$tuple` of `$name` mixes element types outside one tuple or one list of tuples: ${g.map { it.type }}")
+        }
+    }
+    if (tupleList && (returns.isEmpty() || returns.any { it !in AOT_TUPLE_LIST_ELEMENT })) {
+        fail("function `$name` returns a list of tuples whose element lists $returns are not all of ${AOT_TUPLE_LIST_ELEMENT.keys}")
+    }
+}
+
+/** The parameters of a function as Kotlin sees them: a plain parameter alone, the element entries of a tuple together. */
+internal fun aotParamGroups(params: List<AotParam>): List<List<AotParam>> {
+    val out = mutableListOf<MutableList<AotParam>>()
+    for (p in params) {
+        val last = out.lastOrNull()
+        if (p.tuple != null && last != null && last.first().tuple == p.tuple) last.add(p) else out.add(mutableListOf(p))
+    }
+    return out
+}
+
+/** `TsumPTuple`: the data class of the tuple (or of one item of the list of tuples) parameter [param] of [functionName]. */
+internal fun aotTupleClassName(functionName: String, param: String): String =
+    aotResultClassName(functionName).removeSuffix("Result") +
+        param.split('_').filter { it.isNotEmpty() }.joinToString("") { it.replaceFirstChar(Char::uppercaseChar) } + "Tuple"
 
 private val KOTLIN_HARD_KEYWORDS = setOf(
     "as", "break", "class", "continue", "do", "else", "false", "for", "fun", "if", "in", "interface", "is", "null",
@@ -500,6 +564,15 @@ private fun validate(d: AotLibraryDescription, packageName: String, objectName: 
         if (f.name in RESERVED_FUNCTION_NAMES) fail("function `${f.name}` has a name the generated object reserves")
         if (f.name.startsWith("__")) fail("function `${f.name}` starts with `__`, which the generated code reserves for its locals")
         if (!seen.add(f.name)) fail("function `${f.name}` is described twice")
+        for (g in aotParamGroups(f.params).filter { it.first().tuple != null }) {
+            val tuple = g.first().tuple!!
+            if (!IDENTIFIER.matches(tuple)) fail("parameter `$tuple` of function `${f.name}` is not a Kotlin-compatible identifier")
+            if (tuple.startsWith("__")) fail("parameter `$tuple` of function `${f.name}` starts with `__`, which the generated code reserves")
+            val cls = aotTupleClassName(f.name, tuple)
+            val other = results.put(cls, f.name)
+            if (other != null) fail("functions `$other` and `${f.name}` would both generate the class `$cls`")
+            if (cls == objectName) fail("function `${f.name}` would generate the class `$cls`, the name of the object")
+        }
         for (p in f.params) {
             if (!IDENTIFIER.matches(p.name)) fail("parameter `${p.name}` of function `${f.name}` is not a Kotlin-compatible identifier")
             if (p.name.startsWith("__")) fail("parameter `${p.name}` of function `${f.name}` starts with `__`, which the generated code reserves")
@@ -507,7 +580,7 @@ private fun validate(d: AotLibraryDescription, packageName: String, objectName: 
         if (f.returns.sumOf(::aotSlots) > AOT_MAX_RETURNS) {
             fail("function `${f.name}` returns ${f.returns.size} values in ${f.returns.sumOf(::aotSlots)} slots; the scratch block holds $AOT_MAX_RETURNS")
         }
-        if (f.returns.size > 1) {
+        if (f.returns.size > 1 || f.returnsTupleList) {
             val cls = aotResultClassName(f.name)
             val other = results.put(cls, f.name)
             if (other != null) fail("functions `$other` and `${f.name}` would both generate the class `$cls`")
@@ -565,11 +638,25 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
     line()
     line("import java.lang.invoke.MethodHandle")
     line()
-    for (f in d.functions.filter { it.returns.size > 1 }) {
-        val fields = f.returns.mapIndexed { i, t -> "val v$i: ${kotlinType(t)}" }.joinToString(", ")
-        line("/** The tuple `${f.name}` returns, in order. */")
-        line("data class ${aotResultClassName(f.name)}($fields)")
-        line()
+    for (f in d.functions) {
+        for (g in aotParamGroups(f.params).filter { it.first().tuple != null }) {
+            val fields = g.mapIndexed { i, p -> "val v$i: ${AOT_TUPLE_LIST_ELEMENT[p.type] ?: kotlinType(p.type)}" }.joinToString(", ")
+            val what = if (g.first().type in AOT_TUPLE_LIST_ELEMENT) "An item of the list of tuples" else "The tuple"
+            line("/** $what `${g.first().tuple}` of `${f.name}` takes, in order (abi_version 7). */")
+            line("data class ${aotTupleClassName(f.name, g.first().tuple!!)}($fields)")
+            line()
+        }
+        if (f.returnsTupleList) {
+            val fields = f.returns.mapIndexed { i, t -> "val v$i: ${AOT_TUPLE_LIST_ELEMENT.getValue(t)}" }.joinToString(", ")
+            line("/** An item of the list of tuples `${f.name}` returns, in order (abi_version 7). */")
+            line("data class ${aotResultClassName(f.name)}($fields)")
+            line()
+        } else if (f.returns.size > 1) {
+            val fields = f.returns.mapIndexed { i, t -> "val v$i: ${kotlinType(t)}" }.joinToString(", ")
+            line("/** The tuple `${f.name}` returns, in order. */")
+            line("data class ${aotResultClassName(f.name)}($fields)")
+            line()
+        }
     }
     line("/**")
     line(" * The compiled library `${d.prefix}`: one function per export, with no CPython in the process.")
@@ -706,18 +793,40 @@ private fun renderAotObject(d: AotLibraryDescription, packageName: String, objec
 }
 
 private fun renderAotFunction(f: AotFunction): String {
-    val params = f.params.joinToString(", ") { "${aotKotlinName(it.name)}: ${kotlinType(it.type)}" }
-    val result = when (f.returns.size) {
-        0 -> ""
-        1 -> ": ${kotlinType(f.returns[0])}"
+    val groups = aotParamGroups(f.params)
+    val params = groups.joinToString(", ") { g ->
+        val tuple = g.first().tuple
+        when {
+            tuple == null -> "${aotKotlinName(g.first().name)}: ${kotlinType(g.first().type)}"
+            g.first().type in AOT_TUPLE_LIST_ELEMENT -> "${aotKotlinName(tuple)}: List<${aotTupleClassName(f.name, tuple)}>"
+            else -> "${aotKotlinName(tuple)}: ${aotTupleClassName(f.name, tuple)}"
+        }
+    }
+    // ABI version 7: the Kotlin value of each C parameter (an element of a tuple is a field of it), and the element lists
+    // of a list of tuples, built before the call and closed after it
+    fun source(p: AotParam): String = if (p.tuple == null) aotKotlinName(p.name) else "${aotKotlinName(p.tuple)}.v${p.index}"
+    val built = f.params.filter { it.tuple != null && it.type in AOT_TUPLE_LIST_ELEMENT }
+    fun build(p: AotParam): String {
+        val xs = aotKotlinName(p.tuple!!)
+        return when (p.type) {
+            "i64_list" -> "I64List.of(LongArray($xs.size) { $xs[it].v${p.index} })"
+            "int_list" -> "IntList.of(LongArray($xs.size) { $xs[it].v${p.index} })"
+            "f64_list" -> "F64List.of(DoubleArray($xs.size) { $xs[it].v${p.index} })"
+            else -> "StrList.of($xs.map { it.v${p.index} })"
+        }
+    }
+    val result = when {
+        f.returnsTupleList -> ": List<${aotResultClassName(f.name)}>"
+        f.returns.isEmpty() -> ""
+        f.returns.size == 1 -> ": ${kotlinType(f.returns[0])}"
         else -> ": ${aotResultClassName(f.name)}"
     }
     fun slot(k: Int): String = if (k == 0) "__out" else "__out + ${k * 8}L"
     val firstSlot = f.returns.runningFold(0) { k, t -> k + aotSlots(t) }
     val strs = f.params.filter { it.type == "str" || it.type == "str_opt" }.map { "__s_${it.name}" }
     val args = f.params.map {
-        val n = aotKotlinName(it.name)
-        when (it.type) {
+        val n = source(it)
+        if (it.tuple != null && it.type in AOT_TUPLE_LIST_ELEMENT) "__l_${it.name}.pointer()" else when (it.type) {
             "bool" -> "(if ($n) 1 else 0).toByte()"
             "str", "str_opt" -> "__s_${it.name}.address, __s_${it.name}.length"
             "f64_list", "i64_list", "int_list", "str_list", "str_opt_list", in AOT_DICT_VALUE, in AOT_NESTED_ROW -> "$n.pointer()"
@@ -747,12 +856,38 @@ private fun renderAotFunction(f: AotFunction): String {
     sb.append("        val __h = native()\n")
     for (p in f.params.filter { it.type == "str" || it.type == "str_opt" }) {
         val conv = if (p.type == "str_opt") "utf8Opt" else "utf8"
-        sb.append("        val __s_${p.name} = __h.rt.$conv(${aotKotlinName(p.name)})\n")
+        sb.append("        val __s_${p.name} = __h.rt.$conv(${source(p)})\n")
     }
     if (f.returns.isNotEmpty()) sb.append("        val __out = __h.rt.scratch()\n")
-    sb.append("        val __rc = __h.f_${f.name}.invokeExact(${args.joinToString(", ")}) as Int\n")
+    if (built.isEmpty()) {
+        sb.append("        val __rc = __h.f_${f.name}.invokeExact(${args.joinToString(", ")}) as Int\n")
+    } else {
+        var indent = "        "
+        built.forEachIndexed { i, p ->
+            sb.append("${indent}val __l_${p.name} = ${build(p)}\n")
+            sb.append(if (i == 0) "${indent}val __rc = try {\n" else "${indent}try {\n")
+            indent += "    "
+        }
+        sb.append("${indent}__h.f_${f.name}.invokeExact(${args.joinToString(", ")}) as Int\n")
+        for (p in built.reversed()) {
+            indent = indent.dropLast(4)
+            sb.append("$indent} finally {\n")
+            sb.append("$indent    __l_${p.name}.close()\n")
+            sb.append("$indent}\n")
+        }
+    }
     for (n in strs) sb.append("        java.lang.ref.Reference.reachabilityFence($n)\n")
     sb.append("        if (__rc != 0) throw __h.rt.lastError(__h.lastError)\n")
+    if (f.returnsTupleList) {
+        f.returns.forEachIndexed { i, t ->
+            val to = when (t) { "f64_list" -> "toDoubleArray()"; "str_list" -> "toList()"; else -> "toLongArray()" }
+            sb.append("        val __e$i = ${read[i]}.use { it.$to }\n")
+        }
+        val fields = f.returns.indices.joinToString(", ") { "__e$it[__i]" }
+        sb.append("        return List(__e0.size) { __i -> ${aotResultClassName(f.name)}($fields) }\n")
+        sb.append("    }")
+        return sb.toString()
+    }
     when (f.returns.size) {
         0 -> {}
         1 -> sb.append("        return ${read[0]}\n")
