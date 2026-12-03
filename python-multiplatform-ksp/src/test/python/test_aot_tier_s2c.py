@@ -571,7 +571,7 @@ def test_bytes_are_cpythons_immutable_byte_arrays(tmp_path: Path):
 
 @pytest.mark.parametrize("body, reason", [
     # bytes stay out of containers, fields and the library boundary in this step
-    ("    xs = [b'a']\n    print(len(xs))\n", "bytes"),
+    ("    d: dict[str, bytes] = {'a': b'a'}\n    print(len(d))\n", "bytes"),
     ("    d = {b'a': 1}\n    print(len(d))\n", "bytes"),
     # bytes and str never compare equal in CPython; an AOT program does not compile the comparison
     ("    b = b'a'\n    print(b == 'a')\n", "bytes"),

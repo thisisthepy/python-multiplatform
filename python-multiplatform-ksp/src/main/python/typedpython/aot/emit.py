@@ -68,7 +68,7 @@ CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)
+STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
@@ -1663,6 +1663,8 @@ class _Fn:
             return self.pstr(f"tpa_str_list_repr({self.ev(x)}, @)")      # str() of a list is its repr
         if x.type is Type.STR_OPT_LIST:
             return self.pstr(f"tpa_str_opt_list_repr({self.ev(x)}, @)")  # tier S2a: None items print as None
+        if x.type is Type.BYTES_LIST:
+            return self.pstr(f"tpa_bytes_list_repr({self.ev(x)}, @)")    # #443 S2: b'...' items
         if x.type is Type.STR_OPT:
             return self.pstr(f"tpa_str_of_opt({self.ev(x)}, {1 if repr_ else 0}, @)")
         if x.type is Type.STR:
@@ -3499,6 +3501,8 @@ class _Fn:
         self.g.uses_str = True
         if self.types.get(e.array) is Type.BOOL_ARRAY:
             return self.pstr(f"tpa_bool_list_repr({found[0]}, @)")     # tier S2c: True / False
+        if self.types.get(e.array) is Type.BYTES_LIST:
+            return self.pstr(f"tpa_bytes_list_repr({found[0]}, @)")    # #443 S2: b'...' items
         return self.pstr(f"{lfn(self.kind(e.array), 'list_repr') if self.kind(e.array) != 'int' else 'tpa_int_list_repr'}"
                          f"({found[0]}, @)")
 
@@ -3603,7 +3607,8 @@ class _Fn:
             elif a.type is Type.STR:
                 args.append([("pystr", self.ev(a))])
             elif a.type in STR_LISTS:
-                fn = "tpa_str_opt_list_repr" if a.type is Type.STR_OPT_LIST else "tpa_str_list_repr"
+                fn = "tpa_str_opt_list_repr" if a.type is Type.STR_OPT_LIST else (
+                    "tpa_bytes_list_repr" if a.type is Type.BYTES_LIST else "tpa_str_list_repr")    # (#443 S2)
                 args.append([("repr", f"{fn}({self.ev(a)}, @)")])
             elif a.type is Type.STR_OPT:
                 args.append([("pystr", self.str_of(a, False))])
