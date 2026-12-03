@@ -3939,9 +3939,12 @@ class _Lowerer:
         if self.list_type(array) in ir.LIST_LISTS:      # tier S2c: a row, compared by value
             row = ir.ROW_TYPE[self.list_type(array)]
             return ir.Local(row, self.row_name(node, row))
-        if self.list_type(array) == Type.DICT_LIST:
-            raise Skip(call.lineno, f"`{_src(call)}`: searching a list of dicts compares dicts by value (identity first), "
-                                    "which an AOT program does not do yet")
+        if self.list_type(array) == Type.DICT_LIST:     # #443 S2: dicts compared by value, identity first
+            if ir.dict_has_float(self.name_kinds(array)):
+                raise Skip(call.lineno, f"`{_src(call)}`: searching a list of dicts of float tests each pair of values "
+                                        "by identity first in CPython (a NaN equals itself there), which an AOT program "
+                                        "does not have (aot/identity)")
+            return self.list_item(array, node, f"the dict searched in `{array}`")
         if self.list_type(array) == Type.OBJ_LIST:
             cls = self.obj_list_cls(array)
             if f"{cls}.__eq__" in self.env:
@@ -5109,9 +5112,17 @@ class _Lowerer:
             a, b = node.left.id, node.comparators[0].id                      # type: ignore[attr-defined]
             if self.list_type(a) != self.list_type(b):
                 raise Skip(node.lineno, f"`{_src(node)}` compares lists of two types, which an AOT program does not do")
-            if self.list_type(a) == Type.DICT_LIST:
-                raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts compares the dicts by value with an "
-                                        "identity test first, which an AOT program does not do yet")
+            if self.list_type(a) == Type.DICT_LIST:     # #443 S2: `==` / `!=`, the dicts by value, identity first
+                if self.name_kinds(a) != self.name_kinds(b):
+                    raise Skip(node.lineno, f"`{_src(node)}` compares lists of dicts of two kinds, which an AOT program "
+                                            "does not do")
+                if ir.dict_has_float(self.name_kinds(a)):
+                    raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts of float tests each pair of "
+                                            "values by identity first in CPython (a NaN equals itself there), which an "
+                                            "AOT program does not have (aot/identity)")
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of dicts, which CPython refuses with a "
+                                            "TypeError (dicts have no order)")
             if self.list_type(a) in (Type.F64_ARRAY, Type.F64_LIST_LIST):
                 raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of float tests each pair by identity first in "
                                         "CPython (a NaN equals itself there), which an AOT program does not have "
