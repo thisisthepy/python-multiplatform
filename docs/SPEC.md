@@ -1768,6 +1768,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     scope ends, on every exit. This widens N-12b's host form (for example `t = make(d); ... check(t)`).
   - **Destination-passing returns.** A producer called by a host writes its result directly where the
     host will hold it, so a returned region value is neither copied nor separately allocated.
+    Status: step 2 implemented: destination-passing returns (agent proposal, not owner-confirmed). A
+    producer's `tp_out` is the destination; a returned New is allocated before its arguments are
+    evaluated (still left to right) and each child New or producer call is built straight into
+    `&parent[i].p`. Design: docs/design/typedpython-regions.md section 11; tests:
+    `test_regions_dest.py`.
   - **Compact layout.** Region nodes carry no PyObject header; fields are laid out contiguously, and
     links between nodes of one region may be 1-, 2- or 4-byte offsets checked against the region's extent
     instead of 8-byte pointers.

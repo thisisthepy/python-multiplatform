@@ -84,7 +84,7 @@ def vbuilt(tmp_path_factory):
 
 
 def _body(text: str, name: str) -> str:
-    start = text.index(f"static int tp_rimpl_{name}(")
+    start = text.rindex(f"static int tp_rimpl_{name}(")              # the definition, not the prototype
     start = text.index("{", text.index(")", start))
     end = text.index("\n}\n", start)
     return text[start:end]
