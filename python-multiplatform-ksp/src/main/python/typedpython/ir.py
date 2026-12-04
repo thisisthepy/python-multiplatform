@@ -1685,6 +1685,15 @@ class SetFromList(Expr):
 
 
 @dataclass(frozen=True)
+class DictKeys(Expr):
+    """The keys of a dict `dict` (kinds `(K, V)`) as a new set (type DICT, set kinds `kinds` = `(K, NONE)`), each key
+    added in the dict's order: the operand `d.keys()` of a set operator or a comparison makes (#443 S2)."""
+
+    kinds: DictKinds
+    dict: Expr
+
+
+@dataclass(frozen=True)
 class SetDisplay(Expr):
     """`{e0, e1, ...}` / `set()` (type DICT, set kinds `(T, NONE)`): the elements evaluated in order, each added (an
     element equal to one already there is not: the first is kept)."""
@@ -1705,10 +1714,11 @@ class SetOp(Expr):
 
 @dataclass(frozen=True)
 class SetCompare(Expr):
-    """`left <= right`, `<`, `>=`, `>` (issubset / issuperset) and `left.isdisjoint(right)` ("disjoint") of two sets of
+    """`left <= right`, `<`, `>=`, `>` (issubset / issuperset), `==`, `!=` (the same elements; a set's values are
+    unused, so a dict's are not read) and `left.isdisjoint(right)` ("disjoint") of two sets of
     the same kinds (type BOOL)."""
 
-    op: str                        # "<=", "<", ">=", ">", "disjoint"
+    op: str                        # "<=", "<", ">=", ">", "disjoint", "==", "!="
     left: Expr
     right: Expr
 
@@ -1732,7 +1742,7 @@ class SetRemove(Stmt):
 
 DICT_EXPRS = (DictDisplay, DictGet, DictContains, DictLen, DictPop, DictSetDefault, DictCopy, DictCompare, DictStr,
               DictListDisplay, DictListLen, DictListIndex, KeyTuple, SetDisplay, SetOp, SetCompare, DictHasValue,
-              DictHasItem, DictViewStr, DictView, SetFromList)
+              DictHasItem, DictViewStr, DictView, SetFromList, DictKeys)
 DICT_STMTS = (DictStore, DictDelete, DictUpdate, DictClear, ForDict, DictPopItem, DictListStore, ForDictList, SetAdd,
               SetRemove)
 

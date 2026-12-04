@@ -260,8 +260,9 @@ def _view_type(view: str, kinds: "ir.DictKinds") -> str:
 def _view_misuse(what: str, view: str, kinds: "ir.DictKinds") -> str:
     return (f"{what} is a view, a {_view_type(view, kinds)}: an AOT program uses a view by a `for` loop, "
             "len(), `in`, its truth, print / str / repr / an f-string, binds it to another view name, passes it to a "
-            "view parameter or returns it as a view; what a view has beyond that (set operators, comparison, list() or "
-            "dict() of it) is not yet")
+            "view parameter or returns it as a view; what a view has beyond that is not yet: a set operator, `<` or a "
+            "comparison of a values() view, a set operator of an items() view, list() of a view except `x = list(d.keys())` "
+            "(an assignment or a return of that call), dict() of keys() or values(), sorted() of items()")
 
 
 _view_match = ir.view_match
@@ -3126,7 +3127,7 @@ class _Lowerer:
 
     def kinds_of(self, e: ir.Expr, node: ast.AST | None) -> ir.DictKinds:
         """The key and value types of the DICT expression `e`."""
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.kinds_of(e.left, node)
@@ -3315,9 +3316,83 @@ class _Lowerer:
         elements = [self.dict_key(e, want[0], x, insert=True) for e, x in zip(elements, node.elts)]
         return ir.SetDisplay(Type.DICT, want, tuple(elements))
 
+    def is_keys_view(self, node: ast.expr) -> bool:
+        """`node` is a keys() view of a dict (`d.keys()`, a keys view name, a call returning one), tier S2b."""
+        found = self.view_of(node) if self.info.aot else None
+        return found is not None and found[0] == "keys"
+
+    @staticmethod
+    def plain_operand(node: ast.expr) -> bool:
+        """`node` runs no code that could change a dict: the only calls in it are `x.keys()` of a name and `set()`."""
+        for x in ast.walk(node):
+            if isinstance(x, ast.NamedExpr):
+                return False
+            if isinstance(x, ast.Call) and not (
+                    (isinstance(x.func, ast.Attribute) and x.func.attr == "keys" and not x.args and not x.keywords
+                     and isinstance(x.func.value, ast.Name))
+                    or (isinstance(x.func, ast.Name) and x.func.id == "set" and not x.args and not x.keywords)):
+                return False
+        return True
+
+    def keys_operands(self, node: ast.expr, left: ast.expr, right: ast.expr, what: str) -> tuple[ir.Expr, ir.Expr]:
+        """The two operands of a set operator or a comparison of which one is a keys() view (#443 S2): the view is the
+        set of its dict's keys, made where the operand is read (CPython's view reads its dict when the operator runs,
+        so an operand that could change the dict in between is refused). The other operand is a set of those keys'
+        type or another keys() view."""
+        line = node.lineno
+        found = [self.view_of(left), self.view_of(right)]
+        for n, f in zip((left, right), found):
+            if f is not None and f[0] != "keys":
+                raise Skip(line, _view_misuse(f"`{_src(n)}`", f[0], self.view_kinds(f[1])))
+        if not (self.plain_operand(left) and self.plain_operand(right)):
+            raise Skip(line, f"`{_src(node)}` has a call in an operand of {what} of a keys() view: CPython reads the "
+                             "dict when the operator runs, after both operands, which an AOT program does not "
+                             "reproduce for a call that could change it (bind the operand to a name first)")
+        first = next(f for f in found if f is not None)
+        k = self.view_kinds(first[1])
+        want = (k[0], Type.NONE)
+        out = []
+        for n, f in zip((left, right), found):
+            if f is not None:
+                kinds = self.view_kinds(f[1])
+                e: ir.Expr = ir.DictKeys(Type.DICT, (kinds[0], Type.NONE), self.view_dict(f[1]))
+            else:
+                e = self.dict_operand(n, want)
+            out.append(self.dict_coerce(e, want, n, what))
+        return out[0], out[1]
+
+    def view_compare(self, node: ast.Compare) -> ir.Expr:
+        """`a == b`, `!=`, `<`, `<=`, `>`, `>=` where an operand is a view (#443 S2): a keys() view with a keys() view
+        or a set is a comparison of sets; items() with items() of dicts of the same kinds is `==` / `!=` of the dicts
+        (CPython's items view tests each pair by key and value as a dict does); a values() view compares by identity
+        in CPython, which an AOT program does not have."""
+        line = node.lineno
+        left, right = node.left, node.comparators[0]
+        op = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(node.ops[0])]
+        fl, fr = self.view_of(left), self.view_of(right)
+        if fl is not None and fr is not None and fl[0] == fr[0] == "items" and op in ("==", "!="):
+            ka, kb = self.view_kinds(fl[1]), self.view_kinds(fr[1])
+            if ka != kb:
+                raise Skip(line, f"`{_src(node)}` compares the items of a {_dict_name(ka)} with those of a "
+                                 f"{_dict_name(kb)}, which an AOT program does not do")
+            if ir.dict_has_float(ka):
+                raise Skip(line, f"`{_src(node)}`: comparing the items of dicts of float tests each pair of values by "
+                                 "identity first in CPython (a NaN equals itself there), which an AOT program does "
+                                 "not have (aot/identity)")
+            return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
+        for n, f in ((left, fl), (right, fr)):
+            if f is not None and f[0] != "keys":
+                raise Skip(line, _view_misuse(f"`{_src(n)}`", f[0], self.view_kinds(f[1])))
+        a, b = self.keys_operands(node, left, right, "a comparison")
+        return ir.SetCompare(Type.BOOL, op, a, b)
+
     def set_binop(self, node: ast.BinOp) -> ir.Expr:
-        """`a | b`, `a & b`, `a - b`, `a ^ b` of two sets of the same kinds (left, then right)."""
+        """`a | b`, `a & b`, `a - b`, `a ^ b` of two sets of the same kinds (left, then right); an operand may be a
+        keys() view (#443 S2): the result is a set of the keys."""
         op = {ast.BitOr: "|", ast.BitAnd: "&", ast.Sub: "-", ast.BitXor: "^"}.get(type(node.op))
+        if op is not None and (self.view_of(node.left) is not None or self.view_of(node.right) is not None):
+            a, b = self.keys_operands(node, node.left, node.right, f"`{op}`")
+            return ir.SetOp(Type.DICT, op, a, b)
         a = self.value(node.left)
         ka = self.kinds_of(a, node.left) if a.type is Type.DICT else None
         if op is None or ka is None or not ir.is_set(ka):
@@ -4815,8 +4890,8 @@ class _Lowerer:
                     or self.list_make(node, Type.BYTES_LIST))                                # #443 S2
             if made is not None:
                 return made
-        if isinstance(node, ast.BinOp) and self.info.aot and self.is_dict_node(node.left) \
-                and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+        if isinstance(node, ast.BinOp) and self.info.aot and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) \
+                and (self.is_dict_node(node.left) or self.view_of(node.left) is not None):
             return self.set_binop(node)                                     # tier S2b: a set operator
         if isinstance(node, ast.BinOp):
             op = self.binop_kind(node.op, node)
@@ -5169,6 +5244,10 @@ class _Lowerer:
             if isinstance(node.ops[0], ast.NotIn):
                 found = ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found)
             return found
+        if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt,
+                                                                             ast.GtE)) \
+                and (self.view_of(node.left) is not None or self.view_of(node.comparators[0]) is not None):
+            return self.view_compare(node)                                  # #443 S2: a view compared
         if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
                 and self.view_of(node.comparators[0]) is not None:
             return self.view_contains(node)                                 # tier S2b: a view searched
@@ -5488,6 +5567,9 @@ class _Lowerer:
         if name == "dict" and self.builtin("dict"):                       # tier S2b: `dict(d)`, a copy
             if len(args) != 1:
                 raise Skip(line, "dict() takes one dict in an AOT program")
+            found = self.view_of(args[0])
+            if found is not None and found[0] == "items":       # #443 S2: `dict(d.items())` is a copy of d
+                return ir.DictCopy(Type.DICT, self.view_kinds(found[1]), self.view_dict(found[1]))
             d = self.value(args[0])
             if d.type is Type.DICT and ir.is_set(self.kinds_of(d, args[0])):
                 raise Skip(line, f"`{_src(node)}`: dict() of a set raises TypeError in CPython")

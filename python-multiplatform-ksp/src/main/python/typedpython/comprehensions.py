@@ -176,6 +176,24 @@ def _check_key(key: ast.expr, line: int) -> None:
                                  "or `:=` in an AOT program")
 
 
+def _view_list(value: ast.expr, taken: set[str]) -> ast.ListComp | None:
+    """`list(d.keys())` (`values()`, `items()`) as the list comprehension it means, `[v for v in d.keys()]`: list() of
+    any iterable is the list its loop builds (tier S2c, #443). None: the value is not that."""
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list" \
+            and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Call) \
+            and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr in ("keys", "values", "items") \
+            and not value.args[0].args and not value.args[0].keywords:
+        k = 0
+        while f"item__v{k}" in taken:
+            k += 1
+        v = f"item__v{k}"
+        taken.add(v)
+        comp = ast.ListComp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
+            target=ast.Name(id=v, ctx=ast.Store()), iter=value.args[0], ifs=[], is_async=0)])
+        return ast.copy_location(comp, value)
+    return None
+
+
 def _comp_of(s: ast.stmt) -> ast.ListComp | ast.SetComp | ast.DictComp | None:
     value = _value_of(s)
     if value is None:
@@ -193,6 +211,8 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[Site]:
         taken = _names(fn)
         k = 0
         for s in _own_statements(fn):
+            if (view := _view_list(_value_of(s), taken)) is not None:
+                s.value = view                                  # type: ignore[attr-defined]
             if (c := _comp_of(s)) is not None:
                 out.append(Site(q, s, c))
             elif (call := _reducer_of(s)) is not None and isinstance(call.args[0], ast.GeneratorExp):

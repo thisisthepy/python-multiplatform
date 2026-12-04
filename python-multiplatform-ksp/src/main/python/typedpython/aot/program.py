@@ -62,6 +62,12 @@ _CONTAINER_NAMES = {
 }
 
 
+def _is_view_call(a: ast.expr | None) -> bool:
+    """`x.keys()`, `x.values()` or `x.items()` with no argument (#443 S2: a dict view's use as list() / dict() takes)."""
+    return isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in ("keys", "values", "items") \
+        and not a.args and not a.keywords
+
+
 @dataclass
 class Program:
     path: Path
@@ -902,6 +908,11 @@ class _Checker:
                 a = c.args[0] if len(c.args) == 1 else None
                 if isinstance(a, ast.Name) and not c.keywords:
                     return                  # tier S2a: `list(xs)`, a copy (the front end checks xs is a list)
+                if _is_view_call(a) and not c.keywords:
+                    # #443 S2: `list(d.keys())` is the loop it means (typedpython/comprehensions.py checks the place)
+                    self.for_stmt(ast.copy_location(ast.For(target=ast.Name(id="_", ctx=ast.Store()), iter=a,
+                                                            body=[], orelse=[]), c))
+                    return
                 if not (isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range"
                         and 1 <= len(a.args) <= 3 and not a.keywords and "range" not in self.shadow):
                     self.rep.error(c, "aot/builtin", n, "`list()` is only supported as `list(range(...))`, `list(r)` "
@@ -928,6 +939,10 @@ class _Checker:
                         self.expr(a)
                 return
             elif n == "dict":
+                if len(c.args) == 1 and not c.keywords and _is_view_call(c.args[0]) \
+                        and c.args[0].func.attr == "items":                       # type: ignore[attr-defined]
+                    self.expr(c.args[0].func.value)         # type: ignore[attr-defined]
+                    return                  # #443 S2: `dict(d.items())`, a copy (the front end checks d is a dict)
                 if not (len(c.args) == 1 and isinstance(c.args[0], ast.Name) and not c.keywords):
                     self.rep.error(c, "aot/builtin", n, "`dict()` is only supported as `dict(d)` of a dict in the AOT "
                                    "mode")

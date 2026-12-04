@@ -381,7 +381,7 @@ from .ir import (
     DictClear, DictCompare, DictContains, DictCopy, DictDelete, DictDisplay, DictGet, DictLen, DictPop, DictSetDefault,
     DictPopItem, DictStore, DictStr, DictUpdate, ForDict, DictListDisplay, DictListIndex, DictListLen, DictListStore,
     ForDictList, KeyTuple, SetAdd, SetCompare, SetDisplay, SetOp, SetRemove, DictHasValue, DictHasItem, DictViewStr,
-    DictView, SetFromList,
+    DictView, SetFromList, DictKeys,
 )
 
 DA = "verify/definite-assignment"
@@ -735,7 +735,7 @@ class _Checker:
     def dict_kinds(self, e: object) -> ir.DictKinds | None:
         """The key and value types of the DICT expression `e` (already checked), or None after an error."""
         cls = type(e)
-        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList):
+        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList, DictKeys):
             return e.kinds if self.good_kinds(e.kinds) else None
         if cls is SetOp:
             return self.dict_kinds(e.left)
@@ -855,6 +855,15 @@ class _Checker:
         self.result(e, Type.DICT)
         return e
 
+    def e_DictKeys(self, e: DictKeys, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose keys are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictKeys")
+            if e.kinds != (kinds[0], Type.NONE):
+                self.error(TYPE, f"DictKeys of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
     def e_SetDisplay(self, e: SetDisplay, state: _State) -> ir.Expr:
         if not isinstance(e.elements, tuple):
             self.error(STRUCTURE, "SetDisplay has a tuple of elements")
@@ -880,7 +889,7 @@ class _Checker:
         a, ka = self.set_operand(e.left, state, "the left operand of a set comparison")
         b, kb = self.set_operand(e.right, state, "the right operand of a set comparison")
         self.dict_same(kb, ka, "the right operand of a set comparison")
-        if e.op not in ("<=", "<", ">=", ">", "disjoint"):
+        if e.op not in ("<=", "<", ">=", ">", "disjoint", "==", "!="):
             self.error(STRUCTURE, f"SetCompare {e.op!r}")
         self.result(e, Type.BOOL)
         return dataclasses.replace(e, left=a, right=b)

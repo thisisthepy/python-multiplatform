@@ -1225,6 +1225,25 @@ static int tpa_set__new_like(const tpa_dict *a, tpa_dict **out)
     return tpa_dict_new(TPA__DKK(a), TPA__DVK(a), 0, out);
 }
 
+/* The keys of the dict `d` as a new set, in the dict's order (what `d.keys()` is as the operand of a set operator). */
+static TPA_UNUSED int tpa_set_from_keys(const tpa_dict *d, tpa_dict **out)
+{
+    tpa_dict *r = NULL;
+    int64_t i;
+    if (tpa_dict_new(TPA__DKK(d), TPA_DV_BOOL, 0, &r)) {
+        return -1;
+    }
+    for (i = 0; i < d->nentries; i++) {
+        const tpa_dict_entry *ep = &d->e[i];
+        if (ep->live && tpa_set_add(r, ep->key, ep->kbool)) {
+            tpa_dict_release(r);
+            return -1;
+        }
+    }
+    *out = r;
+    return 0;
+}
+
 /* `a | b`: a copy of a, then b's elements added (set_or: copy, then update). */
 static TPA_UNUSED int tpa_set_or(const tpa_dict *a, const tpa_dict *b, tpa_dict **out)
 {
