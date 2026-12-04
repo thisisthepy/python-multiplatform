@@ -462,9 +462,16 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     aot=True)` is its verifier); it is off by default and nothing differs from the default mode then."""
     path = Path(path).resolve()
     source = path.read_text()
+    if aot:
+        source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
         aot_entry(tree)
+        for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and isinstance(n.exc.args[0], ast.Constant):
+                        n.tp_builtin_raise = ("ValueError", n.exc.args[0].value)        # type: ignore[attr-defined]
     info = _module_info(tree)
     if aot:
         info.aot = True
@@ -616,9 +623,12 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     like any function and every statement keeps the line it has in the file. Nothing in the file is
     rewritten: this is a change of the parsed tree. Returns the function, or None when the module does
     not end in such a block."""
-    if not tree.body or not is_main_guard(tree.body[-1]) or tree.body[-1].orelse:     # type: ignore[attr-defined]
+    at = len(tree.body) - 1
+    while at > 0 and isinstance(tree.body[at], ast.FunctionDef) and tree.body[at].name.startswith("_tpeq_"):
+        at -= 1                                         # (the helpers of `aot_eq_helpers` follow the guard)
+    if not tree.body or not is_main_guard(tree.body[at]) or tree.body[at].orelse:     # type: ignore[attr-defined]
         return None
-    block = tree.body[-1]
+    block = tree.body[at]
     assert isinstance(block, ast.If)
     returns = ast.Constant(value=None)
     fn = ast.FunctionDef(
@@ -631,8 +641,125 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     ast.copy_location(returns, block)
     ast.copy_location(fn, block)
     fn.end_lineno, fn.end_col_offset = block.end_lineno, block.end_col_offset
-    tree.body[-1] = fn
+    tree.body[at] = fn
     return fn
+
+
+# --- AOT mode: a search of a list of instances of a class with __eq__ (#443 S2) --------------------------------------
+
+EQ_HELPERS = ("contains", "index", "count", "remove", "cmp")
+
+
+def eq_helper(kind: str, cls: str) -> str:
+    """The name of the generated module function that searches (`contains`, `index`, `count`, `remove`) or compares
+    (`cmp`) lists of the class `cls`, whose `__eq__` it calls."""
+    return f"_tpeq_{kind}_{cls}"
+
+
+def eq_shape(cls: str, fn: ast.FunctionDef) -> ast.FunctionDef | None:
+    """`fn` when it is `def __eq__(self, other: C) -> bool` of the class `C` (no decorator, no default), else None: the
+    one `__eq__` an AOT program compiles, whose result is a bool by its annotation (the lowering checks the body
+    returns one) so CPython's reflected-operand and NotImplemented rules cannot come into play."""
+    a = fn.args
+    if fn.name != "__eq__" or fn.decorator_list or a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults \
+            or len(a.args) != 2 or a.args[0].annotation is not None:
+        return None
+    ann = a.args[1].annotation
+    named = isinstance(ann, ast.Name) and ann.id == cls
+    quoted = isinstance(ann, ast.Constant) and ann.value == cls
+    ret = fn.returns
+    if not (named or quoted) or not (isinstance(ret, ast.Name) and ret.id == "bool"):
+        return None
+    return fn
+
+
+_EQ_TEMPLATES = {
+    "contains": """
+def {name}(x: {C}, xs: list[{C}]) -> bool:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            return True
+        if item.__eq__(x):
+            return True
+        i += 1
+    return False
+""",
+    "index": """
+def {name}(xs: list[{C}], x: {C}) -> int:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            return i
+        if item.__eq__(x):
+            return i
+        i += 1
+    raise ValueError("list.index(x): x not in list")
+""",
+    "count": """
+def {name}(xs: list[{C}], x: {C}) -> int:
+    n = 0
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            n += 1
+        elif item.__eq__(x):
+            n += 1
+        i += 1
+    return n
+""",
+    "remove": """
+def {name}(xs: list[{C}], x: {C}) -> None:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            del xs[i]
+            return
+        if item.__eq__(x):
+            if i < len(xs):
+                del xs[i]
+            return
+        i += 1
+    raise ValueError("list.remove(x): x not in list")
+""",
+    "cmp": """
+def {name}(a: list[{C}], b: list[{C}]) -> bool:
+    if len(a) != len(b):
+        return False
+    i = 0
+    while i < len(a) and i < len(b):
+        x = a[i]
+        y = b[i]
+        if x is not y:
+            if not x.__eq__(y):
+                return False
+        i += 1
+    return len(a) == len(b)
+""",
+}
+
+
+def aot_eq_helpers(source: str) -> str:
+    """AOT mode: `source` followed by, for every top-level class with an `__eq__` of `eq_shape`, the module functions
+    `eq_helper(kind, C)` CPython's list.__contains__ / index / count / remove and list.__eq__ mean for a list[C]
+    (Objects/listobject.c: each pair identity first, then `item.__eq__(x)`, the length read at every step), as ordinary
+    code at the end of the file, so every pass (the type probes included) sees them as the program's own. A search of a
+    list[C] calls them (`_Lowerer.eq_call`)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    made: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(isinstance(st, ast.FunctionDef) and eq_shape(node.name, st)
+                                                  for st in node.body):
+            for kind in EQ_HELPERS:
+                made.append(_EQ_TEMPLATES[kind].format(name=eq_helper(kind, node.name), C=node.name))
+    return source if not made else source.rstrip("\n") + "\n\n" + "\n".join(made)
 
 
 def fold_constant(node: ast.expr, known: dict[str, int | float | bool]) -> int | float | bool:
@@ -1267,7 +1394,7 @@ def _method_targets(
             if st.decorator_list:
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
-            elif st.name.startswith("__") and not (aot and st.name == "__init__"):
+            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None)):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:
@@ -4011,6 +4138,9 @@ class _Lowerer:
         elif m == "reverse":
             out = ir.ListReverse(array)
         else:
+            eq = self.eq_cls(array)
+            if eq is not None:                                  # #443 S2: a class with __eq__, compared as CPython does
+                return self.take() + [ir.ExprStmt(self.eq_call("remove", eq, [func.value, args[0]], node))]
             out = ir.ListRemove(array, self.list_search_value(array, args[0], node))
         return self.take() + [out]
 
@@ -4019,6 +4149,26 @@ class _Lowerer:
             self.store_effect(array)
         else:
             self.impure = True              # a list[str] changed through a name: an effect, as a store is
+
+    def eq_cls(self, array: str) -> str | None:
+        """The class C when `array` is a list[C] whose `__eq__` is compiled (`eq_shape`), with its search helpers."""
+        if self.list_type(array) != Type.OBJ_LIST:
+            return None
+        cls = self.obj_list_cls(array)
+        return cls if cls is not None and f"{cls}.__eq__" in self.env else None
+
+    def eq_call(self, kind: str, cls: str, args: list[ast.expr], node: ast.AST) -> ir.Expr:
+        """The search `kind` of a list[cls] as the call of its generated helper (`aot_eq_helpers`): evaluated, effects
+        and all, as a call of the program's own function (so `__eq__`'s own prints, stores and raises run in order)."""
+        name = eq_helper(kind, cls)
+        if name not in self.env:
+            raise Skip(node.lineno, f"`{_src(node)}`: the search helper of `{cls}` did not compile")
+        call = ast.Call(func=ast.Name(id=name, ctx=ast.Load()), args=args, keywords=[])
+        for n in (call, call.func):
+            ast.copy_location(n, node)
+        self.hoist_ok = False
+        self.impure = True
+        return self.sub(call) if kind == "remove" else self.value(call)
 
     def list_search_value(self, array: str, node: ast.expr, call: ast.AST) -> ir.Expr:
         if self.list_type(array) == Type.F64_LIST_LIST:
@@ -4071,6 +4221,9 @@ class _Lowerer:
             at = self.list_index_arg(args[0], f"the index of `{array}.pop`") if args else None
             return ir.ListPop(self.list_elem(array), array, at)
         if m in ("index", "count") and len(args) == 1:
+            eq = self.eq_cls(array)
+            if eq is not None:
+                return self.eq_call(m, eq, [func.value, args[0]], node)
             return ir.ListSearch(Type.I64, m, array, self.list_search_value(array, args[0], node))
         raise Skip(line, f"`{_src(node)}`: list.{m}() is not supported in an AOT program yet")
 
@@ -5220,6 +5373,13 @@ class _Lowerer:
             a, b = node.left.id, node.comparators[0].id                      # type: ignore[attr-defined]
             if self.list_type(a) != self.list_type(b):
                 raise Skip(node.lineno, f"`{_src(node)}` compares lists of two types, which an AOT program does not do")
+            eq = self.eq_cls(a)
+            if eq is not None and self.eq_cls(b) == eq:     # #443 S2: `==` / `!=`, identity first, then __eq__
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of `{eq}`, which has no order (CPython raises "
+                                            "TypeError)")
+                same = self.eq_call("cmp", eq, [node.left, node.comparators[0]], node)
+                return ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, same) if isinstance(node.ops[0], ast.NotEq) else same
             if self.list_type(a) == Type.DICT_LIST:     # #443 S2: `==` / `!=`, the dicts by value, identity first
                 if self.name_kinds(a) != self.name_kinds(b):
                     raise Skip(node.lineno, f"`{_src(node)}` compares lists of dicts of two kinds, which an AOT program "
@@ -5240,6 +5400,10 @@ class _Lowerer:
                 and isinstance(node.comparators[0], ast.Name) and self.is_list_name(node.comparators[0].id):
             # tier S2a: `v in a` / `v not in a` of a list[int] / list[str] (a list of float: aot/identity)
             name = node.comparators[0].id
+            eq = self.eq_cls(name)
+            if eq is not None:                                              # #443 S2: a class with __eq__
+                found = self.eq_call("contains", eq, [node.left, node.comparators[0]], node)
+                return ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found) if isinstance(node.ops[0], ast.NotIn) else found
             found: ir.Expr = ir.ListSearch(Type.BOOL, "in", name, self.list_search_value(name, node.left, node))
             if isinstance(node.ops[0], ast.NotIn):
                 found = ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found)
@@ -6250,7 +6414,7 @@ def _falls_through(body: tuple[ir.Stmt, ...]) -> bool:
     if not body:
         return True
     last = body[-1]
-    if isinstance(last, (ir.Return, ir.ReturnTuple)):
+    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Raise)):       # (a Raise: the error a builtin raises)
         return False
     if isinstance(last, ir.If):
         return _falls_through(last.then) or _falls_through(last.orelse)

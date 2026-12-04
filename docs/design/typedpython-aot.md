@@ -540,7 +540,25 @@ reads the dict and the key once, then `d[k]`, then the value, as CPython. A `lis
 counted dicts (the runtime's list of owned references), as a local, a parameter, a return and a field; displays (`[]`
 where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse`, `xs[i]` (the dict itself) and
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
-dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError). Tuple
+dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError).
+
+A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
+`not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
+`PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`
+runs, the item the receiver and the searched value the argument, so a print or a store in `__eq__` and an asymmetric
+`__eq__` give CPython's calls in CPython's order; the list's length is read at every step, `remove` deletes at the
+matched position only while it is still inside the list, and `==` compares the lengths first (no call when they
+differ). The only `__eq__` compiled is `def __eq__(self, other: C) -> bool` (`self` and the result annotated as shown,
+`other` annotated with its own class, a quoted name allowed): the lowering checks the body returns a bool, and a class
+has no base in the AOT mode, so neither the reflected-operand priority of a subclass nor a `NotImplemented` fallback can
+apply. The search is not a runtime function: the front end appends to the module, as ordinary source text,
+the functions `_tpeq_contains_C`, `_tpeq_index_C`, `_tpeq_count_C`, `_tpeq_remove_C`, `_tpeq_cmp_C` for each such class
+(`aot_eq_helpers`, frontend.py) and lowers the search to a call of one, so `__eq__` is a program function every analysis
+sees. Refused with the reason: an `__eq__` of any other shape (`other: object`, no annotation, a result that is not
+declared and proved `bool`, `NotImplemented`), `a == b` or `a in (a, b)` of the instances themselves (an object
+comparison is not a condition), ordering two lists of instances (CPython's TypeError), and every other dunder method.
+
+Tuple
 keys follow (`dict[tuple[int, str], V]`, elements int, str or bool): a key tuple is a counted runtime tuple made from
 its elements in order (`d[a, b]`, `d[t]`, `t in d`, `get` / `pop` / `setdefault`), with CPython's equality and repr
 (`(1, 'a')`, `KeyError: (5, 0)`); a loop or `popitem` binds the key to a tuple name (split into its element locals, as
