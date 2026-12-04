@@ -344,9 +344,8 @@ class _Gen:
                 if self.cls_analysis.is_cyclic(fd.cls):
                     return f"cyclic"
                 for g in c.field_decls:
-                    why = ok(g, depth + 1)
-                    if why is not None:
-                        return f"an instance of `{fd.cls}` holding {why}"
+                    if g.type not in (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES):
+                        return f"an instance of `{fd.cls}` holding a field `{g.name}` that is not an int, float, bool or str"
                 return None
             return f"a value of the type {fd.type.value}"
 

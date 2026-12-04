@@ -643,8 +643,11 @@ def test_daemon_false_and_a_cyclic_class_inside_a_worker(tmp_path: Path):
 # --- standard output -------------------------------------------------------------------------------------------------
 
 def test_a_print_is_never_torn(tmp_path: Path):
-    """Four threads print 300 lines each of several pieces at once: the lines may come in any order, but each is whole."""
-    threaded_diff(tmp_path, """
+    """Four threads print 300 lines each of several pieces at once: the lines may come in any order, but each is whole.
+    (CPython writes the pieces of one `print(a, b)` separately, so its own lines can tear: the expected multiset is computed
+    here instead of taken from it.)"""
+    _need_cc()
+    src = _write(tmp_path, HEAD + textwrap.dedent("""
         def spam(who: int, n: int) -> None:
             for i in range(n):
                 print("thread", who, "line", i, "of", n, 1.5, True, "end")
@@ -658,7 +661,13 @@ def test_a_print_is_never_torn(tmp_path: Path):
                 t.start()
             for t in ts:
                 t.join()
-    """, sort_stdout=True, status=0)
+    """) + MAIN)
+    exe = aot.build(src, tmp_path / "bin")
+    for _ in range(5):
+        out = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=60)
+        assert out.returncode == 0 and out.stderr == b""
+        want = sorted(f"thread {w} line {i} of 300 1.5 True end".encode() for w in range(4) for i in range(300))
+        assert sorted(out.stdout.splitlines()) == want
 
 
 # --- the generated C of a program without a Thread is what it was ---------------------------------------------------
@@ -782,8 +791,9 @@ THREAD_SHARE = [
                    "    t = threading.Thread(target=f, args=(d,))\n"),
     ("call_result", "def mk() -> list[int]:\n    return [1]\n\n\ndef f(xs: list[int]) -> None:\n    pass\n\n\n"
                     "def main() -> None:\n    t = threading.Thread(target=f, args=(mk(),))\n"),
-    ("fresh_list_of_lists", "def f(xs: list[list[int]]) -> None:\n    pass\n\n\ndef main() -> None:\n    row: list[int] = [1]\n"
-                            "    t = threading.Thread(target=f, args=([row, row],))\n"),
+    ("fresh_list_of_instances", "class C:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
+                                "def f(cs: list[C]) -> None:\n    pass\n\n\ndef main() -> None:\n"
+                                "    t = threading.Thread(target=f, args=([C(1), C(2)],))\n"),
     ("fresh_instance_holding_a_list", "class C:\n    xs: list[int]\n\n    def __init__(self, xs: list[int]) -> None:\n"
                                       "        self.xs = xs\n\n\ndef f(c: C) -> None:\n    pass\n\n\ndef main() -> None:\n"
                                       "    row: list[int] = [1]\n    t = threading.Thread(target=f, args=(C(row),))\n"),
