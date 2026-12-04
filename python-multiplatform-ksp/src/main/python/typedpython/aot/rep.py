@@ -202,6 +202,9 @@ class Representation:
         self.fns = {f.name: f for f in module.functions}
         self.reps = {f.name: FunctionReps(name=f.name) for f in module.functions}
         self.field_reps: dict[tuple[str, str], str] = {}
+        # tier S3d: an exception class shares the layout of its fields with its base class (a pointer of the base class reads
+        # a subclass object), so a field name is TAGGED in every exception class once it is in one
+        self.exc_classes = tuple(c.name for c in module.classes if c.is_exc)
         # the sound re-proof (module docstring): id of a node of `module` -> proved under intervals of unbounded ints
         self.proofs: dict[int, bool] = {}
         # the groups of `list[int]` names (module docstring "Lists of ints")
@@ -227,6 +230,11 @@ class Representation:
     def field(self, cls: str, fname: str) -> str:
         if self.strict:
             return RAW
+        return self._freps(cls, fname)
+
+    def _freps(self, cls: str, fname: str) -> str:
+        if cls in self.exc_classes:
+            return TAGGED if any(self.field_reps.get((c, fname)) == TAGGED for c in self.exc_classes) else RAW
         return self.field_reps.get((cls, fname), RAW)
 
     def field_list_big(self, cls: str, fname: str) -> bool:
@@ -571,7 +579,7 @@ class Representation:
         if isinstance(e, ir.RangeIndex):                   # (tier S2c) a position below the range's length
             return RAW if self._of(r, e.length) == RAW else TAGGED
         if isinstance(e, ir.FieldGet):
-            return self.field_reps.get((e.cls, e.field), RAW)
+            return self._freps(e.cls, e.field)
         if isinstance(e, (ir.ArgvInt, ir.FloatToInt, ir.StrToInt, ir.MathCall, ir.StrParseInt)):
             return TAGGED
         if isinstance(e, ir.Call):
@@ -677,7 +685,7 @@ class Representation:
                         changed |= self.creation((f.name, n.target), n.value, r, cur)
                 elif isinstance(n, ir.FieldSet):
                     if n.value.type is Type.I64 and self._of(r, n.value) == TAGGED:
-                        if self.field_reps.get((n.cls, n.field), RAW) != TAGGED:
+                        if self._freps(n.cls, n.field) != TAGGED or self.field_reps.get((n.cls, n.field)) != TAGGED:
                             self.field_reps[(n.cls, n.field)] = TAGGED
                             changed = True
                 elif isinstance(n, (ir.StoreIndex, ir.ListAppend, ir.ListInsert)):     # (tier S2a: append, insert)

@@ -150,6 +150,32 @@ typedef int64_t tpa_rc_t;
 #define TPA_SystemExit 17
 
 struct tpa_str;
+/* Tier S3d: the head every user exception object starts with (the generated struct of an exception class is
+ * `{ rc; xdtor; <str text>; <int64 argk>; fields... }`, a base class's fields first): the reference count, the destructor
+ * of the object's own class (a pointer of a base class may hold a subclass object), the `str(e)` text and how CPython built
+ * the arguments (`tpa_exc_t.argk`). */
+typedef struct {
+    tpa_rc_t rc;
+    void (*xdtor)(void *);
+    struct tpa_str *text;
+    int64_t argk;
+} tpa_exc_hdr;
+
+static inline void tpa_exc_obj_release(void *o)
+{
+    tpa_exc_hdr *h = (tpa_exc_hdr *)o;
+    if (h != NULL && TPA_RC_DEC_IS_ZERO(h)) {
+        h->xdtor(h);
+    }
+}
+
+#if defined(TPA_EXC_USER_NAMES)
+/* the user exception classes of the program, by class id 18 and up: bare names and CPython's qualified names */
+static const char *const tpa_exc_user_names[] = { TPA_EXC_USER_NAMES };
+static const char *const tpa_exc_user_quals[] = { TPA_EXC_USER_QUALS };
+#define TPA_EXC_USER_N ((int)(sizeof tpa_exc_user_names / sizeof tpa_exc_user_names[0]))
+#endif
+
 typedef struct {
     int kind;
     char msg[1024];          /* 1024: the invalid-literal message of int() keeps up to 200 characters of a repr, 4 bytes each */
@@ -162,6 +188,9 @@ typedef struct {
      * UnicodeDecodeError, five constructor arguments). */
     int argk;
     struct tpa_str *rtext;   /* owned; only with argk 4 */
+    /* Tier S3d: the object of a program `raise` of a user exception class (an owned reference, NULL for every runtime
+     * error and every built-in class). `text` and `argk` are then also its own fields. */
+    void *obj;
 } tpa_exc_t;
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
@@ -191,7 +220,23 @@ static inline const char *tpa_exc_name(int kind)
     case TPA_MemoryError: return "MemoryError";
     case TPA_SystemExit: return "SystemExit";
     }
+#if defined(TPA_EXC_USER_NAMES)
+    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
+        return tpa_exc_user_quals[kind - 18];
+    }
+#endif
     return "SystemError";
+}
+
+/* `type(e).__name__` and the name `repr(e)` shows: the bare class name (the qualified one is the uncaught line's). */
+static inline const char *tpa_exc_short_name(int kind)
+{
+#if defined(TPA_EXC_USER_NAMES)
+    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
+        return tpa_exc_user_names[kind - 18];
+    }
+#endif
+    return tpa_exc_name(kind);
 }
 
 /* Gives up the text of a program raise (the next raise or the library's next call replaces the record). */
@@ -204,6 +249,29 @@ static inline void tpa_exc_clear_text(void)
     if (tpa_exc.rtext != NULL) {
         tpa_exc_text_drop(tpa_exc.rtext);
         tpa_exc.rtext = NULL;
+    }
+    if (tpa_exc.obj != NULL) {                   /* tier S3d: the record's reference to an exception object */
+        void *o = tpa_exc.obj;
+        tpa_exc.obj = NULL;
+        tpa_exc_obj_release(o);
+    }
+}
+
+/* Tier S3d: a handler that binds takes the object out of the record (it owns the reference then). */
+static inline void *tpa_exc_take_obj(void)
+{
+    void *o = tpa_exc.obj;
+    tpa_exc.obj = NULL;
+    return o;
+}
+
+/* Tier S3d: a re-raise puts the handler's object (a new reference of its own) back into the record. */
+static inline void tpa_exc_set_obj(void *o)
+{
+    if (o != NULL) {
+        tpa_exc_hdr *h = (tpa_exc_hdr *)o;
+        TPA_RC_INC(h);
+        tpa_exc.obj = o;
     }
 }
 

@@ -884,6 +884,10 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if isinstance(f, ast.Name) and f.id in (aotexc.SETARGS, aotexc.EXC_TAKE):     # tier S3d: written by aotexc.desugar
+            for a in c.args[2:] if f.id == aotexc.SETARGS else ():
+                self.expr(a)
+            return
         if isinstance(f, ast.Attribute) and f.attr == "join" and len(c.args) == 1 and not c.keywords \
                 and isinstance(c.args[0], ast.GeneratorExp):
             self.reduced_generators.add(id(c.args[0]))  # tier S2c: `sep.join(gen)`, the list it joins
@@ -1375,6 +1379,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
+        rep.error(line, rule, name, message)
     program = Program(entry, entry.name, source, tree, realtime=marked)
 
     # -- module level

@@ -364,7 +364,7 @@ from .ir import (
     ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
-from .ir import ExcBind, Handler, Reraise, Try          # tier S3b
+from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
@@ -455,6 +455,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
                         StrMethod, StrListDisplay, StrListLen, StrListIndex,
                         StrNarrow, ListPop, ListSearch, ListStr, ListCompare, ListConcat, ListRepeat, ListSlice,
                         ObjListDisplay, ObjListLen, ObjListIndex, TupleIndex,  # tier S2a
+                        ExcObj,                                                # tier S3d
                         *ir.DICT_EXPRS})                                       # tier S2b
 # Nodes whose OBJ result is a new reference (ir.py "ownership": Box, Global, GetAttr, CallObject,
 # OBJ BinOp, Tuple), plus reads of an OBJ local (the local owns its reference; the back end increfs or
@@ -463,7 +464,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString,
-                            ObjListIndex, ListPop})      # (tier S2a: a new reference to an item of a list[C])
+                            ObjListIndex, ListPop, ExcObj})      # (tier S2a: a new reference to an item of a list[C])
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
@@ -2842,7 +2843,7 @@ class _Checker:
             ranges = h.ranges
             if not (isinstance(ranges, tuple) and ranges and all(
                     isinstance(r, tuple) and len(r) == 2 and all(type(x) is int for x in r) and r[0] >= 1 and r[1] >= 1
-                    and r[0] + r[1] - 1 <= len(aotexc.CLASSES) for r in ranges)):
+                    and r[0] + r[1] - 1 <= aotexc.max_id() for r in ranges)):
                 self.error(STRUCTURE, f"Handler ranges {ranges!r} are not (class id, size) pairs of the class table")
             self.facts = {k: v for k, v in base_facts.items() if k not in killed}
             self.refine = {k: v for k, v in base_refine.items() if k not in killed}
@@ -2874,9 +2875,24 @@ class _Checker:
                 self.error(TYPE, f"Reraise of '{name}', which is not a declared {want.value} local")
             elif state is not None and name not in state:
                 self.error(STRUCTURE, f"Reraise reads '{name}' before it is assigned")
+        if s.obj is not None and state is not None and s.obj not in state:
+            self.error(STRUCTURE, f"Reraise reads '{s.obj}' before it is assigned")
         return s, None
 
+    def e_ExcObj(self, e: ExcObj, state: _State) -> ir.Expr:
+        if not self.known_class(e.cls, "ExcObj") or not self.classes[e.cls].is_exc:
+            self.error(CLASS, f"ExcObj of '{e.cls}', which is not an exception class")
+        self.result(e, Type.OBJ)
+        return e
+
     def s_Raise(self, s: Raise, state: _State):
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            obj = self.expr(s.obj, state)
+            if self.known_class(s.kind, "Raise") and not self.classes[s.kind].is_exc:
+                self.error(CLASS, f"Raise of '{s.kind}', which is not an exception class")
+            if getattr(obj, "type", None) is not Type.OBJ:
+                self.error(TYPE, f"the object of raise {s.kind} is a {getattr(obj, 'type', None)}")
+            return dataclasses.replace(s, obj=obj), None
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
         if s.value is not None:             # tier S3a: the program's `raise C(arg)`

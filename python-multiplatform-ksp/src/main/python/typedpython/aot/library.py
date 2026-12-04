@@ -1320,6 +1320,8 @@ def _c_text(g, bodies: list[list[str]], exports: list[_Export], p: str) -> str:
         "#endif",
         # tier S2a: a list kind the library resizes internally (never one that crosses the boundary: aot/library-resize)
         *[f"#define TPA_GROW_{k.upper()} 1" for k in g.grown_kinds()],
+        # tier S3d: a user exception class of the library is `module.Class` in `last_error` (CPython's qualified name)
+        *emit_mod.exc_names_defs(g.module, Path(g.program.rel).stem),
         '#include "tp_aot.h"',
         "@INT@",
         *emit_mod.FP_CONTRACT_PRAGMA,
@@ -1332,8 +1334,10 @@ def _c_text(g, bodies: list[list[str]], exports: list[_Export], p: str) -> str:
     out += [f"typedef tpa_obj_list {p}_{k};" for k in _nested_kinds_used(exports)]     # ABI version 4
     out += [f"typedef tpa_str_list {p}_{k};" for k in _str_lists_used(exports)]     # ABI version 5 (6: str_opt_list)
     out += g.emit_str_lits()            # tier S1: the immortal literals of the functions' str values
+    out += g.emit_class_decls() + g.emit_region_decls() + g.obj_list_wrappers()   # tier S3d: the program's exception classes
     out += [g.prototype(f) for f in g.fns.values()]
     out.append("")
+    out += g.emit_class_ctors()
     for b in bodies:
         out += [*b, ""]
     for e in exports:
@@ -1766,6 +1770,8 @@ class _Plan:
     def emit(self, proved: ir.Module, program) -> tuple[str | None, list[Finding]]:
         rel = program.rel
         names = {f.name for f in proved.functions if f.name in self.reachable}
+        exc = {c.name for c in proved.classes if c.is_exc}              # tier S3d: an exception class's methods and `__init__`
+        names |= {f.name for f in proved.functions if "." in f.name and f.name.partition(".")[0] in exc}
         bodies = program.bodies()
         found: list[Finding] = []
         for f in proved.functions:

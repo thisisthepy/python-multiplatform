@@ -1066,6 +1066,9 @@ class Raise(Stmt):
     value: Expr | None = None
     repr_value: bool = False
     raw: bool = False       # tier S3b: the argument is not a str (an `assert` message that is a number), so `repr(e)` shows its text
+    # Tier S3d: `raise E(...)` of a user exception class `E` (`kind`): the object (a class local of an `is_exc` class); its
+    # text and argument kind are its hidden fields. The record takes a reference to it.
+    obj: Expr | None = None
 
 
 @dataclass(frozen=True)
@@ -1116,6 +1119,15 @@ class Reraise(Stmt):
     cls: str
     argk: str
     rtext: str
+    obj: str | None = None   # tier S3d: the hidden object local the handler took (None: the program has no user exception)
+
+
+@dataclass(frozen=True)
+class ExcObj(Expr):
+    """Tier S3d, first statement of a handler that binds: the pending exception's object (a user exception class instance,
+    or NULL for a runtime error) as an owned reference of class `cls`; the record gives it up. Type OBJ."""
+
+    cls: str
 
 
 @dataclass(frozen=True)
@@ -2110,6 +2122,10 @@ class ClassDecl:
     # freeing a region would skip the finalizer.
     has_del: bool = False
     field_decls: tuple[FieldDecl, ...] = ()
+    # Tier S3d (AOT): a user exception class: its objects start `{rc, destructor, text, argk}`, are released through the
+    # destructor stored in the object, and `exc_id` is its class id (0 for the pseudo class of a handler's object slot).
+    is_exc: bool = False
+    exc_id: int = 0
 
 
 @dataclass(frozen=True)

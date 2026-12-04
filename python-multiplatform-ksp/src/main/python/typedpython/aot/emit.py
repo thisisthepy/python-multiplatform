@@ -415,6 +415,8 @@ class _Gen:
             if self.gc_class(decl.name):
                 out.append("    tpa_gc_head gc;")
             out.append("    tpa_rc_t rc;")
+            if decl.is_exc:                          # tier S3d: released through its own destructor (tp_aot.h `tpa_exc_hdr`)
+                out.append("    void (*xdtor)(void *);")
             for fd in decl.field_decls:
                 ft = self.field_ctype(decl.name, fd)
                 sep = "" if ft.endswith("*") else " "
@@ -429,6 +431,24 @@ class _Gen:
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
+            if decl.is_exc:
+                # tier S3d: an exception object is counted and acyclic; its release runs the destructor stored in the object
+                # (a pointer of a base class may hold a subclass object), which releases every field of the object's class
+                out.append(f"static void tpa_cls_{mc}_dtor(void *v) TPA_UNUSED;")
+                out.append(f"static void tpa_cls_{mc}_dtor(void *v)")
+                out.append("{")
+                out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;")
+                for fd in decl.field_decls:
+                    self._emit_field_release(out, "    ", decl.name, fd)
+                out.append("    free(p);")
+                out.append("}")
+                out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p)")
+                out.append("{")
+                out.append("    if (p == NULL) return;")
+                out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
+                out.append("    p->xdtor(p);")
+                out.append("}")
+                continue
             tf = self.cls_analysis.tail_field.get(decl.name)
             # review of #508, F1: a class with a field of a class type releases it by a call, which nests; its
             # release counts the depth and parks the object past TPA_TRASH_LIMIT (`tpa_trash_*`, tp_aot.h), the
@@ -633,6 +653,8 @@ class _Gen:
             out.append("        return -1;")
             out.append("    }")
             out.append("    obj->rc = 1;")
+            if decl.is_exc:
+                out.append(f"    obj->xdtor = tpa_cls_{mc}_dtor;")
             if self.gc_class(decl.name):
                 out.append(f"    tpa_gc_track(&obj->gc, &tpa_cls_{mc}_gc_type);")
             for fd in decl.field_decls:
@@ -2776,6 +2798,12 @@ class _Fn:
         self.emit(f"if (tpa_time_sleep({v}) != 0) {{ {self.fail()} }}")
 
     def st_Raise(self, s: ir.Raise) -> None:
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            decl = self.g.cls_analysis.classes.get(s.kind)
+            obj = self.ev(s.obj)
+            self.emit(f"tpa_raise_obj({decl.exc_id if decl is not None else 0}, {obj});")
+            self.emit(self.fail())
+            return
         if s.value is not None:             # tier S3a: `raise C(arg)`: the text is str(arg), repr(arg) for a KeyError
             text = self.str_of(s.value, s.repr_value)
             self.emit(f"tpa_raise_str(TPA_{s.kind}, {text});")
@@ -2827,9 +2855,17 @@ class _Fn:
             r = self.pstr(f"tpa_exc_type_name({k}, @)")
             self.emit(f"tpa_str_set(&v_{mangle(s.name)}, {r});")
 
+    def ev_ExcObj(self, e: ir.ExcObj) -> str:
+        mc = mangle(e.cls)
+        t = self.oslot(e.cls)
+        self.emit(f"tpa_cls_{mc}_release({t}); {t} = (tpa_cls_{mc} *)tpa_exc_take_obj();")
+        return t
+
     def st_Reraise(self, s: ir.Reraise) -> None:
         self.g.uses_str = True
         self.emit(f"tpa_exc_reraise(v_{mangle(s.cls)}, v_{mangle(s.argk)}, v_{mangle(s.text)}, v_{mangle(s.rtext)});")
+        if s.obj is not None:
+            self.emit(f"tpa_exc_set_obj((void *)v_{mangle(s.obj)});")
         self.emit(self.fail())
 
     def st_SysExit(self, s: ir.SysExit) -> None:
@@ -4274,6 +4310,21 @@ FP_CONTRACT_PRAGMA: tuple[str, ...] = (
 )
 
 
+def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
+    """Tier S3d: the names of the user exception classes by class id (`tp_aot.h` reads them): `TPA_EXC_USER_NAMES` the bare
+    names (`type(e).__name__`, `repr(e)`) and `TPA_EXC_USER_QUALS` CPython's qualified names (the uncaught line and a
+    library's `last_error`: a class of the entry module is bare, a class of an imported module is `module.Class`)."""
+    named = {c.exc_id: c.name for c in module.classes if c.is_exc and c.exc_id > 0}
+    if not named:
+        return []
+    q = (qualifier + ".") if qualifier else ""
+    ids = range(min(named), max(named) + 1)
+    first = min(named)
+    assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
+    return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{named.get(i, "SystemError")}"' for i in ids),
+            "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{q}{named.get(i, "SystemError")}"' for i in ids)]
+
+
 def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
          alloc_plan: AllocPlan | None = None) -> tuple[str | None, list[Finding]]:
     """The C text of the module and no findings, or None and the findings (every finding of every
@@ -4299,8 +4350,11 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         "/* Generated by typedpython.aot (SPEC N-17, #448). No interpreter header, no interpreter API. */",
         # tier S2a: a list kind whose length the program changes takes the growable layout (none: the C as before)
         *[f"#define TPA_GROW_{k.upper()} 1" for k in g.grown_kinds()],
+        *exc_names_defs(module, ""),
         '#include "tp_aot.h"',
     ]
+    if any(c.is_exc for c in module.classes):
+        g.uses_str = True                         # tier S3d: the hidden `text` field of an exception object is a str
     if needs_int_runtime(body_text) or g.uses_str:
         out.append('#include "tp_aot_int.h"')
     if g.uses_str:
@@ -4382,6 +4436,8 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
     reachable = dataclasses.replace(module, functions=tuple(f for f in module.functions if f.name in names))
     g = _Gen(reachable, program, strict_int)
     g.library = True                    # ABI version 5: a list of str's keyed sort goes through its pin
+    if any(c.is_exc for c in module.classes):
+        g.uses_str = True               # tier S3d: the hidden `text` field of an exception object is a str
     bodies: list[list[str]] = []
     for f in g.fns.values():
         fn = _Fn(g, f)

@@ -725,7 +725,7 @@ def test_refusals(tmp_path: Path, body: str, rule: str, line: int):
     assert any(r == rule for _, r in found), found
 
 
-def test_a_user_exception_class_is_refused_in_an_except_clause_for_now(tmp_path: Path):
+def test_a_user_exception_class_compiles_in_an_except_clause_since_s3d(tmp_path: Path):
     src = _write(tmp_path, """
 class MyError(Exception):
     pass
@@ -745,9 +745,7 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 """)
-    with pytest.raises(aot.AotError) as raised:
-        aot.generate(src)
-    assert {f.rule for f in raised.value.findings} & {"aot/exc-type", "aot/exception", "aot/inheritance"}
+    assert "MyError" in aot.generate(src)               # (test_aot_tier_s3d.py runs the classes against CPython)
 
 
 def test_default_mode_is_unaffected(tmp_path: Path):
