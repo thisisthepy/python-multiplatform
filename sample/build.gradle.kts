@@ -480,7 +480,15 @@ val nativeImageJavaLauncher = javaToolchains.launcherFor {
 val nativeImageOutputDir = layout.buildDirectory.dir("native/nativeCompile")
 
 pythonBindings {
-    nativeImageDirectory.set(nativeImageOutputDir)
+    // The AWT-free image is the fork plugin's packageNativeImage output (build/compose/native-image/main),
+    // and the CPython prefix goes beside it there; otherwise beside nativeCompile's image.
+    nativeImageDirectory.set(if (awtFreeImage) layout.buildDirectory.dir("compose/native-image/main") else nativeImageOutputDir)
+}
+
+// packageNativeImage empties its output directory first, so the prefix is staged after it.
+if (awtFreeImage) {
+    tasks.matching { it.name == "packageNativeImage" }.configureEach { finalizedBy("stageNativeImagePythonHome") }
+    tasks.matching { it.name == "stageNativeImagePythonHome" }.configureEach { mustRunAfter("packageNativeImage") }
 }
 
 val nativeCompile by tasks.registering(Exec::class) {
