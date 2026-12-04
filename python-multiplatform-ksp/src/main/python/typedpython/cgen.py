@@ -1544,6 +1544,17 @@ class _FnGen:
         self.osr_sites: dict[int, ir.Resume] = {}
         self.osr_ctx: list[tuple[int, str, str, int]] = []   # enclosing ForRange: (site, var, stop, step)
         self.osr = self._osr_plan()
+        # SPEC N-12c step 1 (#440): a host's OBJ locals are region locals (`t = make(d); ... check(t)`),
+        # proved by the verifier: each holds a region pointer, owns one region variable (reset at each
+        # assignment, freed on every exit by tp_exit) and is read only as a consumer's region argument
+        self.rlocals: dict[str, str] = {}
+        if self.host:
+            for name, t in f.locals.items():
+                if t is Type.OBJ and name not in self.virtual:
+                    self.rlocals[name] = f"tp_rgl{len(self.rlocals)}"
+            if self.rlocals and (self.osr or f.entry_globals or f.resumes):
+                raise CGenError(f"{f.name}: a region local in a function with a snapshot or continuation")
+            self.rgs.extend(self.rlocals.values())
         # #414: a call that runs under the epoch is not a snapshot holder for its entry globals (`snapshot`):
         # its polls run the eval breaker (leader decision 2026-11-15) and a moved epoch deopts the whole
         # call there (it is pure), so it needs no OSR-style exit
@@ -1613,7 +1624,7 @@ class _FnGen:
     def _own_release_all(self) -> list[str]:
         if self.rmode:                       # region pointers are not counted references
             return []
-        objs = [_ident("l", n) for n, t in self.types.items() if t is Type.OBJ]
+        objs = [_ident("l", n) for n, t in self.types.items() if t is Type.OBJ and n not in self.rlocals]
         objs += [n for ct, n in self.temps if ct == "PyObject *"]
         out = [f"    tp_release(&{n});" for n in objs]
         ints = [_ident("l", n) for n, t in self.types.items() if t is Type.INT]
@@ -1945,8 +1956,8 @@ class _FnGen:
             if self.rmode:
                 return self._rcall(e)
             if self.host and callee.returns is not Type.OBJ and any(
-                    isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ
-                    for a in e.args):
+                    (isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ)
+                    or (isinstance(a, ir.Local) and a.name in self.rlocals) for a in e.args):
                 return self._host_call(e)
         if len(e.args) != len(callee.params):
             raise CGenError(f"{self.f.name}: Call of {e.function} with {len(e.args)} args")
@@ -2529,6 +2540,9 @@ class _FnGen:
             if p.type is not Type.OBJ:
                 args.append(self.ev(a))
                 continue
+            if isinstance(a, ir.Local) and a.name in self.rlocals:
+                args.append(_ident("l", a.name))         # a region local: its region stays open
+                continue
             if not (isinstance(a, ir.Call) and a.function in self.mg.rvariants):
                 raise CGenError(f"{self.f.name}: region argument of {e.function} is not a producer call")
             rg = f"tp_rg{len(self.rgs)}"
@@ -2548,6 +2562,24 @@ class _FnGen:
             self.emit(f"tp_region_end(&{rg});")
         self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
         return out
+
+    def _assign_rlocal(self, s: ir.Assign) -> None:
+        """`t = make(...)` of a region local (SPEC N-12c step 1): the producer's arguments are evaluated
+        first (they may read the old tree through a consumer), then the local's region is ended (counted)
+        and reopened, which rewinds its chunks, and the producer builds the new tree in it. The old
+        pointer is never read again: every read of `t` is after this assignment (verifier)."""
+        a = s.value
+        if not (isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ):
+            raise CGenError(f"{self.f.name}: region local {s.target} is not assigned a producer call")
+        rg = self.rlocals[s.target]
+        pargs = [self.ev(x) for x in a.args]
+        lt = _ident("l", s.target)
+        self.emit(f"tp_region_end(&{rg});")
+        self.emit(f"tp_region_open(&{rg});")
+        self.emit(f"{lt} = NULL;")
+        self.emit(f"tp_s = {_ident('tp_rimpl', a.function)}(tp_module, tp_ts, tp_t, &{rg}"
+                  f"{''.join(', ' + x for x in pargs)}, &{lt});")
+        self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
 
     def _class(self, name: str) -> int:
         self.mg.cls(self.f.name, name)
@@ -2811,6 +2843,9 @@ class _FnGen:
             return
         if s.target in self.virtual:
             self._assign_virtual(s)
+            return
+        if s.target in self.rlocals:
+            self._assign_rlocal(s)
             return
         t = self.types.get(s.target)
         if t is None:
@@ -3674,7 +3709,7 @@ class _FnGen:
             if name in params and (t is not Type.OBJ or self.rmode):
                 continue
             init = "NULL" if t is Type.OBJ else "{0, NULL}" if t is Type.INT else "0"
-            ct = "tp_rptr" if self.rmode and t is Type.OBJ else _CT[t]
+            ct = "tp_rptr" if (self.rmode or name in self.rlocals) and t is Type.OBJ else _CT[t]
             out.append(f"    {ct}{'' if ct.endswith('*') else ' '}{_ident('l', name)} = {init};")
         for ct, n in self.temps:
             init = ("NULL" if ct in ("PyObject *", "tp_rptr") else "{0}" if ct in _CT_ARRAY_REV

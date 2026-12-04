@@ -3959,9 +3959,46 @@ class _RegionScan:
         self.ptr: dict[str, str | None] = {}            # consumer: pointer parameter / local -> class
         self.scalars = {p.name: p.type for p in fn.params if isinstance(p, Param)}
         self.scalars.update(fn.locals)
+        # SPEC N-12c step 1 (#440): a host's OBJ locals are region locals (`t = make(d); ... check(t)`):
+        # local -> its producers; `defined` is the set definitely assigned at the statement being scanned
+        self.rlocals: dict[str, set[str]] = {}
+        self.defined: set[str] = set()
 
     def fail(self) -> None:
         self.ok = False
+
+    def lfail(self) -> None:
+        """A refusal of the region-local rule (SPEC N-12c step 1): kept apart so a mutation test can
+        disable exactly this rule."""
+        self.fail()
+
+    def init_rlocals(self) -> None:
+        """A host's OBJ local is a region local only when every assignment to it is a plain `Assign` of a
+        producer `Call` (one class for all of them) and the function holds no snapshot, no continuation
+        and no virtual object (no path can write it back to an interpreter frame). Its reads are checked
+        where they appear: only as the region argument of a consumer call, after a definite assignment."""
+        fn = self.fn
+        objs = [n for n, t in fn.locals.items() if t is Type.OBJ]
+        if not objs:
+            return
+        if self.role != "h" or fn.entry_globals or fn.resumes or fn.virtual:
+            self.lfail()
+            return
+        for n in objs:
+            self.rlocals[n] = set()
+        for st in _nodes(fn.body):
+            if type(st) is Assign and st.target in self.rlocals:
+                v = st.value
+                if type(v) is Call and v.function in self.P and v.type is Type.OBJ and not v.redo \
+                        and len(v.args) == len(self.funcs[v.function].params):
+                    self.rlocals[st.target].add(v.function)
+                else:
+                    self.lfail()
+            elif isinstance(st, ir.Stmt) and getattr(st, "target", None) in self.rlocals:
+                self.lfail()                     # bound by anything but an Assign (a loop variable, ...)
+        for n, ps in self.rlocals.items():
+            if len({self.P[p] for p in ps}) != 1:
+                self.lfail()                     # never assigned, or producers of two classes
 
     def field_kind(self, cls: str, field: str):
         lay, cd = self.R.get(cls), self.cds.get(cls)
@@ -4068,6 +4105,12 @@ class _RegionScan:
                         ok, c = self.ptrclass(a)
                         if not (ok and c == p.cls):
                             self.fail()
+                    elif (self.role == "h" and type(a) is Local and a.name in self.rlocals
+                          and a.type is Type.OBJ and self.rlocals[a.name]
+                          and {self.P[x] for x in self.rlocals[a.name]} == {p.cls}):
+                        if a.name not in self.defined:
+                            self.lfail()         # read before a definite assignment
+                        self.sites.extend((x, e.function) for x in sorted(self.rlocals[a.name]))
                     elif (type(a) is Call and a.function in self.P and self.P[a.function] == p.cls
                           and a.type is Type.OBJ and not a.redo
                           and len(a.args) == len(self.funcs[a.function].params)):
@@ -4124,7 +4167,11 @@ class _RegionScan:
                 self.fail()
             elif t is Assign:
                 target = self.scalars.get(st.target)
-                if target is Type.OBJ:
+                if target is Type.OBJ and st.target in self.rlocals:
+                    for x in st.value.args if type(st.value) is Call else ():
+                        self.sc(x)               # (the shape was checked by init_rlocals)
+                    self.defined.add(st.target)
+                elif target is Type.OBJ:
                     if not self.ptrclass(st.value)[0]:
                         self.fail()
                 elif target in _REGION_SCALARS:
@@ -4133,17 +4180,25 @@ class _RegionScan:
                     self.fail()
             elif t is If:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.then)
+                then = self.defined
+                self.defined = set(before)
                 self.block(st.orelse)
+                self.defined &= then             # definitely assigned after: on both branches
             elif t is While:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before            # the body may run zero times
             elif t is ForRange:
                 if st.par is not None or self.scalars.get(st.var) not in _REGION_SCALARS:
                     self.fail()
                 self.sc(st.start)
                 self.sc(st.stop)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before
             elif t is Return:
                 if st.value is None:
                     self.fail()
@@ -4161,8 +4216,11 @@ class _RegionScan:
             if not isinstance(p, Param) or (p.type not in _REGION_SCALARS and not (
                     p.type is Type.OBJ and self.role == "c" and p.cls is not None)):
                 self.fail()
-        if any(t not in _REGION_SCALARS and not (t is Type.OBJ and self.role == "c")
-               for t in fn.locals.values()):
+        if any(t not in _REGION_SCALARS and t is not Type.OBJ for t in fn.locals.values()):
+            self.fail()
+        if self.role == "h":
+            self.init_rlocals()
+        elif self.role == "p" and any(t is Type.OBJ for t in fn.locals.values()):
             self.fail()
         if (fn.returns is Type.OBJ) != (self.role == "p") or (
                 self.role != "p" and fn.returns not in _REGION_SCALARS):
