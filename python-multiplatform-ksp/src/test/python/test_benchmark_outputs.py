@@ -42,6 +42,9 @@ SIZES = {
     "binary-trees": ("binary_trees.py", "10"),
     "wordfreq": ("wordfreq.py", "100000"),
 }
+# Hot functions that must compile on every build, free-threaded included (#41: nbody's three
+# loops take three or more list parameters, read element by element since #255).
+HOT = {"nbody": {"advance", "energy", "offset_momentum"}}
 
 
 def run_main(module, name: str, size: str) -> str:
@@ -79,9 +82,10 @@ def test_compiled_benchmark_output_equals_the_interpreter(tmp_path, name):
     result = pipeline.compile_module(path, tmp_path / "out")
     compiled = sorted(f.name for f in result.module.functions)
     print(f"\n{name}: compiled {compiled}, skipped {sorted(result.skipped)}")
+    assert HOT.get(name, set()) <= set(compiled), f"{name}: hot functions not compiled"
     if result.extension is None:
-        # nothing compiled (nbody on free-threaded builds until #255): the comparison would be
-        # interpreter against interpreter, so it is reported, not counted as a pass
+        # nothing compiled: the comparison would be interpreter against interpreter, so it is
+        # reported, not counted as a pass
         assert compiled == []
         pytest.skip(f"{name}: no function compiled on this build, nothing to compare")
 
