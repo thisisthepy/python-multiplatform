@@ -292,7 +292,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   proposal), or `RuntimeError(message)`, built once and the same object on every later call. `PyException.kotlinThrowable` is the original Kotlin
   `Throwable` when the Python exception is a `python_multiplatform.KotlinThrowable` proxy (U-2), the same
   instance, and `null` otherwise.
-  `Status: implemented`, `PyExceptionTest.kt`; `toPyObject`: `draft`, `PyExceptionTest.kt`; `kotlinThrowable`: `draft`, `PM/commonTest/.../KotlinThrowableProxyTest.kt`.
+  `Status: implemented`, `PyExceptionTest.kt`; `toPyObject`: `implemented`, `PyExceptionTest.kt`; `kotlinThrowable`: `implemented`, `PM/commonTest/.../KotlinThrowableProxyTest.kt`.
 - **O-3a** (#524, owner 2026-11-22: restore the pre-agent object model and implement its skeleton
   types) A raised Python exception is the Kotlin class of its built-in Python class: every built-in
   exception of CPython 3.15 has a `Py<Name>` class under `ffi.exceptions.errors` whose Kotlin superclass
@@ -303,7 +303,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `PySystemExit.code`, `PyOSError.errno` / `strerror` / `filename`, `PySyntaxError.filename` /
   `lineNumber` / `offset` / `text`, `PyImportError.moduleName` / `path`, `PyNameError.name` and
   `PyAttributeError.name` read the instance's attributes.
-  `Status: draft` (until its CI run), `BuiltinExceptionsTest.kt`.
+  `Status: implemented`, `BuiltinExceptionsTest.kt`, `BuiltinExceptionChainTest.kt`.
 - **O-4** Basic types `PyInt`, `PyFloat`, `PyBool`, `PyString`, `PyNone`, bytes round-trip with Kotlin
   values. `Status: implemented`, `PyBasicTypesTest.kt`, `PyValueBytesConversionTest.kt`.
 - **O-5** Collections implement the Kotlin collection interfaces: `PyList` (`MutableList`, `fromList`,
@@ -345,7 +345,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   setter, deleter, `of`, `withSetter`) and `PyPackage` (`path`, `submodule`, `subpackage`). A
   generator's or coroutine's end is `PyStopIteration` with its return value. With no Stable ABI
   accessors for these types, each member reads the documented Python attribute or calls the Python
-  method. `Status: draft` (until its CI run), `PyGeneratorTest.kt`, `PyCodeTest.kt`, `PyWeakRefTest.kt`,
+  method. `Status: implemented`, `PyGeneratorTest.kt`, `PyCodeTest.kt`, `PyWeakRefTest.kt`,
   `PyDescriptorsTest.kt`, `PyPackageTest.kt`.
 - **O-7** Conversion: `PyValue` with selectable conversion strategies (`withContext`), lazily cached
   snapshots invalidated on demand; buffer-view types and types with no Kotlin counterpart are refused.
