@@ -423,6 +423,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                     reason = f"unknown class: {cls_name}"
                 elif class_analysis.classes[cls_name].is_exc:
                     reason = "exception object"                 # tier S3d: counted, released through its own destructor
+                elif class_analysis.classes[cls_name].native:
+                    reason = "thread object"                    # tier T1a: the runtime holds it (a Lock, a Thread, a carrier)
                 elif f"{cls_name}.__del__" in funcs_by_name:
                     reason = "class defines __del__"
                 elif _has_list_field(class_analysis, cls_name):
@@ -900,6 +902,8 @@ class _RegionAnalysis:
             decl = self.ca.classes.get(c)
             if why is None and decl is not None and decl.is_exc:
                 why = "exception object"                       # tier S3d: the record outlives the function
+            if why is None and decl is not None and decl.native:
+                why = "thread object"                          # tier T1a: the runtime holds it past the function
             if why is not None:
                 self.plan.region_reasons[(self.fn.name, c)] = why
             else:

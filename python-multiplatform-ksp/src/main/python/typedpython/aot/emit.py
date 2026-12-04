@@ -68,6 +68,7 @@ CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
+_NAT = ("lock", "thread")      # tier T1a: the native classes whose objects hold the runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
@@ -257,8 +258,12 @@ class _Gen:
         self.uses_str = False           # tier S1: some function has a str value (links tp_aot_str.h)
         # tier S3c: a program with a `finally` lowers `sys.exit` as a SystemExit that unwinds through the `finally` blocks;
         # a program without one keeps the direct exit (the C is as it was)
-        self.unwind_exit = any(isinstance(n, ir.Try) and n.final for f in module.functions
-                               for s in f.body for n in rep_mod.walk(s))
+        # tier T1a: a program with a Thread lowers it too (a worker's `sys.exit` ends the worker only, the main thread's waits
+        # for the non-daemon threads first)
+        self.threaded = bool(getattr(program, "threads", None))
+        self.native = {c.name: c.native for c in module.classes if c.native}
+        self.unwind_exit = self.threaded or any(isinstance(n, ir.Try) and n.final for f in module.functions
+                                                for s in f.body for n in rep_mod.walk(s))
         self.uses_dict = False          # tier S2b: some function has a dict (links tp_aot_dict.h, which needs the str runtime)
         self.str_lits: dict[str, str] = {}      # tier S1: literal text -> the name of its static object
         self.ucd: set[str] = set()              # tier S1b: the Unicode tables the program's str methods read (aot/unicode.py)
@@ -270,6 +275,108 @@ class _Gen:
 
     def cls_ptr(self, cls: str) -> str:
         return f"tpa_cls_{mangle(cls)} *"
+
+    # -- tier T1a: the native classes (`threading.Lock`, a Thread handle, the carrier of a thread's arguments)
+
+    def native_body(self, f: ir.Function) -> list[str] | None:
+        """The C function of a method the emitter writes (aotthreads.py leaves a placeholder body), or None."""
+        if not self.native:
+            return None
+        n = f.name
+        sig = self.signature(f)
+        lock = "tpa_lock *l = (tpa_lock *)v_self->nat;"
+        if n == "_tp_Lock.__init__":
+            body = ["v_self->nat = tpa_lock_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    "return 0;"]
+        elif n == "_tp_Lock.acquire":
+            body = [lock, "*out = tpa_lock_acquire(l, 1);", "return 0;"]
+        elif n == "_tp_Lock.try_acquire":
+            body = [lock, "*out = tpa_lock_acquire(l, 0);", "return 0;"]
+        elif n == "_tp_Lock.release":
+            body = [lock, 'if (tpa_lock_release(l) != 0) { return tpa_raise(TPA_RuntimeError, "release unlocked lock"); }',
+                    "return 0;"]
+        elif n == "_tp_Lock.locked":
+            body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
+        elif n == "_tp_Thread.start":
+            body = ["int r = tpa_thread_start((tpa_thread *)v_self->nat);",
+                    'if (r == -1) { return tpa_raise(TPA_RuntimeError, "threads can only be started once"); }',
+                    'if (r != 0) { return tpa_raise(TPA_RuntimeError, "can\'t start new thread"); }', "return 0;"]
+        elif n == "_tp_Thread.join":
+            body = ["int r = tpa_thread_join((tpa_thread *)v_self->nat);",
+                    'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
+                    'if (r != 0) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }', "return 0;"]
+        elif n in self.sites_by_bind:
+            site = self.sites_by_bind[n]
+            body = [f"tpa_thread *t = tpa_thread_new({_c_string(site.name)[0] if site.name is not None else 'NULL'}, "
+                    f"{_c_string(site.target)[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
+                    f"tpa_thr_drop_{mangle(site.carrier)});",
+                    'if (t == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    f"tpa_cls_{mangle(site.carrier)}_retain(v_c);",       # the control block's reference
+                    "v_t->nat = t;", "return 0;"]
+        else:
+            return None
+        return [sig, "{", *("    " + b for b in body), "}"]
+
+    @functools.cached_property
+    def sites_by_bind(self) -> dict[str, object]:
+        return dict(getattr(self.program, "threads", {}) or {})
+
+    def thread_carrier_findings(self) -> list[Finding]:
+        """What may cross a thread boundary in T1a (no shared mutable data): scalars, strs, Locks and a fresh container or
+        instance whose content is scalars and strs only. Anything else is `aot/thread-share`; a cyclic-capable class is
+        `aot/thread-cycle` (the collector is per thread)."""
+        out: list[Finding] = []
+        classes = {c.name: c for c in self.module.classes}
+        flat = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES, Type.F64_ARRAY, Type.I64_ARRAY,
+                Type.BOOL_ARRAY, Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)
+
+        def ok(fd: ir.FieldDecl, depth: int) -> str | None:
+            if fd.type in flat:
+                return None
+            if fd.type is Type.DICT:
+                return None if fd.kinds is not None and not isinstance(fd.kinds[1], tuple) else "a dict that holds a dict"
+            if fd.type is Type.OBJ and fd.cls is not None:
+                c = classes.get(fd.cls)
+                if c is not None and c.native == "lock":
+                    return None
+                if c is None or c.native or depth > 0:
+                    return f"an instance of `{fd.cls}`"
+                if self.cls_analysis.is_cyclic(fd.cls):
+                    return f"cyclic"
+                for g in c.field_decls:
+                    why = ok(g, depth + 1)
+                    if why is not None:
+                        return f"an instance of `{fd.cls}` holding {why}"
+                return None
+            return f"a value of the type {fd.type.value}"
+
+        for site in self.sites_by_bind.values():
+            c = classes.get(site.carrier)                           # type: ignore[attr-defined]
+            if c is None:
+                continue
+            for i, fd in enumerate(c.field_decls):
+                why = ok(fd, 0)
+                if why == "cyclic":
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-cycle",     # type: ignore[attr-defined]
+                                       fd.cls or fd.name, f"argument {i} of the thread started for `{site.target}` is an "  # type: ignore[attr-defined]
+                                       f"instance of the cyclic-capable class `{fd.cls}`: the cycle collector belongs to one "
+                                       "thread, so such an object cannot be handed to another", None))
+                elif why is not None:
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", fd.name,    # type: ignore[attr-defined]
+                                       f"argument {i} of the thread started for `{site.target}` is {why}: a thread of this "  # type: ignore[attr-defined]
+                                       "step shares no mutable object with its creator (ints, floats, bools, strs, Locks "
+                                       "and fresh containers of those)", None))
+        return out
+
+    def thread_trampolines(self) -> list[str]:
+        """One trampoline pair per Thread construction: the thread body (calls the carrier's `run`) and the carrier's release."""
+        out: list[str] = []
+        for site in self.sites_by_bind.values():
+            mc = mangle(site.carrier)                                  # type: ignore[attr-defined]
+            out.append(f"static int tpa_thr_run_{mc}(void *c) {{ return tpf_{mangle(site.carrier + '.run')}"     # type: ignore[attr-defined]
+                       f"((tpa_cls_{mc} *)c); }}")
+            out.append(f"static void tpa_thr_drop_{mc}(void *c) {{ tpa_cls_{mc}_release((tpa_cls_{mc} *)c); }}")
+        return out
 
     # -- tier S1 (PR-S1a): str literals
 
@@ -419,8 +526,10 @@ class _Gen:
             if self.gc_class(decl.name):
                 out.append("    tpa_gc_head gc;")
             out.append("    tpa_rc_t rc;")
-            if decl.is_exc:                          # tier S3d: released through its own destructor (tp_aot.h `tpa_exc_hdr`)
+            if decl.is_exc or decl.native in _NAT:   # tier S3d: released through its own destructor (tp_aot.h `tpa_exc_hdr`)
                 out.append("    void (*xdtor)(void *);")
+            if decl.native in _NAT:                  # tier T1a: the runtime's lock or thread control block
+                out.append("    void *nat;")
             for fd in decl.field_decls:
                 ft = self.field_ctype(decl.name, fd)
                 sep = "" if ft.endswith("*") else " "
@@ -435,13 +544,18 @@ class _Gen:
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
-            if decl.is_exc:
+            if decl.is_exc or decl.native in _NAT:
                 # tier S3d: an exception object is counted and acyclic; its release runs the destructor stored in the object
                 # (a pointer of a base class may hold a subclass object), which releases every field of the object's class
+                # (tier T1a: a Lock or Thread handle is the same, and gives its runtime block up)
                 out.append(f"static void tpa_cls_{mc}_dtor(void *v) TPA_UNUSED;")
                 out.append(f"static void tpa_cls_{mc}_dtor(void *v)")
                 out.append("{")
                 out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;")
+                if decl.native == "lock":
+                    out.append("    tpa_lock_free(p->nat);")
+                elif decl.native == "thread":
+                    out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:
                     self._emit_field_release(out, "    ", decl.name, fd)
                 out.append("    free(p);")
@@ -657,7 +771,7 @@ class _Gen:
             out.append("        return -1;")
             out.append("    }")
             out.append("    obj->rc = 1;")
-            if decl.is_exc:
+            if decl.is_exc or decl.native in _NAT:
                 out.append(f"    obj->xdtor = tpa_cls_{mc}_dtor;")
             if self.gc_class(decl.name):
                 out.append(f"    tpa_gc_track(&obj->gc, &tpa_cls_{mc}_gc_type);")
@@ -4345,6 +4459,9 @@ class _Fn:
 
     def run(self) -> list[str] | None:
         f = self.f
+        nat = self.g.native_body(f)               # tier T1a: a method of a native class is written by the emitter
+        if nat is not None:
+            return nat
         for p in f.params:
             ok = ((isinstance(p, ir.Param) and p.type in CTYPE and p.cls is None)
                   or (isinstance(p, ir.Param) and p.type in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST,
@@ -4567,6 +4684,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     if MAIN not in g.fns:
         return None, g.findings or [Finding(program.rel, 1, "error", None, "aot/entry", "__main__",
                                             "the `__main__` block was not compiled", None)]
+    g.findings.extend(g.thread_carrier_findings())          # tier T1a: what may cross to a thread
     if g.findings:
         return None, g.findings
     class_decls = g.emit_class_decls() + g.emit_region_decls() + g.obj_list_wrappers()     # (wrappers: tier S2a)
@@ -4577,11 +4695,13 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         "/* Generated by typedpython.aot (SPEC N-17, #448). No interpreter header, no interpreter API. */",
         # tier S2a: a list kind whose length the program changes takes the growable layout (none: the C as before)
         *[f"#define TPA_GROW_{k.upper()} 1" for k in g.grown_kinds()],
+        *(["#define TPA_THREADS 1"] if g.threaded else []),          # tier T1a: a program that starts a thread counts atomically
         *exc_names_defs(module, ""),
         '#include "tp_aot.h"',
     ]
-    if any(c.is_exc for c in module.classes):
+    if any(c.is_exc for c in module.classes) or g.native:
         g.uses_str = True                         # tier S3d: the hidden `text` field of an exception object is a str
+        #                                           (tier T1a: a thread's report and `sys.exit`'s record use the str runtime)
     if needs_int_runtime(body_text) or g.uses_str:
         out.append('#include "tp_aot_int.h"')
     if g.uses_str:
@@ -4592,12 +4712,15 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
+    if g.native:
+        out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
     out += prototypes
     out.append("")
     out += class_ctors
+    out += g.thread_trampolines()
     for b in bodies:
         out += [*b, ""]
     if g.argv_int:
@@ -4634,6 +4757,24 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += [
         "    setvbuf(stdout, NULL, _IOFBF, 1 << 16);",
     ]
+    if g.threaded:
+        # tier T1a: a SystemExit that left `__main__` is the status (after the threads are waited for); an uncaught
+        # exception is reported first, as CPython does before `threading._shutdown`; daemons are not waited for, and when
+        # one ever started the exit does not collect cycles (it may hold objects)
+        out.append("    int status = 0;")
+        if gc:
+            out.append("    tpa_thread_exit_hook = tpa_gc_exit;            /* a worker collects the cycles it made */")
+        out += [f"    rc = tpf_{mangle(MAIN)}();",
+                "    if (rc != 0) {",
+                "        status = tpa_exc.kind == TPA_SystemExit ? tpa_thread_exit_status() : tpa_report_uncaught();",
+                "    }",
+                "    tpa_threads_shutdown();"]
+        if gc:
+            out += ["    if (!tpa_threads_daemons()) {",
+                    "        tpa_gc_exit();",
+                    "    }"]
+        out += ["    fflush(stdout);", "    fflush(stderr);", "    return status;", "}", ""]
+        return "\n".join(out), []
     if gc:
         out.append("    tpa_exit_hook = tpa_gc_exit;")  # sys.exit collects the cycles alive too (REVIEW-503 note 2)
     out += [

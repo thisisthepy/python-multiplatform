@@ -155,12 +155,13 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
     return emit_fn(proved, program)
 
 
-def generate(entry: Path, *, strict_int: bool = False) -> str:
+def generate(entry: Path, *, strict_int: bool = False, target: str | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
-    operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers)."""
+    operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
+    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
     from typedpython.aot import program as program_mod
 
-    program = program_mod.analyze(Path(entry))
+    program = program_mod.analyze(Path(entry), target=target)
     if program.findings:
         raise AotError(program.findings)
     c_text, findings = _lower(program, strict_int=strict_int)
@@ -207,13 +208,13 @@ def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
 
 
 def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,
-          defines: tuple[str, ...] = ()) -> Path:
+          defines: tuple[str, ...] = (), target: str | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
     path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
     (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default."""
     from typedpython.aot import cc
 
-    c_text = generate(entry, strict_int=strict_int)
+    c_text = generate(entry, strict_int=strict_int, target=target)
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)

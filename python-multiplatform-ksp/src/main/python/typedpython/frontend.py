@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -466,6 +466,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
@@ -1304,7 +1305,7 @@ def _class_decl(
         field_decls = tuple(decls_list)
     exc_id = getattr(node, "tp_exc_id", None)             # tier S3d: set by aotexc.desugar
     return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls,
-                        exc_id is not None, exc_id or 0)
+                        exc_id is not None, exc_id or 0, getattr(node, "tp_native", ""))
 
 
 def _assigned_attributes(n: ast.AST) -> list[ast.Attribute]:
@@ -1366,6 +1367,9 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
     return "|".join(parts) if changed else kind
 
 
+_THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock"}
+
+
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:
     """`C`, `C | None`, `None | C`, `Optional[C]`, `"C | None"` (an annotation spelled by
     `_annotation_kind`) -> (C, optional) for a compiled class C, else None."""
@@ -1376,6 +1380,8 @@ def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] |
             kind, optional = kind[len(prefix):-1], True
     parts = [p.strip("'\"") for p in kind.split("|")]
     named = [p for p in parts if p != "None"]
+    if len(named) == 1 and named[0] not in classes and _THREAD_SPELLED.get(named[0]) in classes:
+        named = [_THREAD_SPELLED[named[0]]]         # tier T1a: how the type checker spells `threading.Thread` / `Lock`
     if len(named) != 1 or named[0] not in classes:
         return None
     return named[0], optional or len(named) != len(parts)

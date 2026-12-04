@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotexc, frontend
+from typedpython import aotexc, aotthreads, frontend
 from typedpython.aotcheck import Finding
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -81,6 +81,8 @@ class Program:
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
+    threads: dict[str, object] = field(default_factory=dict)  # tier T1a: bind function name -> aotthreads.Site
+    uses_threading: bool = False                             # tier T1a: the program imports `threading`
 
     def bodies(self) -> dict[str, object]:
         """IR function name -> an object with `.body` (the function's own statements, original nodes)
@@ -1360,7 +1362,7 @@ def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int
     return "\n".join(lines), marked
 
 
-def analyze(entry: Path, *, library: bool = False) -> Program:
+def analyze(entry: Path, *, library: bool = False, target: str | None = None) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
     there is not part of the program (it is blanked before anything reads the source, `program.source` is the
@@ -1379,9 +1381,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
+    for line, rule, name, message in th.findings:
+        rep.error(line, rule, name, message)
     for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
         rep.error(line, rule, name, message)
-    program = Program(entry, entry.name, source, tree, realtime=marked)
+    program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
+                      uses_threading=th.used)
 
     # -- module level
     has_math = False
