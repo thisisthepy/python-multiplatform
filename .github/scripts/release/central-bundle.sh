@@ -11,7 +11,7 @@ out="${1:?usage: central-bundle.sh <out.zip> [--throwaway-key]}"
 mode="${2:-}"
 root="$(pwd)"
 staging="$root/build/central-staging"
-version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)-$(sed -nE 's/^libraryVersionSuffix=(.*)$/\1/p' gradle.properties)"
+version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)$(sed -nE 's/^libraryVersionSuffix=(.+)$/-\1/p' gradle.properties)"
 
 # Not under the repository: gpg-agent's socket path must stay under about 100 characters.
 verify_home="$(mktemp -d)"
@@ -67,8 +67,7 @@ else
 fi
 (( fail == 0 )) || exit 1
 
-echo "== left out of the bundle (not built on this machine)"
-grep -h "CENTRAL-SKIPPED" "$root/.cache/central-gradle.log" || echo "(none)"
+"$root/.github/scripts/release/check-central-skipped.sh" "$root/.cache/central-gradle.log" || exit 1
 echo "== coordinates in the bundle"
 find "$staging" -name '*.pom' | while IFS= read -r pom; do
     rel="${pom#"$staging"/}"; ver="$(basename "$(dirname "$rel")")"; art="$(basename "$(dirname "$(dirname "$rel")")")"

@@ -45,8 +45,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  wasm-runtime:
+    # The python-multiplatform-wasm-runtime zip is CPython built for wasm32-emscripten, which nobody
+    # ships, so it is built here (or restored from the cache wasm.yml saves under the same key) and
+    # handed to the bundle job. The Gradle plugin points every wasm consumer at it (#377).
+    name: CPython 3.15t for wasm32-emscripten
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      WASM_RUNTIME_DIR: ${{ github.workspace }}/.caches/wasm-runtime
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'push' || inputs.dry_run == false) && (github.event.inputs.tag || github.ref) || github.ref }}
+
+      - name: Restore the CPython 3.15t runtime
+        id: runtime
+        uses: actions/cache/restore@v6
+        with:
+          path: .caches/wasm-runtime
+          key: wasm-cpython315t-${{ runner.os }}-${{ hashFiles('python-multiplatform/scripts/wasm/build-cpython.sh', 'python-multiplatform/scripts/wasm/_pm_upcall.c') }}
+
+      - name: Setup Node
+        if: steps.runtime.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install build Python prerequisites
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          build-essential pkg-config libssl-dev zlib1g-dev libffi-dev
+          libbz2-dev liblzma-dev libsqlite3-dev libzstd-dev
+
+      - name: Build CPython 3.15t for wasm32-emscripten
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: bash python-multiplatform/scripts/wasm/build-cpython.sh
+
+      - name: Check the runtime
+        run: |
+          set -euo pipefail
+          for f in python.wasm python.mjs python3.15t.zip; do
+            test -f "$WASM_RUNTIME_DIR/$f" \
+              || { echo "::error::$f is not in $WASM_RUNTIME_DIR"; exit 1; }
+          done
+          ls -l "$WASM_RUNTIME_DIR"
+
+      - name: Keep the runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-runtime
+          path: |
+            .caches/wasm-runtime/python.wasm
+            .caches/wasm-runtime/python.mjs
+            .caches/wasm-runtime/python3.15t.zip
+          retention-days: 1
+
   bundle:
     name: Build and sign the bundle (macOS)
+    needs: wasm-runtime
     runs-on: macos-latest
     timeout-minutes: 180
     env:
@@ -54,26 +113,33 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'push' || inputs.dry_run == false) && (github.event.inputs.tag || github.ref) || github.ref }}
           # The tag's own gradle.properties decides the version, not the branch it was cut from.
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: 'zulu'
 
       - name: Setup uv
         # The KSP processor's typedpython-gate bundle is built with uv build.
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: The wasm runtime from the wasm-runtime job
+        # The default -PwasmPythonDir; check-central-skipped.sh fails the bundle if it is missing.
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-runtime
+          path: .caches/wasm-runtime
 
       - name: The tag names this build's version
         if: env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
-          version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)-$(sed -nE 's/^libraryVersionSuffix=(.*)$/\1/p' gradle.properties)"
+          version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)$(sed -nE 's/^libraryVersionSuffix=(.+)$/-\1/p' gradle.properties)"
           test "$TAG" = "v$version" || { echo "error: tag $TAG does not match version $version" >&2; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
@@ -92,7 +158,7 @@ jobs:
           .github/scripts/release/central-bundle.sh "$RUNNER_TEMP/central-bundle.zip"
 
       - name: Keep the bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: central-bundle
           path: ${{ runner.temp }}/central-bundle.zip
@@ -112,7 +178,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           sparse-checkout: |
@@ -120,7 +186,7 @@ jobs:
             gradle.properties
           sparse-checkout-cone-mode: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: central-bundle
           path: ${{ runner.temp }}
@@ -132,6 +198,6 @@ jobs:
           TYPE: ${{ inputs.publishing_type || 'USER_MANAGED' }}
         run: |
           set -euo pipefail
-          version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)-$(sed -nE 's/^libraryVersionSuffix=(.*)$/\1/p' gradle.properties)"
+          version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)$(sed -nE 's/^libraryVersionSuffix=(.+)$/-\1/p' gradle.properties)"
           .github/scripts/release/central-upload.sh "$RUNNER_TEMP/central-bundle.zip" \
             "python-multiplatform $version" "$TYPE"

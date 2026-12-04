@@ -180,3 +180,135 @@ classes with object-typed fields. Those are real losses, not an absence of work;
    that the main loop calls. `run.py` takes its benchmarks from the hard-coded `BENCHMARKS` table, not from
    a directory listing, so the extra file changes no output of `run.py verify` or `measure` until someone
    registers it; no CI workflow or test reads the directory (`test_frontend*.py` name their files).
+
+## 11. Destination-passing returns (SPEC N-12c step 2, #440; agent proposal, not owner-confirmed)
+
+A region producer `tp_rimpl_<name>(..., tp_region *r, <args>, tp_rptr *tp_out)` already receives
+the slot its result is held in. Before this step a `return Node(make(d - 1), make(d - 1))` evaluated
+each child into a temporary through its own `&tmp`, allocated the parent, copied the temporaries into
+the fields, and finally stored the parent into `*tp_out`. Now:
+
+- `return <New or producer call>` passes `*tp_out` itself as the destination.
+- A region New allocates its node right after the class-global guard, writes the pointer to its
+  destination at once, then evaluates its arguments left to right: a pointer argument that is a New or
+  a producer call is built straight into `&node[i].p` (`cgen._rdest`); other pointer arguments
+  (locals, `None`, field reads) and scalar fields are stored as before.
+- The class-current guard after the arguments stays where it was.
+
+```c
+t1 = tp_region_alloc(tp_r, 2);
+if (t1 == NULL) { tp_rc = 1; goto tp_exit; }
+*tp_out = t1;
+tp_s = tp_rimpl_make(..., tp_r, t2, &t1[0].p);   /* was: &t5, then t1[0].p = t5 */
+tp_s = tp_rimpl_make(..., tp_r, t3, &t1[1].p);
+```
+
+Why this is safe: allocation is not Python-visible, so moving it before the arguments changes no
+observable order (arguments are still evaluated left to right, and a producer is pure). A node whose
+fields are not all written yet is reachable only from its destination; any non-zero return (deopt,
+allocation failure, exception) makes every caller up to the host exit at once, the host frees the
+region and the call is redone interpreted, so a partially built node is never read. Node counts and
+chunk counts are unchanged (the same nodes are allocated, parent before children instead of after).
+
+Fallbacks: a host's consumer-call site (`_host_call`) keeps its own temporary (it already is the
+destination); a pointer field whose argument is not a New or producer call is stored as a value, as
+before.
+
+
+## 12. Compact layout (SPEC N-12c step 3, #440; agent proposal, not owner-confirmed)
+
+Before this step every field of a region node was an 8-byte `tp_rslot` union, so the binary-trees
+`Node(left, right)` took 16 bytes. Now:
+
+- **Field layout** (`cgen._region_layout`). Fields are placed widest first: 8-byte i64 / f64 scalars,
+  then 4-byte links, then 1-byte bools. Each field is naturally aligned with no padding between them;
+  the node is aligned to its widest field and to 4 at least, padded to a multiple of that, and never
+  empty. `Node(left, right)` is 8 bytes; `Cell(val: i64, w: f64, ok: bool, next)` is 24 (was 32).
+- **Links.** A pointer field is a self-relative `int32_t` in 4-byte units: the target is
+  `(char *)field + 4 * d`, and `d == 0` is None (a New's arguments cannot name the node being built,
+  so no field links to its own address). Self-relative offsets need no region base, so consumers keep
+  plain node pointers and their signatures are unchanged.
+- **Check on every store** (`tp_rlink_set`). The offset is computed and compared with the extent
+  (`|d| <= tp_region_extent_v`, default `INT32_MAX`); a link that does not fit returns 0 and the
+  producer deopts (`tp_rc = 1`), exactly like an allocation failure: the host frees the region and the
+  call is redone interpreted, so Python behaviour never changes. The test hook
+  `__typedpython_region_extent__(n)` narrows the extent; `__typedpython_region_bytes__()` reports the
+  node bytes used by ended statements.
+
+```c
+static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
+{
+    if (v == NULL) { *f = 0; return 1; }
+    intptr_t d = ((intptr_t)v - (intptr_t)f) >> 2;            /* both 4-aligned */
+    int64_t lim = __atomic_load_n(&tp_region_extent_v, __ATOMIC_RELAXED);
+    if (d == 0 || d > lim || d < -lim) return 0;             /* caller deopts */
+    *f = (tp_rlink)d;
+    return 1;
+}
+/* make: t1 = tp_region_alloc(tp_r, 8, 4); *tp_out = t1;
+ *       tp_s = tp_rimpl_make(..., tp_r, t2, &t5); if (tp_s != 0) ...;
+ *       if (!tp_rlink_set((tp_rlink *)(t1 + 0), t5)) { tp_rc = 1; goto tp_exit; } */
+```
+
+- **Why one contiguous arena.** Separate mallocs land in different allocator zones: on this Mac a
+  4 KiB block and a 2 MiB block were about 30 GiB apart, so links between chunks of a chunk list would
+  overflow and deopt on every tree larger than one chunk (measured: the first build deopted). On 64-bit
+  POSIX and Windows a region is therefore one arena: 4 GiB of address space reserved with no access
+  (`mmap PROT_NONE` / `VirtualAlloc MEM_RESERVE`), committed from its start in the old chunk steps
+  (4 KiB, doubling, at most 8 MiB a step; the chunk counters count these steps), so every distance in
+  it is under 4 GiB and every link fits; a region that outgrows the reservation is an allocation
+  failure (deopt). The 4 GiB reservation is for 64-bit desktops; iOS and Android reserve 256 MiB
+  (`TP_REGION_RESERVE`, a build may override it), because iOS limits reserved address space and some
+  Android devices have a 39-bit address space; a failed reserve or a larger tree deopts the same way
+  (agent proposal, not owner-confirmed). On release the arena gives back its pages beyond 1 MiB and is parked in a 16-entry
+  lock-free cache for the next host (else unmapped), so a host that runs many small trees does not pay
+  a system call and page faults per call. With 32-bit pointers (every distance fits) or without a
+  virtual memory API, a region stays the malloc'd chunk list of N-12b (`-DTP_REGION_NO_ARENA` forces
+  it).
+- **Destination passing (step 2).** A child can no longer be written as a full pointer into its
+  parent's field, so it is built into a pointer temporary and the parent stores the checked link right
+  after the call. The parent is still allocated before its children, `tp_out` destinations (a returned
+  New or producer call, a host's temporary) are unchanged.
+- **Unobservability** is unchanged: no region node reaches Python; the two new names are test hooks.
+- **1- and 2-byte links** are not implemented. A 2-byte link reaches 128 KiB, so any tree over a few
+  thousand nodes would need a provable bound or deopt often; the store check costs the same as for 4
+  bytes. Measured on this Mac (load 2.5 to 3), dropping even the extent load from the check moved the
+  benchmark by about 2%, inside the noise, so narrower links would save little time; they stay a
+  documented extension for classes whose extent is provable.
+
+Measurement (binary-trees region variant, `benchmarks/typedpython/py/binary_trees_region.py`, one
+process per run, alternated before/after, Mac load average 2.2 to 3.2): n = 17, five pairs: 0.84 s
+before vs 0.88 s after (median), peak RSS 40.6 MB vs 33.3 MB; n = 20, three pairs: 8.5 to 10.9 s vs
+8.9 to 11.2 s (noise dominated), peak RSS 190 MB vs 132 MB. Tests: `test_regions_compact.py`.
+
+## 13. N-12c step 1: scope-bump regions (implemented, agent proposal, not owner-confirmed)
+
+SPEC N-12c (#440) widens the host form from `check(make(d))` in one statement to a local:
+`t = make(d); ... check(t)`.
+
+- **Proof rule** (`_RegionScan.init_rlocals` and the consumer-argument case of `_RegionScan.call`, role
+  "h"; recomputed by the verifier, a forged `regions` entry is still `verify/region-escape`). A host's OBJ
+  local is a region local only when: every assignment to it is a plain `Assign` of a producer `Call`
+  (all producers of one region class); every read of it is the region argument of a consumer call (no
+  return, store, alias to another local, `is`, non-consumer call, unknown code: each of those already
+  fails the scan); every read follows a definite assignment (both branches of an `If`, never only a loop
+  body); and the host holds no entry-global snapshot, no continuation (`resumes`) and no virtual object,
+  so no path writes the local back to an interpreter frame. Otherwise the function is an ordinary compiled
+  function and the local holds real objects. The front end already refuses list and tuple displays, and
+  the verifier already drops a function that may read an unbound local; the region rule repeats the
+  definite-assignment check so it does not depend on either.
+- **Codegen.** Each region local `t` is a `tp_rptr l_t` (never a counted reference, never released) with
+  its own `tp_region tp_rglN`. `t = make(args)` evaluates the producer arguments first, then
+  `tp_region_end` (counted, idempotent) and `tp_region_open` (rewinds the chunks), then calls
+  `tp_rimpl_make(..., &tp_rglN, args, &l_t)`. A consumer call passes `l_t` without opening anything. The
+  common `tp_exit` block calls `tp_region_free(&tp_rglN)`, so every edge (return mid-scope, an exception
+  between the producer and the consumer, `break`, `continue`, deopt) frees it. The scope that owns the
+  region is the host body: it is reset at each assignment of the local (so a loop reuses one chunk per
+  iteration) and freed at the host's exit.
+- **Deopt.** Unchanged from section 6: the host is pure, so a deopt anywhere after `t` is built frees the
+  region and redoes the whole host call interpreted from its arguments; the interpreter never needs the
+  tree.
+- **`mixed`** (`t = make(d); return check(make(d)) + check(t)`) was a non-host under N-12b and is a host
+  now, with two regions per call (one for the same-statement site, one for `t`).
+- Tests: `test_regions_scope.py` (hosts, negatives, a mutant of `lfail`, counters on every exit edge, a
+  loop that grows one chunk, `sys.getrefcount` and `gc.get_referrers` unchanged around host calls).

@@ -163,6 +163,8 @@ class PythonPayloadTest {
 
         // Same jar path, different contents.
         val changed = payloadJar("payload_stamp_probe", withDirectoryEntries = true, extraFile = "extra.py")
+        // Windows refuses to replace a jar a live URLClassLoader still holds open.
+        loader.close()
         changed.copyTo(jar, overwrite = true)
         val third = ClasspathPayload.resolveRoots(URLClassLoader(arrayOf(jar.toURI().toURL()), null), cache).single()
         assertTrue(

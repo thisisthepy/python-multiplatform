@@ -45,13 +45,13 @@ internal fun installCtypesBridge() {
         """
         import ctypes
 
-        _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_char_p)($resolveAddr)
-        _pm_invoke0 = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_long)($invokeAddr)
-        _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_long, ctypes.py_object)(
+        _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_char_p)($resolveAddr)
+        _pm_invoke0 = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_longlong)($invokeAddr)
+        _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_longlong, ctypes.py_object)(
             $invokeWithArgsAddr
         )
-        _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)($releaseAddr)
-        _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)($cancelAddr)
+        _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)($releaseAddr)
+        _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)($cancelAddr)
         _pm_handle = _pm_resolve(b"$UPCALL_ENTRY_NAME")
         _pm_args_handle = _pm_resolve(b"$UPCALL_ARGS_ENTRY_NAME")
         """.trimIndent(),

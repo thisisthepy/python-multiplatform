@@ -3,6 +3,7 @@ package python.native.ffi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 class StringMarshallingTest {
 
@@ -66,8 +67,10 @@ class StringMarshallingTest {
         // addr4 holds s4
         assertEquals(s4, ffiReadUtf8(addr4), "5th encoding must return valid string for slot 0")
 
-        // addr0 no longer holds s0 (reused/freed)
-        assertNotEquals(s0, ffiReadUtf8(addr0), "Slot 0 must be invalidated after N+1 (5th) encoding")
+        // Slot 0's old buffer is freed, but reading freed memory is undefined: the Windows heap
+        // leaves "scratch_slot_0" in place (run 46220330437), so it cannot be asserted on. What can
+        // be observed is that the 5th encoding took slot 0 rather than one of the live slots.
+        assertTrue(addr4 != addr1 && addr4 != addr2 && addr4 != addr3, "5th encoding must not overwrite a live slot")
 
         // Slots 1, 2, 3 must still remain valid
         assertEquals(s1, ffiReadUtf8(addr1), "Slot 1 must remain valid after 5th encoding")

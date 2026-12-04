@@ -74,6 +74,14 @@ kotlin {
         }
     }
     
+    // #191: the extended fork's Kotlin/Native desktop path (`src/macosArm64Main/.../main.kt`).
+    // linuxX64 and mingwX64 follow with the fork's Linux and Windows windows (`native-windows` is #343).
+    macosArm64 {
+        binaries.executable {
+            entryPoint = "org.thisisthepy.python.multiplatform.demo.main"
+        }
+    }
+
     // No iosX64(): Compose Multiplatform 1.11 publishes no iosX64 artefacts.
     listOf(
         iosArm64(),
@@ -111,6 +119,10 @@ kotlin {
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
             implementation(libs.kotlinx.coroutines.swing)
+        }
+        val macosArm64Main by getting
+        macosArm64Main.dependencies {
+            implementation(libs.compose.window.native.macos)
         }
         val wasmJsMain by getting
         wasmJsMain.dependencies {
@@ -167,6 +179,9 @@ tasks.named("wasmJsProcessResources") { dependsOn(stageWasmBrowserRuntime) }
  * generated entry module's scope.
  */
 fun patchWasmOutputForCPython(dir: File, modulePrefix: String) {
+    // SPEC T-7 (#175): the memory import check and, with a shared-memory runtime, its rewrite; the
+    // plugin's tested code, which this module applies.
+    python.multiplatform.gradle.patchKotlinWasmMemoryImport(dir, modulePrefix, wasmBrowserRuntimeDir.get().asFile, logger)
     val importObject = dir.listFiles()?.firstOrNull { it.name.endsWith(".import-object.mjs") }
         ?: throw GradleException("No *.import-object.mjs in $dir -- the Kotlin/Wasm output layout changed.")
     val text = importObject.readText()

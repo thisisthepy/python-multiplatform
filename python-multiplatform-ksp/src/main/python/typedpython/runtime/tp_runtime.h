@@ -79,6 +79,18 @@ static __forceinline void tp_msvc_st64(volatile void *p, unsigned __int64 v)
     (sizeof(*(p)) == 8 ? (unsigned __int64)_InterlockedExchangeAdd64((volatile __int64 *)(p), (__int64)(v)) \
      : (unsigned __int64)(unsigned int)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define __atomic_sub_fetch(p, v, mo) (__atomic_fetch_add((p), -(v), (mo)) - (unsigned __int64)(v))
+/* pointer-sized only (the region arena cache, 64-bit Windows) */
+#define __atomic_exchange_n(p, v, mo) \
+    ((void *)_InterlockedExchange64((volatile __int64 *)(p), (__int64)(v)))
+static __forceinline int tp_msvc_cas64(volatile void *p, void *expect, unsigned __int64 desired)
+{
+    __int64 e = *(__int64 *)expect;
+    __int64 o = _InterlockedCompareExchange64((volatile __int64 *)p, (__int64)desired, e);
+    if (o == e) return 1;
+    *(__int64 *)expect = o;
+    return 0;
+}
+#define __atomic_compare_exchange_n(p, e, v, weak, so, fo) tp_msvc_cas64((p), (e), (unsigned __int64)(v))
 #endif
 
 #if defined(__GNUC__) || defined(__clang__) || defined(TP_MSVC_ATOMICS)
@@ -3180,9 +3192,16 @@ typedef struct {
      * tree reaches a member of an epoch tree, and around the breaker call of a poll. */
     uint64_t tree_epoch;
     int poll_raised;                /* #414: a poll of that call raised (its handler's exception); same owner */
+    /* tp_traced's cache (SPEC N-14), this thread's own: the monitoring version it last checked, whether a tool
+     * listened at that version, and the PyMonitoringState PyMonitoring_EnterScope writes. One cache shared by
+     * every thread was a data race under free-threading: two checks that ended together could leave the newer
+     * version with the older answer, kept until the version moved again. */
+    uint64_t mon_ver;
+    int mon_on;
+    PyMonitoringState mon_state[1];
 } tp_tls;
 
-static TP_THREAD_LOCAL tp_tls tp_tls_v = {{0, NULL, 0, -1}, TP_POLL_INTERVAL, 0, NULL, 0, 0};
+static TP_THREAD_LOCAL tp_tls tp_tls_v = {{0, NULL, 0, -1}, TP_POLL_INTERVAL, 0, NULL, 0, 0, 0, 0, {{0}}};
 
 static inline tp_tls *tp_tls_get(void)
 {
@@ -3197,8 +3216,21 @@ static Py_ssize_t tp_trace_frame_reads_count = 0;
 #define TP_TRACE_FRAME_READ() ((void)0)
 #endif
 
-/* Python frame depth of the running thread: public API only. The walk is O(depth), so it is
- * cached by the identity of the top frame (kept alive while compiled frames are in flight). */
+/* Python frame depth of the running thread: public API only. The walk is O(depth), so it is cached
+ * by the identity of a frame. Only a measurement with no compiled frame in flight (`count == 0`: the
+ * first check of the outermost compiled call) stores the cache: its top frame is below every compiled
+ * frame, so it outlives the cache, which tp_leave_call / tp_depth_done drop when `count` is 0 again,
+ * and holding it never makes a frame object outlive its frame. A measurement with compiled frames in
+ * flight (a nested compiled call from a callback g) walks from the top down to the cached frame and
+ * stores nothing: caching g's frame object would keep it alive after g returned, and then the frame
+ * object takes g's locals (`take_ownership`, Python/frame.c) and they die late (#125, design 4.3.3b,
+ * difference (2), fixed). The walk stops at the cached frame, so its length is the Python frames above
+ * the outermost compiled call, not the whole stack; with no cached frame it walks to the bottom.
+ * One exception to "no compiled frame in flight" (review of #508, F2): an exit of the outermost counted
+ * frame to its continuation (#426) lowers `count` to 0 around the continuation call, so a compiled call
+ * made from the continuation caches the continuation's frame; `tp_depth_py_end(-1)` and the frame's own
+ * `tp_leave_call` drop it right after the continuation returns, with no Python code in between, so that
+ * frame object outlives its frame only by that epilogue (as on develop before #125). */
 static inline Py_ssize_t tp_python_depth(PyThreadState *ts, tp_tls *t)
 {
     TP_TRACE_FRAME_READ();
@@ -3210,19 +3242,30 @@ static inline Py_ssize_t tp_python_depth(PyThreadState *ts, tp_tls *t)
         Py_DECREF(top);
         return t->depth.pydepth;
     }
+    int outermost = t->depth.count == 0;
+    PyObject *anchor = outermost ? NULL : t->depth.frame;
     Py_ssize_t depth = 0;
     PyFrameObject *cur = top;
-    Py_INCREF(cur);
+    if (outermost) {
+        Py_INCREF(cur);                     /* the reference from GetFrame goes to the cache */
+    }
     while (cur != NULL) {
+        if ((PyObject *)cur == anchor) {
+            depth += t->depth.pydepth;
+            Py_DECREF(cur);
+            break;
+        }
         depth++;
         PyFrameObject *back = PyFrame_GetBack(cur);
         Py_DECREF(cur);
         cur = back;
     }
-    PyObject *old = t->depth.frame;
-    t->depth.frame = (PyObject *)top;       /* takes the reference from GetFrame */
-    t->depth.pydepth = depth;
-    Py_XDECREF(old);
+    if (outermost) {
+        PyObject *old = t->depth.frame;
+        t->depth.frame = (PyObject *)top;
+        t->depth.pydepth = depth;
+        Py_XDECREF(old);
+    }
     return depth;
 }
 
@@ -3236,8 +3279,7 @@ static inline Py_ssize_t tp_python_depth(PyThreadState *ts, tp_tls *t)
  * return there, with the frame cache in exactly the state it would leave. The wrapper resets `seg`
  * right before its impl call (a nested wrapper must not take the outer segment's depth) and right
  * after it (the outer segment then measures again at its next check, where it measured before
- * segments existed: the cached frame, and so the lifetime of a returned callee's frame object, is
- * unchanged). Not moved, per frame as before: Py_GetRecursionLimit (a __del__ or a callback can call
+ * segments existed). Not moved, per frame as before: Py_GetRecursionLimit (a __del__ or a callback can call
  * sys.setrecursionlimit between two frames) and Py_EnterRecursiveCall (the C-stack guard compares
  * this frame's stack address). Thread-local like `count`; both assume calls nest in LIFO order on a
  * thread's C stack. */
@@ -3252,13 +3294,26 @@ static inline Py_ssize_t tp_seg_depth(PyThreadState *ts, tp_tls *t)
 static inline void tp_depth_seg_begin(tp_tls *t) { t->depth.seg = -1; }
 static inline void tp_depth_seg_end(tp_tls *t) { t->depth.seg = -1; }
 
+/* A refused entry counts nothing, so no tp_leave_call follows it: the outermost one (count 0) drops the
+ * frame its check cached, which would otherwise keep the caller's frame object (and, after the caller
+ * returns, its locals) alive until a later compiled call on this thread (#125). The caller is still
+ * running, so this decref frees nothing. */
+static inline void tp_enter_failed(tp_tls *t)
+{
+    if (t->depth.count == 0) {
+        Py_CLEAR(t->depth.frame);
+    }
+}
+
 static inline int tp_enter_call(PyThreadState *ts, tp_tls *t)
 {
     if (tp_seg_depth(ts, t) + t->depth.count + 1 > Py_GetRecursionLimit()) {
         PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded");
+        tp_enter_failed(t);
         return -1;
     }
     if (Py_EnterRecursiveCall(" in compiled code")) {
+        tp_enter_failed(t);
         return -1;
     }
     t->depth.count++;
@@ -3489,9 +3544,6 @@ static TP_COLD int tp_epoch_moved(tp_tls *t)
  * tracer enabled by another thread during an entry is a benign race.
  * A monitoring tool turned on while a compiled function runs sees that function from its next call
  * on (SPEC N-14, known difference). */
-static uint64_t tp_mon_ver = 0;
-static int tp_mon_on = 0;
-static PyMonitoringState tp_mon_state[1];
 static const uint8_t tp_mon_event[1] = {PY_MONITORING_EVENT_PY_START};
 
 #if PY_VERSION_HEX >= 0x030F0000 && PY_VERSION_HEX < 0x03100000
@@ -3530,21 +3582,21 @@ static TP_COLD int tp_mon_scan(PyObject *module)
     return on;
 }
 
-static inline int tp_traced(PyObject *module, PyThreadState *ts, PyCodeObject *code)
+static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCodeObject *code)
 {
-    uint64_t v = tp_mon_ver;
+    uint64_t v = t->mon_ver;
     /* sys.settrace / sys.setprofile (and PyEval_SetTrace / SetProfile): per thread, as in CPython.
      * c_tracefunc / c_profilefunc are public members of PyThreadState (cpython/pystate.h; coverage's
      * C tracer and Cython read them), the only internal-looking read here. */
     if (TP_UNLIKELY(ts->c_tracefunc != NULL || ts->c_profilefunc != NULL)) {
         return 1;
     }
-    PyMonitoring_EnterScope(tp_mon_state, &v, tp_mon_event, 1);
-    if (TP_UNLIKELY(v != tp_mon_ver)) {
-        tp_mon_on = tp_mon_scan(module);
-        tp_mon_ver = v;
+    PyMonitoring_EnterScope(t->mon_state, &v, tp_mon_event, 1);
+    if (TP_UNLIKELY(v != t->mon_ver)) {
+        t->mon_on = tp_mon_scan(module);
+        t->mon_ver = v;
     }
-    if (TP_UNLIKELY(tp_mon_on || code == NULL)) {
+    if (TP_UNLIKELY(t->mon_on || code == NULL)) {
         return 1;
     }
     {
@@ -3578,7 +3630,17 @@ static inline int tp_traced(PyObject *module, PyThreadState *ts, PyCodeObject *c
 #define TP_PAR_MAX_THREADS 8        /* default cap; TYPEDPYTHON_THREADS overrides, up to TP_PAR_HARD_CAP */
 #endif
 #define TP_PAR_HARD_CAP 64
+#ifndef TP_PAR_MIN_CHUNK                /* overridable like TP_PAR_MIN_WORK: benchmarks/typedpython/par_threshold.py (#278) */
 #define TP_PAR_MIN_CHUNK 1024u      /* fewest iterations worth a thread of their own (placeholder, #151) */
+#endif
+#ifndef TP_PAR_LIST_WRITEBACK
+/* #278 option (b): 0 = a parallel loop that stores into a list parameter (copy-in plus PyFloat
+ * write-back on the calling thread) runs sequentially; never faster on Flip4 arm64 up to 2^22
+ * elements (benchmarks/typedpython/results/2026-12-04-par-threshold-android-arm64.json). Loops that
+ * only read lists, reductions and local-array loops keep TP_PAR_MIN_WORK. 1 re-enables the region
+ * (tests of the thread machinery, threshold measurements). Sequential is always a valid schedule. */
+#define TP_PAR_LIST_WRITEBACK 0
+#endif
 #define TP_PAR_ALIGN 8u             /* chunk starts are multiples of 8 iterations = one 64-byte line of doubles */
 
 #if !defined(TP_NO_THREADS) && (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
@@ -3871,21 +3933,74 @@ static inline void tp_par_rerun_note(void)
 
 /* ---- Regions (SPEC N-12b, #268; API.md "Regions") ----
  * The objects of a region class that a pure compiled host builds and consumes inside one statement are
- * C structs of 8-byte slots in bump chunks: no PyObject header, no refcount, no GC, no thread but the
- * host's can reach them. A region is a C stack value of the host (one per site); the chunks it grew
- * are reused by the next statement execution and freed once, on the host's exit. Counters are relaxed
- * atomics (the only shared state). */
-typedef union tp_rslot { int64_t i; double f; union tp_rslot *p; } tp_rslot;
-typedef tp_rslot *tp_rptr;
-typedef struct tp_rchunk { struct tp_rchunk *next; size_t cap; size_t used; } tp_rchunk;   /* slots follow */
-typedef struct { tp_rchunk *head; tp_rchunk *cur; uint64_t objs; int open; } tp_region;
+ * header-less C nodes in bump chunks: no PyObject header, no refcount, no GC, no thread but the host's can
+ * reach them. A region is a C stack value of the host (one per site); the chunks it grew are reused by
+ * the next statement execution and freed once, on the host's exit. Counters are relaxed atomics (the
+ * only shared state).
+ *
+ * Compact layout (SPEC N-12c step 3): a node's fields are packed with natural alignment (i64 / f64 8
+ * bytes, a link 4 bytes, a bool 1 byte; nodes 4-aligned at least). A link to another node of the region
+ * is a self-relative int32 in 4-byte units: target = (char *)field + 4 * d; d == 0 is None (no node
+ * links to itself at its own field address: a New's arguments cannot name the node). Every store is
+ * checked against the extent (|d| <= tp_region_extent_v, default INT32_MAX): a link that does not fit
+ * is a deopt, exactly like an allocation failure, so Python behaviour never changes. */
+typedef char *tp_rptr;
+typedef int32_t tp_rlink;
 
-#define TP_REGION_FIRST_SLOTS 512u            /* first chunk: 4 KiB */
-#define TP_REGION_MAX_SLOTS (1u << 20)        /* chunks double up to 8 MiB */
+/* Where the nodes live. A link must reach from any node of a region to any other, but separate mallocs
+ * land in different allocator zones far more than 8 GiB apart (macOS: 4 KiB and 2 MiB blocks ~30 GiB
+ * apart). So on 64-bit POSIX / Windows a region is ONE contiguous arena: TP_REGION_RESERVE bytes of
+ * address space reserved (no memory), committed from the start in steps as it grows (4 KiB, doubling,
+ * at most 8 MiB per step), and on release trimmed to TP_REGION_KEEP and parked in a small lock-free cache
+ * for the next host (or unmapped when the cache is full). Its first TP_REGION_HDR bytes record how far
+ * it is really committed. Every distance inside it is < 4 GiB, so
+ * every link fits. Elsewhere (32-bit pointers: every distance fits anyway; or no virtual memory API)
+ * a region is the list of malloc'd chunks of N-12b. The "chunk" counters count commit steps / chunks. */
+#if UINTPTR_MAX > 0xFFFFFFFFu && !defined(__EMSCRIPTEN__) && !defined(TP_REGION_NO_ARENA) && (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
+#define TP_REGION_ARENA 1
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#endif
+#endif
+
+#define TP_REGION_FIRST_BYTES 4096u           /* first chunk / commit step: 4 KiB */
+#define TP_REGION_MAX_BYTES (1u << 23)        /* steps double up to 8 MiB */
+
+#ifdef TP_REGION_ARENA
+typedef struct { char *base; size_t used; size_t committed; uint64_t segs; uint64_t objs; int open; } tp_region;
+#ifndef TP_REGION_RESERVE
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+/* Mobile: iOS limits a process's reserved address space and some Android devices have a 39-bit VA, so a
+ * region reserves 256 MiB there; a region that outgrows it, or a failed reserve, deopts as an allocation
+ * failure does (agent proposal, not owner-confirmed). */
+#define TP_REGION_RESERVE ((size_t)1 << 28)
+#else
+#define TP_REGION_RESERVE ((size_t)1 << 32)   /* 64-bit desktop: 4 GiB of address space, |link| < 2^30 units */
+#endif
+#endif
+#define TP_REGION_CACHE 16
+#define TP_REGION_KEEP ((size_t)1 << 20)      /* a parked arena keeps up to 1 MiB of its pages */
+#define TP_REGION_HDR 16u                     /* arena header: the bytes it has really committed */
+static char *tp_region_cache_v[TP_REGION_CACHE];
+#else
+typedef struct tp_rchunk { struct tp_rchunk *next; size_t cap; size_t used; } tp_rchunk;   /* bytes follow */
+typedef struct { tp_rchunk *head; tp_rchunk *cur; uint64_t objs; int open; } tp_region;
+#endif
 
 static uint64_t tp_region_opened_v = 0, tp_region_freed_v = 0, tp_region_objs_v = 0;
 static uint64_t tp_region_chunks_v = 0, tp_region_chunks_freed_v = 0;   /* chunks malloc'd / freed */
+static uint64_t tp_region_bytes_v = 0;        /* node bytes used by ended statements */
 static int64_t tp_region_fail_v = -1;         /* test hook: the nth allocation fails; -1 off */
+static int64_t tp_region_extent_v = INT32_MAX;   /* largest |link| in 4-byte units (test hook narrows it) */
 
 static inline void tp_region_stats(uint64_t out[3])
 {
@@ -3900,11 +4015,246 @@ static inline void tp_region_chunk_stats(uint64_t out[2])
     out[1] = __atomic_load_n(&tp_region_chunks_freed_v, __ATOMIC_RELAXED);
 }
 
+static inline uint64_t tp_region_bytes(void)
+{
+    return __atomic_load_n(&tp_region_bytes_v, __ATOMIC_RELAXED);
+}
+
 static inline void tp_region_set_fail(int64_t n)
 {
     __atomic_store_n(&tp_region_fail_v, n, __ATOMIC_RELAXED);
 }
 
+static inline void tp_region_set_extent(int64_t n)
+{
+    __atomic_store_n(&tp_region_extent_v, n < 0 || n > INT32_MAX ? (int64_t)INT32_MAX : n, __ATOMIC_RELAXED);
+}
+
+/* The node a link field holds, or NULL for None. */
+static inline tp_rptr tp_rlink_dec(const char *base, tp_rlink d)
+{
+    return d != 0 ? (tp_rptr)(uintptr_t)((intptr_t)(uintptr_t)base + (intptr_t)d * 4) : NULL;
+}
+
+static inline tp_rptr tp_rlink_get(const tp_rlink *f)
+{
+    return tp_rlink_dec((const char *)f, *f);
+}
+
+/* Store node v (or NULL) into link field f: 1, or 0 when the offset does not fit the extent (deopt). */
+static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
+{
+    intptr_t d;
+    int64_t lim;
+    if (v == NULL) {
+        *f = 0;
+        return 1;
+    }
+    d = ((intptr_t)(uintptr_t)v - (intptr_t)(uintptr_t)f) >> 2;   /* exact: both 4-aligned */
+    lim = __atomic_load_n(&tp_region_extent_v, __ATOMIC_RELAXED);
+    if (TP_UNLIKELY(d == 0 || d > lim || d < -lim)) {
+        return 0;
+    }
+    *f = (tp_rlink)d;
+    return 1;
+}
+
+#ifdef TP_REGION_ARENA
+static size_t tp_rmem_page(void)
+{
+    static size_t pg = 0;
+    size_t v = __atomic_load_n(&pg, __ATOMIC_RELAXED);
+    if (v == 0) {
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        v = (size_t)si.dwPageSize;
+#else
+        long r = sysconf(_SC_PAGESIZE);
+        v = r > 0 ? (size_t)r : 4096u;
+#endif
+        __atomic_store_n(&pg, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+static char *tp_rmem_reserve(void)
+{
+#ifdef _WIN32
+    return (char *)VirtualAlloc(NULL, TP_REGION_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void *p = mmap(NULL, TP_REGION_RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : (char *)p;
+#endif
+}
+
+/* Make [base + a, base + b) usable (whole pages around it): 1, or 0 on failure. */
+static int tp_rmem_commit(char *base, size_t a, size_t b)
+{
+    size_t pg = tp_rmem_page();
+    a &= ~(pg - 1u);
+    b = (b + pg - 1u) & ~(pg - 1u);
+#ifdef _WIN32
+    return VirtualAlloc(base + a, b - a, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(base + a, b - a, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+/* Give the pages from byte a (rounded up to a page) to b back to the system: 1, or 0 on failure. */
+static int tp_rmem_decommit(char *base, size_t a, size_t b)
+{
+    size_t pg = tp_rmem_page();
+    a = (a + pg - 1u) & ~(pg - 1u);
+    b = (b + pg - 1u) & ~(pg - 1u);
+    if (a >= b) {
+        return 1;
+    }
+#ifdef _WIN32
+    return VirtualFree(base + a, b - a, MEM_DECOMMIT) != 0;
+#else
+    return mmap(base + a, b - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
+#endif
+}
+
+static void tp_rmem_release(char *base)
+{
+#ifdef _WIN32
+    (void)VirtualFree(base, 0, MEM_RELEASE);
+#else
+    (void)munmap(base, TP_REGION_RESERVE);
+#endif
+}
+
+static inline void tp_region_open(tp_region *r)
+{
+    r->used = r->base != NULL ? TP_REGION_HDR : 0;
+    r->objs = 0;
+    r->open = 1;
+    (void)__atomic_fetch_add(&tp_region_opened_v, 1, __ATOMIC_RELAXED);
+}
+
+/* Slow path of tp_region_alloc: take an arena (cache, else a new reservation) and commit up to off + n. */
+static tp_rptr tp_region_grow(tp_region *r, size_t off, size_t n)
+{
+    size_t need = off + n, step;
+    int k;
+    if (r->base == NULL) {
+        char *b = NULL;
+        for (k = 0; k < TP_REGION_CACHE && b == NULL; k++) {
+            if (__atomic_load_n(&tp_region_cache_v[k], __ATOMIC_RELAXED) != NULL) {
+                b = __atomic_exchange_n(&tp_region_cache_v[k], (char *)NULL, __ATOMIC_ACQUIRE);
+            }
+        }
+        if (b == NULL) {
+            b = tp_rmem_reserve();
+            if (b == NULL) {
+                return NULL;
+            }
+            if (!tp_rmem_commit(b, 0, TP_REGION_FIRST_BYTES)) {
+                tp_rmem_release(b);
+                return NULL;
+            }
+            *(size_t *)(void *)b = TP_REGION_FIRST_BYTES;
+        }
+        r->base = b;
+        r->committed = TP_REGION_FIRST_BYTES;
+        r->segs = 1;
+        (void)__atomic_fetch_add(&tp_region_chunks_v, 1, __ATOMIC_RELAXED);
+        if (off < TP_REGION_HDR) {           /* a fresh region: nodes start after the header */
+            off = TP_REGION_HDR;
+            need = off + n;
+        }
+    }
+    if (need < off || need > TP_REGION_RESERVE) {
+        return NULL;
+    }
+    while (r->committed < need) {
+        step = r->committed < TP_REGION_MAX_BYTES ? r->committed : TP_REGION_MAX_BYTES;
+        if (step > TP_REGION_RESERVE - r->committed) {
+            step = TP_REGION_RESERVE - r->committed;
+        }
+        if (r->committed + step > *(size_t *)(void *)r->base) {     /* pages kept by a parked arena */
+            if (!tp_rmem_commit(r->base, r->committed, r->committed + step)) {
+                return NULL;
+            }
+            *(size_t *)(void *)r->base = r->committed + step;
+        }
+        r->committed += step;
+        r->segs++;
+        (void)__atomic_fetch_add(&tp_region_chunks_v, 1, __ATOMIC_RELAXED);
+    }
+    r->used = need;
+    r->objs++;
+    return r->base + off;
+}
+
+/* One node of n bytes aligned to `align` (a power of two <= 8), or NULL on failure: the caller deopts
+ * and the interpreter redoes the call. */
+static inline tp_rptr tp_region_alloc(tp_region *r, size_t n, size_t align)
+{
+    size_t off;
+    if (TP_UNLIKELY((int64_t)__atomic_load_n(&tp_region_fail_v, __ATOMIC_RELAXED) >= 0)) {
+        if (__atomic_sub_fetch(&tp_region_fail_v, 1, __ATOMIC_RELAXED) == 0) {
+            __atomic_store_n(&tp_region_fail_v, -1, __ATOMIC_RELAXED);
+            return NULL;
+        }
+    }
+    off = (r->used + (align - 1u)) & ~(align - 1u);
+    if (off + n <= r->committed) {
+        r->used = off + n;
+        r->objs++;
+        return r->base + off;
+    }
+    return tp_region_grow(r, off, n);
+}
+
+/* The statement is over: count it and its node bytes. The arena stays for the next execution. Idempotent. */
+static inline void tp_region_end(tp_region *r)
+{
+    if (r->open) {
+        r->open = 0;
+        (void)__atomic_fetch_add(&tp_region_freed_v, 1, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_objs_v, r->objs, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_bytes_v, (uint64_t)(r->used > TP_REGION_HDR ? r->used - TP_REGION_HDR : 0),
+                                 __ATOMIC_RELAXED);
+        r->objs = 0;
+    }
+}
+
+/* Every exit of the host: end the open statement, if any, give back its pages beyond TP_REGION_KEEP and
+ * park it in the cache (or unmap it). Idempotent. The logical steps restart at the first one, so the
+ * chunk counters do not depend on what a parked arena kept. */
+static inline void tp_region_free(tp_region *r)
+{
+    char *b = r->base;
+    int k, parked = 0;
+    tp_region_end(r);
+    if (b != NULL) {
+        (void)__atomic_fetch_add(&tp_region_chunks_freed_v, r->segs, __ATOMIC_RELAXED);
+        size_t phys = *(size_t *)(void *)b;
+        int ok = 1;
+        if (phys > TP_REGION_KEEP) {
+            ok = tp_rmem_decommit(b, TP_REGION_KEEP, phys);
+            *(size_t *)(void *)b = (TP_REGION_KEEP + tp_rmem_page() - 1u) & ~(tp_rmem_page() - 1u);
+        }
+        if (ok) {
+            for (k = 0; k < TP_REGION_CACHE && !parked; k++) {
+                char *expect = NULL;
+                parked = __atomic_compare_exchange_n(&tp_region_cache_v[k], &expect, b, 0,
+                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            }
+        }
+        if (!parked) {
+            tp_rmem_release(b);
+        }
+    }
+    r->base = NULL;
+    r->used = 0;
+    r->committed = 0;
+    r->segs = 0;
+}
+#else
 static inline void tp_region_open(tp_region *r)
 {
     r->cur = r->head;
@@ -3916,7 +4266,8 @@ static inline void tp_region_open(tp_region *r)
     (void)__atomic_fetch_add(&tp_region_opened_v, 1, __ATOMIC_RELAXED);
 }
 
-/* The next chunk with room for n slots (reused when the list has one, else a new malloc'd one), or NULL. */
+/* The next chunk with room for n bytes (reused when the list has one, else a new malloc'd one), or NULL.
+ * A chunk's bytes start 8-aligned (the header is three words), so offset 0 suits every node. */
 static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
 {
     tp_rchunk *c = r->cur;
@@ -3925,14 +4276,14 @@ static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
     if (nx != NULL && nx->cap >= n) {
         nx->used = 0;
     } else {
-        cap = c == NULL ? TP_REGION_FIRST_SLOTS : c->cap * 2u;
-        if (cap > TP_REGION_MAX_SLOTS) {
-            cap = TP_REGION_MAX_SLOTS;
+        cap = c == NULL ? TP_REGION_FIRST_BYTES : c->cap * 2u;
+        if (cap > TP_REGION_MAX_BYTES) {
+            cap = TP_REGION_MAX_BYTES;
         }
         if (cap < n) {
             cap = n;
         }
-        nx = (tp_rchunk *)malloc(sizeof(tp_rchunk) + cap * sizeof(tp_rslot));
+        nx = (tp_rchunk *)malloc(sizeof(tp_rchunk) + cap);
         if (nx == NULL) {
             return NULL;
         }
@@ -3950,36 +4301,50 @@ static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
     r->cur = nx;
     nx->used = n;
     r->objs++;
-    return (tp_rslot *)(void *)(nx + 1);
+    return (tp_rptr)(void *)(nx + 1);
 }
 
-/* n slots (one object), or NULL on failure: the caller deopts and the interpreter redoes the call. */
-static inline tp_rptr tp_region_alloc(tp_region *r, size_t n)
+/* One node of n bytes aligned to `align` (a power of two <= 8), or NULL on failure: the caller deopts
+ * and the interpreter redoes the call. */
+static inline tp_rptr tp_region_alloc(tp_region *r, size_t n, size_t align)
 {
     tp_rchunk *c = r->cur;
-    tp_rslot *p;
+    size_t off;
     if (TP_UNLIKELY((int64_t)__atomic_load_n(&tp_region_fail_v, __ATOMIC_RELAXED) >= 0)) {
         if (__atomic_sub_fetch(&tp_region_fail_v, 1, __ATOMIC_RELAXED) == 0) {
             __atomic_store_n(&tp_region_fail_v, -1, __ATOMIC_RELAXED);
             return NULL;
         }
     }
-    if (c != NULL && c->cap - c->used >= n) {
-        p = (tp_rslot *)(void *)(c + 1) + c->used;
-        c->used += n;
-        r->objs++;
-        return p;
+    if (c != NULL) {
+        off = (c->used + (align - 1u)) & ~(align - 1u);
+        if (off <= c->cap && c->cap - off >= n) {
+            c->used = off + n;
+            r->objs++;
+            return (tp_rptr)(void *)(c + 1) + off;
+        }
     }
     return tp_region_grow(r, n);
 }
 
-/* The statement is over: count it. The chunks stay for the next execution. Idempotent. */
+/* The statement is over: count it (and the node bytes its chunks used). The chunks stay for the next
+ * execution. Idempotent. */
 static inline void tp_region_end(tp_region *r)
 {
     if (r->open) {
+        uint64_t bytes = 0;
+        tp_rchunk *c = r->head;
         r->open = 0;
+        while (c != NULL && r->cur != NULL) {
+            bytes += c->used;
+            if (c == r->cur) {
+                break;
+            }
+            c = c->next;
+        }
         (void)__atomic_fetch_add(&tp_region_freed_v, 1, __ATOMIC_RELAXED);
         (void)__atomic_fetch_add(&tp_region_objs_v, r->objs, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_bytes_v, bytes, __ATOMIC_RELAXED);
         r->objs = 0;
     }
 }
@@ -3998,5 +4363,6 @@ static inline void tp_region_free(tp_region *r)
     r->head = NULL;
     r->cur = NULL;
 }
+#endif /* TP_REGION_ARENA */
 
 #endif /* TP_RUNTIME_H */

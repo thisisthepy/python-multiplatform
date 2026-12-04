@@ -9,14 +9,14 @@ actual object UpcallBootstrap {
             """
             import ctypes
 
-            _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_char_p)(${UpcallStub.resolveHandleStubAddr})
-            _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_long, ctypes.py_object)(
+            _pm_resolve = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_char_p)(${UpcallStub.resolveHandleStubAddr})
+            _pm_invoke = ctypes.CFUNCTYPE(ctypes.py_object, ctypes.c_longlong, ctypes.py_object)(
                 ${UpcallStub.invokeWithArgsStubAddr}
             )
-            _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)(
+            _pm_release = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)(
                 ${UpcallStub.releaseObjectStubAddr}
             )
-            _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_long)(
+            _pm_cancel = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_longlong)(
                 ${UpcallStub.cancelCallStubAddr}
             )
             """.trimIndent()

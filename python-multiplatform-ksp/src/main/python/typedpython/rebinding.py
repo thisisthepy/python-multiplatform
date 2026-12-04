@@ -83,15 +83,17 @@ def probe(source: str, wanted: Iterable[Assignment] | None = None) -> tuple[str,
         head, tail = encoded[:end_byte].decode(), encoded[end_byte:].decode()
         inserted = ""
         added: list[Probe] = []
+        # A probe's column is in UTF-8 bytes, 1-based: the unit Pyrefly reports expression positions in (a line with
+        # a non-ASCII character before the probe otherwise looked its type up at the wrong place and got nothing).
         for a in by_position[(line_no, end_byte)]:
             inserted += "; "
-            added.append(Probe(a.name, line_no, len(head) + len(inserted) + 1, a))
+            added.append(Probe(a.name, line_no, end_byte + len(inserted.encode()) + 1, a))
             inserted += a.name
         lines[line_no - 1] = head + inserted + tail
         # Probes already placed further right on this line moved by what was just inserted.
         probes = [
-            Probe(q.name, q.line, q.column + len(inserted), q.assignment)
-            if q.line == line_no and q.column > len(head) else q
+            Probe(q.name, q.line, q.column + len(inserted.encode()), q.assignment)
+            if q.line == line_no and q.column > end_byte else q
             for q in probes
         ]
         probes += added
@@ -218,7 +220,11 @@ def _is_unknown(spelled: str) -> bool:
 
 
 def _base(spelled: str) -> str:
-    """`Literal[1]` -> `int`, `Literal['a']` -> `str`, `Literal[True]` -> `bool`."""
+    """`Literal[1]` -> `int`, `Literal['a']` -> `str`, `Literal[True]` -> `bool`; and inside any type, a union of
+    literals with their base type is the base type (`list[Literal[0] | int]` -> `list[int]`: Pyrefly's type of an int
+    sum(), whose overload for an empty iterable gives the start 0)."""
+    if "Literal[" in spelled and "|" in spelled:
+        spelled = _merged_literals(spelled)
     m = LITERAL.match(spelled)
     if not m:
         return spelled
@@ -230,6 +236,35 @@ def _base(spelled: str) -> str:
     if value[:1] in ("b",) and value[1:2] in ("'", '"'):
         return "bytes"
     return "int"
+
+
+def _merged_literals(spelled: str) -> str:
+    """Each union of `spelled` (at any depth) with its literal members replaced by their base type and repeats
+    dropped; one member left is the type itself."""
+    def union(text: str) -> str:
+        members = _split_top_level(text, "|")
+        if len(members) == 1:
+            return inner(text.strip())
+        out: list[str] = []
+        for m in members:
+            t = inner(m.strip())
+            if t.startswith("typing.Literal["):
+                t = t[len("typing."):]
+            t = _base(t) if LITERAL.match(t) else t
+            if t not in out:
+                out.append(t)
+        return out[0] if len(out) == 1 else " | ".join(out)
+
+    def inner(text: str) -> str:
+        if LITERAL.match(text) or text.startswith("typing.Literal["):
+            return text
+        i = text.find("[")
+        if i < 0 or not text.endswith("]"):
+            return text
+        args = _split_top_level(text[i + 1:-1])
+        return text[:i + 1] + ", ".join(union(a) for a in args) + "]"
+
+    return union(spelled)
 
 
 def _mixed_element(spelled: str) -> str | None:
