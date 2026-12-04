@@ -28,7 +28,7 @@ on:
         type: boolean
         default: true
       tag:
-        description: 'Tag to publish when dry_run is off (e.g. v3.15.0-alpha02); ignored for a dry run'
+        description: 'Tag to publish when dry_run is off (e.g. v3.15.0); ignored for a dry run'
         required: false
         default: ''
       publishing_type:
