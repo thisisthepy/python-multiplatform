@@ -222,6 +222,8 @@ def assigned_names(f: ir.Function) -> set[str]:
                 out.update(v for v, _ in ir.dict_bound(n))
             elif isinstance(n, ir.Unpack):
                 out.update(n.targets)
+            elif isinstance(n, ir.ExcBind):         # tier S3b
+                out.update(t for t in (n.text, n.cls, n.argk, n.rtext, n.repr, n.name) if t is not None)
     return out
 
 
@@ -803,6 +805,9 @@ class _Fn:
         self.temps: list[tuple[str, str, str]] = []        # (C type, name, initialiser)
         self.cur: int | None = None
         self.cleanup_used = False
+        self.catches: list[str] = []            # tier S3b: the labels of the enclosing `try` bodies (innermost last)
+        self.catch_used: set[str] = set()
+        self.tries = 0
         self.bind_kind: str | None = None       # the kind of the list a creation on the right of an assignment or a return becomes
         body = g.bodies.get(f.name)
         self.orig: list[ast.stmt] = resume.statements(body) if body is not None else []   # type: ignore[arg-type]
@@ -1959,6 +1964,9 @@ class _Fn:
         return True
 
     def fail(self) -> str:
+        if self.catches:                        # tier S3b: inside a `try` body a failure goes to its handlers
+            self.catch_used.add(self.catches[-1])
+            return f"{{ goto {self.catches[-1]}; }}"
         self.cleanup_used = True
         return FAIL
 
@@ -2771,10 +2779,57 @@ class _Fn:
         if s.value is not None:             # tier S3a: `raise C(arg)`: the text is str(arg), repr(arg) for a KeyError
             text = self.str_of(s.value, s.repr_value)
             self.emit(f"tpa_raise_str(TPA_{s.kind}, {text});")
+            if s.raw:
+                self.emit("tpa_exc.argk = 3;")
             self.emit(self.fail())
             return
         msg = s.message.replace("\\", "\\\\").replace('"', '\\"')
         self.emit(f'tpa_raise(TPA_{s.kind}, "{msg}");')
+        self.emit(self.fail())
+
+    def st_Try(self, s: ir.Try) -> None:
+        """Tier S3b (design 4.3.3): a failure in the body is `goto tp_catchN`; the handlers test the class range in order and
+        the first that matches runs, a handler that matches none lets the failure go on (`self.fail()` of the enclosing
+        construct). The `else` part and the handlers are outside the body's coverage. Every owned name and every
+        temporary is released once, at `tp_cleanup`, so a jump out of the middle of the body leaks nothing."""
+        n = self.tries
+        self.tries += 1
+        catch, end = f"tp_catch{n}", f"tp_end{n}"
+        self.catches.append(catch)
+        self.stmts(s.body)
+        self.catches.pop()
+        self.stmts(s.orelse)
+        if catch not in self.catch_used:        # nothing in the body can fail: no handler can run
+            return
+        self.emit(f"goto {end};")
+        self.emit(f"{catch}:;")
+        for i, h in enumerate(s.handlers):
+            test = " || ".join(f"TPA_EXC_IN({c}, {size})" for c, size in h.ranges)
+            self.emit(f"{'if' if i == 0 else '} else if'} ({test}) {{")
+            self.depth += 1
+            if not (h.body and isinstance(h.body[0], ir.ExcBind)):
+                self.emit("tpa_exc_clear();")
+            self.stmts(h.body)
+            self.depth -= 1
+        self.emit("} else {")
+        self.emit("    " + self.fail())
+        self.emit("}")
+        self.emit(f"{end}:;")
+
+    def st_ExcBind(self, s: ir.ExcBind) -> None:
+        self.g.uses_str = True
+        t, k, a, rt = (f"v_{mangle(x)}" for x in (s.text, s.cls, s.argk, s.rtext))
+        self.emit(f"if (tpa_exc_bind(&{t}, &{k}, &{a}, &{rt})) {self.fail()}")
+        if s.repr is not None:
+            r = self.pstr(f"tpa_exc_repr({k}, {a}, {t}, {rt}, @)")
+            self.emit(f"tpa_str_set(&v_{mangle(s.repr)}, {r});")
+        if s.name is not None:
+            r = self.pstr(f"tpa_exc_type_name({k}, @)")
+            self.emit(f"tpa_str_set(&v_{mangle(s.name)}, {r});")
+
+    def st_Reraise(self, s: ir.Reraise) -> None:
+        self.g.uses_str = True
+        self.emit(f"tpa_exc_reraise(v_{mangle(s.cls)}, v_{mangle(s.argk)}, v_{mangle(s.text)}, v_{mangle(s.rtext)});")
         self.emit(self.fail())
 
     def st_SysExit(self, s: ir.SysExit) -> None:

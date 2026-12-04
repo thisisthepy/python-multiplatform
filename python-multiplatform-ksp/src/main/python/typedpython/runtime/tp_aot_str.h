@@ -102,9 +102,28 @@ static inline int64_t tpa_str__kind_of(uint32_t maxc)
 
 /* A fresh string of `len` code points of `kind`, count 1, contents unset. A size past the address space is a
  * MemoryError, never a wrapped small allocation. */
+#if defined(TPA_FAIL_AT)
+/* Tests only (-DTPA_FAIL_AT): the environment variable TPA_FAIL_AT=n makes the n-th string allocation (counting from 0)
+ * of the process fail with MemoryError, to run every cleanup path of a program under the sanitizers. */
+static int64_t tpa_fail_left = -2;
+static int tpa_fail_now(void)
+{
+    if (tpa_fail_left == -2) {
+        const char *v = getenv("TPA_FAIL_AT");
+        tpa_fail_left = v != NULL ? (int64_t)atoll(v) : -1;
+    }
+    return tpa_fail_left >= 0 && tpa_fail_left-- == 0;
+}
+#endif
+
 static int tpa_str__alloc(int64_t len, int64_t kind, tpa_str **out)
 {
     tpa_str *s;
+#if defined(TPA_FAIL_AT)
+    if (tpa_fail_now()) {
+        return tpa_raise(TPA_MemoryError, "");
+    }
+#endif
     if (len < 0 || len > (INT64_MAX - (int64_t)sizeof(tpa_str)) / kind) {
         return tpa_raise(TPA_MemoryError, "");
     }
@@ -844,6 +863,8 @@ static inline int tpa_str__is_surrogate(uint32_t c) { return c >= 0xD800u && c <
 /* 0 when s encodes to UTF-8 with surrogateescape; otherwise CPython's UnicodeEncodeError. The encoder takes a run of
  * consecutive surrogates at once: the escapable ones (U+DC80..U+DCFF) at its start become bytes, and the error
  * covers the run from the first one that is not escapable to the run's end (stringlib/codecs.h, surrogateescape). */
+static int tpa_str__raise_unicode(int kind, const char *m, const char *cls, tpa_str *obj, int obj_is_bytes,
+                                  int64_t start, int64_t end, const char *why);
 static int tpa_str__check_utf8(tpa_str *s)
 {
     int64_t i = 0, end, k;
@@ -871,7 +892,8 @@ static int tpa_str__check_utf8(tpa_str *s)
                 snprintf(m, sizeof m, "'utf-8' codec can't encode characters in position %lld-%lld: "
                          "surrogates not allowed", (long long)k, (long long)(end - 1));
             }
-            return tpa_raise(TPA_UnicodeEncodeError, m);
+            return tpa_str__raise_unicode(TPA_UnicodeEncodeError, m, "UnicodeEncodeError", s, 0, k, end,
+                                          "surrogates not allowed");
         }
         i = end;
     }
@@ -1001,6 +1023,7 @@ static TPA_UNUSED int tpa_raise_str(int kind, tpa_str *text)
     tpa_exc_text_write = tpa_str__exc_write;
     tpa_exc_clear_text();
     tpa_exc.kind = kind;
+    tpa_exc.argk = kind == TPA_KeyError ? 3 : 1;         /* `raise C()` is tpa_raise(kind, ""): no argument */
     for (i = 0; i < text->len && n + 6 < sizeof tpa_exc.msg; i++) {
         uint32_t c = tpa_str_at(text, i);
         if (c == 0) {
@@ -2731,6 +2754,50 @@ static TPA_UNUSED int tpa_bytes_list_repr(tpa_str_list *l, tpa_str **out)
     return rc;
 }
 
+/* Tier S3b: `Class('utf-8', <repr obj>, start, end, 'why')`, the repr of a UnicodeEncodeError or UnicodeDecodeError
+ * (`obj` the str or bytes it is about, repr'd by `objrepr`). */
+static int tpa_str__unicode_repr(const char *cls, tpa_str *objrepr, int64_t start, int64_t end, const char *why,
+                                 tpa_str **out)
+{
+    char head[64], tail[200];
+    tpa_str *parts[3] = {NULL, objrepr, NULL};
+    int rc;
+    snprintf(head, sizeof head, "%s('utf-8', ", cls);
+    snprintf(tail, sizeof tail, ", %lld, %lld, '%s')", (long long)start, (long long)end, why);
+    if (tpa_str_from_ascii(head, strlen(head), &parts[0])) {
+        return -1;
+    }
+    if (tpa_str_from_ascii(tail, strlen(tail), &parts[2])) {
+        tpa_str_release(parts[0]);
+        return -1;
+    }
+    rc = tpa_str_join(parts, 3, out);
+    tpa_str_release(parts[0]);
+    tpa_str_release(parts[2]);
+    return rc;
+}
+
+/* Records a UnicodeEncodeError / UnicodeDecodeError with its five-argument repr. */
+static int tpa_str__raise_unicode(int kind, const char *m, const char *cls, tpa_str *obj, int obj_is_bytes,
+                                  int64_t start, int64_t end, const char *why)
+{
+    tpa_str *objrepr = NULL, *rt = NULL;
+    int rc;
+    rc = obj_is_bytes ? tpa_bytes_repr(obj, &objrepr) : tpa_str_repr(obj, &objrepr);
+    if (rc == 0) {
+        rc = tpa_str__unicode_repr(cls, objrepr, start, end, why, &rt);
+        tpa_str_release(objrepr);
+    }
+    if (rc != 0) {
+        return -1;                          /* MemoryError is recorded */
+    }
+    tpa_raise(kind, m);
+    tpa_exc_text_drop = tpa_str__exc_drop;
+    tpa_exc.argk = 4;
+    tpa_exc.rtext = rt;
+    return -1;
+}
+
 /* s.encode() / s.encode("utf-8"): strict, so the first surrogate raises CPython's UnicodeEncodeError, whose range is
  * the run of consecutive surrogates it starts (unicode_encode_utf8, the strict handler). */
 static TPA_UNUSED int tpa_str_encode(tpa_str *s, tpa_str **out)
@@ -2760,7 +2827,8 @@ static TPA_UNUSED int tpa_str_encode(tpa_str *s, tpa_str **out)
                     snprintf(m, sizeof m, "'utf-8' codec can't encode characters in position %lld-%lld: "
                              "surrogates not allowed", (long long)i, (long long)(end - 1));
                 }
-                return tpa_raise(TPA_UnicodeEncodeError, m);
+                return tpa_str__raise_unicode(TPA_UnicodeEncodeError, m, "UnicodeEncodeError", s, 0, i, end,
+                                              "surrogates not allowed");
             }
             n += c < 0x80u ? 1 : (c < 0x800u ? 2 : (c < 0x10000u ? 3 : 4));
         }
@@ -2914,7 +2982,7 @@ static TPA_UNUSED int tpa_bytes_decode(tpa_str *b, tpa_str **out)
             snprintf(m, sizeof m, "'utf-8' codec can't decode bytes in position %lld-%lld: %s", (long long)start,
                      (long long)(stop - 1), why);
         }
-        return tpa_raise(TPA_UnicodeDecodeError, m);
+        return tpa_str__raise_unicode(TPA_UnicodeDecodeError, m, "UnicodeDecodeError", b, 1, start, stop, why);
     }
     if (tpa_str__alloc(n, tpa_str__kind_of(maxc), &r)) {
         return -1;
@@ -3002,6 +3070,143 @@ static TPA_UNUSED int tpa_lib_str_opt_out(tpa_str *s, char **out, int64_t *len)
     return tpa_lib_str_out(s, out, len);
 }
 #endif
+
+/* ------------------------------------------------------------------------------------------
+ * Tier S3b (design 4.3.3): a handler that binds the exception, `raise` of a bound exception.
+ * The exception of a handler is three names of the function: its text (`str(e)`), its class id and its argument kind
+ * (tpa_exc_t.argk); `repr(e)` and `type(e).__name__` are made from them on demand.
+ * ------------------------------------------------------------------------------------------ */
+
+/* The str of a runtime message (UTF-8; a byte that is not part of a valid sequence, such as the cut of a long message,
+ * is its Latin-1 character). */
+static int tpa_exc__text_of_msg(tpa_str **out)
+{
+    const unsigned char *m = (const unsigned char *)tpa_exc.msg;
+    uint32_t cps[sizeof tpa_exc.msg];
+    size_t n = 0, i = 0, len = strlen(tpa_exc.msg);
+    while (i < len) {
+        uint32_t c = m[i];
+        size_t w = c >= 0xF0u && c < 0xF8u ? 4 : (c >= 0xE0u ? 3 : (c >= 0xC2u ? 2 : 1));
+        size_t k;
+        if (c < 0x80u || c < 0xC2u || c >= 0xF8u || i + w > len) {
+            w = 1;
+        }
+        if (w > 1) {
+            uint32_t v = c & (w == 2 ? 0x1Fu : (w == 3 ? 0x0Fu : 0x07u));
+            for (k = 1; k < w; k++) {
+                if ((m[i + k] & 0xC0u) != 0x80u) {
+                    w = 1;
+                    break;
+                }
+                v = (v << 6) | (m[i + k] & 0x3Fu);
+            }
+            if (w > 1) {
+                c = v;
+            }
+        }
+        cps[n++] = c;
+        i += w;
+    }
+    return tpa_str_from_cps(cps, n, out);
+}
+
+/* Enter a handler that binds: the pending exception moves into the three names (the record is then free: a handler
+ * may raise and catch other exceptions). -1 only if the text cannot be built (MemoryError replaces the record). */
+static TPA_UNUSED int tpa_exc_bind(tpa_str **text, int64_t *cls, int64_t *argk, tpa_str **rtext)
+{
+    tpa_str *t;
+    if (tpa_exc.text != NULL) {
+        t = tpa_exc.text;
+        tpa_exc.text = NULL;
+    }
+    else if (tpa_exc__text_of_msg(&t)) {
+        return -1;
+    }
+    tpa_str_release(*text);
+    *text = t;
+    tpa_str_release(*rtext);
+    *rtext = tpa_exc.rtext;
+    tpa_exc.rtext = NULL;
+    *cls = tpa_exc.kind;
+    *argk = tpa_exc.argk;
+    tpa_exc.kind = 0;
+    tpa_exc.msg[0] = '\0';
+    return 0;
+}
+
+/* `raise` of a bound exception (a bare `raise` in its handler, `raise e`): the same exception is pending again. */
+static TPA_UNUSED int tpa_exc_reraise(int64_t cls, int64_t argk, tpa_str *text, tpa_str *rtext)
+{
+    tpa_raise_str((int)cls, text);
+    tpa_exc.argk = (int)argk;
+    tpa_str_retain(rtext);
+    tpa_exc.rtext = rtext;
+    return -1;
+}
+
+/* `repr(e)`: `Class(...)` as CPython's BaseException.__repr__ writes it. */
+static TPA_UNUSED int tpa_exc_repr(int64_t cls, int64_t argk, tpa_str *text, tpa_str *rtext, tpa_str **out)
+{
+    tpa_str *parts[4] = {NULL, NULL, NULL, NULL};
+    const char *name = tpa_exc_name((int)cls);
+    tpa_str *lp = NULL, *rp = NULL, *arg = NULL;
+    int rc = -1;
+    if (argk == 4) {
+        tpa_str_retain(rtext);
+        *out = rtext;
+        return 0;
+    }
+    if (tpa_str_from_ascii(name, strlen(name), &parts[0])) {
+        goto done;
+    }
+    if (argk == 0) {
+        if (tpa_str_from_ascii("()", 2, &rp)) {
+            goto done;
+        }
+        parts[1] = rp;
+        rc = tpa_str_join(parts, 2, out);
+        goto done;
+    }
+    if (argk == 2) {
+        parts[1] = text;
+        rc = tpa_str_join(parts, 2, out);
+        goto done;
+    }
+    if (tpa_str_from_ascii("(", 1, &lp) || tpa_str_from_ascii(")", 1, &rp)) {
+        goto done;
+    }
+    if (argk == 1) {
+        if (tpa_str_repr(text, &arg)) {
+            goto done;
+        }
+    }
+    else {
+        arg = text;
+        tpa_str_retain(arg);
+    }
+    parts[1] = lp;
+    parts[2] = arg;
+    parts[3] = rp;
+    rc = tpa_str_join(parts, 4, out);
+done:
+    tpa_str_release(parts[0]);
+    if (argk == 0) {
+        tpa_str_release(rp);
+    }
+    else if (argk != 2) {
+        tpa_str_release(lp);
+        tpa_str_release(rp);
+        tpa_str_release(arg);
+    }
+    return rc;
+}
+
+/* `type(e).__name__` */
+static TPA_UNUSED int tpa_exc_type_name(int64_t cls, tpa_str **out)
+{
+    const char *name = tpa_exc_name((int)cls);
+    return tpa_str_from_ascii(name, strlen(name), out);
+}
 
 #undef TPA__CONT
 

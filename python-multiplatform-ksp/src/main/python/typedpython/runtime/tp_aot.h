@@ -156,6 +156,12 @@ typedef struct {
     /* A message a program `raise` built (a tpa_str, owned; NULL for every runtime error). `msg` then holds its
      * UTF-8, cut at 1023 bytes, for the library's last_error; the uncaught report writes the whole text. */
     struct tpa_str *text;
+    /* Tier S3b: how CPython built the instance, so `repr(e)` is exact: 0 no arguments `C()`, 1 one str argument
+     * `C('text')`, 2 `text` is the argument tuple as `(a, b)` (`C` + text), 3 one argument that is not a str, whose
+     * str is `text` (`KeyError(5)`: `C(` + text + `)`), 4 `rtext` is the finished repr (a UnicodeEncodeError or
+     * UnicodeDecodeError, five constructor arguments). */
+    int argk;
+    struct tpa_str *rtext;   /* owned; only with argk 4 */
 } tpa_exc_t;
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
@@ -195,6 +201,10 @@ static inline void tpa_exc_clear_text(void)
         tpa_exc_text_drop(tpa_exc.text);
         tpa_exc.text = NULL;
     }
+    if (tpa_exc.rtext != NULL) {
+        tpa_exc_text_drop(tpa_exc.rtext);
+        tpa_exc.rtext = NULL;
+    }
 }
 
 /* Records the exception and returns -1, so `return tpa_raise(...)` and `if (...) return -1;` read alike. */
@@ -206,9 +216,29 @@ static inline int tpa_raise(int kind, const char *msg)
     }
     tpa_exc_clear_text();
     tpa_exc.kind = kind;
+    tpa_exc.argk = n == 0 ? 0 : (kind == TPA_KeyError ? 3 : 1);      /* (a runtime message is one argument) */
     memcpy(tpa_exc.msg, msg, n);
     tpa_exc.msg[n] = '\0';
     return -1;
+}
+
+/* As tpa_raise for an exception CPython builds from several arguments: `msg` is their tuple's text, `(34, 'x')`. */
+static inline int tpa_raise_raw(int kind, const char *msg)
+{
+    tpa_raise(kind, msg);
+    tpa_exc.argk = 2;
+    return -1;
+}
+
+/* Tier S3b: is the current exception of the class `id` or one of its `size - 1` subclasses (a contiguous range). */
+#define TPA_EXC_IN(id, size) ((unsigned)(tpa_exc.kind - (id)) < (unsigned)(size))
+
+/* Tier S3b: a handler that matched and binds nothing: the exception is dealt with. */
+static inline void tpa_exc_clear(void)
+{
+    tpa_exc_clear_text();
+    tpa_exc.kind = 0;
+    tpa_exc.msg[0] = '\0';
 }
 
 /* An uncaught exception at the entry (owner decision D4: no traceback): flush standard output, write
@@ -3258,11 +3288,11 @@ static inline int tpa_pow_f64(double iv, double iw, double *out)
     errno = 0;
     r = pow(iv, iw);
     if (errno == ERANGE && isinf(r)) {
-        tpa_raise(TPA_OverflowError, "(34, 'Numerical result out of range')");
+        tpa_raise_raw(TPA_OverflowError, "(34, 'Numerical result out of range')");
         return -1;
     }
     if (isinf(r)) {
-        tpa_raise(TPA_OverflowError, "(34, 'Numerical result out of range')");
+        tpa_raise_raw(TPA_OverflowError, "(34, 'Numerical result out of range')");
         return -1;
     }
     *out = negate_result ? -r : r;

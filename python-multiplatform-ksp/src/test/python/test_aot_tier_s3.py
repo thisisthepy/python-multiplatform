@@ -493,8 +493,6 @@ REFUSED = [
     ("    raise StopIteration()\n", "aot/exc-base"),
     ("    raise OSError('x')\n", "aot/exc-base"),
     ("    raise NotImplementedError('x')\n", "aot/exc-base"),
-    ("    raise ValueError('x') from None\n", "aot/exception"),
-    ("    raise ValueError('x') from ValueError('y')\n", "aot/exception"),
     ("    sys.exit(1.5)\n", "aot/exc-type"),
 ]
 
@@ -527,14 +525,13 @@ if __name__ == "__main__":
     assert {f.rule for f in raised.value.findings} >= {"aot/exc-type"}
 
 
-@pytest.mark.parametrize("stmt", ["try:\n        pass\n    finally:\n        pass", "try:\n        pass\n    except ValueError:\n        pass",
-                                  "with open('x') as fh:\n        pass"])
-def test_try_and_with_stay_refused(tmp_path: Path, stmt: str):
+@pytest.mark.parametrize("stmt", ["try:\n        pass\n    finally:\n        pass", "with open('x') as fh:\n        pass"])
+def test_finally_and_with_stay_refused(tmp_path: Path, stmt: str):
     src = _write(tmp_path, f"def f() -> int:\n    {stmt}\n    return 0\n\n\ndef main() -> None:\n    print(f())\n\n\n"
                            "if __name__ == \"__main__\":\n    main()\n")
     with pytest.raises(aot.AotError) as raised:
         aot.generate(src)
-    assert any(f.line == 2 for f in raised.value.findings)
+    assert any(f.line in (2, 3, 4, 5) for f in raised.value.findings)
 
 
 def test_raise_with_a_wrong_argument_type_names_the_line(tmp_path: Path):

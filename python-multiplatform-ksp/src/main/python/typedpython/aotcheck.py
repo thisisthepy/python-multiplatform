@@ -287,6 +287,7 @@ class _Pass(ast.NodeVisitor):
         self.m = module
         self.root = root
         self.program_classes = program_classes
+        self.exc_names: list[str | None] = []     # tier S3b: the name each enclosing `except` handler binds
         self.findings: list[Finding] = []
         assert module.tree is not None
         self.bound = _module_bound(module.tree)
@@ -490,8 +491,9 @@ class _Pass(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Raise(self, node: ast.Raise) -> None:
-        # tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class compile
-        form = aotexc.classify_raise(node, self.builtin)
+        # tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class compile;
+        # tier S3b: a bare `raise`, `raise e` in a handler, `raise X from Y`
+        form = aotexc.classify_raise(node, self.builtin, frozenset(n for n in self.exc_names if n) if self.exc_names else None)
         if isinstance(form, aotexc.Refusal):
             if form.rule == "aot/exception" or (form.rule == "aot/exc-type" and form.name in self.program_classes):
                 self.pending("S", "aot/exception", "raise", node, form.message)
@@ -500,21 +502,45 @@ class _Pass(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
-        self.pending("S", "aot/exception", "try", node, "`try` is tier S (exceptions), not compiled yet")
-        self.generic_visit(node)
+        # tier S3b: `try` / `except` / `else` compile; `finally` (S3c) and user exception classes (S3d) are pending
+        if node.finalbody:
+            self.pending("S", "aot/exception", "try", node, "`finally` is not compiled yet (#443 S3c)")
+        for s in node.body:
+            self.visit(s)
+        for h in node.handlers:
+            self.visit_ExceptHandler(h)
+        for s in node.orelse:
+            self.visit(s)
+        for s in node.finalbody:
+            self.visit(s)
 
-    visit_TryStar = visit_Try
+    def visit_TryStar(self, node: ast.TryStar) -> None:
+        self.error("aot/exc-group", "except*", node, "`except*` and exception groups are outside the AOT subset")
+        self.generic_visit(node)
 
     def visit_Assert(self, node: ast.Assert) -> None:
         self.generic_visit(node)                # tier S3a: `if not test: raise AssertionError(str(msg))`
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         t = node.type
+        signal = False
         for n in (t.elts if isinstance(t, ast.Tuple) else [t]):
             if isinstance(n, ast.Name) and n.id in _SIGNAL_EXCEPTIONS:
+                signal = True
                 self.error("aot/signal", n.id, n, f"`except {n.id}` observes a CPython runtime condition "
                                                    "(owner decision D4: Ctrl-C and the recursion limit differ)")
-        self.generic_visit(node)
+        if not signal:
+            form = aotexc.classify_except(node, self.builtin)
+            if isinstance(form, aotexc.Refusal):
+                if form.rule == "aot/exc-type" and any(isinstance(n, ast.Name) and n.id in self.program_classes
+                                                       for n in (t.elts if isinstance(t, ast.Tuple) else [t])):
+                    self.pending("S", "aot/exception", "except", node, form.message)
+                else:
+                    self.error(form.rule, form.name, node, form.message)
+        self.exc_names.append(node.name)
+        for s in node.body:
+            self.visit(s)
+        self.exc_names.pop()
 
     def class_attribute_store(self, target: ast.expr) -> None:
         if (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)

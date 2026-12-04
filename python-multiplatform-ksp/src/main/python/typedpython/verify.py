@@ -364,6 +364,7 @@ from .ir import (
     ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
+from .ir import ExcBind, Handler, Reraise, Try          # tier S3b
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
@@ -440,7 +441,7 @@ _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, B
 RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
-_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr,
+_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         *ir.DICT_STMTS})                                                      # tier S2b
@@ -2821,6 +2822,60 @@ class _Checker:
         self.slot(secs, Type.F64, "argument of time.sleep")
         return dataclasses.replace(s, seconds=secs), state
 
+    def s_Try(self, s: Try, state: _State):
+        """Tier S3b: the body may stop anywhere, so a handler starts from the state at the head of the `try` (what the
+        body assigned is not known to be assigned) with the guard facts of the names nothing in the statement assigns;
+        the state after is the meet of the end of the body and its `else` and the ends of the handlers."""
+        handlers = s.handlers
+        if not (isinstance(handlers, tuple) and handlers and all(type(h) is Handler for h in handlers)):
+            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler")
+            return s, state
+        killed = _assigned_names(s.body) | _assigned_names(s.orelse)
+        for h in handlers:
+            killed |= _assigned_names(h.body)
+        base_facts, base_refine = self.facts, self.refine
+        body, st = self.block(s.body, state)
+        orelse, st_else = self.block(s.orelse, st)
+        ends: _State = st_else
+        out = []
+        for h in handlers:
+            ranges = h.ranges
+            if not (isinstance(ranges, tuple) and ranges and all(
+                    isinstance(r, tuple) and len(r) == 2 and all(type(x) is int for x in r) and r[0] >= 1 and r[1] >= 1
+                    and r[0] + r[1] - 1 <= len(aotexc.CLASSES) for r in ranges)):
+                self.error(STRUCTURE, f"Handler ranges {ranges!r} are not (class id, size) pairs of the class table")
+            self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+            self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+            hb, sh = self.block(h.body, state)
+            ends = _meet(ends, sh)
+            out.append(dataclasses.replace(h, body=hb))
+        self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+        self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+        return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse), ends
+
+    def s_ExcBind(self, s: ExcBind, state: _State):
+        names = []
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR),
+                           (s.repr, Type.STR), (s.name, Type.STR)):
+            if name is None:
+                continue
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"ExcBind target '{name}' must be a declared {want.value} local")
+            self.refine.pop(name, None)
+            self.facts.pop(name, None)
+            names.append(name)
+        if s.text is None or s.cls is None or s.argk is None or s.rtext is None:
+            self.error(STRUCTURE, "ExcBind needs the text, class and argument kind locals")
+        return s, (None if state is None else state | set(names))
+
+    def s_Reraise(self, s: Reraise, state: _State):
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR)):
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"Reraise of '{name}', which is not a declared {want.value} local")
+            elif state is not None and name not in state:
+                self.error(STRUCTURE, f"Reraise reads '{name}' before it is assigned")
+        return s, None
+
     def s_Raise(self, s: Raise, state: _State):
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
@@ -3805,6 +3860,7 @@ class _Checker:
                     if isinstance(v.targets, tuple)}
         unpacked |= {t for vs in assigned.values() for v in vs if type(v) is DictPopItem
                      for t, _ in ir.dict_bound(v) if isinstance(t, str)}
+        unpacked |= {t for t, vs in assigned.items() if any(type(v) is ExcBind for v in vs)}      # tier S3b
         self.eligible = frozenset(
             n for n in assigned
             if self.scalars.get(n) is Type.I64 and n not in params and n not in loop_vars
@@ -4343,6 +4399,11 @@ def _assigned(body: object, counts: dict[str, int] | None = None) -> dict[str, i
                 _assigned(st.orelse, counts)
             elif cls in (While, ForRange, ForObj, ForStr, ForObjList, ForDict, ForDictList):
                 _assigned(st.body, counts)
+            elif cls is Try:                                # tier S3b
+                _assigned(st.body, counts)
+                _assigned(st.orelse, counts)
+                for h in st.handlers:
+                    _assigned(h.body, counts)
     return counts
 
 
@@ -4359,6 +4420,15 @@ def _assigned_values(body: object, out: dict[str, list[object]]) -> None:
             elif cls is If:
                 _assigned_values(st.then, out)
                 _assigned_values(st.orelse, out)
+            elif cls is Try:                                # tier S3b
+                _assigned_values(st.body, out)
+                _assigned_values(st.orelse, out)
+                for h in st.handlers:
+                    _assigned_values(h.body, out)
+            elif cls is ExcBind:
+                for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name):
+                    if t is not None:
+                        out.setdefault(t, []).append(st)    # filled by the runtime: no interval of its own
             elif cls in (While, ForRange, ForStr, ForObjList, ForDictList):
                 _assigned_values(st.body, out)
             elif cls is ForDict:
@@ -4383,6 +4453,10 @@ def _loop_vars(body: object) -> set[str]:
             cls = type(st)
             if cls is If:
                 out |= _loop_vars(st.then) | _loop_vars(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _loop_vars(st.body) | _loop_vars(st.orelse)
+                for h in st.handlers:
+                    out |= _loop_vars(h.body)
             elif cls in (While, ForObj, ForObjList):
                 out |= _loop_vars(st.body)
             elif cls is ForDictList:
@@ -4413,6 +4487,12 @@ def _assigned_names(body: object) -> set[str]:
                 out |= {v for v, _ in ir.dict_bound(st) if isinstance(v, str)}
             elif cls is If:
                 out |= _assigned_names(st.then) | _assigned_names(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _assigned_names(st.body) | _assigned_names(st.orelse)
+                for h in st.handlers:
+                    out |= _assigned_names(h.body)
+            elif cls is ExcBind:
+                out |= {t for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name) if t is not None}
             elif cls is While:
                 out |= _assigned_names(st.body)
             elif cls is ForObj:

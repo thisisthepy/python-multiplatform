@@ -62,6 +62,11 @@ def _walk_stmts(stmts: tuple[ir.Stmt, ...]):
         if isinstance(s, ir.If):
             yield from _walk_stmts(s.then)
             yield from _walk_stmts(s.orelse)
+        elif isinstance(s, ir.Try):                     # tier S3b
+            yield from _walk_stmts(s.body)
+            yield from _walk_stmts(s.orelse)
+            for h in s.handlers:
+                yield from _walk_stmts(h.body)
         elif isinstance(s, (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList)):
             yield from _walk_stmts(s.body)
 

@@ -1065,6 +1065,57 @@ class Raise(Stmt):
     # BOOL or STR), whose `str()` (for KeyError its `repr()`: `repr_value`) is the message; None: `message` stands.
     value: Expr | None = None
     repr_value: bool = False
+    raw: bool = False       # tier S3b: the argument is not a str (an `assert` message that is a number), so `repr(e)` shows its text
+
+
+@dataclass(frozen=True)
+class Handler(Stmt):
+    """One `except` clause of a `Try` (AOT mode, tier S3b, docs/design/typedpython-aot.md 4.3.3). `ranges` are the
+    `(class id, size)` of every class the clause names (`aotexc.ID` / `aotexc.SIZE`): it takes the pending exception
+    when its class id is inside one of them (a class and its subclasses are one contiguous range). `body` begins with
+    an `ExcBind` when the clause binds the exception (`as e`, or a bare `raise` in it needs the exception back)."""
+
+    ranges: tuple[tuple[int, int], ...]
+    body: tuple[Stmt, ...]
+
+
+@dataclass(frozen=True)
+class Try(Stmt):
+    """`try: body / except ...: / else: orelse` (AOT mode, tier S3b; no `finally`, S3c). A failure anywhere in `body`
+    (a runtime error or a `raise`) leaves it at once and goes to the first `Handler` that matches; none matches: the
+    exception goes on to the enclosing `Try`, or out of the function. `orelse` runs when `body` ends normally and is
+    not covered by the handlers (an exception in it goes outward). The handlers' bodies are not covered either."""
+
+    body: tuple[Stmt, ...]
+    handlers: tuple[Handler, ...]
+    orelse: tuple[Stmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExcBind(Stmt):
+    """First statement of a binding `Handler`: the pending exception moves into hidden locals. `text` (STR) is
+    `str(e)`, `cls` (I64) its class id, `argk` (I64) how it was built (`tpa_exc_t.argk`) and `rtext` (STR, NULL unless
+    `argk` is 4) the finished `repr(e)` of a UnicodeEncodeError or UnicodeDecodeError, which has five constructor
+    arguments; `repr` and `name` (STR, or None when the handler never reads them) are `repr(e)` and
+    `type(e).__name__`."""
+
+    text: str
+    cls: str
+    argk: str
+    rtext: str
+    repr: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class Reraise(Stmt):
+    """`raise` of a bound exception (a bare `raise` inside its handler, or `raise e`): the exception held in the three
+    hidden locals of an `ExcBind` is the pending one again. The path ends here."""
+
+    text: str
+    cls: str
+    argk: str
+    rtext: str
 
 
 @dataclass(frozen=True)

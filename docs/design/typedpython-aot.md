@@ -950,6 +950,35 @@ under ASan on every program; the failure-injection run above.
   re-raise from a handler, an exception in `else`, temporaries released (the failure-injection run). Done when: every
   runtime error message of tiers S1 to S2c is also caught and its `str(e)` equals CPython's; LeakSanitizer and ASan clean
   under failure injection at every status check of the corpus; a function with no `try` generates the C it did before.
+- **S3b as built (agent proposal, not owner-confirmed; `test_aot_tier_s3b.py`).** What landed, and where it differs
+  from the text above:
+  - *Accepted*: `try` / `except` / `else` with `except C`, `except (A, B)`, `except C as e`; a handler matches by the
+    contiguous id range of the class (`TPA_EXC_IN(id, size)`); a bare `raise` and `raise e` in a handler raise the
+    caught exception again; `raise X from Y` evaluates the cause (its arguments) and drops it (a cause is not
+    readable); `break`, `continue` and `return` in the body, handler and `else`; nested `try`; a `raise` inside a
+    handler. A failure in the body jumps to the handler chain; no handler matching continues as a failure of the
+    enclosing construct. `e` is unbound after the handler.
+  - *Uses of `e`*: `str(e)`, `repr(e)`, `f"{e}"`, `f"{e!r}"`, `print(e)`, `type(e).__name__`, `isinstance(e, C)` and
+    `isinstance(e, (A, B))` are compiled; any other use (`e.args`, `e.__traceback__`, `z = e`, a call argument, a
+    comparison, a format spec) is `aot/exc-use`; a read after the handler, rebinding an existing name with `as`, or
+    the same name in a nested handler is `aot/exc-name`.
+  - *Representation*: no new expression nodes. New statements `Try`, `Handler`, `ExcBind`, `Reraise`. A caught
+    exception is a set of hidden function locals (text, class id, `argk`, `rtext`, and a repr / name string when used)
+    declared through the lowerer's temporaries; `aotexc.rewrite_function` rewrites the uses of `e` on the AST first.
+    `argk` records how CPython built the arguments (0 none, 1 one str, 2 the raw tuple of the two OverflowError
+    sites, 3 one non-str argument such as `KeyError(5)` or `AssertionError(7)`, 4 a finished repr in `rtext` for the
+    two Unicode errors), so `repr(e)` is CPython's for every runtime error of S1 to S2c.
+  - *Deviations*: temporaries stay owned by their function-level slots until rewritten or the function cleanup (no
+    release at handler entry); a function with a `try` is not planned for virtual or region allocation (reason
+    "function with try/except"); `tpa_raise_raw` gives the two `OverflowError(34, ...)` sites their tuple text.
+  - *Test hook*: `-DTPA_FAIL_AT` with the environment variable `TPA_FAIL_AT=n` makes the n-th string allocation raise
+    `MemoryError` (failure injection). LeakSanitizer is not available on macOS, so the leak half runs on Linux CI;
+    ASan runs everywhere.
+  - *Still refused*: `finally` (`aot/exception`, S3c), bare `except:` and `except BaseException` and an exception
+    class outside the table (`aot/exc-base`), `except SystemExit` (`aot/exc-systemexit`), `except RecursionError`
+    (`aot/exc-recursion`), `except*` and `with` (`aot/statement`), a user exception class (S3d), a non-class
+    expression in `except` (`aot/exc-type`), a bare `raise` outside a handler (`aot/exc-reraise`), `e.args`.
+  - *Unchanged C*: a function with no `try` generates byte-identical C (tested).
 - **S3c, `test_aot_tier_s3c.py`: finally and the unwind of `sys.exit`.** The `tp_fin_k` lowering, every combination of
   `return` / `break` / `continue` / `raise` in body, handler and `finally`, a `return` in `finally`, `sys.exit` inside
   `try` / `finally` (the finally output appears, the status is CPython's), the exit hook after the unwind. Done when:
