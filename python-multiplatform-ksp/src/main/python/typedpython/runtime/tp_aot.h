@@ -3771,6 +3771,148 @@ static inline void tpa_trash_leave(void)
     }
 }
 
+/* PR-D1a (#443, docs/design/typedpython-aot.md 6.3.4): the release of a class in DelSet (a class with `__del__`, and
+ * every class that holds one). CPython calls `__del__` when the count reaches zero, then releases the fields in the order
+ * they were first stored in `__init__`, then frees the memory; a field that holds the last reference to another such
+ * object runs that object's `__del__` nested inside. The order is observable, so nothing is deferred (no trash
+ * limit): `tpa_del_drop` replays the nested order with an explicit work stack on the heap (frame: object, its class
+ * record, the next field index), in constant C stack. A `__del__` that itself drops objects starts its own drain.
+ *
+ * The class record `tpa_del_vt`: `run` calls `__del__` (NULL when the class has none), `field(obj, i, &vt)` releases
+ * field `i` and returns the object of a class-typed field whose count reached zero (with its record), n is the
+ * number of fields to release. */
+typedef struct tpa_del_vt tpa_del_vt;
+struct tpa_del_vt {
+    void (*run)(void *obj);
+    void *(*field)(void *obj, unsigned i, const tpa_del_vt **cvt);
+    unsigned n;
+};
+
+typedef struct tpa_del_frame {
+    void *obj;
+    const tpa_del_vt *vt;
+    unsigned i;
+    unsigned started;
+} tpa_del_frame;
+
+#if defined(TPA_DEL_STATS)
+static int64_t tpa_del_stat_new, tpa_del_stat_del;      /* tests only: constructions and finalizers run */
+static void tpa_del__report(void)
+{
+    fflush(stdout);
+    fprintf(stderr, "tpa_del: new=%lld freed=%lld\n", (long long)tpa_del_stat_new, (long long)tpa_del_stat_del);
+    fflush(stderr);
+}
+static int tpa_del_registered;
+#define TPA_DEL_NEW() do { if (!tpa_del_registered) { tpa_del_registered = 1; atexit(tpa_del__report); } tpa_del_stat_new++; } while (0)
+#define TPA_DEL_FREED() (tpa_del_stat_del++)
+#else
+#define TPA_DEL_NEW() ((void)0)
+#define TPA_DEL_FREED() ((void)0)
+#endif
+
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt) TPA_UNUSED;
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
+{
+    tpa_del_frame small[8];
+    tpa_del_frame *stk = small;
+    size_t len = 0, cap = sizeof small / sizeof small[0];
+    stk[len].obj = obj;
+    stk[len].vt = vt;
+    stk[len].i = 0;
+    stk[len].started = 0;
+    len = 1;
+    while (len > 0) {
+        tpa_del_frame *f = &stk[len - 1];
+        if (!f->started) {
+            f->started = 1;
+            if (f->vt->run != NULL) {
+                f->vt->run(f->obj);
+            }
+        }
+        if (f->i < f->vt->n) {
+            const tpa_del_vt *cvt = NULL;
+            void *child = f->vt->field(f->obj, f->i++, &cvt);
+            if (child != NULL) {
+                if (len == cap) {
+                    size_t ncap = cap * 2;
+                    tpa_del_frame *grown = (tpa_del_frame *)malloc(ncap * sizeof *grown);
+                    if (grown == NULL) {
+                        fprintf(stderr, "MemoryError\n");
+                        abort();
+                    }
+                    memcpy(grown, stk, len * sizeof *grown);
+                    if (stk != small) {
+                        free(stk);
+                    }
+                    stk = grown;
+                    cap = ncap;
+                }
+                stk[len].obj = child;
+                stk[len].vt = cvt;
+                stk[len].i = 0;
+                stk[len].started = 0;
+                len++;
+            }
+            continue;
+        }
+        free(f->obj);
+        len--;
+    }
+    if (stk != small) {
+        free(stk);
+    }
+}
+
+/* Around a `__del__` call: the pending exception (if a release happens during an unwind) is saved and put back, and an
+ * exception that leaves `__del__` is not propagated (CPython prints it as ignored and goes on). Rule (A) of the design: the
+ * runtime writes the last line CPython writes, `Class: message`, to standard error, without flushing standard output. */
+typedef struct { int pending; tpa_exc_t saved; } tpa_del_ctx;
+
+static inline void tpa_del_enter(tpa_del_ctx *c) TPA_UNUSED;
+static inline void tpa_del_enter(tpa_del_ctx *c)
+{
+    c->pending = tpa_exc.kind != 0;
+    if (c->pending) {
+        c->saved = tpa_exc;
+        memset(&tpa_exc, 0, sizeof tpa_exc);
+    }
+}
+
+static inline void tpa_del_report_ignored(void) TPA_UNUSED;
+static inline void tpa_del_report_ignored(void)
+{
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_write(tpa_exc.text);
+    }
+    else if (tpa_exc.msg[0] != '\0') {
+        fprintf(stderr, "%s: %s\n", tpa_exc_name(tpa_exc.kind), tpa_exc.msg);
+    }
+    else {
+        fprintf(stderr, "%s\n", tpa_exc_name(tpa_exc.kind));
+    }
+    fflush(stderr);
+}
+
+static inline void tpa_del_leave(tpa_del_ctx *c, int status) TPA_UNUSED;
+static inline void tpa_del_leave(tpa_del_ctx *c, int status)
+{
+    if (status != 0) {
+        tpa_del_report_ignored();
+        tpa_exc_clear();
+    }
+    if (c->pending) {
+        tpa_exc = c->saved;
+    }
+}
+
+static inline void tpa_del_resurrected(void) TPA_UNUSED;
+static inline void tpa_del_resurrected(void)
+{
+    fprintf(stderr, "internal error: an object outlived its __del__ (the resurrection proof failed)\n");
+    abort();
+}
+
 /* The objects of a region of one type: `TPA_REGION_FOREACH(T, obj, region) { ... }` runs the statement for every
  * object the region holds, in allocation order inside a chunk (the chunks newest first). The generated
  * `tpa_reg_<F>__<C>_drop` uses it to release the owned heap references of every object before a free or a reset. */

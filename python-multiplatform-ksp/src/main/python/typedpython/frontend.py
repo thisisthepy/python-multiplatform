@@ -1419,6 +1419,14 @@ def _targets(
     return found
 
 
+def _del_shape(fn: ast.FunctionDef) -> bool:
+    """tier D1 (#443): `def __del__(self) -> None:` exactly (one positional parameter, no default, no decorator)."""
+    a = fn.args
+    return (fn.name == "__del__" and len(a.args) == 1 and not a.posonlyargs and not a.kwonlyargs and a.vararg is None
+            and a.kwarg is None and not a.defaults and not fn.decorator_list
+            and isinstance(fn.returns, ast.Constant) and fn.returns.value is None)
+
+
 def _method_targets(
     tree: ast.Module, info: _ModuleInfo, aot: bool = False,
 ) -> list[tuple[str, ast.FunctionDef, str | None]]:
@@ -1447,7 +1455,8 @@ def _method_targets(
             if st.decorator_list:
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
-            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None)):
+            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None
+                                                            or _del_shape(st))):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:

@@ -1426,15 +1426,29 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                 rep.error(s, "aot/class", s.name, f"class `{s.name}` has a metaclass or class keyword")
             bases = [b for b in s.bases if not (isinstance(b, ast.Name) and b.id == "object")]
             if bases:
-                rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                          "(inheritance is outside PR-O1)")
+                has_del = lambda c: any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)   # noqa: E731
+                base_del = any(isinstance(b, ast.Name) and any(c.name == b.id and has_del(c) for c in program.classes)
+                               for b in bases)
+                if has_del(s) or base_del:         # PR-D1a: inheritance from or of a class with a finalizer
+                    rep.error(s, "aot/del-inherit", s.name, f"class `{s.name}` is, or inherits from, a class with `__del__` "
+                              "(inheritance of a finalizer is outside the AOT mode)")
+                else:
+                    rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
+                              "(inheritance is outside PR-O1)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
             try:
                 _, v = frontend.aot_constant(s, program.consts)
             except ValueError as e:
-                rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
+                v_node = s.value
+                if isinstance(v_node, ast.Call) and isinstance(v_node.func, ast.Name) and any(
+                        c.name == v_node.func.id and any(isinstance(x, ast.FunctionDef) and x.name == "__del__"
+                                                         for x in c.body) for c in program.classes):
+                    rep.error(s, "aot/del-global", name, f"the module global `{name}` holds an instance of a class with "
+                              "`__del__`: CPython finalises globals at shutdown in no defined order")
+                else:
+                    rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
             else:
                 if name in seen_names:
                     rep.error(s, "aot/redefinition", name, f"`{name}` is bound twice at module level "
