@@ -113,6 +113,7 @@ TABLE = [
     ("aot/container", "def f(e: dict[str, int]) -> int:\n    d = {**e}\n    return 0\n", (PEND, "S", "dict display", 2)),
     ("aot/container", "def f(n: int) -> int:\n    return len([i for i in range(n)])\n", (PEND, "S", "list comprehension", 2)),
     # (tier S3c: `try` / `finally` compiles; a user exception class is still pending, S3d)
+    ("aot/exception", "class MyError(Exception):\n    pass\n\n\ndef f() -> None:\n    raise MyError()\n", (PEND, "S", "raise", 6)),
     # (tier S3a: `raise C(msg)` of a built-in class and `assert` compile; a bare `raise`, a non-exception and a class
     # outside the table are errors)
     ("aot/exc-reraise", "def f() -> None:\n    raise\n", (ERR, None, "raise", 2)),

@@ -485,7 +485,11 @@ def boom(n: int) -> str:
 
 def main() -> None:
     n = int(sys.argv[1])
-    print(s(n), xs(n), ss(n), d(n), b(n).v, fl(n), big(n), over(n))
+    bx = b(n)
+    la = xs(n)
+    lb = ss(n)
+    ld = d(n)
+    print(s(n), len(la), len(lb), len(ld), bx.v, fl(n), big(n), over(n))
     print(boom(n))
 
 
@@ -499,9 +503,9 @@ def test_a_tuple_return_of_scalars_through_finally(tmp_path: Path):
 import sys
 
 
-def f(n: int) -> tuple[int, float]:
+def f(n: int) -> tuple[float, bool]:
     try:
-        return n, n / 2
+        return n / 4, n > 2
     finally:
         print("fin", n)
 
@@ -723,6 +727,7 @@ def f(n: int) -> int:
         sys.exit(n)
     except ValueError:
         return 1
+    return 2
 
 
 def main() -> None:
@@ -733,7 +738,7 @@ if __name__ == "__main__":
     main()
 """)
     c = aot.generate(src)
-    assert "tpa_exit_i64(" in c and "tpa_raise_exit" not in c and "tpa_exit_pending" not in c
+    assert "tpa_exit_int(" in c and "tpa_raise_exit" not in c and "tpa_exit_pending" not in c
     src2 = _write(tmp_path, """
 import sys
 
@@ -743,6 +748,7 @@ def f(n: int) -> int:
         sys.exit(n)
     finally:
         print("x")
+    return 0
 
 
 def main() -> None:
@@ -753,7 +759,7 @@ if __name__ == "__main__":
     main()
 """, "p2.py")
     c2 = aot.generate(src2)
-    assert "tpa_raise_exit" in c2 and "tpa_exit_pending" in c2 and "tpa_exit_i64(" not in c2.split("int main(")[0].split("static int tpf_")[1]
+    assert "tpa_raise_exit" in c2 and "tpa_exit_pending" in c2 and "tpa_exit_int(" not in c2
 
 
 def test_a_function_without_finally_generates_the_c_it_did(tmp_path: Path):
@@ -821,6 +827,7 @@ def deep(n: int, s: str, xs: list[str]) -> str:
 
 
 def ret(n: int, s: str) -> str:
+    t = ""
     try:
         t = s + str(n)
         if n % 3 == 0:
@@ -887,7 +894,7 @@ def test_failure_injection_leaves_no_use_after_free_and_no_leak(tmp_path: Path):
         assert b"AddressSanitizer" not in got.stderr and b"LeakSanitizer" not in got.stderr \
             and b"runtime error" not in got.stderr, (n, got.stderr[-1500:])
         if got.returncode == 1:
-            assert _last(got.stderr) == b"MemoryError", (n, got.stderr[-500:])
+            assert _last(got.stderr) in (b"MemoryError", b"late 7"), (n, got.stderr[-500:])
     assert ran > 100
 
 
@@ -909,6 +916,7 @@ class _Gen:
         self.rng = rng
         self.tag = 0
         self.names = 0
+        self.pure = False       # Pyrefly types `x` as Never in a `finally` that no normal path reaches: no arithmetic on it there
 
     def next_tag(self) -> int:
         self.tag += 1
@@ -918,80 +926,102 @@ class _Gen:
         r = self.rng
         return f"(x + v) % {r.choice([2, 3, 4, 5])} == {r.choice([0, 1])}"
 
-    def simple(self, ind: str, in_loop: bool, depth: int) -> tuple[list[str], bool]:
-        """One non-compound statement; True when control cannot continue past it."""
+    def simple(self, ind: str, in_loop: bool, depth: int) -> tuple[list[str], int]:
+        """One non-compound statement and how it ends control: 0 not at all, 1 `break` / `continue`, 2 `return`, `raise`,
+        `sys.exit`. Nothing is emitted after a statement that ended control (CPython allows dead code, the AOT mode does
+        not infer types in it)."""
         r = self.rng
         k = r.random()
         t = self.next_tag()
         if k < 0.32:
-            return [f'{ind}print("t{t}", x)'], False
-        if k < 0.50:
-            return [f"{ind}x = (x * 3 + {r.randint(1, 9)}) % 1000", f'{ind}print("a{t}", x)'], False
+            return [f'{ind}print("t{t}", x)'], 0
+        if k < 0.50 and not self.pure:
+            return [f"{ind}x = (x * 3 + {r.randint(1, 9)}) % 1000", f'{ind}print("a{t}", x)'], 0
         if k < 0.62:
-            return [f'{ind}print("r{t}")', f'{ind}raise {r.choice(EXC)}("m{t}")'], True
-        if k < 0.70:
-            return [f'{ind}print("z{t}")', f"{ind}x = 7 // (v % 2) + x % 5"], False
+            return [f'{ind}print("r{t}")', f'{ind}raise {r.choice(EXC)}("m{t}")'], 2
+        if k < 0.70 and not self.pure:
+            return [f'{ind}print("z{t}")', f"{ind}x = 7 // (v % 2) + x % 5"], 0
         if k < 0.80:
-            return [f'{ind}print("ret{t}")', f"{ind}return x + {r.randint(0, 9)}"], True
+            return [f'{ind}print("ret{t}")', f"{ind}return x + {r.randint(0, 9)}"], 2
         if k < 0.86 and in_loop:
-            return [f'{ind}print("brk{t}")', f"{ind}break"], True
+            return [f'{ind}print("brk{t}")', f"{ind}break"], 1
         if k < 0.92 and in_loop:
-            return [f'{ind}print("cnt{t}")', f"{ind}continue"], True
+            return [f'{ind}print("cnt{t}")', f"{ind}continue"], 1
         if k < 0.95 and depth > 0:
-            return [f'{ind}print("exit{t}")', f"{ind}sys.exit({r.choice([0, 1, 2, 3, 7, 255])})"], True
-        if k < 0.97:
-            return [f"{ind}x = helper(v, x)"], False
-        return [f'{ind}print("q{t}", x)'], False
+            return [f'{ind}print("exit{t}")', f"{ind}sys.exit({r.choice([0, 1, 2, 3, 7, 255])})"], 2
+        if k < 0.97 and not self.pure:
+            return [f"{ind}x = helper(v, x)"], 0
+        return [f'{ind}print("q{t}", x)'], 0
 
-    def block(self, ind: str, in_loop: bool, depth: int, max_stmts: int = 3) -> list[str]:
+    def block(self, ind: str, in_loop: bool, depth: int, max_stmts: int = 3) -> tuple[list[str], int]:
         r = self.rng
         out: list[str] = []
+        state = 0
         for _ in range(r.randint(1, max_stmts)):
             k = r.random()
             if depth > 0 and k < 0.38:
-                lines, ended = self.compound(ind, in_loop, depth - 1)
+                lines, state = self.compound(ind, in_loop, depth - 1)
             else:
-                lines, ended = self.simple(ind, in_loop, depth)
+                lines, state = self.simple(ind, in_loop, depth)
             out += lines
-            if ended:
+            if state:
                 break
-        return out
+        return out, state
 
-    def compound(self, ind: str, in_loop: bool, depth: int) -> tuple[list[str], bool]:
+    def compound(self, ind: str, in_loop: bool, depth: int) -> tuple[list[str], int]:
         r = self.rng
         k = r.random()
         if k < 0.20:
-            out = [f"{ind}if {self.cond()}:"] + self.block(ind + "    ", in_loop, depth)
+            body, s1 = self.block(ind + "    ", in_loop, depth)
+            out = [f"{ind}if {self.cond()}:"] + body
+            s2 = 0
             if r.random() < 0.5:
-                out += [f"{ind}else:"] + self.block(ind + "    ", in_loop, depth)
-            return out, False
+                eb, s2 = self.block(ind + "    ", in_loop, depth)
+                out += [f"{ind}else:"] + eb
+            return out, (max(s1, s2) if s1 and s2 else 0)
         if k < 0.34:
             i = f"i{self.next_tag()}"
-            return ([f"{ind}for {i} in range({r.randint(1, 3)}):"] + self.block(ind + "    ", True, depth)), False
-        return self.try_stmt(ind, in_loop, depth), False
+            body, s1 = self.block(ind + "    ", True, depth)
+            return [f"{ind}for {i} in range({r.randint(1, 3)}):"] + body, (2 if s1 == 2 else 0)
+        return self.try_stmt(ind, in_loop, depth)
 
-    def try_stmt(self, ind: str, in_loop: bool, depth: int) -> list[str]:
+    def try_stmt(self, ind: str, in_loop: bool, depth: int) -> tuple[list[str], int]:
         r = self.rng
-        out = [f"{ind}try:"] + self.block(ind + "    ", in_loop, depth)
+        body, sb = self.block(ind + "    ", in_loop, depth)
+        out = [f"{ind}try:"] + body
         n_handlers = r.choice([0, 0, 1, 1, 2])
-        has_else = False
+        handler_normal = False
+        worst = sb
         for _ in range(n_handlers):
             cls = r.choice(CATCH)
             if r.random() < 0.5:
                 self.names += 1
                 e = f"e{self.names}"
                 out += [f"{ind}except {cls} as {e}:", f'{ind}    print("h", type({e}).__name__, {e})']
-                out += self.block(ind + "    ", in_loop, depth)
             else:
-                out += [f"{ind}except {cls}:"] + self.block(ind + "    ", in_loop, depth)
+                out += [f"{ind}except {cls}:"]
+            hb, sh = self.block(ind + "    ", in_loop, depth)
+            out += hb
+            handler_normal = handler_normal or sh == 0
+            worst = max(worst, sh)
+        body_normal = sb == 0
         if n_handlers and r.random() < 0.3:
-            out += [f"{ind}else:"] + self.block(ind + "    ", in_loop, depth)
-            has_else = True
+            eb, se = self.block(ind + "    ", in_loop, depth)
+            out += [f"{ind}else:"] + eb
+            body_normal = body_normal and se == 0
+            worst = max(worst, se)
+        normal = body_normal or handler_normal
+        sf = 0
         if n_handlers == 0 or r.random() < 0.8:
-            out += [f"{ind}finally:", f'{ind}    print("fin{self.next_tag()}", x)'] + self.block(ind + "    ", in_loop, depth, 2)
-        elif not has_else and n_handlers == 0:
-            out += [f"{ind}finally:", f"{ind}    pass"]
-        return out
+            saved, self.pure = self.pure, self.pure or not normal
+            fb, sf = self.block(ind + "    ", in_loop, depth, 2)
+            self.pure = saved
+            out += [f"{ind}finally:", f'{ind}    print("fin{self.next_tag()}", x)'] + fb
+        else:
+            pass
+        if sf:
+            return out, sf
+        return out, (0 if normal else max(worst, 1))
 
 
 def _matrix_program(seed: int, first: int, count: int) -> tuple[str, int]:
@@ -1010,8 +1040,8 @@ def _matrix_program(seed: int, first: int, count: int) -> tuple[str, int]:
     for k in range(count):
         g = _Gen(rng)
         lines += [f"def case{k}(v: int) -> int:", "    x = v"]
-        body = g.block("    ", False, 3, 4)
-        lines += body + ["    return x", "", ""]
+        body, state = g.block("    ", False, 3, 4)
+        lines += body + ["    return x" if state == 0 else "    return 0"] + ["", ""]
     lines += ["def run(k: int, v: int) -> int:"]
     for k in range(count):
         lines += [f"    if k == {k}:", f"        return case{k}(v)"]

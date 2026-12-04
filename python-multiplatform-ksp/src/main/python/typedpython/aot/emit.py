@@ -3038,7 +3038,7 @@ class _Fn:
             if self.rep(s.code) == TAGGED:
                 v = f"tpa_exit_int_status({self.ev(s.code)})"
             else:
-                v = f"(int)(({self.ev(s.code)}) & 0xff)"
+                v = f"(int)(uint32_t)(uint64_t)({self.ev(s.code)})"
             self.emit(f"tpa_raise_exit({v});")
         self.emit(self.fail())
 

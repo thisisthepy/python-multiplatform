@@ -3154,7 +3154,7 @@ static inline int tpa_exit_int_status(tpa_int code)
 {
     int64_t v = 0;
     if (tpa_int_to_i64(code, &v) == 0) {
-        return (int)(v & 0xff);
+        return (int)(uint32_t)(uint64_t)v;       /* the low 32 bits: the OS keeps the low 8 on POSIX, Windows all of them */
     }
     return 255;
 }
