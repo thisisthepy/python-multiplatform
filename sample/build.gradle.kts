@@ -135,7 +135,9 @@ kotlin {
         }
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
-            implementation(libs.kotlinx.coroutines.swing)
+            // Not in the AWT-free image: its MainDispatcherFactory makes Dispatchers.Main Swing's,
+            // which native-image rejects there (java.awt.EventQueue is a forbidden type).
+            if (!awtFreeImage) implementation(libs.kotlinx.coroutines.swing)
         }
         if (awtFreeImage) {
             desktopMain.kotlin.srcDir("src/desktopAwtFreeMain/kotlin")
@@ -366,6 +368,8 @@ compose.desktop {
 // As in the fork's hello-awtfree: the fork's skiko-awt replaces upstream's under the same capability.
 if (awtFreeImage) {
     configurations.configureEach {
+        // Nothing else may bring it back transitively, for the reason given at desktopMain.
+        exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-swing")
         resolutionStrategy.capabilitiesResolution.withCapability("org.jetbrains.skiko:skiko-awt") {
             select("org.thisisthepy.compose.skiko:skiko-awt:${libs.versions.compose.libraries.get()}")
         }
