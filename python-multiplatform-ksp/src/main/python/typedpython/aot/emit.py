@@ -255,6 +255,10 @@ class _Gen:
         self.chunks: list[str] = []
         self.argv_int = False           # some function reads `int(sys.argv[i])`: the entry point must keep the arguments whole
         self.uses_str = False           # tier S1: some function has a str value (links tp_aot_str.h)
+        # tier S3c: a program with a `finally` lowers `sys.exit` as a SystemExit that unwinds through the `finally` blocks;
+        # a program without one keeps the direct exit (the C is as it was)
+        self.unwind_exit = any(isinstance(n, ir.Try) and n.final for f in module.functions
+                               for s in f.body for n in rep_mod.walk(s))
         self.uses_dict = False          # tier S2b: some function has a dict (links tp_aot_dict.h, which needs the str runtime)
         self.str_lits: dict[str, str] = {}      # tier S1: literal text -> the name of its static object
         self.ucd: set[str] = set()              # tier S1b: the Unicode tables the program's str methods read (aot/unicode.py)
@@ -796,6 +800,43 @@ class _Gen:
         return self.signature(f) + " TPA_UNUSED;"
 
 
+_LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
+
+# tier S3c: what a `try ... finally` was asked to do after its `finally` block, held in the statement's `pend` local
+PEND_EXC, PEND_RET, PEND_BREAK, PEND_CONTINUE = 1, 2, 3, 4
+
+
+@dataclasses.dataclass
+class _Fin:
+    """One `try ... finally` being emitted (tier S3c): its pending-action local, the four locals that hold a pending
+    exception while the `finally` block runs (the record is free for the block's own handlers), its labels, and what
+    the covered part asked of it (`needs`: "return", "break", "continue")."""
+
+    n: int
+    pend: str
+    text: str
+    rtext: str
+    cls: str
+    argk: str
+    needs: set[str] = dataclasses.field(default_factory=set)
+
+    @property
+    def catch(self) -> str:
+        return f"tp_fcatch{self.n}"
+
+    @property
+    def fin(self) -> str:
+        return f"tp_fin{self.n}"
+
+    @property
+    def discard(self) -> str:
+        return f"tp_fdisc{self.n}"
+
+    @property
+    def done(self) -> str:
+        return f"tp_fdone{self.n}"
+
+
 class _Fn:
     def __init__(self, g: _Gen, f: ir.Function) -> None:
         self.g = g
@@ -808,6 +849,9 @@ class _Fn:
         self.catches: list[str] = []            # tier S3b: the labels of the enclosing `try` bodies (innermost last)
         self.catch_used: set[str] = set()
         self.tries = 0
+        # tier S3c: the loops and `finally` constructs around the statement being emitted (innermost last): ("loop", None),
+        # ("fin", _Fin) while the covered part of a `try ... finally` is emitted, ("finbody", _Fin) in its `finally` block
+        self.scopes: list[tuple[str, "_Fin | None"]] = []
         self.bind_kind: str | None = None       # the kind of the list a creation on the right of an assignment or a return becomes
         body = g.bodies.get(f.name)
         self.orig: list[ast.stmt] = resume.statements(body) if body is not None else []   # type: ignore[arg-type]
@@ -1971,10 +2015,8 @@ class _Fn:
         return FAIL
 
     def leave(self) -> None:
-        """Leave the function with status 0 through the one cleanup point."""
-        self.cleanup_used = True
-        self.emit("rc = 0;")
-        self.emit("goto tp_cleanup;")
+        """Leave the function with status 0 through the one cleanup point (tier S3c: through the `finally` blocks around)."""
+        self.jump("return")
 
     def capture(self, fn):
         """Run `fn()` one level deeper and return (its result, the lines it emitted)."""
@@ -2788,6 +2830,138 @@ class _Fn:
         self.emit(self.fail())
 
     def st_Try(self, s: ir.Try) -> None:
+        if s.final:
+            self.try_final(s)
+        else:
+            self.try_plain(s)
+
+    # -- tier S3c: `finally`
+
+    def out_discard(self) -> list[str]:
+        """The lines that give up the return value already stored in `*out` (a `return` in a `try` body stores it before the
+        `finally` block runs; a `return` or an exception of that block replaces it). Empty for a scalar."""
+        f = self.f
+        r = f.returns
+        if r is Type.OBJ and f.return_cls is not None:
+            return [f"if (*out != NULL) {{ tpa_cls_{mangle(f.return_cls)}_release(*out); *out = NULL; }}"]
+        if r in LIST:
+            return [f"if (*out != NULL) {{ {lfn(self.g.ret_kind(f), 'release')}(*out); *out = NULL; }}"]
+        if r is Type.OBJ_LIST or r in (Type.DICT_LIST, *ir.LIST_LISTS):
+            return ["if (*out != NULL) { tpa_obj_list_release(*out); *out = NULL; }"]
+        if r is Type.DICT:
+            return ["if (*out != NULL) { tpa_dict_release(*out); *out = NULL; }"]
+        if r in STR_LISTS:
+            return ["if (*out != NULL) { tpa_str_list_release(*out); *out = NULL; }"]
+        if r in (Type.STR, Type.STR_OPT, Type.BYTES):
+            return ["if (*out != NULL) { tpa_str_release(*out); *out = NULL; }"]
+        if r is Type.I64 and self.g.reps.returns(f.name) == TAGGED:
+            return ["tpa_int_release(*out); *out = TPA_INT_ZERO;"]
+        return []
+
+    def emit_discard(self, fins: list[_Fin]) -> None:
+        """A jump out of the `finally` block of each of `fins` while it holds a pending `return` drops that return."""
+        lines = self.out_discard()
+        for fin in fins:
+            if "return" in fin.needs and lines:
+                self.emit(f"if ({fin.pend} == {PEND_RET}) {{")
+                for ln in lines:
+                    self.emit("    " + ln)
+                self.emit("}")
+
+    def crossed(self, kind: str) -> list[_Fin]:
+        """The `finally` blocks being emitted that a `kind` jump leaves (`break` and `continue` stop at their loop)."""
+        out: list[_Fin] = []
+        for what, fin in reversed(self.scopes):
+            if what == "loop" and kind != "return":
+                break
+            if what == "fin":
+                break
+            if what == "finbody":
+                out.append(fin)                              # type: ignore[arg-type]
+        return out
+
+    def jump(self, kind: str) -> None:
+        """`return`, `break` or `continue`: the plain jump, unless a `try ... finally` lies between here and its target,
+        which sets its pending action and runs its `finally` block first (that block then repeats the jump)."""
+        for what, fin in reversed(self.scopes):
+            if what == "loop" and kind != "return":
+                break
+            if what == "fin":
+                assert fin is not None
+                fin.needs.add(kind)
+                code = {"return": PEND_RET, "break": PEND_BREAK, "continue": PEND_CONTINUE}[kind]
+                self.emit(f"{fin.pend} = {code};")
+                self.emit(f"goto {fin.fin};")
+                return
+        if kind == "return":
+            self.cleanup_used = True
+            self.emit("rc = 0;")
+            self.emit("goto tp_cleanup;")
+        else:
+            self.emit(f"{kind};")
+
+    def in_fin_scope(self) -> bool:
+        return any(what in ("fin", "finbody") for what, _ in self.scopes)
+
+    def try_final(self, s: ir.Try) -> None:
+        """Tier S3c (design 4.3.3 "S3c as built"): `try / except / else / finally`. The `finally` block is emitted once. Every
+        way out of the covered part (body, handlers, `else`) sets the statement's `pend` local and goes to it: 0 the end,
+        1 an exception (moved into four locals, as a handler that binds does, so the block's own handlers may use the
+        record), 2 a `return` (the value is already in `*out`), 3 `break`, 4 `continue`. After the block `pend` says what
+        to do: an exception is raised again, a return, break or continue goes on (to an enclosing `finally`, or out). A
+        `return`, `break`, `continue` or an exception of the block itself replaces the pending action."""
+        self.g.uses_str = True
+        n = self.tries
+        self.tries += 1
+        t = self.tmp("tpa_str *", "NULL")
+        rt = self.tmp("tpa_str *", "NULL")
+        self.pystr_slots += [t, rt]
+        fin = _Fin(n, self.tmp("int", "0"), t, rt, self.tmp("int64_t"), self.tmp("int64_t"))
+        self.emit(f"{fin.pend} = 0;")
+        self.scopes.append(("fin", fin))
+        self.catches.append(fin.catch)
+        if s.handlers:
+            self.try_plain(ir.Try(s.body, s.handlers, s.orelse))
+        else:
+            self.stmts(s.body)
+        self.catches.pop()
+        self.scopes.pop()
+        self.emit(f"goto {fin.fin};")
+        if fin.catch in self.catch_used:
+            self.emit(f"{fin.catch}:;")
+            self.emit(f"{fin.pend} = {PEND_EXC};")
+            self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
+        self.emit(f"{fin.fin}:;")
+        discard = bool(self.out_discard()) and "return" in fin.needs
+        self.scopes.append(("finbody", fin))
+        if discard:
+            self.catches.append(fin.discard)
+        self.stmts(s.final)
+        if discard:
+            self.catches.pop()
+        self.scopes.pop()
+        if discard and fin.discard in self.catch_used:
+            self.emit(f"goto {fin.done};")
+            self.emit(f"{fin.discard}:;")
+            self.emit_discard([fin])
+            self.emit(self.fail())
+            self.emit(f"{fin.done}:;")
+        if fin.catch in self.catch_used:
+            self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
+            self.depth += 1
+            self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            self.emit(self.fail())
+            self.depth -= 1
+            self.emit("}")
+        for kind, code in (("return", PEND_RET), ("break", PEND_BREAK), ("continue", PEND_CONTINUE)):
+            if kind in fin.needs:
+                self.emit(f"if ({fin.pend} == {code}) {{")
+                self.depth += 1
+                self.jump(kind)
+                self.depth -= 1
+                self.emit("}")
+
+    def try_plain(self, s: ir.Try) -> None:
         """Tier S3b (design 4.3.3): a failure in the body is `goto tp_catchN`; the handlers test the class range in order and
         the first that matches runs, a handler that matches none lets the failure go on (`self.fail()` of the enclosing
         construct). The `else` part and the handlers are outside the body's coverage. Every owned name and every
@@ -2833,6 +3007,9 @@ class _Fn:
         self.emit(self.fail())
 
     def st_SysExit(self, s: ir.SysExit) -> None:
+        if self.g.unwind_exit:
+            self.unwinding_exit(s)
+            return
         if s.code is None:
             self.emit("tpa_exit_i64(0);")
         elif s.code.type is Type.STR:        # tier S3a: `sys.exit("message")`
@@ -2844,6 +3021,26 @@ class _Fn:
         else:
             v = self.ev(s.code)
             self.emit(f"tpa_exit_i64({v});")
+
+    def unwinding_exit(self, s: ir.SysExit) -> None:
+        """Tier S3c: in a program with a `finally`, `sys.exit` is a SystemExit that unwinds through the `finally` blocks and
+        the cleanup points. The record holds the exit status as decimal text (argk 5) or, for `sys.exit("message")`, the
+        message (argk 6); the entry turns it into the status (`tpa_exit_pending`)."""
+        self.g.uses_str = True
+        if s.code is None:
+            self.emit('tpa_raise(TPA_SystemExit, "0");')
+            self.emit("tpa_exc.argk = 5;")
+        elif s.code.type is Type.STR:
+            v = self.ev(s.code)
+            self.emit(f"tpa_raise_str(TPA_SystemExit, {v});")
+            self.emit("tpa_exc.argk = 6;")
+        else:
+            if self.rep(s.code) == TAGGED:
+                v = f"tpa_exit_int_status({self.ev(s.code)})"
+            else:
+                v = f"(int)(uint32_t)(uint64_t)({self.ev(s.code)})"
+            self.emit(f"tpa_raise_exit({v});")
+        self.emit(self.fail())
 
     # -- statements
 
@@ -2858,6 +3055,13 @@ class _Fn:
         if m is None:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
+            return
+        if isinstance(s, _LOOPS):
+            self.scopes.append(("loop", None))
+            try:
+                m(s)
+            finally:
+                self.scopes.pop()
             return
         m(s)
 
@@ -3867,6 +4071,10 @@ class _Fn:
         self.emit("}")
 
     def st_Return(self, s: ir.Return) -> None:
+        self.emit_discard(self.crossed("return"))       # tier S3c: a `return` in a `finally` block drops a pending one
+        self.ret(s)
+
+    def ret(self, s: ir.Return) -> None:
         returns = self.f.returns
         if s.value is None:
             if returns is not Type.NONE:
@@ -3952,6 +4160,14 @@ class _Fn:
         self.leave()
 
     def st_ReturnTuple(self, s: ir.ReturnTuple) -> None:
+        if self.in_fin_scope() and any(v.type not in (Type.F64, Type.BOOL) and not (
+                v.type is Type.I64 and self.g.reps.element(self.f.name, i) != TAGGED) for i, v in enumerate(s.values)):
+            for v in s.values:
+                self.ev(v)
+            self.bad("aot/finally-return", "return", "a tuple that holds a str, list, instance or big int is returned from a "
+                     "`try` with a `finally` (or from its `finally` block); return a tuple of ints, floats and bools, or "
+                     "move the return after the `try` statement")
+            return
         kinds = self.g.tuple_kinds(self.f)
         if kinds is None or len(kinds) != len(s.values) or any(v.type is not k for v, k in zip(s.values, kinds)):
             for v in s.values:
@@ -4073,10 +4289,12 @@ class _Fn:
                 self.emit(f"v_{mangle(target)} = {t};")
 
     def st_Break(self, s: ir.Break) -> None:
-        self.emit("break;")
+        self.emit_discard(self.crossed("break"))
+        self.jump("break")
 
     def st_Continue(self, s: ir.Continue) -> None:
-        self.emit("continue;")
+        self.emit_discard(self.crossed("continue"))
+        self.jump("continue")
 
     # -- the function
 
@@ -4360,8 +4578,13 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     ]
     if gc:
         out.append("    tpa_gc_exit();")          # every frame has released its locals: the cycles that remain are freed
+    out += ["    if (rc != 0) {"]
+    if g.unwind_exit:                            # tier S3c: a SystemExit that left `__main__` is the exit status
+        out += ["        if (tpa_exc.kind == TPA_SystemExit) {",
+                "            tpa_exit_hook = NULL;       /* the collection above is the exit hook's */",
+                "            tpa_exit_pending();",
+                "        }"]
     out += [
-        "    if (rc != 0) {",
         "        return tpa_report_uncaught();",
         "    }",
         "    fflush(stdout);",

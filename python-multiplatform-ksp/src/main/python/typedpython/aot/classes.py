@@ -67,6 +67,7 @@ def _walk_stmts(stmts: tuple[ir.Stmt, ...]):
             yield from _walk_stmts(s.orelse)
             for h in s.handlers:
                 yield from _walk_stmts(h.body)
+            yield from _walk_stmts(s.final)
         elif isinstance(s, (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList)):
             yield from _walk_stmts(s.body)
 

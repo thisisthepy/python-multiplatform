@@ -1081,7 +1081,7 @@ class Handler(Stmt):
 
 @dataclass(frozen=True)
 class Try(Stmt):
-    """`try: body / except ...: / else: orelse` (AOT mode, tier S3b; no `finally`, S3c). A failure anywhere in `body`
+    """`try: body / except ...: / else: orelse / finally: final` (AOT mode, tiers S3b and S3c). A failure anywhere in `body`
     (a runtime error or a `raise`) leaves it at once and goes to the first `Handler` that matches; none matches: the
     exception goes on to the enclosing `Try`, or out of the function. `orelse` runs when `body` ends normally and is
     not covered by the handlers (an exception in it goes outward). The handlers' bodies are not covered either."""
@@ -1089,6 +1089,9 @@ class Try(Stmt):
     body: tuple[Stmt, ...]
     handlers: tuple[Handler, ...]
     orelse: tuple[Stmt, ...] = ()
+    # Tier S3c: the `finally` block, emitted once. It runs after the body, the matching handler and the `else` on every
+    # path out of them (normal end, `return`, `break`, `continue`, an exception); `handlers` may then be empty.
+    final: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)

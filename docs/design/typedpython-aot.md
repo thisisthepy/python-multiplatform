@@ -984,6 +984,40 @@ under ASan on every program; the failure-injection run above.
   `try` / `finally` (the finally output appears, the status is CPython's), the exit hook after the unwind. Done when:
   a generated matrix of nested try/finally shapes (at least 500 programs, deterministic seed) matches CPython's
   stdout and status; no leak; the exit-hook order test passes.
+- **S3c as built (agent proposal, not owner-confirmed; `test_aot_tier_s3c.py`).** What landed, and where it differs
+  from the text above:
+  - *Accepted*: `try / finally` and `try / except / else / finally`, any nesting, in any function (also an `aot-lib`
+    export). `ir.Try` gained `final`; `handlers` may be empty. The `finally` block is emitted once. Each `try ... finally`
+    has an `int` pending-action local (0 end, 1 exception, 2 return, 3 break, 4 continue). Every way out of the covered
+    part (body, handlers, `else`) sets it and goes to the block; afterwards it raises the exception again, or repeats the
+    return, `break` or `continue` outward (through an enclosing `finally` first). A scope stack of loops and `finally`
+    constructs in the emitter decides where a jump goes; a `break` or `continue` stays a plain C jump when no `finally`
+    lies between it and its loop.
+  - *Pending exception*: moved into four hidden locals at the block's entry (`tpa_exc_bind`), so the block may raise and
+    catch its own exceptions; an exception raised in the block replaces it; a `return`, `break` or `continue` in the block
+    drops it (CPython 3.15 does the same).
+  - *Pending return*: the value is stored in `*out` at the `return`, then the block runs. A `return`, `break`, `continue` or
+    exception in the block releases that stored value first. A tuple return holding a str, list, instance or big int,
+    inside a `try` with `finally` or in its `finally` block, is refused at build time (`aot/finally-return`; `aot-check`
+    does not predict it); scalar tuples and every single-value return type are accepted.
+  - *`sys.exit`*: a program that contains a `finally` anywhere lowers every `sys.exit` and `raise SystemExit` as a raise
+    of `SystemExit` that unwinds through the `finally` blocks and cleanup points, and `main` turns it into the status
+    (`tpa_exit_pending`, after the cycle collection the entry already ran). The status is the low 32 bits of the code (the
+    OS keeps the low 8 on POSIX), 255 for an int outside 64 bits, 1 with the message on stderr for a `str`. A program with
+    no `finally` keeps the direct exit and byte-identical C. `except SystemExit` stays refused, and `except Exception` does
+    not match it.
+  - *PEP 765*: CPython 3.14 and later warn at compile time about `return`, `break` and `continue` that leave a `finally`
+    block (SyntaxWarning on stderr). The AOT mode compiles those programs with CPython's runtime behaviour and does not
+    write the warning, so a successful run differs from CPython only in that compile-time stderr text. The tests run the
+    reference with `-W ignore::SyntaxWarning`.
+  - *Still refused*: a bare `raise` in a `finally` outside a handler (`aot/exc-reraise`). The matrix generator avoids code
+    on which Pyrefly infers `Never` (an assignment in a `finally` that no normal path reaches), which the front end
+    reports as `aot/front-end`.
+  - *Tests*: hand-written differential programs for every combination of `return` / `break` / `continue` / `raise` /
+    `sys.exit` in body, handler and `finally`, every return type through a `finally`, the exit hook after the unwind,
+    failure injection (`TPA_FAIL_AT`) over a corpus with pending returns and a pending exit, and a generated matrix of 520
+    nested try / finally programs (seeded, 26 per compiled program, each run for five inputs in one process and once
+    uncaught) compared with CPython on status, stdout and the last stderr line.
 - **S3d, `test_aot_tier_s3d.py`: user exception classes.** Single inheritance of exception classes (the class id walk
   with user classes), fields, `__init__` with and without `super().__init__`, the `args` rule from the call, `e.field`,
   `isinstance`, `e.args`, a user class that subclasses a user class and is caught by the base, the library boundary

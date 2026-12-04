@@ -1055,6 +1055,28 @@ static TPA_UNUSED void tpa_exit_str(tpa_str *s)
     fputc('\n', stderr);
     tpa_exit_status(1);
 }
+
+/* Tier S3c: `sys.exit(n)` in a program with a `finally` is a SystemExit that unwinds first. The record keeps the status
+ * as decimal text (argk 5) or the message of `sys.exit("message")` (argk 6, in `tpa_exc.text`); the entry ends the
+ * process with it once every frame has released what it holds. */
+static TPA_UNUSED int tpa_raise_exit(int status)
+{
+    char b[16];
+    snprintf(b, sizeof b, "%d", status);
+    tpa_raise(TPA_SystemExit, b);
+    tpa_exc.argk = 5;
+    return -1;
+}
+
+static TPA_UNUSED void tpa_exit_pending(void)
+{
+    if (tpa_exc.argk == 6 && tpa_exc.text != NULL) {
+        tpa_str__write(tpa_exc.text, stderr, 0);
+        fputc('\n', stderr);
+        tpa_exit_status(1);
+    }
+    tpa_exit_status(atoi(tpa_exc.msg));
+}
 #endif
 
 

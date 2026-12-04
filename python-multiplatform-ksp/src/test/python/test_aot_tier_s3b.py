@@ -693,8 +693,6 @@ REFUSED = [
     (T + "    except NoSuchError:\n        y = 0\n    return y\n", "aot/exc-type", 5),
     (T + "    except s:\n        y = 0\n    return y\n", "aot/exc-type", 5),
     (T + "    except (ValueError, s):\n        y = 0\n    return y\n", "aot/exc-type", 5),
-    (T + "    except ValueError:\n        y = 0\n    finally:\n        y = 1\n    return y\n", "aot/exception", 7),
-    (T + "    finally:\n        y = 1\n    return y\n", "aot/exception", 5),
     (T + "    except* ValueError:\n        y = 0\n    return y\n", "aot/statement", 3),
     ("    with open('x') as fh:\n        pass\n    return 0\n", "aot/statement", 2),
     (T + "    except ValueError as e:\n        y = len(e.args)\n    return y\n", "aot/exc-use", 6),
@@ -760,7 +758,7 @@ def test_default_mode_is_unaffected(tmp_path: Path):
     assert "f" in m.skipped and not m.functions
 
 
-def test_aot_check_accepts_try_except_and_keeps_finally_pending(tmp_path: Path):
+def test_aot_check_accepts_try_except_and_finally(tmp_path: Path):
     from typedpython import aotcheck
     ok = tmp_path / "ok.py"
     ok.write_text(decorate_compiled(
@@ -773,7 +771,7 @@ def test_aot_check_accepts_try_except_and_keeps_finally_pending(tmp_path: Path):
     bad.write_text(decorate_compiled(
         "def f(x: int) -> int:\n    try:\n        return 10 // x\n    except:\n        return 1\n"))
     assert not [f for f in aotcheck.check(ok).findings if "exc" in f.rule or f.rule == "aot/exception"]
-    assert any(f.rule == "aot/exception" for f in aotcheck.check(fin).findings)
+    assert not [f for f in aotcheck.check(fin).findings if "exc" in f.rule or f.rule == "aot/exception"]
     assert any(f.rule == "aot/exc-base" for f in aotcheck.check(bad).findings)
 
 

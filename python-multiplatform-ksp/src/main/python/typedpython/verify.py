@@ -2827,10 +2827,12 @@ class _Checker:
         body assigned is not known to be assigned) with the guard facts of the names nothing in the statement assigns;
         the state after is the meet of the end of the body and its `else` and the ends of the handlers."""
         handlers = s.handlers
-        if not (isinstance(handlers, tuple) and handlers and all(type(h) is Handler for h in handlers)):
-            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler")
+        final = s.final
+        if not (isinstance(handlers, tuple) and (handlers or final) and all(type(h) is Handler for h in handlers)
+                and isinstance(final, tuple)):
+            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler or a finally block")
             return s, state
-        killed = _assigned_names(s.body) | _assigned_names(s.orelse)
+        killed = _assigned_names(s.body) | _assigned_names(s.orelse) | _assigned_names(final)
         for h in handlers:
             killed |= _assigned_names(h.body)
         base_facts, base_refine = self.facts, self.refine
@@ -2851,6 +2853,15 @@ class _Checker:
             out.append(dataclasses.replace(h, body=hb))
         self.facts = {k: v for k, v in base_facts.items() if k not in killed}
         self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+        if final:
+            # tier S3c: the `finally` block runs after the body stopped anywhere, so it starts from the state at the head of
+            # the `try`; what it assigns is assigned afterwards, and a block that cannot end ends the statement
+            fb, sf = self.block(final, state)
+            if sf is None:
+                ends = None
+            elif ends is not None and state is not None:
+                ends = ends | (sf - state)
+            return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse, final=fb), ends
         return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse), ends
 
     def s_ExcBind(self, s: ExcBind, state: _State):
@@ -4404,6 +4415,7 @@ def _assigned(body: object, counts: dict[str, int] | None = None) -> dict[str, i
                 _assigned(st.orelse, counts)
                 for h in st.handlers:
                     _assigned(h.body, counts)
+                _assigned(st.final, counts)
     return counts
 
 
@@ -4425,6 +4437,7 @@ def _assigned_values(body: object, out: dict[str, list[object]]) -> None:
                 _assigned_values(st.orelse, out)
                 for h in st.handlers:
                     _assigned_values(h.body, out)
+                _assigned_values(st.final, out)
             elif cls is ExcBind:
                 for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name):
                     if t is not None:
@@ -4457,6 +4470,7 @@ def _loop_vars(body: object) -> set[str]:
                 out |= _loop_vars(st.body) | _loop_vars(st.orelse)
                 for h in st.handlers:
                     out |= _loop_vars(h.body)
+                out |= _loop_vars(st.final)
             elif cls in (While, ForObj, ForObjList):
                 out |= _loop_vars(st.body)
             elif cls is ForDictList:
@@ -4491,6 +4505,7 @@ def _assigned_names(body: object) -> set[str]:
                 out |= _assigned_names(st.body) | _assigned_names(st.orelse)
                 for h in st.handlers:
                     out |= _assigned_names(h.body)
+                out |= _assigned_names(st.final)
             elif cls is ExcBind:
                 out |= {t for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name) if t is not None}
             elif cls is While:
