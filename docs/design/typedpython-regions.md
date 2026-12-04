@@ -214,3 +214,70 @@ Fallbacks: a host's consumer-call site (`_host_call`) keeps its own temporary (i
 destination); a pointer field whose argument is not a New or producer call is stored as a value, as
 before.
 
+
+## 12. Compact layout (SPEC N-12c step 3, #440; agent proposal, not owner-confirmed)
+
+Before this step every field of a region node was an 8-byte `tp_rslot` union, so the binary-trees
+`Node(left, right)` took 16 bytes. Now:
+
+- **Field layout** (`cgen._region_layout`). Fields are placed widest first: 8-byte i64 / f64 scalars,
+  then 4-byte links, then 1-byte bools. Each field is naturally aligned with no padding between them;
+  the node is aligned to its widest field and to 4 at least, padded to a multiple of that, and never
+  empty. `Node(left, right)` is 8 bytes; `Cell(val: i64, w: f64, ok: bool, next)` is 24 (was 32).
+- **Links.** A pointer field is a self-relative `int32_t` in 4-byte units: the target is
+  `(char *)field + 4 * d`, and `d == 0` is None (a New's arguments cannot name the node being built,
+  so no field links to its own address). Self-relative offsets need no region base, so consumers keep
+  plain node pointers and their signatures are unchanged.
+- **Check on every store** (`tp_rlink_set`). The offset is computed and compared with the extent
+  (`|d| <= tp_region_extent_v`, default `INT32_MAX`); a link that does not fit returns 0 and the
+  producer deopts (`tp_rc = 1`), exactly like an allocation failure: the host frees the region and the
+  call is redone interpreted, so Python behaviour never changes. The test hook
+  `__typedpython_region_extent__(n)` narrows the extent; `__typedpython_region_bytes__()` reports the
+  node bytes used by ended statements.
+
+```c
+static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
+{
+    if (v == NULL) { *f = 0; return 1; }
+    intptr_t d = ((intptr_t)v - (intptr_t)f) >> 2;            /* both 4-aligned */
+    int64_t lim = __atomic_load_n(&tp_region_extent_v, __ATOMIC_RELAXED);
+    if (d == 0 || d > lim || d < -lim) return 0;             /* caller deopts */
+    *f = (tp_rlink)d;
+    return 1;
+}
+/* make: t1 = tp_region_alloc(tp_r, 8, 4); *tp_out = t1;
+ *       tp_s = tp_rimpl_make(..., tp_r, t2, &t5); if (tp_s != 0) ...;
+ *       if (!tp_rlink_set((tp_rlink *)(t1 + 0), t5)) { tp_rc = 1; goto tp_exit; } */
+```
+
+- **Why one contiguous arena.** Separate mallocs land in different allocator zones: on this Mac a
+  4 KiB block and a 2 MiB block were about 30 GiB apart, so links between chunks of a chunk list would
+  overflow and deopt on every tree larger than one chunk (measured: the first build deopted). On 64-bit
+  POSIX and Windows a region is therefore one arena: 4 GiB of address space reserved with no access
+  (`mmap PROT_NONE` / `VirtualAlloc MEM_RESERVE`), committed from its start in the old chunk steps
+  (4 KiB, doubling, at most 8 MiB a step; the chunk counters count these steps), so every distance in
+  it is under 4 GiB and every link fits; a region that outgrows the reservation is an allocation
+  failure (deopt). The 4 GiB reservation is for 64-bit desktops; iOS and Android reserve 256 MiB
+  (`TP_REGION_RESERVE`, a build may override it), because iOS limits reserved address space and some
+  Android devices have a 39-bit address space; a failed reserve or a larger tree deopts the same way
+  (agent proposal, not owner-confirmed). On release the arena gives back its pages beyond 1 MiB and is parked in a 16-entry
+  lock-free cache for the next host (else unmapped), so a host that runs many small trees does not pay
+  a system call and page faults per call. With 32-bit pointers (every distance fits) or without a
+  virtual memory API, a region stays the malloc'd chunk list of N-12b (`-DTP_REGION_NO_ARENA` forces
+  it).
+- **Destination passing (step 2).** A child can no longer be written as a full pointer into its
+  parent's field, so it is built into a pointer temporary and the parent stores the checked link right
+  after the call. The parent is still allocated before its children, `tp_out` destinations (a returned
+  New or producer call, a host's temporary) are unchanged.
+- **Unobservability** is unchanged: no region node reaches Python; the two new names are test hooks.
+- **1- and 2-byte links** are not implemented. A 2-byte link reaches 128 KiB, so any tree over a few
+  thousand nodes would need a provable bound or deopt often; the store check costs the same as for 4
+  bytes. Measured on this Mac (load 2.5 to 3), dropping even the extent load from the check moved the
+  benchmark by about 2%, inside the noise, so narrower links would save little time; they stay a
+  documented extension for classes whose extent is provable.
+
+Measurement (binary-trees region variant, `benchmarks/typedpython/py/binary_trees_region.py`, one
+process per run, alternated before/after, Mac load average 2.2 to 3.2): n = 17, five pairs: 0.84 s
+before vs 0.88 s after (median), peak RSS 40.6 MB vs 33.3 MB; n = 20, three pairs: 8.5 to 10.9 s vs
+8.9 to 11.2 s (noise dominated), peak RSS 190 MB vs 132 MB. Tests: `test_regions_compact.py`.
+
