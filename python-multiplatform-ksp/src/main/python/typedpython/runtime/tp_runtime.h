@@ -3621,6 +3621,14 @@ static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCo
 #ifndef TP_PAR_MIN_CHUNK                /* overridable like TP_PAR_MIN_WORK: benchmarks/typedpython/par_threshold.py (#278) */
 #define TP_PAR_MIN_CHUNK 1024u      /* fewest iterations worth a thread of their own (placeholder, #151) */
 #endif
+#ifndef TP_PAR_LIST_WRITEBACK
+/* #278 option (b): 0 = a parallel loop that stores into a list parameter (copy-in plus PyFloat
+ * write-back on the calling thread) runs sequentially; never faster on Flip4 arm64 up to 2^22
+ * elements (benchmarks/typedpython/results/2026-12-04-par-threshold-android-arm64.json). Loops that
+ * only read lists, reductions and local-array loops keep TP_PAR_MIN_WORK. 1 re-enables the region
+ * (tests of the thread machinery, threshold measurements). Sequential is always a valid schedule. */
+#define TP_PAR_LIST_WRITEBACK 0
+#endif
 #define TP_PAR_ALIGN 8u             /* chunk starts are multiples of 8 iterations = one 64-byte line of doubles */
 
 #if !defined(TP_NO_THREADS) && (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
