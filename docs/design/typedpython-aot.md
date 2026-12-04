@@ -601,9 +601,14 @@ result of an operator is a new set (as CPython's). CPython reads the dict when t
 so an operand with a call in it (other than `x.keys()` of a name and `set()`) is refused; so is a key type that is not
 the other operand's (an AOT set is of one type). `==` of a keys() view and a dict is False in CPython both ways and is
 refused (it is not a set). `d.items() == e.items()` / `!=` of two dicts of the same kinds is the comparison of the
-dicts (CPython tests each pair as dict_equal does; float values refused, aot/identity). Still refused: a values() view in
-a set operator or a comparison (CPython compares it by identity), the set operators and the ordering of an items()
-view, `list()` of a view in an expression or of a view name, `sorted(d.items())`, `dict()` of keys() or values(). In a library an export may bind views of its dict
+dicts (CPython tests each pair as dict_equal does; float values refused, aot/identity). An items() view (`d.items()`, an
+items view name) is an operand of the same operators with another items() view or a set of tuples of the same
+(key, value) types: the view is the set of its dict's `(key, value)` tuples (`ir.DictItems`, `tpa_set_from_items`),
+taken where the operand is read, with the same call and type rules as a keys() view; a keys() view and an items() view
+in one operator is refused. An items view is a set of tuples only where a tuple can hold and hash it as CPython does:
+int, str and bool keys and values; float values (aot/identity), dict values (unhashable, a TypeError in CPython), `str |
+None` and bytes values or keys and tuple keys stay refused. Still refused: a values() view in
+a set operator or a comparison (CPython compares it by identity), `list()` of a view in an expression or of a view name, `sorted(d.items())`, `dict()` of keys() or values(). In a library an export may bind views of its dict
 parameter: a view name is only read, so it is no write (aot/library-dict-write). `set(xs)` of a list[str] or list[int] name and `set([a, b])`
 follow too. A dict crosses the library boundary as `dict[int, int]`, `dict[int, float]` and `dict[int, bool]` (8.1 to
 8.3, ABI version 3): the library only reads a dict parameter of an export (aot/library-dict-write otherwise, through

@@ -1040,7 +1040,7 @@ class _Fn:
         return t
 
     def dict_kinds(self, e: ir.Expr) -> ir.DictKinds | None:
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys, ir.DictItems)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.dict_kinds(e.left)
@@ -1224,6 +1224,15 @@ class _Fn:
             return "NULL"
         t = self.dslot()
         self.emit(f"if (tpa_set_from_keys({found[0]}, &{t})) {self.fail()}")
+        return t
+
+    def ev_DictItems(self, e: ir.DictItems) -> str:
+        found = self.dict_of(e.dict, "the dict whose items are taken")
+        if found is None:
+            return "NULL"
+        t = self.dslot()
+        kv = _tup_kinds(e.kinds[0])
+        self.emit(f'if (tpa_set_from_items({found[0]}, "{kv}", &{t})) {self.fail()}')
         return t
 
     def ev_SetDisplay(self, e: ir.SetDisplay) -> str:

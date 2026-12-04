@@ -942,7 +942,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    d = {1: 2}\n    k = d.keys()\n    print(k[1])\n", "is a view"),
     ("    d = {1: 2}\n    k = d.keys()\n    print(k.get(1, 0))\n", "is a view"),
     ("    d = {1: 2}\n    k = d.values()\n    print(k == {1})\n", "is a view"),       # (a keys() view: #443 S2)
-    ("    d = {1: 2}\n    k = d.items()\n    print(k & {(1, 2)})\n", "is a view"),
+    ("    d = {1: 2}\n    k = d.values()\n    print(k & {2})\n", "is a view"),       # (items(): #443 S2)
     ("    d = {1: 2}\n    k = d.keys()\n    e = dict(k)\n    print(e)\n", "outside the AOT mode"),
     ("    d = {1: 2}\n    k = d.keys()\n    print(list(k))\n", "is a view"),
     ("    d = {1: 2}\n    k = d.keys()\n    xs = [k]\n    print(len(xs))\n", "dict_keys"),
