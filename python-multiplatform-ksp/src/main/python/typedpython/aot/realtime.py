@@ -36,7 +36,7 @@ _ALLOC = {
     "DictSetDefault": "a dict that may grow", "DictCopy": "a dict copy", "DictStr": "a new str",
     "DictUpdate": "a dict that may grow", "KeyTuple": "a tuple key", "DictListDisplay": "a new list",
     "DictListStore": "a list store", "DictView": "a dict view", "DictViewStr": "a new str",
-    "SetFromList": "a new set", "DictKeys": "a new set", "SetDisplay": "a new set", "SetOp": "a new set", "SetAdd": "a set that may grow",
+    "SetFromList": "a new set", "DictKeys": "a new set", "DictItems": "a new set", "SetDisplay": "a new set", "SetOp": "a new set", "SetAdd": "a set that may grow",
 }
 _INTERPRETER = {"CallObject": "a call through the interpreter", "GetAttr": "an attribute read through the interpreter",
                 "Global": "a module global read through the interpreter"}

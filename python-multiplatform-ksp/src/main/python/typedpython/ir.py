@@ -1765,6 +1765,16 @@ class DictKeys(Expr):
 
 
 @dataclass(frozen=True)
+class DictItems(Expr):
+    """The items of a dict `dict` (kinds `(K, V)`, each an int, str or bool) as a new set of `(key, value)` tuples (type
+    DICT, set kinds `((K, V), NONE)`), each added in the dict's order: the operand `d.items()` of a set operator or a
+    comparison makes (#443 S2)."""
+
+    kinds: DictKinds
+    dict: Expr
+
+
+@dataclass(frozen=True)
 class SetDisplay(Expr):
     """`{e0, e1, ...}` / `set()` (type DICT, set kinds `(T, NONE)`): the elements evaluated in order, each added (an
     element equal to one already there is not: the first is kept)."""
@@ -1813,7 +1823,7 @@ class SetRemove(Stmt):
 
 DICT_EXPRS = (DictDisplay, DictGet, DictContains, DictLen, DictPop, DictSetDefault, DictCopy, DictCompare, DictStr,
               DictListDisplay, DictListLen, DictListIndex, KeyTuple, SetDisplay, SetOp, SetCompare, DictHasValue,
-              DictHasItem, DictViewStr, DictView, SetFromList, DictKeys)
+              DictHasItem, DictViewStr, DictView, SetFromList, DictKeys, DictItems)
 DICT_STMTS = (DictStore, DictDelete, DictUpdate, DictClear, ForDict, DictPopItem, DictListStore, ForDictList, SetAdd,
               SetRemove)
 
