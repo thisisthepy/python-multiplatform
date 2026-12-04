@@ -3154,7 +3154,7 @@ static inline void tpa_exit_int(tpa_int code)
     /* the status is read before the exit hook runs a collection, which may free what `code` borrows from */
     int64_t v = 0;
     if (tpa_int_to_i64(code, &v) == 0) {
-        tpa_exit_status((int)(v & 0xff));
+        tpa_exit_status((int)(uint32_t)(uint64_t)v);    /* low 32 bits, as tpa_exit_i64 */
     }
     tpa_exit_status(255);
 }

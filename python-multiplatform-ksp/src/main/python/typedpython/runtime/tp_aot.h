@@ -3733,7 +3733,8 @@ static inline void tpa_exit_status(int status)
 
 static inline void tpa_exit_i64(int64_t code)
 {
-    tpa_exit_status((int)(code & 0xff));
+    /* CPython passes the low 32 bits of the int to exit(): POSIX keeps the low 8 bits, Windows all 32 (gh-125842) */
+    tpa_exit_status((int)(uint32_t)(uint64_t)code);
 }
 #endif
 

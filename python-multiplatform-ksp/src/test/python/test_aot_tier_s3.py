@@ -403,7 +403,7 @@ if __name__ == "__main__":
 
 
 def test_sys_exit_and_system_exit_statuses_and_messages(tmp_path: Path):
-    """Exit statuses 0, 1, 2, 255, 256 (wraps to 0), a negative int, a bool, an int over 32 bits; a str argument is
+    """Exit statuses 0, 1, 2, 255, 256 (0 on POSIX, 256 on Windows), a negative int, a bool, an int over 32 bits; a str argument is
     written to standard error with a newline and the status is 1; `raise SystemExit(...)` equals `sys.exit(...)`.
     Standard output written before is flushed."""
     _compare(tmp_path, EXITS, [[str(k)] for k in range(24)] + [["24"]])
@@ -428,7 +428,8 @@ if __name__ == "__main__":
     nat = subprocess.run([str(exe)], capture_output=True, env=_env())
     py = subprocess.run([sys.executable, str(src)], capture_output=True)
     assert nat.returncode == py.returncode == 1
-    assert nat.stdout == py.stdout == b"line 0\nline 1\nline 2\n"
+    assert nat.stdout == py.stdout
+    assert nat.stdout.replace(b"\r\n", b"\n") == b"line 0\nline 1\nline 2\n"    # Windows text-mode stdout writes CRLF
     assert _last(nat.stderr) == _last(py.stderr) == b"ValueError: boom"
     assert nat.stderr == b"ValueError: boom\n"                   # option A: the final line only (owner decision D4)
 
