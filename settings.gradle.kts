@@ -7,10 +7,6 @@ pluginManagement {
     includeBuild("python-multiplatform-gradle-plugin")
 
     repositories {
-        // 1.13.0-rc01-ext.1-dev (#349) is published to this machine's ~/.m2 only, not Maven Central.
-        mavenLocal {
-            mavenContent { includeGroupAndSubgroups("org.thisisthepy.compose"); includeGroupAndSubgroups("org.thisisthepy.kotlin") }
-        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
@@ -37,10 +33,6 @@ pluginManagement {
 
 dependencyResolutionManagement {
     repositories {
-        // 1.13.0-rc01-ext.1-dev (#349) is published to this machine's ~/.m2 only, not Maven Central.
-        mavenLocal {
-            mavenContent { includeGroupAndSubgroups("org.thisisthepy.compose"); includeGroupAndSubgroups("org.thisisthepy.kotlin") }
-        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
