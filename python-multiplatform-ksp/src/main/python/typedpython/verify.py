@@ -382,7 +382,7 @@ from .ir import (
     DictClear, DictCompare, DictContains, DictCopy, DictDelete, DictDisplay, DictGet, DictLen, DictPop, DictSetDefault,
     DictPopItem, DictStore, DictStr, DictUpdate, ForDict, DictListDisplay, DictListIndex, DictListLen, DictListStore,
     ForDictList, KeyTuple, SetAdd, SetCompare, SetDisplay, SetOp, SetRemove, DictHasValue, DictHasItem, DictViewStr,
-    DictView, SetFromList, DictKeys,
+    DictView, SetFromList, DictKeys, DictItems,
 )
 
 DA = "verify/definite-assignment"
@@ -737,7 +737,7 @@ class _Checker:
     def dict_kinds(self, e: object) -> ir.DictKinds | None:
         """The key and value types of the DICT expression `e` (already checked), or None after an error."""
         cls = type(e)
-        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList, DictKeys):
+        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList, DictKeys, DictItems):
             return e.kinds if self.good_kinds(e.kinds) else None
         if cls is SetOp:
             return self.dict_kinds(e.left)
@@ -863,6 +863,18 @@ class _Checker:
             self.no_set(kinds, "DictKeys")
             if e.kinds != (kinds[0], Type.NONE):
                 self.error(TYPE, f"DictKeys of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
+    def e_DictItems(self, e: DictItems, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose items are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictItems")
+            ok = (Type.I64, Type.STR, Type.BOOL)
+            if kinds[0] not in ok or kinds[1] not in ok:
+                self.error(TYPE, f"DictItems of a dict of {kinds!r}: a tuple element is an int, a str or a bool")
+            if not (isinstance(e.kinds, tuple) and e.kinds == ((kinds[0], kinds[1]), Type.NONE)):
+                self.error(TYPE, f"DictItems of a dict of {kinds!r} as {e.kinds!r}")
         self.result(e, Type.DICT)
         return dataclasses.replace(e, dict=d)
 

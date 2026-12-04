@@ -243,7 +243,7 @@ def _boundary_dict(kinds) -> bool:
 _DICT_READS = {
     (ir.DictGet, "dict"), (ir.DictContains, "dict"), (ir.DictLen, "dict"), (ir.DictCompare, "left"),
     (ir.DictCompare, "right"), (ir.DictStr, "value"), (ir.ForDict, "value"), (ir.DictHasValue, "dict"),
-    (ir.DictHasItem, "dict"), (ir.DictViewStr, "dict"), (ir.DictView, "dict"), (ir.DictCopy, "value"), (ir.DictKeys, "dict"), (ir.DictUpdate, "other"),
+    (ir.DictHasItem, "dict"), (ir.DictViewStr, "dict"), (ir.DictView, "dict"), (ir.DictCopy, "value"), (ir.DictKeys, "dict"), (ir.DictItems, "dict"), (ir.DictUpdate, "other"),
     (ir.DictListLen, "value"),
 }
 # ABI version 4: a list of lists that crosses the boundary is read-only by the same rule. Its other uses name it in a
