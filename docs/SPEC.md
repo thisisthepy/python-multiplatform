@@ -1776,6 +1776,15 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - **Compact layout.** Region nodes carry no PyObject header; fields are laid out contiguously, and
     links between nodes of one region may be 1-, 2- or 4-byte offsets checked against the region's extent
     instead of 8-byte pointers.
+    Status: step 3 implemented: compact layout (agent proposal, not owner-confirmed). Fields are packed
+    widest first with natural alignment (i64 / f64 8 bytes, a link 4 bytes, a bool 1 byte), so the
+    binary-trees node is 8 bytes instead of 16. A link is a self-relative int32 in 4-byte units (0 is
+    None); every store is checked against the extent and a link that does not fit is a deopt, like an
+    allocation failure. On 64-bit POSIX and Windows a region is one contiguous reserved arena (every
+    distance fits); elsewhere it stays a chunk list. Since step 3 a child is built into a pointer
+    temporary and linked right after (step 2's in-place child destination became a checked link store);
+    `tp_out` destinations are unchanged. 1- and 2-byte links are not implemented (documented
+    extension). Design: docs/design/typedpython-regions.md section 12; tests: `test_regions_compact.py`.
   Measurement target when implemented: binary-trees and an object-heavy benchmark against the best safe
   Rust, beside the interpreter, with the N-12b differential tests unchanged.
 - **N-13** TypedPython native ints in impure functions (#232; INTENT §1.4: compiled code computes what
