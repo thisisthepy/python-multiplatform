@@ -3558,6 +3558,11 @@ class _FnGen:
                 wlists.append(st.array)
         twice = len(set(wlists)) != len(wlists)
         gate = "!TP_LIST_WRITE_THROUGH && " if twice else ""
+        if wlists:
+            # #278 (b): a region that writes back into a Python list is off unless
+            # TP_PAR_LIST_WRITEBACK (tp_runtime.h): copy-in and write-back dominate, so it runs
+            # sequentially and the tp_par counters stay untouched. Constant-folded away by the compiler.
+            gate = "TP_PAR_LIST_WRITEBACK && " + gate
         self.emit(f"if ({gate}{tn} >= (uint64_t)((TP_PAR_MIN_WORK + {w - 1}) / {w}) && tp_par_threads() > 1) {{")
         self.depth += 1
         self.emit(f"{ctx_t} tp_pr;")

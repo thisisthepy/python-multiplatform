@@ -420,6 +420,21 @@ false sharing on `dirty` and the data; static partition because iterations are u
 (non-uniform bodies, e.g. data-dependent inner trip counts, get dynamic micro-chunk stealing in a later
 version). Partitioning cannot affect the result, only speed, because of §3.2.
 
+### 8.1 List write-back loops run sequentially (#278, option (b))
+
+(b) chosen by the leader 2026-12-04; agent proposal, not owner-confirmed.
+
+A Flip4 (arm64) measurement (`benchmarks/typedpython/results/2026-12-04-par-threshold-android-arm64.json`)
+showed parallel `list[float]` loops never beating the sequential loop up to 2^22 elements: about
+40 ns per element goes to the copy-in and the `PyFloat` write-back on the calling thread. So a
+parallel loop that stores into a list parameter (and therefore writes back into a Python list) runs
+sequentially: `cgen` decides it at compile time and prefixes the region's gate with
+`TP_PAR_LIST_WRITEBACK && `, which `tp_runtime.h` defines as 0. No thread starts and the
+`__typedpython_parallel__` counters (regions, started, failed, reruns) do not move. Loops that only
+read lists, reductions and loops over local arrays keep the `TP_PAR_MIN_WORK` rule. Sequential is
+always a valid schedule, so results are unchanged. `-DTP_PAR_LIST_WRITEBACK=1` turns the region back
+on; the thread-machinery tests and `par_threshold.py` build with it.
+
 ## 9. Verifier and back end plan (for the implementation issue)
 
 - `ir.py`: `ForRange.par: ParInfo | None = None`, set only by `verify`, with `kind` (`map` or
