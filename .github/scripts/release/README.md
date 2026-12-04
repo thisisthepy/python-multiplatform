@@ -43,3 +43,26 @@ It refuses to run while `release` is checked out.
 
 `main`'s protection is set by the maintainer in the repository settings (the branch is locked;
 the maintainer merges the `release` pull request). Agents do not script or change it.
+
+## Maven Central upload (#377)
+
+The first Central upload is the stable `3.15.0` (empty `libraryVersionSuffix`, SPEC T-6); no alpha
+goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads one deployment.
+
+1. Secrets (repository settings): `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`,
+   `CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`. The `org.thisisthepy` namespace must be
+   verified in the Central Portal, and the signing key's public half published to a key server.
+2. On develop, check `python-checksums.properties` against the release assets (the alpha03 run once
+   failed on a stale Android x86_64 checksum), then dispatch `maven-central.yml` with `dry_run` on.
+   A green dry run builds and signs a bundle with a throwaway key and uploads nothing.
+3. Set `libraryVersionSuffix=` (empty) in `gradle.properties` and merge it through develop; the
+   `release` PR carries it to `main`.
+4. Tag the `main` merge commit `v3.15.0`. The tag must equal `v<pythonVersion>[-<suffix>]` or the
+   bundle job fails. The push starts `maven-central.yml` (and `desktop-release.yml`).
+5. The upload runs in the environment `maven-central` (add required reviewers there if wanted) with
+   publishing type `USER_MANAGED`: the validated deployment waits in the Central Portal until someone
+   presses Publish. A manual run with `dry_run` off, `tag` set and `publishing_type` AUTOMATIC
+   publishes without that pause.
+6. Publishing cannot be undone. After it appears on repo1.maven.org, resolve
+   `org.thisisthepy:python-multiplatform:3.15.0` from `mavenCentral()` and drop the "Not published
+   yet" notes from README.md and docs/locale/README_ko.md.
