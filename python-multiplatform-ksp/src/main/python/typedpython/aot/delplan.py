@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import copy
 import sys
+import warnings
 
 
 def slot_order(fn: ast.FunctionDef) -> list[str] | None:
@@ -17,7 +18,9 @@ def slot_order(fn: ast.FunctionDef) -> list[str] | None:
     mod = ast.Module(body=[node], type_ignores=[])
     ast.fix_missing_locations(mod)
     try:
-        code = compile(mod, "<del-slots>", "exec")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")           # (`return` in a `finally` block warns; the order is what is wanted)
+            code = compile(mod, "<del-slots>", "exec")
     except (SyntaxError, ValueError):
         return None
     for const in code.co_consts:

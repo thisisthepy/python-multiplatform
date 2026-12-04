@@ -5131,6 +5131,10 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
     reachable = dataclasses.replace(module, functions=tuple(f for f in module.functions if f.name in names))
     g = _Gen(reachable, program, strict_int)
     g.library = True                    # ABI version 5: a list of str's keyed sort goes through its pin
+    if g.del_set:                       # PR-D1d is not built: a class with a finalizer in a library
+        g.findings.append(Finding(program.rel, 1, "error", None, "aot/del-library", sorted(g.del_set)[0],
+                                  f"class `{sorted(g.del_set)[0]}` has a finalizer, which `aot-lib` does not support yet (D1d)",
+                                  None))
     if any(c.is_exc for c in module.classes):
         g.uses_str = True               # tier S3d: the hidden `text` field of an exception object is a str
     bodies: list[list[str]] = []

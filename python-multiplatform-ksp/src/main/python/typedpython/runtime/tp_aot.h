@@ -3822,8 +3822,35 @@ static int tpa_del_registered;
 #define TPA_DEL_FREED() ((void)0)
 #endif
 
+#if defined(TPA_DEL_DEFER)
+static struct { void *obj; const tpa_del_vt *vt; } tpa_del_parked[1 << 16];
+static size_t tpa_del_nparked, tpa_del_depth;
+static void tpa_del_drop_real(void *obj, const tpa_del_vt *vt);
+static void tpa_del_park(void *obj, const tpa_del_vt *vt)
+{
+    tpa_del_parked[tpa_del_nparked].obj = obj;
+    tpa_del_parked[tpa_del_nparked].vt = vt;
+    tpa_del_nparked++;
+}
 static void tpa_del_drop(void *obj, const tpa_del_vt *vt) TPA_UNUSED;
 static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
+{
+    tpa_del_depth++;
+    tpa_del_drop_real(obj, vt);
+    if (--tpa_del_depth == 0) {
+        while (tpa_del_nparked > 0) {
+            tpa_del_nparked--;
+            tpa_del_depth++;
+            tpa_del_drop_real(tpa_del_parked[tpa_del_nparked].obj, tpa_del_parked[tpa_del_nparked].vt);
+            tpa_del_depth--;
+        }
+    }
+}
+static void tpa_del_drop_real(void *obj, const tpa_del_vt *vt)
+#else
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt) TPA_UNUSED;
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
+#endif
 {
     tpa_del_frame small[8];
     tpa_del_frame *stk = small;
@@ -3845,6 +3872,14 @@ static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
             const tpa_del_vt *cvt = NULL;
             void *child = f->vt->field(f->obj, f->i++, &cvt);
             if (child != NULL) {
+#if defined(TPA_DEL_DEFER)
+                /* tests only (-DTPA_DEL_DEFER=n): the mutant that CPython's trashcan resembles: past depth n a child is parked
+                 * and released after the current drain, which changes the order of `__del__` calls in a branching structure */
+                if (len >= (size_t)TPA_DEL_DEFER) {
+                    tpa_del_park(child, cvt);
+                    continue;
+                }
+#endif
                 if (len == cap) {
                     size_t ncap = cap * 2;
                     tpa_del_frame *grown = (tpa_del_frame *)malloc(ncap * sizeof *grown);

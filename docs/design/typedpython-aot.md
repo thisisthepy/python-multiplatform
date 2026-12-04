@@ -1847,6 +1847,46 @@ stdout bytes, exit status and the last stderr line.
   failures; no program leaves an object whose `__del__` did not run.
 - The benchmarks' generated C and measured numbers are unchanged (a program with an empty `DelSet` is the guard).
 
+**D1a/D1b as built (agent proposal, not owner-confirmed; `test_aot_tier_d1a.py`, `test_aot_tier_d1b.py`).** What landed, and
+where it differs from the design above. Every choice marked "recommended" there was taken.
+
+- *Landed.* `DelSet` (`classes.py`, `ClassAnalysis.del_set`), the refusals, heap counted classes (`alloc.py`: never virtual, never
+  region, `heap-rc (del)`), elision off, owned parameters, release at the points of rules 1 to 5, the explicit work stack
+  (`tpa_del_drop`, `tp_aot.h`), `rc` 1 around the call with the pending record saved and restored, rule (A) for an exception that
+  leaves `__del__`, frame groups, the keep record with the context chain, handler and `finally` scopes, `sys.exit` as a
+  SystemExit that unwinds, `del x`. D1c (containers) and D1d (library, shutdown) are refused: `aot/del-container`,
+  `aot/del-library`, `aot/del-global`.
+- *Slot order* comes from `compile()` of the function in CPython itself (`aot/delplan.py`); a name that is not one of its
+  `co_varnames` is `aot/del-slot-order`.
+- *Release points.* A temporary holding an instance is moved into its consumer (call argument, constructor argument, binding,
+  field store, return), released at once after an identity test, or released at the end of its statement (an unused result). The
+  front end already refuses an attribute or a method call on a call result or a constructor (`aot/attribute`, `aot/call`), so no
+  other temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
+  statement, newest first, before a handler runs or the frame is handed over.
+- *`__init__` of a class in DelSet* must be the trivial one (`trivial_init`: each field stored once from the parameter of its
+  slot), else `aot/del-field-order`: an `__init__` that can fail half way would run `__del__` on a half built object, whose
+  fields CPython reports as missing attributes. The constructor owns the parameters of a class in DelSet (`tpa_cls_<C>_new`).
+- *`del x`* (open decision 3 asked only for module globals): a front end addition for a local or parameter that holds an
+  instance (`ir.Assign.unbind`). Accepted only outside loops and `try`, and only if the name is not read again later in the
+  function (`aot/del-statement`); CPython would raise UnboundLocalError. A global is still `aot/del-global` (a module global
+  holding an instance, or an instance in the main guard), with no top-level `del NAME` escape yet (D1d).
+- *Frame groups.* A failing function moves its DelSet slots, in release order (last slot first, parameters last), into a group on
+  the pending exception's keep record (`tpa_exc.keep`). A handler (with or without `as`) takes the record, so the frames live to
+  the end of the handler; a function that catches shares one group with the exception it caught (`fgv`), so a frame that fails
+  from its own handler is released with the last holder (`c1-z` before `c2-q`). The exception being handled is the context of
+  the next one raised or passing a `finally`; a handler left by a failure hands its record to the new exception. The record is
+  freed groups first, then cause, then context (`BaseException_clear`).
+- *Uncaught chained exception.* Measured (CPython 3.15t, two exceptions, one context link): the frames of the context are released
+  before those of the final exception (`del a1, del a2, del b`), the opposite of the handler-end order. `tpa_keep_free_uncaught`
+  does that for one level of context; a longer chain at the top is untested.
+- *Not covered, refused or vacuous.* `aot/del-thread`: no thread construct exists in this tree yet (T1 will have to add it).
+  `aot/del-exc-escape`: S3 already refuses an exception value that outlives its handler (`aot/exc-use`). `aot/del-inherit`:
+  AOT refuses every base class; the rule fires first for a class that defines or inherits `__del__`. `x.__del__()` is
+  `aot/del-call`. A class with `__del__` that is an exception is S3's `aot/exc-override`. A `raise` that leaves a handler through
+  `raise e` of an outer binding is not distinguished from a bare `raise` (the innermost handler's record is put back).
+- *Test switches.* `-DTPA_DEL_STATS` (constructions and finalizers of a class with `__del__`, printed at exit), `-DTPA_DEL_DEFER=n`
+  (the deferral mutant), `-DTPA_FAIL_AT` as before.
+
 **Open decisions.**
 
 1. Stderr rule for an exception raised in `__del__`: recommend (A), the final `Class: message` line only (D4 (1) names
