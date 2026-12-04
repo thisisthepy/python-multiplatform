@@ -44,7 +44,7 @@ class BuiltinExceptionChainTest {
                     "Py$name is Py$other, Python mro of $name = $mro",
                 )
             }
-            assertTrue(mro.last() == "BaseException", "$name mro ends at BaseException")
+            assertEquals(listOf("BaseException", "object"), mro.takeLast(2), "$name mro ends at BaseException, object")
         }
     }
 }
