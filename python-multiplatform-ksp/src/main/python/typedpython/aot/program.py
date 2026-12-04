@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import frontend
+from typedpython import aotexc, frontend
 from typedpython.aotcheck import Finding
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -457,12 +457,34 @@ class _Checker:
                                    "`del a[i]` and `del a[i:j]` of a list)")
         elif isinstance(s, ast.Expr):
             self.expr_stmt(s)
+        elif isinstance(s, ast.Raise):
+            self.raise_stmt(s)
+        elif isinstance(s, ast.Assert):
+            self.expr(s.test)                   # tier S3a: `if not test: raise AssertionError(str(msg))` (frontend.aot_asserts)
+            if s.msg is not None:
+                self.expr(s.msg)
         elif isinstance(s, ast.FunctionDef):
             self.rep.error(s, "aot/statement", "nested def", "a function defined inside a function is a closure, "
                            "outside the first AOT step")
         else:
             kind = _STATEMENT_NAMES.get(type(s).__name__, type(s).__name__)
             self.rep.error(s, "aot/statement", kind, f"a `{kind}` statement is outside the first AOT step")
+
+    def raise_stmt(self, s: ast.Raise) -> None:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class;
+        `raise SystemExit(...)` is `sys.exit(...)`. The front end checks the argument's type."""
+        def is_builtin(n: str) -> bool:
+            return (n not in self.shadow and n not in self.arity and n not in self.class_names
+                    and n not in self.consts and hasattr(builtins, n))
+        form = aotexc.classify_raise(s, is_builtin)
+        if isinstance(form, aotexc.Refusal):
+            self.rep.error(s, form.rule, form.name, form.message)
+            return
+        if form.cls == "SystemExit" and self.library:
+            self.rep.error(s, "aot/library-exit", "SystemExit", "`raise SystemExit` is not allowed in a library build "
+                           "(`aot-lib`)")
+        for a in form.args:
+            self.expr(a)
 
     def subscript_target(self, t: ast.expr) -> bool:
         """`name[index]` (not a slice): a store into a list."""

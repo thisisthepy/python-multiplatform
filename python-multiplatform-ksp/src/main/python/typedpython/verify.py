@@ -353,7 +353,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import ir, resume
+from . import aotexc, ir, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -437,7 +437,7 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
-RAISE_KINDS = frozenset({"ValueError"})
+RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
 _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr,
@@ -2824,13 +2824,20 @@ class _Checker:
     def s_Raise(self, s: Raise, state: _State):
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
+        if s.value is not None:             # tier S3a: the program's `raise C(arg)`
+            value = self.expr(s.value, state)
+            want = (Type.STR, Type.I64, Type.F64, Type.BOOL) if s.kind == "KeyError" else (Type.STR,)
+            if getattr(value, "type", None) not in want:
+                self.error(TYPE, f"the argument of raise {s.kind} is a {getattr(value, 'type', None)}")
+            s = dataclasses.replace(s, value=value)
         return s, None                      # the path ends here (a function may end in a raise)
 
     def s_SysExit(self, s: SysExit, state: _State):
         if s.code is None:
             return s, state
         code = self.expr(s.code, state)
-        self.slot(code, Type.I64, "argument of sys.exit")
+        self.slot(code, Type.STR if getattr(code, "type", None) is Type.STR and self.aot else Type.I64,
+                  "argument of sys.exit")
         return dataclasses.replace(s, code=code), state
 
     def stray(self, e: NewArray | CopyArray, state: _State) -> ir.Expr:

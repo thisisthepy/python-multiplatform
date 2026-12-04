@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, frontend, ir, resume, verify
+from typedpython import aotexc, comprehensions, frontend, ir, resume, verify
 
 PROVIDED_MODULES = frozenset({"math", "sys", "time"})
 _UNPLACED = ("a {} comprehension is compiled as the value of an assignment to a name or of a `return` (tier S2c); "
@@ -490,7 +490,13 @@ class _Pass(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Raise(self, node: ast.Raise) -> None:
-        self.pending("S", "aot/exception", "raise", node, "`raise` is tier S (exceptions), not compiled yet")
+        # tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class compile
+        form = aotexc.classify_raise(node, self.builtin)
+        if isinstance(form, aotexc.Refusal):
+            if form.rule == "aot/exception" or (form.rule == "aot/exc-type" and form.name in self.program_classes):
+                self.pending("S", "aot/exception", "raise", node, form.message)
+            else:
+                self.error(form.rule, form.name, node, form.message)
         self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
@@ -500,8 +506,7 @@ class _Pass(ast.NodeVisitor):
     visit_TryStar = visit_Try
 
     def visit_Assert(self, node: ast.Assert) -> None:
-        self.pending("S", "aot/exception", "assert", node, "`assert` is tier S (exceptions), not compiled yet")
-        self.generic_visit(node)
+        self.generic_visit(node)                # tier S3a: `if not test: raise AssertionError(str(msg))`
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         t = node.type

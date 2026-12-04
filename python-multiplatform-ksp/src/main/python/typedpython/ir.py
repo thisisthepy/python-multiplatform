@@ -1061,11 +1061,16 @@ class Raise(Stmt):
 
     kind: str
     message: str
+    # Tier S3a (#443): a `raise C(arg)` of the program. `value` is the argument (a STR, or for KeyError an I64, F64,
+    # BOOL or STR), whose `str()` (for KeyError its `repr()`: `repr_value`) is the message; None: `message` stands.
+    value: Expr | None = None
+    repr_value: bool = False
 
 
 @dataclass(frozen=True)
 class SysExit(Stmt):
-    """`sys.exit([code])` (AOT executable mode only; refused in `aot-lib`). `code` is I64 or None."""
+    """`sys.exit([code])` (AOT executable mode only; refused in `aot-lib`). `code` is I64, a STR (tier S3a: the text is
+    written to standard error, status 1) or None."""
 
     code: Expr | None = None
 

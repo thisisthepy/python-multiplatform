@@ -2768,6 +2768,11 @@ class _Fn:
         self.emit(f"if (tpa_time_sleep({v}) != 0) {{ {self.fail()} }}")
 
     def st_Raise(self, s: ir.Raise) -> None:
+        if s.value is not None:             # tier S3a: `raise C(arg)`: the text is str(arg), repr(arg) for a KeyError
+            text = self.str_of(s.value, s.repr_value)
+            self.emit(f"tpa_raise_str(TPA_{s.kind}, {text});")
+            self.emit(self.fail())
+            return
         msg = s.message.replace("\\", "\\\\").replace('"', '\\"')
         self.emit(f'tpa_raise(TPA_{s.kind}, "{msg}");')
         self.emit(self.fail())
@@ -2775,6 +2780,9 @@ class _Fn:
     def st_SysExit(self, s: ir.SysExit) -> None:
         if s.code is None:
             self.emit("tpa_exit_i64(0);")
+        elif s.code.type is Type.STR:        # tier S3a: `sys.exit("message")`
+            v = self.ev(s.code)
+            self.emit(f"tpa_exit_str({v});")
         elif self.rep(s.code) == TAGGED:
             v = self.ev(s.code)
             self.emit(f"tpa_exit_int({v});")

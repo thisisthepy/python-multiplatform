@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -467,6 +467,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     tree = ast.parse(source, filename=str(path))
     if aot:
         aot_entry(tree)
+        aot_asserts(tree)
         for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
             if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
                 for n in ast.walk(fn):
@@ -643,6 +644,32 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     fn.end_lineno, fn.end_col_offset = block.end_lineno, block.end_col_offset
     tree.body[at] = fn
     return fn
+
+
+class _AssertRewrite(ast.NodeTransformer):
+    def visit_Assert(self, node: ast.Assert) -> ast.AST:
+        # `assert c, m` is `if c: pass / else: raise AssertionError(m)`: the message is evaluated only when `c` is false, the
+        # text of the exception is `str(m)` (`AssertionError(5)` has the text '5', `AssertionError(None)` 'None'),
+        # and the branch that raises is what narrows (`assert x is not None`, `assert 0 <= i < n`) like a guard.
+        self.generic_visit(node)
+        args: list[ast.expr] = []
+        if node.msg is not None:
+            msg = node.msg
+            if not (isinstance(msg, ast.JoinedStr) or isinstance(msg, ast.Constant) and isinstance(msg.value, str)):
+                msg = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="str", ctx=ast.Load()), msg),
+                                                 args=[msg], keywords=[]), msg)
+            args = [msg]
+        exc = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="AssertionError", ctx=ast.Load()), node),
+                                         args=args, keywords=[]), node)
+        fail = ast.copy_location(ast.Raise(exc=exc, cause=None), node)
+        # (`if c: pass / else: raise`, not `if not c:`: a `not` of an `and` / `or` of non-bool operands is no condition)
+        return ast.copy_location(ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[fail]), node)
+
+
+def aot_asserts(tree: ast.Module) -> None:
+    """AOT mode, tier S3a (design 4.3.3): every `assert` of the module becomes the `if` / `raise` it means."""
+    _AssertRewrite().visit(tree)
+    ast.fix_missing_locations(tree)
 
 
 # --- AOT mode: a search of a list of instances of a class with __eq__ (#443 S2) --------------------------------------
@@ -2198,6 +2225,8 @@ class _Lowerer:
         if self.info.aot and isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
             kind, message = node.tp_builtin_raise                           # type: ignore[attr-defined]
             return [ir.Raise(kind, message)]   # tier S2c: the error a builtin raises, made by a rewrite of the AST
+        if self.info.aot and isinstance(node, ast.Raise):
+            return self.aot_raise(node)                                 # tier S3a: the program's own `raise`
         if isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Constant):
                 return []  # a docstring or a bare literal: no effect
@@ -5989,20 +6018,43 @@ class _Lowerer:
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
 
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
-        line = node.lineno
-        if not node.args:
+        return self.aot_exit(node.args, node.lineno)
+
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+        if not args:
             return [ir.SysExit(None)]
-        if len(node.args) != 1:
+        if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
-        arg = node.args[0]
+        arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
             return [ir.SysExit(None)]
         val = self.value(arg)
         if val.type == Type.BOOL:
             val = ir.BoolToInt(Type.I64, val)
-        if val.type != Type.I64:
-            raise Skip(line, f"sys.exit() expects an int or None, not {TYPE_NAME[val.type]}")
-        return self.take() + [ir.SysExit(val)]
+        if val.type not in (Type.I64, Type.STR):
+            raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
+        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+
+    def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
+        `aotexc`; `raise SystemExit(...)` is `sys.exit(...)`. The argument is evaluated, then the exception is
+        raised, as CPython constructs the instance first."""
+        line = node.lineno
+        form = aotexc.classify_raise(node, self.builtin)
+        if isinstance(form, aotexc.Refusal):
+            raise Skip(line, f"{form.message} ({form.rule})")
+        if form.cls == "SystemExit":
+            return self.aot_exit(form.args, line)
+        if not form.args:
+            return [ir.Raise(form.cls, "")]
+        arg = form.args[0]
+        val = self.value(arg)
+        keyerror = form.cls == "KeyError"
+        if val.type not in ((Type.STR, Type.I64, Type.F64, Type.BOOL) if keyerror else (Type.STR,)):
+            raise Skip(line, f"`{form.cls}({_src(arg)})`: the argument is a {TYPE_NAME.get(val.type, val.type.value)}, "
+                             f"the AOT mode takes {'an int, float, bool or str' if keyerror else 'a str'} (aot/exc-args)")
+        return self.take() + [ir.Raise(form.cls, "", val, keyerror)]
 
     def aot_time_sleep(self, node: ast.Call) -> list[ir.Stmt]:
         line = node.lineno

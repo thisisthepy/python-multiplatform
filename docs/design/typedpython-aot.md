@@ -904,6 +904,46 @@ under ASan on every program; the failure-injection run above.
   `exit` kept when the program has no `finally`), the refusal findings. Done when: the corpus (every raise form with
   every message shape, exit statuses 0, 1, 2, 255, 256, a negative int, a str) matches CPython; the benchmarks'
   compiled-function set is unchanged (the bench check of the leader's list); every earlier AOT test file is green.
+- **S3a as built (agent proposal, not owner-confirmed; `test_aot_tier_s3.py`).** What landed, and where it differs
+  from the text above (each difference keeps CPython's behaviour or refuses):
+  - *Class table*: `typedpython/aotexc.py` holds it (pre-order ids 1 to 17: `BaseException` 1, `Exception` 2,
+    `ArithmeticError` 3, `ZeroDivisionError` 4, `OverflowError` 5, `LookupError` 6, `IndexError` 7, `KeyError` 8,
+    `ValueError` 9, `UnicodeError` 10, `UnicodeEncodeError` 11, `UnicodeDecodeError` 12, `TypeError` 13, `RuntimeError`
+    14, `AssertionError` 15, `MemoryError` 16, `SystemExit` 17, size = subtree length) and `runtime/tp_aot.h` carries the
+    same numbers as `TPA_<Class>`; a test keeps the two and CPython's `__base__` chain equal. `tpa_exc_name` text and
+    the library ABI are unchanged (the library reads the name, never the number).
+  - *Record*: not `tpa_exc_obj *obj` yet (no handler can bind an exception before S3b). A program `raise C(arg)` stores
+    the message `tpa_str` (owned, `tpa_exc.text`) and a UTF-8 copy cut at 1023 bytes in `msg` (a NUL ends it, a lone
+    surrogate is its `\uXXXX` escape) for the library's `last_error`; the uncaught report writes the whole text, so a
+    long message is not truncated there. Only a program that raises with an argument links the hooks (`tpa_raise_str`);
+    a runtime `tpa_raise` and the library's clear release a stored text.
+  - *`raise` accepted*: `raise C`, `raise C()` and `raise C(msg)` for every class of the table except `SystemExit`
+    (below) and `UnicodeEncodeError` / `UnicodeDecodeError` (five constructor arguments in CPython, so
+    `UnicodeEncodeError('x')` is a TypeError there: `aot/exc-args`). `msg` must be a `str` (not `str | None`); `KeyError`
+    also takes an `int`, `float` or `bool` and its text is the `repr` (the fixed-tuple form of the text above is not
+    taken: `aot/exc-args`). `raise BaseException(...)` compiles (its uncaught line is `BaseException: msg`).
+  - *`assert`*: a rewrite of the parsed tree before lowering, `assert c, m` is `if c: pass / else: raise
+    AssertionError(m)` with `str(m)` unless `m` is a `str` literal or f-string (`AssertionError(5)` has the text `5`,
+    `AssertionError(None)` the text `None`; the message is evaluated only on failure). The `if` form (not `if not c`)
+    keeps `assert a and b` of non-bool operands a condition, and the existing narrowing of a diverging branch gives
+    `assert x is not None` (the open item S2a left) and `assert 0 <= i < n` for free. No `-O`.
+  - *Uncaught*: option A as written; `tpa_report_uncaught` flushes stdout, writes `Class: text` (or `Class` when the
+    text is empty) through the stderr writer (backslashreplace), status 1. The differential tests compare the status,
+    stdout bytes and the last stderr line for every class with every message shape (empty, newline, non-ASCII, astral,
+    lone surrogate, NUL, over 1024 bytes, f-string, `KeyError` reprs).
+  - *`sys.exit` / `SystemExit`*: the direct `tpa_exit_*` call is kept (there is no `finally` yet, S3c decides the
+    unwind). `sys.exit(str)` and `raise SystemExit(str)` write the text and a newline to stderr and exit with 1
+    (the empty string writes an empty line, as CPython). `raise SystemExit`, `SystemExit()`, `SystemExit(n)`,
+    `SystemExit(None)`, `SystemExit(bool)` equal `sys.exit`; `SystemExit(a, b)`, any other argument type
+    (`sys.exit(1.5)`) and a keyword are refused; both stay `aot/library-exit` in `aot-lib`, where `raise` of the other
+    classes and `assert` compile and the failure is returned as -1 with the class name and text.
+  - *Refusal codes of S3a*: `aot/exc-args` (argument count or type, keyword, star, a non-raisable class form),
+    `aot/exc-type` (anything that is not a built-in exception class: `raise 5`, `raise s`, `raise f`, a program class
+    until S3d, an unknown name, `sys.exit` of a type that is not an int, bool, str or None), `aot/exc-reraise` (a bare
+    `raise`, always outside a handler until S3b), `aot/exc-base` (a built-in class outside the table such as
+    `KeyboardInterrupt`, `StopIteration`, `OSError`, `NotImplementedError`), `aot/exception` (`raise ... from ...`, and in
+    `aot-check` a program class, both for S3b / S3d). `try`, `with`, and the other S3b to S3d forms keep their refusal
+    (`aot/statement` in the build, `aot/exception` pending in `aot-check`).
 - **S3b, `test_aot_tier_s3b.py`: try/except/else.** Labels and status checks, `except C`, `as e` (take, unbind,
   release), tuples, hierarchy matching (`LookupError` catches `KeyError` and `IndexError` from the runtime), bare
   `raise`, `raise ... from`, `str(e)`, `repr(e)`, handlers in loops with `break` / `continue` / `return`, nested `try`,

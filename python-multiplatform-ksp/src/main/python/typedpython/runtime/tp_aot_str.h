@@ -971,6 +971,69 @@ static TPA_UNUSED void tpa_str_write_err(tpa_str *s)
     tpa_str__write(s, stderr, 0);
 }
 
+/* Tier S3a (design 4.3.3): `raise C(text)` of a built-in class. The record keeps the text (a new reference); `msg`
+ * keeps its UTF-8 cut at 1023 bytes for the library's last_error (a surrogate as its backslash escape, a NUL ends
+ * it). Returns -1 like tpa_raise. */
+static void tpa_str__exc_drop(tpa_str *s)
+{
+    tpa_str_release(s);
+}
+
+/* The uncaught report: `Class: text`, or `Class` when the text is empty, then a newline (CPython's last stderr line;
+ * the text is written as stderr writes it, a surrogate backslash-escaped). */
+static void tpa_str__exc_write(tpa_str *s)
+{
+    fputs(tpa_exc_name(tpa_exc.kind), stderr);
+    if (s->len > 0) {
+        fputs(": ", stderr);
+        tpa_str__write(s, stderr, 0);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static TPA_UNUSED int tpa_raise_str(int kind, tpa_str *text)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t n = 0;
+    int64_t i;
+    tpa_exc_text_drop = tpa_str__exc_drop;
+    tpa_exc_text_write = tpa_str__exc_write;
+    tpa_exc_clear_text();
+    tpa_exc.kind = kind;
+    for (i = 0; i < text->len && n + 6 < sizeof tpa_exc.msg; i++) {
+        uint32_t c = tpa_str_at(text, i);
+        if (c == 0) {
+            break;
+        }
+        if (tpa_str__is_surrogate(c)) {
+            tpa_exc.msg[n++] = '\\';
+            tpa_exc.msg[n++] = 'u';
+            tpa_exc.msg[n++] = hex[(c >> 12) & 15u];
+            tpa_exc.msg[n++] = hex[(c >> 8) & 15u];
+            tpa_exc.msg[n++] = hex[(c >> 4) & 15u];
+            tpa_exc.msg[n++] = hex[c & 15u];
+        }
+        else if (n + 4 < sizeof tpa_exc.msg) {
+            n += tpa_int__utf8_put(c, tpa_exc.msg + n);
+        }
+    }
+    tpa_exc.msg[n] = '\0';
+    tpa_str_retain(text);
+    tpa_exc.text = text;
+    return -1;
+}
+
+#if !defined(TPA_LIBRARY)
+/* `sys.exit("message")` (and `raise SystemExit("message")`): the text and a newline to standard error, status 1. */
+static TPA_UNUSED void tpa_exit_str(tpa_str *s)
+{
+    tpa_str__write(s, stderr, 0);
+    fputc('\n', stderr);
+    tpa_exit_status(1);
+}
+#endif
+
 
 /* Is c one of the code points of `set`? (strip's `chars`) */
 static TPA_UNUSED int tpa_str__has(tpa_str *set, uint32_t c)

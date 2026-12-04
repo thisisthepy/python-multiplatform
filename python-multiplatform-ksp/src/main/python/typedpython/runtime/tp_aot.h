@@ -129,39 +129,72 @@ typedef int64_t tpa_rc_t;
 /* ------------------------------------------------------------------------------------------
  * The current exception: a class of the built-ins this runtime raises and a message.
  * ------------------------------------------------------------------------------------------ */
-#define TPA_ZeroDivisionError 1
-#define TPA_ValueError 2
-#define TPA_OverflowError 3
-#define TPA_IndexError 4
-#define TPA_MemoryError 5
-#define TPA_TypeError 6          /* library build: a NULL list handle; tier S1: ord() of a string that is not one character (an ABI-level check, no counterpart in the source language) */
-#define TPA_UnicodeEncodeError 7 /* tier S1: a lone surrogate written to standard output (tp_aot_str.h) */
+/* Class ids: a pre-order walk of the class tree (typedpython/aotexc.py keeps this table and a test checks the two
+ * agree), so a class and its subclasses are the contiguous range [id, id + size). 0 is "no exception". */
+#define TPA_BaseException 1
+#define TPA_Exception 2
+#define TPA_ArithmeticError 3
+#define TPA_ZeroDivisionError 4
+#define TPA_OverflowError 5      /* tier K: an int that does not fit */
+#define TPA_LookupError 6
+#define TPA_IndexError 7
 #define TPA_KeyError 8           /* tier S2b: a missing dict key (the message is the key's repr), an empty popitem */
-#define TPA_RuntimeError 9       /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
-#define TPA_UnicodeDecodeError 10 /* tier S2c: bytes.decode() of bytes that are not UTF-8 (tp_aot_str.h) */
+#define TPA_ValueError 9
+#define TPA_UnicodeError 10
+#define TPA_UnicodeEncodeError 11 /* tier S1: a lone surrogate written to standard output (tp_aot_str.h) */
+#define TPA_UnicodeDecodeError 12 /* tier S2c: bytes.decode() of bytes that are not UTF-8 (tp_aot_str.h) */
+#define TPA_TypeError 13         /* library build: a NULL list handle; tier S1: ord() of a string that is not one character (an ABI-level check, no counterpart in the source language) */
+#define TPA_RuntimeError 14      /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
+#define TPA_AssertionError 15
+#define TPA_MemoryError 16
+#define TPA_SystemExit 17
 
+struct tpa_str;
 typedef struct {
     int kind;
     char msg[1024];          /* 1024: the invalid-literal message of int() keeps up to 200 characters of a repr, 4 bytes each */
+    /* A message a program `raise` built (a tpa_str, owned; NULL for every runtime error). `msg` then holds its
+     * UTF-8, cut at 1023 bytes, for the library's last_error; the uncaught report writes the whole text. */
+    struct tpa_str *text;
 } tpa_exc_t;
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
 
+/* Set by tpa_raise_str (tp_aot_str.h), the only code that stores a text: gives the text up / writes it to stderr. */
+static void (*tpa_exc_text_drop)(struct tpa_str *);
+static void (*tpa_exc_text_write)(struct tpa_str *);
+
 static inline const char *tpa_exc_name(int kind)
 {
     switch (kind) {
+    case TPA_BaseException: return "BaseException";
+    case TPA_Exception: return "Exception";
+    case TPA_ArithmeticError: return "ArithmeticError";
     case TPA_ZeroDivisionError: return "ZeroDivisionError";
-    case TPA_ValueError: return "ValueError";
     case TPA_OverflowError: return "OverflowError";
+    case TPA_LookupError: return "LookupError";
     case TPA_IndexError: return "IndexError";
-    case TPA_MemoryError: return "MemoryError";
-    case TPA_TypeError: return "TypeError";
-    case TPA_UnicodeEncodeError: return "UnicodeEncodeError";
     case TPA_KeyError: return "KeyError";
-    case TPA_RuntimeError: return "RuntimeError";
+    case TPA_ValueError: return "ValueError";
+    case TPA_UnicodeError: return "UnicodeError";
+    case TPA_UnicodeEncodeError: return "UnicodeEncodeError";
     case TPA_UnicodeDecodeError: return "UnicodeDecodeError";
+    case TPA_TypeError: return "TypeError";
+    case TPA_RuntimeError: return "RuntimeError";
+    case TPA_AssertionError: return "AssertionError";
+    case TPA_MemoryError: return "MemoryError";
+    case TPA_SystemExit: return "SystemExit";
     }
     return "SystemError";
+}
+
+/* Gives up the text of a program raise (the next raise or the library's next call replaces the record). */
+static inline void tpa_exc_clear_text(void)
+{
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_drop(tpa_exc.text);
+        tpa_exc.text = NULL;
+    }
 }
 
 /* Records the exception and returns -1, so `return tpa_raise(...)` and `if (...) return -1;` read alike. */
@@ -171,6 +204,7 @@ static inline int tpa_raise(int kind, const char *msg)
     if (n >= sizeof tpa_exc.msg) {
         n = sizeof tpa_exc.msg - 1;
     }
+    tpa_exc_clear_text();
     tpa_exc.kind = kind;
     memcpy(tpa_exc.msg, msg, n);
     tpa_exc.msg[n] = '\0';
@@ -182,7 +216,10 @@ static inline int tpa_raise(int kind, const char *msg)
 static inline int tpa_report_uncaught(void)
 {
     fflush(stdout);
-    if (tpa_exc.msg[0] != '\0') {
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_write(tpa_exc.text);        /* `Class: text` or `Class` when the text is empty, then a newline */
+    }
+    else if (tpa_exc.msg[0] != '\0') {
         fprintf(stderr, "%s: %s\n", tpa_exc_name(tpa_exc.kind), tpa_exc.msg);
     }
     else {
@@ -199,6 +236,7 @@ static inline int tpa_report_uncaught(void)
  * is a literal), valid until that thread's next call that records or clears. */
 static inline void tpa_lib_clear_error(void)
 {
+    tpa_exc_clear_text();
     tpa_exc.kind = 0;
     tpa_exc.msg[0] = '\0';
 }
