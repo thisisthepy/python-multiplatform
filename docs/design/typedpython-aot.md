@@ -701,7 +701,398 @@ a list in a class field, a list in a list), the in-loop mutation rules, the cycl
 
 ### 4.4 Tier T, threads
 
-Section 7.
+Sections 4.4.1 (the design of PR-T1) and 7 (the model).
+
+#### 4.4.1 Design for PR-T1 (PR-T1a, T1b, T1c): `threading` in the AOT mode
+
+Design for T1 (agent proposal, written 2026-12-05; **not owner-confirmed**, leader review pending). Tier T1 is in 1.0
+(owner). This section refines section 7 (the model: free-threaded, atomic counts and per-container locks only for shared
+objects); where the two differ, this one governs, and the differences are named. Facts about develop at d1ef8e38, read
+from the code, and about the S3 design (4.3.3, branch feat/443-s3-exceptions, not yet on develop):
+
+- Runtime today has no thread start, join or program lock. `TPA_THREADS` (`tp_aot.h`) makes `tpa_rc_t` atomic and is
+  defined for every library build; an executable "defines it from the day it can start threads". The big-capable
+  `tpa_int_list` and `tpa_str_list` already carry a spin lock (`tpa_int_list__lock`, acquire/release, pause, yield after 64
+  tries) and a protocol: retain the new reference first, exchange the slot under the lock, release the old one after
+  the unlock; anything that allocates or calls out works on a PIN (a private copy made under the lock).
+- The cycle collector's state is thread-local and "is not a stop-the-world collector" (`tp_aot_gc.h`): a tracked object
+  must be touched by its creating thread only.
+- Module globals have no run-time form: a function that assigns a module-level name makes a local, a read of a module
+  global at run time is `aot/global` (`aot/emit.py`), module constants are folded. `global` is refused (`aot/program.py`).
+- `tpa_exc` is thread-local, so an error in a thread cannot reach another thread's record. `sys.exit` is a direct
+  `tpa_exit_*` call today (4.3.3 changes that when a program has a `finally`).
+- Parallel loops (`@compiled(parallel=True)`, N-15) are C workers that touch no program object; they are unchanged and
+  unrelated to this tier (no `Thread` object, no exception record, no shared analysis).
+
+**The subset.**
+
+- Imports: `import threading`, `from threading import Thread, Lock` (and `as`). Every other attribute of `threading`
+  (`RLock`, `Condition`, `Semaphore`, `Timer`, `local`, `current_thread`, `get_ident`, `excepthook`, `settrace`,
+  `enumerate`, ...) is `aot/thread-api`, naming the attribute. `concurrent.futures` and `multiprocessing` are not provided.
+- `t = threading.Thread(target=f, args=(a, b))`. `target` is the name of a module-level function of the program (not a
+  lambda, a method, a local function or a class); `args` is a tuple display (or absent when `f` takes no parameter)
+  whose length and types match the parameters of `f` exactly, as a direct call would (`aot/thread-args` otherwise; CPython
+  would raise `TypeError` in the new thread, here the shape is known and a mismatch is a compile error, section 2
+  principle 3). Optional `name="..."` (a str constant, which also fixes the exception header below) and `daemon=True` /
+  `daemon=False` (a bool constant). `kwargs=`, `group=`, a Thread subclass, `t.daemon = ...` (a store after construction),
+  `t.name = ...`, `t.ident`, `t.native_id`, `t.is_alive()` are refused (`aot/thread-api`; `is_alive` and the `name` read
+  are cheap and may follow). `Thread(...)` may also appear as a bare expression statement's receiver:
+  `threading.Thread(target=f).start()`.
+- `t.start()`: starts the thread. A second `start` is CPython's `RuntimeError: threads can only be started once`, a
+  failure of the thread system `RuntimeError: can't start new thread`; both are ordinary runtime errors of 4.3.3.
+- `t.join()` with no argument (`timeout=` refused with `is_alive`). `join` before `start` is `RuntimeError: cannot join
+  thread before it is started`; a thread joining itself `RuntimeError: cannot join current thread`. Joining twice is
+  fine and returns at once.
+- `t` may be a local, a parameter, a field, and an element of `list[threading.Thread]` (the usual `ts = [...]; for t in
+  ts: t.start()`). A handle is a counted, acyclic object (it releases its `args` when the target returns, as CPython
+  deletes `_args`, so a thread whose arguments contain the list that holds its own handle is not a leak).
+- **Return value.** The return value of `f` is discarded, as CPython's. `f` may have any accepted return type, including
+  none. Results leave a thread only through a shared object (a list, a dict, an instance passed or reachable) or a print.
+- **Locks.** `lock = threading.Lock()`, `lock.acquire()` and `lock.release()` as expression statements or with the
+  `bool` result (`acquire` returns True), `lock.acquire(False)` / `acquire(blocking=False)` (returns whether it took
+  it), `lock.locked()`. `timeout=` is refused. A lock is not owned by a thread (CPython's `Lock` may be released by
+  another thread, and the runtime lock below is built so), `release()` of an unlocked lock is `RuntimeError: release
+  unlocked lock`. Re-acquiring a held lock in the same thread blocks forever, as CPython's; AOT does not detect it.
+  `Lock` values may be locals, parameters, fields of classes and thread arguments; a `Lock` is always a shared object.
+- **`with lock:`** (the one `with` T1 accepts; every other `with` stays `aot/with`, whose message is changed to "only
+  `with <Lock>:` is accepted"). The context expression must have the static type `Lock` (a name, a parameter, a field, a
+  module-level slot). It is lowered in the front end, before the verifier, to what CPython's `Lock.__enter__` and
+  `__exit__` mean:
+
+  ```
+  _l = <expr>                  # evaluated once, first
+  _l.acquire()                 # __enter__; its True is bound to `as x` (x: bool) when present
+  try: <body> finally: _l.release()      # __exit__ returns None, so it never suppresses
+  ```
+
+  so `return`, `break`, `continue` and a raise in the body release the lock through S3's `finally` lowering (4.3.3, which
+  already handles all of them), a `release()` that fails in the `finally` (the body released it itself) raises
+  `RuntimeError` in place of any pending exception as CPython's `__exit__` does, and `with a, b:` is `with a: with b:`.
+  This is why `with` is refused in S3 and accepted here: S3 has no context-manager protocol and no `Lock`; T1 adds the
+  single manager type whose protocol is known statically, with no `__enter__` / `__exit__` lookup and no suppression
+  rule. It needs S3b (`try` / `finally`); until that is on develop `with lock` stays `aot/with`.
+- `Event` (`set`, `clear`, `is_set`, `wait()` with no timeout) is in T1c, a mutex, a flag and a condition. `queue.Queue`,
+  `RLock`, `Condition`, `Semaphore`, `Barrier`, `Timer`, `ThreadPoolExecutor` are not in T1 (open decision 2).
+- **Daemon threads.** `daemon=True` threads are not waited for at exit (below); the program's output from a daemon
+  after the main thread ends is nondeterministic in CPython too, so no test depends on it.
+- **Globals.** Today a program has no mutable module-level state (section 3 allows only typed static slots and the
+  library refuses them). Threads need shared state, so T1b adds **single-assignment module slots**: a module-level
+  `name = <expression>` of container, instance or `Lock` type evaluated by the module initialiser, never rebound (the
+  front end refuses a second assignment, `global`, and an assignment from another module as it does now, `aot/global`).
+  Reads of the slot need no atomic load or store because there is no write after the initialiser; only the object it
+  holds can race. This replaces section 7's "field and global reads and writes are atomic loads and stores" for globals
+  (fields stay as below). A program that wants a shared counter holds it in a list or an instance field, as it does in
+  CPython when it wants a shared counter that `global` would otherwise let it rebind.
+- **Where `start()` may run.** Not in a module body that runs at import and not before every module slot of the entry
+  module is assigned: `start()` is accepted in a function and in the body of the entry module's `if __name__ ==
+  "__main__":` block (`aot/thread-start-site` otherwise). This gives a happens-before edge from every initialiser to every
+  thread, so no module slot is read uninitialised (CPython's `NameError` cannot happen) and no thread is running while an
+  `import` is in progress (CPython's import lock hazard).
+- **Not in the library.** `aot-lib` refuses `Thread`, `Lock`, `Event` and `with` (`aot/library-thread`): the host owns
+  the threads (library output already uses `TPA_THREADS` for host-made sharing, section 7). Targets without a thread
+  primitive (wasm32 without the threads feature) refuse the same constructs with `aot/thread-platform`.
+
+**Which objects are shared: the thread-escape analysis, concretely.** A new verifier pass, `aot/escape.py`, runs after
+type inference and before allocation classification and emit, only when the program contains a `Thread(...)` construction
+(principle 4: a program without threads is not touched, does not define `TPA_THREADS`, and generates the C it generated
+before). It is a whole-program, flow-insensitive, context-insensitive inclusion-based points-to analysis (Andersen
+style), which is cheap here because the IR has static calls only (no function values, `*args`, `getattr`, `eval`):
+
+1. *Abstract objects* are allocation sites: a list, dict, set, tuple or bytes display or constructor call, a comprehension
+   result, a class instantiation, `Lock()`, `Thread(...)`, and a str-producing operation (concatenation, slice, `join`,
+   `format`) as far as a str can be reached from a shared object (below). A str literal is immortal and never shared in
+   the counting sense; `int` and `float` values are not objects here (a big int's counted limb object is a site of the
+   `tpa_int` kind). Field and element cells of a site are nodes `site.field` and `site.[]`.
+2. *Variables* (locals, parameters, results, module slots) get a set of sites by the usual constraints: assignment copies,
+   a store `x.f = y` / `x[i] = y` / `x.append(y)` / `d[k] = y` adds `pts(y)` to `site.f` for every `site` in `pts(x)`, a
+   load reads it, a call copies arguments to parameters and the return to the result.
+3. *Thread contexts.* The main context `M` runs the entry module body and everything it calls. Every `Thread(target=f)`
+   construction that reaches a `start()` is a context `T_k` running `f` and everything `f` calls. A `T_k` whose
+   construction can run more than once (inside a loop, or in a function that is called from a loop or from two places, or
+   from another thread) is marked MANY: it stands for any number of threads. A function belongs to every context that
+   reaches it; a module slot is *accessed* by the contexts of the functions that read it.
+4. *Shared roots.* A site is shared when any of these holds, then the set is closed under step 5:
+   - (R1) it flows to an element of the `args` tuple of a `Thread(...)`, **unless the argument is a transfer**: the
+     argument expression is itself a fresh allocation (`args=([0] * n, k)`), whose only reference is then the thread's,
+     so the creator cannot touch it afterwards (a later step may extend transfer to a name whose last use is the
+     call, using O1's single-consumption analysis). A transferred object is owned by exactly one thread and is not
+     shared, but it is still handed across a thread boundary and so must be heap-rc, acyclic and untracked (below);
+   - (R2) it is held by a module slot accessed by two contexts, or by one MANY context, or by `M` and any `T_k` (a
+     main thread that only reads after `join` is still counted shared: the cost is one atomic, the safety needs no
+     reasoning about `join`);
+   - (R3) it is a `Lock`, `Event` or `Thread` site (their state is always atomic);
+   - (R4) it is an instance of a class with a field assigned a shared site, or a container that a shared site's
+     method stores it in (step 5).
+5. *Closure.* If `s` is shared then every site in `s.f` and `s.[]` is shared (an object reachable from a shared object
+   may be reached by another thread through it), and so is every site stored into them by any store through a variable
+   whose set contains a shared site (the points-to set of the store target already includes it, so this is the same
+   rule read the other way; the fixpoint computes both).
+6. *Result.* `shared(site)` for every site and, for each operation, the set of sites its operand may be: an operation is
+   a **shared operation** when its operand's set contains a shared site, a **local operation** otherwise. Imprecision costs
+   speed (an unneeded atomic, an unneeded lock), never correctness; the `--report` of the allocation classifier prints
+   `heap-rc (shared)` and the first constraint that made the site shared (the root R1 to R4 and the line), so a user can
+   see why.
+
+*What a shared site is not allowed to be* (each a compile error naming the site and the reason, the analysis' result
+being known only here, `aot/thread-share`): a **region** or **virtual** object (the allocation classifier consults the
+shared set and forces `heap-rc`; `aot/thread-share` only if a source line demands a region), an object of a
+**cyclic-capable** class or a container that can reach itself (`aot/thread-cycle`; the collector is not stop-the-world
+and a tracked object must stay with its creator, so v1 refuses to hand a cyclic-capable object to a second thread,
+transferred ones included: a program passes a plain acyclic value, or an id), a **`__del__`** object (the destructor
+would run on whichever thread drops the last reference; the 6.3.2 rule `acyclic __del__` is single-threaded, refused
+here), and a **borrowed** parameter crossing the boundary (the thread entry owns its parameters, so every `Thread` target
+parameter is "owned", never elided under O1 rule 1).
+
+*What the analysis changes in the generated C:*
+
+- Reference counts: a retain or release whose operand set contains a shared site uses the atomic form
+  (`atomic_fetch_add` / `fetch_sub` with the existing `TPA_RC_INC` and `TPA_RC_DEC_IS_ZERO`); every other uses a relaxed
+  load and store (`tpa_rc_inc_local`), which compiles to the plain instruction on every target but keeps the field type
+  `_Atomic` so a shared site's field is one type everywhere. No program is slower for a thread it does not use.
+- Elision: O1's rule that a read skips the retain because nothing in between can release the source is unsound when the
+  source is a shared container or a mutable field of a shared object (another thread may drop it); on those loads the
+  retain is always kept (under the container lock below). The immutable-after-init rule (3) stays valid: a field never
+  assigned after construction cannot change under a reader that holds a reference to the owner.
+- Fields: a scalar field (`int`, `float`, `bool`) of a shared instance is loaded and stored with relaxed atomics
+  (a racing reader sees the old or the new value, never a torn one, and the C program has no data race that the compiler
+  may exploit). A reference field (`str`, `str | None`, a container, an instance) that is assigned after construction needs
+  "load then retain" and "store, release the old one" to be atomic as pairs, so such a class gets one spin-lock flag
+  (the `tpa_int_list__lock` helpers) that guards those fields only; a class whose reference fields are all immutable
+  after init has none. The layout of a class that no shared site can be has no flag.
+- Container locks (next section) and `print`'s output lock are present only when the program has a shared site of that
+  type (or any thread, for `print`).
+- Per-type granularity: the lock word is a field of the container *type's* layout, so if any site of `list[int]` is
+  shared every `list[int]` of the program carries it (one word); an operation on a list that is local still skips it
+  when its operand's set holds no shared site.
+
+**Runtime: counts, locks, deadlock freedom, str.**
+
+- *Counts.* As above. A str reachable from a shared object keeps atomic counts. The in-place `s += x` rule (count 1 and
+  not immortal) stays valid for shared strs: a count of 1 means this variable is the only holder, because any other thread
+  can obtain a reference only from a shared location that would itself hold one (count at least 2).
+- *Str immutability.* A `tpa_str` is never changed after construction, so it has no lock, only counts. Nothing but its
+  holder changes.
+- *Per-container locks.* One spin lock flag per list, dict and set of a type that has a shared site (the existing helper
+  and protocol; the `tpa_int_list` / `tpa_str_list` locks are the same helper and stay). The rule that matches CPython's
+  free-threaded guarantee: every operation of the provided API on one built-in container is atomic with respect to the
+  others on it, and a compound statement (`d[k] += 1`, `x = l[i]; l[i] = x + 1`, `if k in d: d[k]`) is several
+  operations, so it races exactly as it does in CPython (lost updates are possible there as here; a test never asserts
+  the opposite). Operations under the lock:
+  - list: item read (load, retain), item store (retain new, exchange, unlock, release old), `append`, `extend` (source
+    pinned, then destination locked), `insert`, `pop`, `remove`, `clear`, `reverse`, `del l[i]`, slice read and slice
+    store, `copy`, `in` / `index` / `count` (loop with no callback; comparisons of ints, floats and strs allocate
+    nothing), `==` of two lists (both locks, in address order), the step of a `for` loop (index and length re-read each
+    step under the lock, as CPython's list iterator, so a growing list is seen growing), `sort`, `sorted()` of a shared
+    list (a pinned copy).
+  - dict: `d[k]`, `d[k] = v`, `del`, `get`, `pop`, `setdefault`, `update`, `clear`, `in`, `copy`, the step of a
+    `keys()` / `values()` / `items()` / `for k in d` iteration. The existing "dictionary changed size during iteration"
+    check is re-read per step under the lock: if another thread changed the size the iterating thread gets CPython's
+    `RuntimeError`, which CPython gives too when the mutation lands between two steps.
+  - set: `add`, `discard`, `remove`, `pop`, `clear`, `in`, the binary operations (the other operand pinned), the step
+    of a loop.
+  - `len(x)` is one relaxed atomic load of the length word, no lock (the length is written under the lock with a
+    release store); it can be stale by the time it is used, as in CPython.
+  - `sort` of a shared list holds the list's lock for the whole sort (the comparisons are of int, float and str keys
+    and allocate nothing but the scratch buffer, which is taken under the lock; a `key=` was already computed into a
+    hidden list before it). A concurrent reader sees the list before or after the sort (CPython shows an empty list
+    while sorting, which is a different but also legal-looking state; a reader running before or after is a result CPython
+    can also produce, which is all principle 1 asks), a concurrent mutator waits until the sort ends (CPython would
+    raise `ValueError: list modified during sort` in the sorter; a mutation that lands after the sort is also a CPython
+    result). This replaces the str list's copy-sort-write-back for shared lists: the copy-and-write-back protocol would
+    silently lose a mutation made between the copy and the write-back, which no CPython interleaving does.
+- *Deadlock freedom of container locks* (rules the code reviewer checks; a lint in the T1c test greps the runtime for
+  them): (L1) a container lock is a leaf: while it is held the thread runs only runtime C code that takes no program
+  `Lock`, no second container lock except in address order (the two-list comparison and `extend`/`update` from another
+  shared container; dict and set binary operations pin the other operand instead), blocks on nothing and runs no program
+  code; (L2) every release of a reference that can reach zero (an old element, an overwritten field) happens after the
+  unlock, because freeing runs a `__del__`, a destructor cascade and `free`, none of which may run under the lock; (L3)
+  user callbacks do not exist under a lock (keys are computed first, hashes are those of the provided key types, and an
+  instance key hashes by identity). With L1 the lock graph has no cycle (every wait is for a leaf held by a thread that
+  waits for nothing, or for the next lock in address order), so container locks cannot deadlock by themselves. A
+  program-level `Lock` is the user's: two program locks taken in opposite orders deadlock in AOT exactly as in CPython and
+  the runtime does not try to detect it. A thread blocked on a program `Lock` never holds a container lock (L1).
+- *The program `Lock`.* A thread library layer, `runtime/tp_aot_thread.h` (new, linked only by programs that use it):
+  a flag plus a mutex and condition on POSIX (`pthread_*`) and an SRW lock and condition variable on Windows,
+  `_beginthreadex` and `pthread_create` with an explicit 8 MiB stack (so deep recursion in a thread behaves as on a Linux
+  main thread; D4(4) already accepts that the limit differs from CPython). A flag guarded by a mutex rather than a
+  mutex itself, because CPython's `Lock` may be released by a thread other than the acquirer, and unlocking a mutex from
+  another thread is undefined.
+- *Standard output.* `print` and `sys.stdout.write` take a program-wide output lock around one whole call (all pieces of
+  a `print`: CPython writes the pieces of one `print(a, b)` as separate `write` calls, so lines of two threads can
+  interleave inside a `print` there; a `print` that is never torn is one of those interleavings, so it is a result
+  CPython can produce). Standard error writes the full text of one message with one `write` under its own lock, so a
+  thread's exception message is never torn.
+
+**Uncaught exception in a thread.** CPython (`threading.excepthook`, default `_excepthook`) writes to standard error, for
+an exception other than `SystemExit`:
+
+```
+Exception in thread Thread-1 (f):
+Traceback (most recent call last):
+  File "...", line N, in _bootstrap_inner
+  ...
+ValueError: msg
+```
+
+then ends that thread only; the other threads and the exit status are unaffected (a program whose only failure is in a
+worker exits 0). A `SystemExit` raised in a thread (`sys.exit()` or `raise SystemExit`) ends that thread silently, prints
+nothing and does not end the process. The thread name is `Thread-N (f)` where `N` counts constructions of unnamed
+`Thread` objects of the whole process from 1 (the counter is incremented in `Thread.__init__`, not at `start`) and `f` is
+the target's `__name__`; `name="w"` gives `w`; no `(f)` is added to an explicit name.
+
+Options for what AOT prints (4.3.3's options A to C, applied to a thread):
+
+- **(A) The header and the final line (recommended).** Standard error gets `Exception in thread Thread-1 (f):` and then
+  the `Class: message` line, written together under the standard-error lock; no `Traceback (most recent call last):` line,
+  no frame lines. This is 4.3.3's option A for the final line (decision D4(1): the traceback lines are an accepted
+  difference, the final `Class: message` line is kept) plus the one line CPython prints before the traceback and that is
+  not itself a traceback line: it is what tells a reader (and a parser) *which thread* failed, and a thread's failure,
+  unlike the main thread's, does not end the process, so the line is the only evidence in the log of which worker died.
+  4.3.3 rejects a lone `Traceback (most recent call last):` header because it announces frames that are not there; the
+  `Exception in thread` header announces only the thread and is true. The first and the last line of the block equal
+  CPython's, which is what a test compares (below).
+- (B) The final line only. Loses which thread failed; with several workers failing the log cannot be attributed. Not
+  recommended.
+- (C) A full traceback. Rejected for the reasons of 4.3.3 (C); it would also need `_bootstrap_inner` frames that are
+  CPython library internals.
+
+Recommendation (A). Whether D4(1) is read to cover the header line is the question for the leader (open decision 1); it is
+asked, not assumed. Mechanics: each `Thread` start site generates one trampoline (`static void tpa_thread_main_k(void
+*p)`) that calls `f` with the stored arguments, and on a failure (4.3.3's status and record, thread-local, so no
+other thread's record is touched) formats the block from the name stored in the handle and `tpa_exc_name` / the message
+(`Class: msg`, `Class` when empty, class naming as 4.3.3), writes it, releases the exception and the arguments, and marks
+the handle done; `SystemExit` (4.3.3 lowering 2, which a program with threads always uses, below) returns silently.
+
+**`sys.exit`, the main thread's end and interpreter exit.**
+
+- A program with a `Thread` construction lowers every `sys.exit` and `raise SystemExit` as 4.3.3's lowering 2 (a
+  `SystemExit` failure that unwinds through `finally` blocks), never the direct `tpa_exit_*` call: the direct call would
+  end the process from a worker while CPython only ends the worker, and from the main thread while CPython first waits for
+  the non-daemon threads.
+- When the main function returns, or ends with an uncaught exception (whose final line is printed first, as CPython does
+  before it finalises), or with `SystemExit`, the entry calls `tpa_threads_shutdown()`: it joins every started
+  non-daemon thread, looping until the registry is empty because a worker may start another while it is being waited for,
+  as `threading._shutdown` does. Then it runs the existing exit hook (cycle collection), flushes standard output, and
+  exits with the status (`SystemExit` code, 1 for an uncaught exception, else 0). Daemon threads are not waited for; if
+  any daemon thread was ever started the exit hook is skipped (the collector sees only the main thread's objects and a
+  running daemon may hold references), the buffers are flushed and the process exits, the daemons dying with it. A thread
+  started after shutdown began, from a daemon, is `RuntimeError: can't create new thread at interpreter shutdown`, which
+  the daemon's trampoline reports as any thread error.
+- A non-daemon thread that never ends keeps the process alive, as CPython. Ctrl-C and signals: unchanged from section 7
+  (death by SIGINT, no `KeyboardInterrupt`; blocked `join` and `acquire` are therefore not interruptible with a handler
+  either way).
+
+**Differential testing under nondeterminism.** A threaded program's output may depend on the interleaving. A test
+declares which of three kinds it is, and the harness (`threaded_diff()` in the test helpers) checks accordingly:
+
+1. *Interleaving-independent* (the majority, and every T1a test): threads write only to their own slot of a shared list or
+   under a lock into a commutative result, `main` prints after `join`, or ordering is forced by `Lock` hand-offs
+   (a lock acquired by the main thread and released by the worker gives a total order without `Event`). The harness
+   compares CPython 3.15t's standard output and exit status with the AOT binary's exactly, and standard error after
+   *reduction*: for each reference or AOT stderr, drop `Traceback` lines, frame lines (`  File ...`), source and caret
+   lines, keep the first and last line of every `Exception in thread` block and the final line of an uncaught main
+   exception; compare the multiset of kept lines (the order of two failing threads' blocks is itself an interleaving).
+2. *Outcome-set* programs (a handful per PR, the racy ones): the test author states the set of legal results analytically
+   as a predicate (`legal(stdout) -> bool`: "the final count is between 1 and `N*K`", "the lines are some permutation of
+   these", "a reader saw the old or the new list, never a mix"). The harness (a) runs CPython 3.15t `R` times and requires
+   every sample to satisfy the predicate (the predicate is not too strict), (b) runs the AOT binary `R` times (default
+   20 per test, `TP_THREAD_REPEAT` to raise it) and requires every sample to satisfy it, and (c) for tests that also
+   state a list of results that *must* occur (for forced-interleaving programs) requires each. CPython sampling alone cannot
+   enumerate legal outcomes, which is why the predicate is written by hand from the language semantics, and CPython only
+   guards the predicate against being wrong.
+3. *Memory-safety stress* (T1b, T1c): heavy racy use of shared lists, dicts, sets, instance fields, strs and counts
+   (append and pop in many threads, a swap in one thread against a read in another, a thread dropping the last reference
+   while another reads) with invariants only (appended = popped + left, no element seen that nobody stored, the program
+   ends). These run under **ThreadSanitizer**, AddressSanitizer and LeakSanitizer in the sanitizer job: a race the analysis
+   missed (a local operation on an object that was shared) is a TSan report because local operations are plain loads and
+   stores. TSan is the oracle for the escape analysis; the relaxed atomics of shared operations keep intentional races
+   (the lost update of `n += 1`) from being reported.
+
+  Because CI runs by dispatch only, one at a time (owner, 2026-11-14), the repeat counts are chosen for one dispatch; the
+  tests are also runnable locally with a higher `TP_THREAD_REPEAT`.
+
+**PR split.** Three PRs, in order, each landed by the rules of the other S and O steps (differential tests on every CI
+platform that has threads: Linux, macOS, Windows x64 and arm64, plus the sanitizer job on Linux; no threaded construct
+compiles on wasm). T1 needs S3a (the class ids, the exception record, `tpa_report_uncaught`, 4.3.3) for the
+exception text and S3b (`try` / `finally` lowering, `SystemExit` lowering 2) for `with lock` and the exit rules.
+
+- **T1a: threads with no shared mutable data.** `runtime/tp_aot_thread.h` (start, join, the registry, the `Lock`,
+  the trampoline, the output locks, the 8 MiB stack, the name counter); the front end and verifier for `Thread` / `start`
+  / `join` / `daemon` / `Lock` / `acquire` / `release` / `locked`; `TPA_THREADS` defined by the build for a program that
+  has a `Thread` site; thread arguments restricted to values that need no escape analysis: `int`, `float`, `bool`,
+  `str`, tuples of those, `Lock`, and a **transferred** fresh allocation (R1's exception, here the only way a container or
+  instance may cross); any other argument (a name holding a container or an instance, a module slot) is `aot/thread-share`
+  in T1a only; the exception header and `SystemExit` rules; `sys.exit` lowering 2 in a program with threads; the exit wait
+  and daemons; the platform refusals. No shared containers, so no container locks. File: `test_aot_tier_t1a.py`, with
+  `threaded_diff()` in the shared helpers. Cases: start/join of one and of N threads printing in a lock-forced order, a
+  worker's return value discarded, a worker raising each of the ten built-in kinds and a user class (the reduced stderr,
+  the exit status 0, the other threads unaffected), `sys.exit` in a worker (silent), `sys.exit(3)` in main with a running
+  non-daemon thread (waits, then 3), an uncaught main exception with a running thread (final line first, then wait, 1),
+  daemon thread not waited for (the program prints only before it starts it), the `Thread-N (f)` counter across constructions
+  and an explicit `name=`, `start` twice, `join` before `start`, a Lock hand-off from the acquirer's peer, `acquire(False)`,
+  release of an unlocked lock, ten `Lock` objects as arguments, a thread-handle list, the refusals (every `aot/thread-*`
+  with its message), LeakSanitizer on everything (handles, `args`, exceptions freed), a mutant (replace `join` by a no-op:
+  an output test must change). Done when: all of this passes on the CI platforms, the existing tiers' generated C is
+  byte-identical for programs without `Thread` (the compile-set check of the benchmarks shows no change), and
+  the library, wasm and `aot/with` refusals are tested.
+- **T1b: the escape analysis, shared objects, `with lock`, module slots.** `aot/escape.py` (points-to, contexts, the
+  shared set, the report line), the atomic and local retain and release forms, the field atomics and the per-class field
+  lock, the lists of the existing kinds (`i64_list`, `f64_list`, `tpa_int_list`, `tpa_str_list`, lists of class
+  instances and tuples) with the container lock around every operation listed above, the elision changes for loads
+  from shared sources, the allocation classifier forcing `heap-rc` for shared sites, `aot/thread-cycle` and the `__del__`
+  refusal, single-assignment module slots (`aot/global` message updated), `with lock` and `as`, the `aot/thread-start-site`
+  rule. Files: `test_aot_tier_t1b.py` (differential and outcome-set: results collected in a shared list by index, a
+  lock-protected counter held in a list and in an instance field, producer and consumer through a shared list and a
+  lock hand-off, `with lock` with `return`, `break`, `continue`, an exception, a release inside the body, and `as x`;
+  fresh and shared arguments side by side; a thread reading a module slot list main fills before `start`; the analysis
+  report on each case (a site is `shared` exactly when the test says), and a negative set where the answer must be "not
+  shared" so the optimisation is kept), `test_aot_threads_stress_t1b.py` (the memory-safety kind, under TSan, ASan and
+  LeakSanitizer). Done when: every shared-site rule R1 to R4 has a positive and a negative test, the TSan job is clean
+  on the stress file, the benchmarks' compile set and generated C are unchanged (the analysis does not run without
+  `Thread`), and a mutant that makes the analysis return "nothing shared" is caught by TSan.
+- **T1c: shared dict and set, the long tail, `Event`.** The dict and set container locks and iteration invalidation,
+  `sort` and `sorted` under the lock, shared class instances with str and container fields (the field lock), a shared
+  list of lists and of tuples, `Event` (`set`, `clear`, `is_set`, `wait()`), and the runtime lint for L1 to L3. Files:
+  `test_aot_tier_t1c.py` and `test_aot_threads_stress_t1c.py`. Done when: dict and set operations are linearizable in the
+  sanitizer stress (the invariants hold under TSan and ASan, including an iteration against a mutating thread giving only
+  CPython's `RuntimeError`), the lint passes, an `Event`-ordered handshake program matches CPython exactly, and the
+  documentation of tier T (section 4.4 and the README of the mode) lists the subset and every refusal.
+
+**What this design does not decide.** Barrier-free memory ordering of plain `int` globals (there are none: slots are
+single-assignment); a stop-the-world collector for cyclic shared objects (not planned; refused by `aot/thread-cycle`);
+`concurrent.futures`; thread-local storage; `queue.Queue` (open decision 2); `threading.Timer`; the performance of the spin
+lock under contention (the yield after 64 tries is the existing helper's; a parking lock is a later change inside the
+same helper if a stress test shows starvation).
+
+**Open decisions for the leader (T1).**
+
+1. Header line for a thread's uncaught exception: print `Exception in thread Thread-1 (f):` and then the final
+   `Class: message` line (recommended, section above), or the final line only. Does D4(1) ("the traceback lines of an
+   uncaught exception") cover dropping the header too, or only the traceback block? This design prints the header.
+2. Which of `Event`, `queue.Queue`, `RLock`, `Condition`, `Semaphore`, `Barrier`, `ThreadPoolExecutor` are 1.0. This design
+   has `Lock` in T1a and `Event` in T1c and nothing else; `Queue` needs generic element types and blocking `get` and is the
+   most asked-for of the others.
+3. Single-assignment module slots (the only way a thread reaches shared state other than an argument) are a new piece of
+   the program model (section 3 allows typed static slots, but today every module-global read is `aot/global`). Accept
+   them inside T1b, or make them a separate PR first?
+4. Shared objects of cyclic-capable classes are refused (`aot/thread-cycle`) in v1 instead of building a stop-the-world
+   or per-thread-safe collector. Accept for 1.0?
+5. `__del__` classes may not be shared or passed to a thread (the destructor would run on an arbitrary thread). Accept?
+6. A `Thread` argument is shared unless it is a fresh allocation in the call (transfer). A name whose last use is the call
+   is shared in v1 (a performance cost only). Accept, or add last-use transfer to T1b?
+7. `sort` of a shared list holds the lock for the whole sort (a reader sees before or after, never CPython's empty list;
+   a concurrent mutator waits). Accept this as "a result CPython can produce"?
+8. `print` is atomic per call (a whole `print(a, b)` is never torn between threads), which CPython does not guarantee. Accept?
+9. Threads are refused in the C-ABI library (`aot-lib`) and on wasm. Accept for 1.0, or does the Kotlin host need to call
+   AOT code that starts threads?
+10. A thread's stack is 8 MiB on every platform (an explicit attribute). Accept, or a different size?
+11. `start()` only in a function or the entry module's `__main__` block. Accept the restriction (it removes the import-time
+    hazards)?
+12. The tests: outcome-set tests judge results by hand-written predicates guarded by CPython samples, not by enumeration;
+    a ThreadSanitizer job is added to the sanitizer matrix for the stress files; the repeat count is a per-dispatch
+    default of 20. Accept the new CI job and the cost of the repeats under the one-dispatch-at-a-time rule?
+13. Order: T1 starts when S3a and S3b are on develop (T1a needs the exception record and class names, `with lock` needs
+    `finally`). Confirm, or should T1a be built on today's flat exception kinds and gain user classes with S3?
 
 ### 4.5 Provided standard library
 
@@ -1602,8 +1993,8 @@ no behaviour and reports every construct of a program that would be an AOT compi
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown
   by differential tests on each target, or replaced by our own conversion.
-- The thread-escape analysis of section 7 and the cycle analysis of section 6.3 are described, not
-  designed in detail; each needs its own section before code.
+- The thread-escape analysis of section 7 is designed in 4.4.1 (agent proposal, not owner-confirmed); the cycle
+  analysis of section 6.3 has its own sections 6.3.1 and 6.3.2.
 - How much of the default mode's verifier can be reused unchanged for whole-program typing (principle
   3) is not known until the front end is run over whole benchmark programs in a check-only mode. That
   check-only mode is the suggested first piece of code once the decisions above are made: it changes
