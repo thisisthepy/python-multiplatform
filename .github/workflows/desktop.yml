@@ -525,3 +525,96 @@ jobs:
           -PpythonxComposeWheel="$WHEEL_DIR"
           -Porg.gradle.java.installations.paths="$GRAALVM_HOME"
           --console=plain
+
+  # #191 "sample/: one build per path": the sample app on the fork's two extra desktop paths (macOS).
+  # The JVM path is `:sample:run`; nothing else in CI builds :sample, so this job is also its compile check.
+  # Kotlin/Native: the macosArm64 executable in the fork's AppKit window. GraalVM: the same App() as a
+  # native image in the fork's AWT-free window (`-Psample.desktopOutput=NativeImage`), run for a few
+  # seconds with JAVA_HOME removed; it exits 0 only when Compose content was presented.
+  sample-desktop-paths:
+    name: Sample on the fork's desktop paths (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21 (Gradle)
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'zulu'
+          cache: 'gradle'
+
+      # Upstream GraalVM 25, not Liberica NIK: the fork's plugin refuses NIK for windowing = AwtFree on
+      # macOS (NIK runs main on a new thread, and the AWT-free window must be called from the first one).
+      # The plugin finds it through GRAALVM_HOME, which this action sets.
+      - name: Setup GraalVM Community 25
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm-community'
+          set-java-home: 'false'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Kotlin/Native executable
+        run: ./gradlew :sample:linkDebugExecutableMacosArm64 --console=plain
+
+      # The image links the fork's window layer from its C and Objective-C sources and Skia as a static
+      # archive (nativeImage.windowSourcesDirectory and skikoStaticDirectory). Both come from
+      # compose-multiplatform-core-extended at the tag of compose-libraries, as the fork's own
+      # native-image workflow builds them.
+      - name: compose-multiplatform-core-extended (window sources, skiko static script)
+        uses: actions/checkout@v7
+        with:
+          repository: thisisthepy/compose-multiplatform-core-extended
+          ref: v1.11.1-ext.4
+          path: core-extended
+          sparse-checkout: |
+            extended/window
+            extended/skiko
+
+      - name: skiko static archive cache (no JAWT)
+        id: skiko-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/skiko-static-nojawt
+          key: skiko-static-nojawt-macos-arm64-v1.11.1-ext.4
+
+      - name: Build skiko static archive (no JAWT)
+        if: steps.skiko-cache.outputs.cache-hit != 'true'
+        run: bash core-extended/extended/skiko/build-skiko-static-jvm.sh --no-jawt "$RUNNER_TEMP/skiko-static-nojawt"
+
+      - name: GraalVM native image (AWT-free window)
+        env:
+          CORE_EXTENDED: ${{ github.workspace }}/core-extended
+          SKIKO_STATIC: ${{ runner.temp }}/skiko-static-nojawt/out/macos-arm64
+        run: >
+          ./gradlew :sample:packageNativeImage
+          -Psample.desktopOutput=NativeImage
+          -Porg.gradle.java.installations.paths="$GRAALVM_HOME"
+          --console=plain
+
+      # Gradle prints only the tail of native-image's output (a stack trace); the cause is earlier.
+      - name: native-image log (on failure)
+        if: failure()
+        run: |
+          log=sample/build/tmp/packageNativeImage/native-image.log
+          test -f "$log" || exit 0
+          grep -nE "Error:|Fatal error|UnsupportedFeature|Detected|Caused by|was not found|cannot be" "$log" | head -60 || true
+          echo "-----"
+          grep -vE '^\s+at ' "$log" | tail -80
+
+      - name: Upload native-image log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sample-native-image-log
+          path: sample/build/tmp/packageNativeImage/native-image.log
+          if-no-files-found: ignore
+
+      - name: Run the native image
+        run: |
+          image=$(find sample/build/compose/native-image -type f -perm -u+x ! -name '*.dylib' ! -name '*.so' | head -1)
+          test -n "$image" || { echo "no native image under sample/build"; exit 1; }
+          echo "image: $image"
+          env -u JAVA_HOME SAMPLE_RUN_SECONDS=5 "$image"

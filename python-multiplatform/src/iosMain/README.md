@@ -72,4 +72,4 @@ Proven with a bare `pthread_create` thread the runtime never attached
 (`nativeTest/.../AsyncUpcallNativeDeliveryTest.kt`, `PythonProxyNativeDeliveryTest.kt`) and with a
 Kotlin/Native `Worker` (`AsyncUpcallWorkerDeliveryTest.kt`); a `kotlinx.coroutines` dispatcher thread is
 a `Worker` underneath, so `Dispatchers.Default` works the same way. The sample's iOS section 7
-(`sample/src/iosMain/.../ProxyDemo.ios.kt`) is the application-side shape.
+(`sample/src/nativeMain/.../ProxyDemo.native.kt`) is the application-side shape.

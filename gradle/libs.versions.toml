@@ -52,6 +52,11 @@ designsystem-liquid-glass = { group = "org.thisisthepy.compose.designsystem", na
 # The fork's Kotlin/Native macOS window (compose-multiplatform-core-extended `extended/window`, AppKit and
 # Metal), for the K/N notebook app in a real window (#191, SPEC B-10a).
 compose-window-native-macos = { group = "org.thisisthepy.compose.window", name = "native-macos", version.ref = "compose-libraries" }
+compose-window-common = { group = "org.thisisthepy.compose.window", name = "common", version.ref = "compose-libraries" }
+compose-window-scene = { group = "org.thisisthepy.compose.window", name = "scene", version.ref = "compose-libraries" }
+compose-window-graalvm-macos = { group = "org.thisisthepy.compose.window", name = "graalvm-macos", version.ref = "compose-libraries" }
+compose-skiko-awt = { group = "org.thisisthepy.compose.skiko", name = "skiko-awt", version.ref = "compose-libraries" }
+graalvm-nativeimage-sdk = { module = "org.graalvm.sdk:nativeimage", version = "25.0.1" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
