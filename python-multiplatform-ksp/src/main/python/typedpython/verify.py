@@ -2815,7 +2815,7 @@ class _Checker:
     def s_Raise(self, s: Raise, state: _State):
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
-        return s, state
+        return s, None                      # the path ends here (a function may end in a raise)
 
     def s_SysExit(self, s: SysExit, state: _State):
         if s.code is None:
