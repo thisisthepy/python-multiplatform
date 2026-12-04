@@ -229,6 +229,37 @@ def test_thread_started_by_a_thread(tmp_path: Path):
     """, status=0)
 
 
+def test_import_forms(tmp_path: Path):
+    """`from threading import Thread, Lock`, `import threading as th` and an aliased `Lock`."""
+    _need_cc()
+    forms = [("import sys\nfrom threading import Thread, Lock\n\n\n", "Thread", "Lock"),
+             ("import sys\nimport threading as th\nfrom threading import Lock as L\n\n\n", "th.Thread", "L")]
+    for head, thread, lock in forms:
+        body = textwrap.dedent("""
+            def work(k: int, lk: LOCK) -> None:
+                lk.acquire()
+                print("worker", k)
+                lk.release()
+
+
+            def main() -> None:
+                lk = LOCK()
+                t = THREAD(target=work, args=(7, lk))
+                t.start()
+                t.join()
+                u: THREAD = THREAD(target=work, args=(8, lk), name="u")
+                u.start()
+                u.join()
+                print("done", lk.locked())
+        """).replace("LOCK", lock).replace("THREAD", thread)
+        path = _write(tmp_path, head + body.lstrip() + MAIN, "forms.py")
+        exe = aot.build(path, tmp_path / "forms_bin")
+        py = _py(path, [])
+        nat = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=60)
+        assert (nat.returncode, nat.stdout, reduce_stderr(nat.stderr)) == (py.returncode, py.stdout, reduce_stderr(py.stderr))
+        assert py.stdout == b"worker 7\nworker 8\ndone False\n"
+
+
 # --- arguments -------------------------------------------------------------------------------------------------------
 
 def test_fresh_allocations_are_transferred(tmp_path: Path):

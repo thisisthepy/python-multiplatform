@@ -79,7 +79,17 @@ def command(c_file: Path, out: Path, obj_dir: Path | None = None,
     cc = cbuild.compiler()
     if sanitizing():
         cc = _sanitized(cc)
-    return (cc + list(FLAGS) + extra + [f"-I{RUNTIME_DIR}", str(c_file), "-o", str(out), "-lm"]), None
+    link = ["-lm"]
+    if sys.platform.startswith("linux") and _uses_threads(c_file):
+        link.append("-pthread")                 # tier T1a: older glibc keeps pthread_create in libpthread
+    return (cc + list(FLAGS) + extra + [f"-I{RUNTIME_DIR}", str(c_file), "-o", str(out), *link]), None
+
+
+def _uses_threads(c_file: Path) -> bool:
+    try:
+        return "tp_aot_thread.h" in Path(c_file).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
 
 
 def library_command(c_file: Path, out: Path, obj_dir: Path | None = None) -> tuple[list[str], dict[str, str] | None]:

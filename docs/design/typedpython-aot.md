@@ -1491,6 +1491,75 @@ same helper if a stress test shows starvation).
 13. Order: T1 starts when S3a and S3b are on develop (T1a needs the exception record and class names, `with lock` needs
     `finally`). Confirm, or should T1a be built on today's flat exception kinds and gain user classes with S3?
 
+- **T1a as built (agent proposal, not owner-confirmed; `test_aot_tier_t1a.py`).** What landed, and where it differs from
+  the design above (each difference keeps CPython's behaviour or refuses):
+  - *CPython facts, checked against the free-threaded 3.15.0rc1 the tests run on (the design was written from memory)*:
+    the counter is incremented in `Thread.__init__` for an unnamed Thread only (a `name=` Thread does not take a number, a
+    constructed-but-never-started one does), the name is `Thread-N (f)` with `f` the target's `__name__`, the stderr block
+    starts with `Exception in thread Thread-1 (f):` and ends with `Class: message` (a user class of `__main__` is its bare
+    name, `E` for no message, `E: m` otherwise; a KeyError message is the repr, `KeyError: 'k'`), a `SystemExit` in a thread
+    prints nothing and the process status stays 0, `RuntimeError` messages are `threads can only be started once`, `cannot
+    join thread before it is started`, `release unlocked lock`, and at the end of the main thread (normal return,
+    `sys.exit(n)` or an uncaught exception, whose final line is written first) the process waits for the non-daemon threads
+    and a daemon thread is not waited for. All of these agree with the text above.
+  - *Representation*: `typedpython/aotthreads.py` `desugar(tree)` rewrites the parsed module (the program check and the
+    front end each call it; a module that does not import `threading` is untouched, and the C of every other program is
+    byte-identical, pinned by hash in the test). `Lock` and a Thread handle are the compiled classes `_tp_Lock` and
+    `_tp_Thread` (`ir.ClassDecl.native` "lock" / "thread"; a counted heap object released through the destructor in the
+    object, as an exception object, with the hidden pointer `nat` to the runtime block), so a `list[threading.Thread]`,
+    a field, a parameter and a method call are the existing machinery; their methods have placeholder bodies and the
+    emitter writes the C (`_Gen.native_body`). `threading.Thread(target=f, args=(a, b), name=, daemon=)` becomes
+    `_tp_spawn_k(_tp_Args_k(a, b))`: the carrier class `_tp_Args_k` (`native` "args", always a heap object) holds the
+    arguments as ordinary typed fields (the types are `f`'s parameter annotations) and its method `run` calls `f` and drops
+    the result; `_tp_bind_k` hands the carrier to the runtime together with the name, the target's name and the daemon flag.
+    So the types, counts and exceptions of the call are the compiler's own, and the arguments are released when the target
+    returns, as CPython deletes `_args`. A list or instance argument is first bound to a hidden name (the AOT mode creates
+    a list only into a name). `acquire(False)` and `acquire(blocking=False)` become the method `try_acquire`.
+  - *Runtime* (`runtime/tp_aot_thread.h`, linked only by a program with a Thread or a Lock): `tpa_lock` (a flag, a mutex and
+    a condition, so another thread may release it), `tpa_thread` (a counted control block held by the handle, the running
+    thread and, for a non-daemon thread, the registry), `pthread_create` / `_beginthreadex` with an 8 MiB stack, `join` waits
+    on the block's own condition (any number of joiners, twice is fine), finished threads are reaped before each start so
+    500 short threads do not pile up stacks, and the exit (`tpa_threads_shutdown`) joins the registry until it is empty. A
+    daemon thread is detached; when one ever started the exit does not collect cycles. The entry of a program with a Thread
+    returns the status after the wait instead of calling `exit` from inside, and every `sys.exit` is the S3c SystemExit
+    unwinding (`_Gen.unwind_exit` is true for a threaded program).
+  - *Counts*: a program with a Thread defines `TPA_THREADS`, so every count (str, list, dict, instance, big int) is atomic:
+    T1a has no escape analysis (T1b), and the strs and Locks that cross are the only shared objects. A Lock-only program
+    does not define it.
+  - *Output*: a `print` takes the C stream lock of standard output from its first piece to the newline (everything that can
+    fail or allocate is made first, a failure inside gives the lock back), so a line is never torn between threads; the
+    thread report takes the standard-error stream lock for the header and the final line. CPython does not tear less: its
+    own lines can interleave inside a `print(a, b)`, which is why the torn-print test computes the expected multiset by hand.
+  - *Open decision 1* (the header line): printed. It is one macro, `TPA_THREAD_EXC_HEADER`, at the top of the runtime header
+    (`-DTPA_THREAD_EXC_HEADER=0` or one edit writes the final line only); a test pins that it is the only place.
+  - *Arguments*: `int`, `float`, `bool`, `str`, `str | None` and `Lock` parameters take any expression (the call is checked
+    as a direct call, so a wrong type is the existing `aot/call`, not `aot/thread-args`); a parameter of any other type
+    needs a syntactically fresh argument (a list or dict display or comprehension, `[x] * n`, a class instantiation), else
+    `aot/thread-share`. After the types are known the emitter refuses a carrier that holds anything but scalars, strs,
+    Locks, flat lists and dicts of those, or an instance whose fields are all scalars or strs (`C(shared_list)` would alias
+    it) with `aot/thread-share`, and an instance of a cyclic-capable class with `aot/thread-cycle` (the collector belongs to
+    one thread). A thread that uses a cyclic-capable class inside itself collects its own cycles when it ends. A Thread
+    handle as an argument is refused (so `join` of the current thread cannot be written; the message exists in the runtime).
+  - *Refusals*: `aot/thread-api` (any other `threading` attribute, a `from threading import` of anything but Thread and
+    Lock, a Thread subclass, `kwargs=` / `group=`, `daemon` / `name` / `ident` / `native_id` / `is_alive` / `run` of a
+    handle, `join(timeout)`, `acquire(timeout=)`), `aot/thread-args` (target not a module function, a mismatched argument
+    count, `args=` not a tuple display, positional Thread arguments, a non-constant `name=` or `daemon=`, a target parameter
+    without an annotation), `aot/thread-share`, `aot/thread-cycle`, `aot/library-thread` (`aot-lib`), `aot/thread-platform`
+    (`generate(..., target="wasm32")`, plus an `#error` in the runtime header for a target without a thread primitive; no wasm
+    AOT target exists in the tree yet). `with lock:` stays `aot/statement` (named `with`) until T1b. A refused Thread call is
+    left in place, so the program check may add `aot/call` and `aot/keyword` findings for it beside the real one.
+  - *Not in T1a*: `aot/thread-start-site` (no module slots exist yet, so no start can see an unassigned one), the escape
+    analysis, container locks and `Event`. A locals list of handles needs its annotation (`ts: list[threading.Thread] = []`),
+    as every list of instances does; a method call on a list element (`locks[i].acquire()`) is the existing restriction, so a
+    test binds the element to a name first.
+  - *Tests*: 63 in `test_aot_tier_t1a.py`: `threaded_diff()` compares status and stdout exactly and stderr as the reduced
+    multiset; the torn-print case computes its multiset by hand; a mutant whose `join` returns at once changes the output
+    and is caught; the whole module also runs under `TP_SANITIZE=1` (ASan and UBSan). The existing sanitizer helper cannot
+    build with ThreadSanitizer (it adds `address,undefined` only); a stress program (20-thread lock chain, str sharing, fresh
+    list transfer, failing and exiting workers, 300 detached-style starts) was built by hand with `-fsanitize=thread` on
+    macOS (clang) and ran with no report. LeakSanitizer exists only on Linux, so the leak check of handles, arguments and
+    exceptions is the CI sanitizer job's.
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes
