@@ -1040,7 +1040,7 @@ class _Fn:
         return t
 
     def dict_kinds(self, e: ir.Expr) -> ir.DictKinds | None:
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.dict_kinds(e.left)
@@ -1218,6 +1218,14 @@ class _Fn:
         self.emit(f"if ({call}) {self.fail()}")
         return t
 
+    def ev_DictKeys(self, e: ir.DictKeys) -> str:
+        found = self.dict_of(e.dict, "the dict whose keys are taken")
+        if found is None:
+            return "NULL"
+        t = self.dslot()
+        self.emit(f"if (tpa_set_from_keys({found[0]}, &{t})) {self.fail()}")
+        return t
+
     def ev_SetDisplay(self, e: ir.SetDisplay) -> str:
         words = [self.key_word(x, e.kinds[0]) for x in e.elements]      # the elements in order
         t = self.dslot()
@@ -1247,7 +1255,9 @@ class _Fn:
         t = self.tmp("int")
         test = {"<=": f"tpa_set_within({x}, {y})", "<": f"({x}->used < {y}->used && tpa_set_within({x}, {y}))",
                 ">=": f"tpa_set_within({y}, {x})", ">": f"({y}->used < {x}->used && tpa_set_within({y}, {x}))",
-                "disjoint": f"tpa_set_disjoint({x}, {y})"}[e.op]
+                "disjoint": f"tpa_set_disjoint({x}, {y})",
+                "==": f"({x}->used == {y}->used && tpa_set_within({x}, {y}))",
+                "!=": f"({x}->used != {y}->used || !tpa_set_within({x}, {y}))"}[e.op]
         self.emit(f"{t} = {test};")
         return t
 

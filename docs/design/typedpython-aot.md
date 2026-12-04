@@ -540,7 +540,25 @@ reads the dict and the key once, then `d[k]`, then the value, as CPython. A `lis
 counted dicts (the runtime's list of owned references), as a local, a parameter, a return and a field; displays (`[]`
 where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse`, `xs[i]` (the dict itself) and
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
-dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError). Tuple
+dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError).
+
+A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
+`not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
+`PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`
+runs, the item the receiver and the searched value the argument, so a print or a store in `__eq__` and an asymmetric
+`__eq__` give CPython's calls in CPython's order; the list's length is read at every step, `remove` deletes at the
+matched position only while it is still inside the list, and `==` compares the lengths first (no call when they
+differ). The only `__eq__` compiled is `def __eq__(self, other: C) -> bool` (`self` and the result annotated as shown,
+`other` annotated with its own class, a quoted name allowed): the lowering checks the body returns a bool, and a class
+has no base in the AOT mode, so neither the reflected-operand priority of a subclass nor a `NotImplemented` fallback can
+apply. The search is not a runtime function: the front end appends to the module, as ordinary source text,
+the functions `_tpeq_contains_C`, `_tpeq_index_C`, `_tpeq_count_C`, `_tpeq_remove_C`, `_tpeq_cmp_C` for each such class
+(`aot_eq_helpers`, frontend.py) and lowers the search to a call of one, so `__eq__` is a program function every analysis
+sees. Refused with the reason: an `__eq__` of any other shape (`other: object`, no annotation, a result that is not
+declared and proved `bool`, `NotImplemented`), `a == b` or `a in (a, b)` of the instances themselves (an object
+comparison is not a condition), ordering two lists of instances (CPython's TypeError), and every other dunder method.
+
+Tuple
 keys follow (`dict[tuple[int, str], V]`, elements int, str or bool): a key tuple is a counted runtime tuple made from
 its elements in order (`d[a, b]`, `d[t]`, `t in d`, `get` / `pop` / `setdefault`), with CPython's equality and repr
 (`(1, 'a')`, `KeyError: (5, 0)`); a loop or `popitem` binds the key to a tuple name (split into its element locals, as
@@ -558,8 +576,8 @@ confirmed): the name holds the dict itself (a counted reference, `ir.DictView`),
 when it is used and keeps that dict when the dict's name is bound again, as CPython's view object does. A view name is
 used as the views above are, and by a `for` loop (CPython's dict iterator, so a dict that changes size raises), its
 truth (`if ks`, `not ks`, `bool(ks)`), and binding it to another view name of the same view and kinds. Anything else of
-a view name (subscript, a dict method, `==`, the set operators, `list()` / `dict()` of it, putting it in a list or a
-dict) is refused naming the view. A view is also passed to a function and returned from one (agent proposal, not
+a view name (subscript, a dict method, putting it in a list or a dict; what the next paragraph leaves out of the set
+operators, comparisons, `list()` and `dict()`) is refused naming the view. A view is also passed to a function and returned from one (agent proposal, not
 confirmed): the parameter or result is annotated `KeysView[K]`, `ValuesView[V]` or `ItemsView[K, V]`, imported by
 `from collections.abc import KeysView, ValuesView, ItemsView` (the one `from` import of an AOT program, for annotations
 only), and it holds the view's dict as a view name does; a view of a dict made in the callee keeps that dict alive. A
@@ -569,7 +587,23 @@ The argument is a view of that half (`d.keys()`, a view name, a call of a functi
 view is refused naming both views. A call returning a view is used as a view is (a `for` loop, len(), `in`, its truth,
 the repr, binding it to a view name, passing it on). A method returns a view the same way (`def names(self) ->
 KeysView[str]: return self.items.keys()`, called as `obj.names()` on a local of the class, the call method_call
-makes directly); a view does not cross the library boundary (aot/export). In a library an export may bind views of its dict
+makes directly); a view does not cross the library boundary (aot/export).
+
+What a dict view has beyond that (agent proposal, not owner-confirmed; #443 S2, `test_aot_dict_view_ops.py`), each
+with CPython's result. `x = list(d.keys())`, `list(d.values())`, `list(d.items())` (the whole value of an assignment or
+a return, written on the view call: the loop `[v for v in d.keys()]` it means, typedpython/comprehensions.py, so
+`sorted(d.keys())` and `sorted(d.values())` take the same place; `sorted(d.items())` sorts tuples and stays refused).
+`dict(d.items())` (also of an items view name) is a copy of `d` (`ir.DictCopy`, its order and its values as they are);
+`dict(d.keys())` and `dict(d.values())` stay refused. A keys() view (`d.keys()`, a keys view name) is an operand of
+`|`, `&`, `-`, `^` and of `==`, `!=`, `<=`, `<`, `>=`, `>` with another keys() view or a set of the same key type:
+the view is the set of its dict's keys (`ir.DictKeys`, `tpa_set_from_keys`), taken where the operand is read, and the
+result of an operator is a new set (as CPython's). CPython reads the dict when the operator runs, after both operands,
+so an operand with a call in it (other than `x.keys()` of a name and `set()`) is refused; so is a key type that is not
+the other operand's (an AOT set is of one type). `==` of a keys() view and a dict is False in CPython both ways and is
+refused (it is not a set). `d.items() == e.items()` / `!=` of two dicts of the same kinds is the comparison of the
+dicts (CPython tests each pair as dict_equal does; float values refused, aot/identity). Still refused: a values() view in
+a set operator or a comparison (CPython compares it by identity), the set operators and the ordering of an items()
+view, `list()` of a view in an expression or of a view name, `sorted(d.items())`, `dict()` of keys() or values(). In a library an export may bind views of its dict
 parameter: a view name is only read, so it is no write (aot/library-dict-write). `set(xs)` of a list[str] or list[int] name and `set([a, b])`
 follow too. A dict crosses the library boundary as `dict[int, int]`, `dict[int, float]` and `dict[int, bool]` (8.1 to
 8.3, ABI version 3): the library only reads a dict parameter of an export (aot/library-dict-write otherwise, through
