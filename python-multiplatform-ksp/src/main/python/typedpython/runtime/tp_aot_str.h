@@ -1047,6 +1047,25 @@ static TPA_UNUSED int tpa_raise_str(int kind, tpa_str *text)
     return -1;
 }
 
+/* Tier S3d: `raise E(...)` of a user exception class: the record takes a reference to the object, and its text and argument
+ * kind (the hidden fields of the object, set by `__init__`). */
+static TPA_UNUSED int tpa_raise_obj(int kind, void *obj)
+{
+    tpa_exc_hdr *h = (tpa_exc_hdr *)obj;
+    tpa_str *text = h->text;
+    int64_t argk = h->argk;
+    TPA_RC_INC(h);                      /* held before the exception it replaces (maybe this object) is given up */
+    if (text != NULL) {
+        tpa_raise_str(kind, text);
+    }
+    else {
+        tpa_raise(kind, "");
+    }
+    tpa_exc.argk = (int)argk;
+    tpa_exc.obj = obj;
+    return -1;
+}
+
 #if !defined(TPA_LIBRARY)
 /* `sys.exit("message")` (and `raise SystemExit("message")`): the text and a newline to standard error, status 1. */
 static TPA_UNUSED void tpa_exit_str(tpa_str *s)
@@ -3170,7 +3189,7 @@ static TPA_UNUSED int tpa_exc_reraise(int64_t cls, int64_t argk, tpa_str *text, 
 static TPA_UNUSED int tpa_exc_repr(int64_t cls, int64_t argk, tpa_str *text, tpa_str *rtext, tpa_str **out)
 {
     tpa_str *parts[4] = {NULL, NULL, NULL, NULL};
-    const char *name = tpa_exc_name((int)cls);
+    const char *name = tpa_exc_short_name((int)cls);
     tpa_str *lp = NULL, *rp = NULL, *arg = NULL;
     int rc = -1;
     if (argk == 4) {
@@ -3226,7 +3245,7 @@ done:
 /* `type(e).__name__` */
 static TPA_UNUSED int tpa_exc_type_name(int64_t cls, tpa_str **out)
 {
-    const char *name = tpa_exc_name((int)cls);
+    const char *name = tpa_exc_short_name((int)cls);
     return tpa_str_from_ascii(name, strlen(name), out);
 }
 

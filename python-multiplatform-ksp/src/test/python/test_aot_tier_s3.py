@@ -504,7 +504,7 @@ def test_refusals_of_raise_forms(tmp_path: Path, body: str, rule: str):
     assert any(r == rule and line == 4 for line, r in found), found
 
 
-def test_a_user_exception_class_is_refused_for_now(tmp_path: Path):
+def test_a_user_exception_class_compiles_since_s3d(tmp_path: Path):
     src = _write(tmp_path, """
 class MyError(Exception):
     pass
@@ -521,9 +521,7 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 """)
-    with pytest.raises(aot.AotError) as raised:
-        aot.generate(src)
-    assert {f.rule for f in raised.value.findings} >= {"aot/exc-type"}
+    assert "MyError" in aot.generate(src)               # (test_aot_tier_s3d.py runs the classes against CPython)
 
 
 @pytest.mark.parametrize("stmt", ["with open('x') as fh:\n        pass"])

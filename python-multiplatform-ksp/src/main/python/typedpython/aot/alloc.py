@@ -331,6 +331,12 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
                 res = _check_expr(stmt.value)
                 if res is not None:
                     return res
+            if stmt.obj is not None:                    # tier S3d: the record keeps a reference to the exception object
+                if isinstance(stmt.obj, ir.Local) and stmt.obj.name == var_name:
+                    return "escapes via raise"
+                res = _check_expr(stmt.obj)
+                if res is not None:
+                    return res
         elif isinstance(stmt, ir.SysExit):
             if stmt.code is not None:
                 res = _check_expr(stmt.code)
@@ -415,6 +421,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                     reason = "reassigned or branch-merged"
                 elif cls_name not in class_analysis.classes:
                     reason = f"unknown class: {cls_name}"
+                elif class_analysis.classes[cls_name].is_exc:
+                    reason = "exception object"                 # tier S3d: counted, released through its own destructor
                 elif f"{cls_name}.__del__" in funcs_by_name:
                     reason = "class defines __del__"
                 elif _has_list_field(class_analysis, cls_name):
@@ -889,6 +897,9 @@ class _RegionAnalysis:
                 sites.update(sub.cls for sub in _walk_exprs_in_expr(e) if isinstance(sub, ir.New))
         for c in sorted(sites):
             why = self.candidate_reason(c)
+            decl = self.ca.classes.get(c)
+            if why is None and decl is not None and decl.is_exc:
+                why = "exception object"                       # tier S3d: the record outlives the function
             if why is not None:
                 self.plan.region_reasons[(self.fn.name, c)] = why
             else:

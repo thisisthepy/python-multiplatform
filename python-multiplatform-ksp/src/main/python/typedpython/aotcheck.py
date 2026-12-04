@@ -290,6 +290,8 @@ class _Pass(ast.NodeVisitor):
         self.exc_names: list[str | None] = []     # tier S3b: the name each enclosing `except` handler binds
         self.findings: list[Finding] = []
         assert module.tree is not None
+        # tier S3d: user exception classes become plain classes (`aotexc.desugar`); the refusals are reported by `run`
+        self.exc_refusals = aotexc.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
         self.bound = _module_bound(module.tree)
         self.func: str | None = None
         self.depth = 0                      # enclosing defs
@@ -342,6 +344,8 @@ class _Pass(ast.NodeVisitor):
     def run(self) -> list[Finding]:
         tree = self.m.tree
         assert tree is not None
+        for line, rule, name, message in self.exc_refusals:
+            self.findings.append(Finding(self.m.rel, line, "error", None, rule, name, message, None))
         for s in tree.body:
             self.module_statement(s)
         return self.findings

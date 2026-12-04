@@ -1024,6 +1024,53 @@ under ASan on every program; the failure-injection run above.
   names and `last_error` for user classes. Done when: the corpus matches CPython including `str` / `repr` / the final line
   of every constructor shape; the refusals (`aot/exc-override`, `aot/exc-base`, class-typed field) have tests; `test_aot_lib*.py`
   green.
+- **S3d as built (agent proposal, not owner-confirmed; `test_aot_tier_s3d.py`).** What landed, and where it differs
+  from the text above (each difference keeps CPython's behaviour or refuses):
+  - *Representation*: not a new object model. `typedpython/aotexc.py` `desugar(tree)` runs on the parsed module (the program
+    check, `aot-check` and the front end each call it) and turns every user exception class into a plain compiled class: no
+    base, the hidden fields `_tp_text` (the `str(e)` text) and `_tp_argk` (how CPython built `args`, as `tpa_exc.argk`) first,
+    then the fields of the whole chain (base fields first, so a pointer of a base class reads a subclass object), a flat
+    `__init__` and the methods of the chain copied in. `super().__init__(...)` is inlined (a user base's body, its parameters
+    bound to fresh locals) or, for a built-in base, becomes the marker statement `_tp_setargs(self, "E", args...)` that the
+    front end lowers by the argument types. `raise E(a)` is `_tpN: E = E(a)` plus `raise _tpN`. New IR: `ClassDecl.is_exc` /
+    `exc_id`, `Raise.obj`, `Reraise.obj`, `ExcObj`. Nothing else of the object model changed.
+  - *Ids*: the built-ins keep 1 to 17 (the runtime constants and `tpa_exc_name` are unchanged); a user class gets the ids from
+    18 in a pre-order walk of the user forest, its roots ordered by their built-in ancestor's id. So the user classes below
+    one built-in class are one contiguous block and `except ValueError` tests the built-in range plus that block (at most two
+    `TPA_EXC_IN` tests per class; a class with no user subclass is the single test as before). The design text asked for one
+    range per class over a table that includes the user classes; renumbering the built-ins per program would have changed the
+    constants of every runtime header, so it is two ranges instead.
+  - *The args rule, exactly*: `BaseException.__new__` records the arguments of the call, so the flat `__init__` starts with
+    `_tp_setargs(self, "E", <its parameters>)` (positional parameters only: a default, `*args`, a keyword at the call or a
+    keyword to `super().__init__` is `aot/exc-init` or `aot/exc-args`, because a keyword does not reach `args`); every
+    executed `super().__init__(a, ...)` that reaches the built-in base sets them again (CPython's `BaseException.__init__`).
+    None gives `''`, one `str(a)`, more than one the repr of the tuple (`(1, 'x')`); `argk` is 0, 1 (one str), 3 (one int,
+    float or bool), 2 (tuple), so `repr(e)` is `E(3)`, `E('x')`, `E(1, 'x')` as CPython writes it. An argument is a str, int,
+    float or bool (`aot/exc-args` otherwise). A class with no `__init__` in its chain takes no argument or one str (`raise E`
+    and `raise E()` have `argk` 0), as the built-in classes do.
+  - *Uncaught name*: CPython 3.15 prints a class of the entry module without `__main__.`: `E: text`. In a library the class
+    is `module.E` (the file's stem) in `last_error`; `type(e).__name__` and `repr(e)` use the bare name.
+  - *Handlers*: `except E as e` (also a tuple, whose static class is the common base) gives `e.field` and `e.method()` of the
+    static class, `str(e)`, `repr(e)`, `f"{e}"`, `print(e)`, `type(e).__name__`, `isinstance(e, C)` (C built-in or user) and
+    `raise` / `raise e`. In a program with user exception classes a binding handler also takes the object into a hidden local
+    of the static class (the pseudo class `_TpExc` for a built-in static class), so a re-raise keeps the object and an outer
+    handler still reads its fields. A field of a subclass, a field of a built-in static class, `e.args`, `e` stored or passed
+    are `aot/exc-use`.
+  - *Objects*: refcounted heap objects `{rc, destructor, text, argk, fields}` released through the destructor stored in the
+    object (the pointer of the handler's static class may hold a subclass object); the record holds a reference in
+    `tpa_exc.obj`. Never virtual or in a region (`exception object`). An `int` field is TAGGED in every exception class once
+    it is in one (the layout is shared with the base). Methods are copied into each subclass; overriding one is
+    `aot/exc-override`.
+  - *Refusals of S3d*: `aot/exc-override` (`__str__`, `__repr__`, any dunder, a method or field of the chain, `__del__`),
+    `aot/exc-base` (a built-in base outside the allowed list, multiple inheritance), `aot/exc-field` (a field that is not an
+    int, float, bool, str or `str | None`, no declared type, a name of `BaseException`), `aot/exc-init`, `aot/exc-args`,
+    `aot/exc-use`, `aot/class` (a metaclass, another body statement). A user class as the cause of `raise X from C(...)` is
+    built and dropped only after a user-class `raise`; `raise` of a local (`e = E(); raise e`) is `aot/exc-type`
+    (an exception is not a value of the AOT mode yet).
+  - *Not done*: `e.args` (refused), `raise` of a variable, a user class in `from` after a built-in `raise`, a user exception
+    class in an exported signature (`aot/export`, as every class).
+  - *Library*: the generated C of a library now emits its classes (the class declarations and constructors; before, a library
+    with a class in it did not compile) and includes the `__init__` and methods of the exception classes in the emitted set.
 
 **Decisions this step needs (agent proposal; none blocks S3a, which settles only what the owner has answered).**
 
