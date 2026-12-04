@@ -1375,6 +1375,12 @@ def _impl_call_args(f: ir.Function, fd: str | None = None) -> str:
     return ", ".join(args)
 
 
+def _rdest(node: str, i: int) -> str:
+    """The pointer field slot `i` of region node `node`: the destination a child is built into
+    (SPEC N-12c step 2). One helper so the tests can mutate it."""
+    return f"{node}[{i}].p"
+
+
 def _region_signature(f: ir.Function) -> str:
     """The internal entry of a region producer (takes the region, returns a region pointer) or consumer
     (takes region pointers): no Python name, no wrapper, reachable only from compiled pure code
@@ -2372,13 +2378,17 @@ class _FnGen:
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % self._class(cls))
 
-    def _rev(self, e: ir.Expr) -> str:
-        """An OBJ-typed expression of a region variant: a region pointer (never a counted reference)."""
+    def _rev(self, e: ir.Expr, dest: str | None = None) -> str:
+        """An OBJ-typed expression of a region variant: a region pointer (never a counted reference).
+        With `dest` (a C lvalue of type tp_rptr), a New or a producer call writes its pointer there."""
         if isinstance(e, ir.New):
-            return self._rnew(e)
+            return self._rnew(e, dest)
         if isinstance(e, ir.Call):
-            return self._rcall(e)
-        return self._r_ptr_name(e)
+            return self._rcall(e, dest)
+        v = self._r_ptr_name(e)
+        if dest is not None:
+            self.emit(f"{dest} = {v};")
+        return v
 
     def _r_ptr_name(self, e: ir.Expr) -> str:
         if isinstance(e, ir.Local) and self.types.get(e.name) is Type.OBJ:
@@ -2398,9 +2408,16 @@ class _FnGen:
             return f"{p}[{idx}].p"
         raise CGenError(f"{self.f.name}: {type(e).__name__} is not a region pointer expression")
 
-    def _rnew(self, e: ir.New) -> str:
+    def _rnew(self, e: ir.New, dest: str | None = None) -> str:
         """`New(C, args)` of a producer's region variant: the same class guards and argument order as
-        `_assign_virtual`, then the node comes from the region. A failed allocation is a deopt."""
+        `_assign_virtual`, then the node comes from the region. A failed allocation is a deopt.
+
+        Destination passing (SPEC N-12c step 2): the node is allocated before its arguments are
+        evaluated (an allocation is not Python-visible), its pointer is written to `dest` (the slot the
+        caller holds the result in) at once, and each pointer argument that is itself a New or a
+        producer call is built straight into its field slot `_rdest(node, i)`. Arguments are still
+        evaluated left to right; the class guard after them stays where it was. A node is never read
+        before the producer returned 0: any other exit frees the region and the host deopts."""
         kinds = self.mg.rfield.get(e.cls)
         if self.rmode != "p" or kinds is None or len(e.args) != len(kinds):
             raise CGenError(f"{self.f.name}: New {e.cls} is not a region New")
@@ -2408,26 +2425,37 @@ class _FnGen:
         self.emit(f"tp_s = {self._global_ok(e.cls)};")
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
-        vals = [self._rev(a) if kind == "ref" else self.ev(a.operand) for a, kind in zip(e.args, kinds)]
-        self.emit(f"tp_s = {self._current('NULL', e.cls)};")
-        self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
-        self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
         t = self.tmp("tp_rptr")
         self.emit(f"{t} = tp_region_alloc(tp_r, {len(kinds)});")
         self.emit(f"if ({t} == NULL) {{ tp_rc = 1; goto tp_exit; }}")        # allocation failure: deopt
-        for i, (v, kind) in enumerate(zip(vals, kinds)):
-            self.emit(f"{t}[{i}].{'p' if kind == 'ref' else 'f' if kind == 'f64' else 'i'} = {v};")
+        if dest is not None:
+            self.emit(f"{dest} = {t};")
+        for i, (a, kind) in enumerate(zip(e.args, kinds)):
+            if kind == "ref" and isinstance(a, (ir.New, ir.Call)):
+                self._rev(a, _rdest(t, i))                    # built in place: no temporary, no copy
+            elif kind == "ref":
+                self.emit(f"{_rdest(t, i)} = {self._rev(a)};")
+            else:
+                self.emit(f"{t}[{i}].{'f' if kind == 'f64' else 'i'} = {self.ev(a.operand)};")
+        self.emit(f"tp_s = {self._current('NULL', e.cls)};")
+        self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
+        self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
         return t
 
-    def _rcall(self, e: ir.Call) -> str:
-        """A Call of a region variant from a region variant: producers share the caller's region."""
+    def _rcall(self, e: ir.Call, dest: str | None = None) -> str:
+        """A Call of a region variant from a region variant: producers share the caller's region. With
+        `dest`, a producer writes its root pointer into that slot itself (destination passing)."""
         callee = self.mg.functions[e.function]
         args = ["tp_r"] if callee.returns is Type.OBJ else []
         for p, a in zip(callee.params, e.args):
             args.append(self._r_ptr_name(a) if p.type is Type.OBJ else self.ev(a))
-        t = self.tmp("tp_rptr" if callee.returns is Type.OBJ else _CT[callee.returns])
+        if dest is not None and callee.returns is Type.OBJ:
+            t, out = dest, (dest[1:] if dest.startswith("*") else f"&{dest}")
+        else:
+            t = self.tmp("tp_rptr" if callee.returns is Type.OBJ else _CT[callee.returns])
+            out = f"&{t}"
         self.emit(f"tp_s = {_ident('tp_rimpl', e.function)}(tp_module, tp_ts, tp_t"
-                  f"{''.join(', ' + x for x in args)}, &{t});")
+                  f"{''.join(', ' + x for x in args)}, {out});")
         self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
         return t
 
@@ -3531,6 +3559,10 @@ class _FnGen:
             return
         if s.value is None or s.value.type is not rt:
             raise CGenError(f"{self.f.name}: Return type mismatch (function returns {rt})")
+        if rt is Type.OBJ and self.rmode:             # destination passing: built into the caller's slot
+            self._rev(s.value, "*tp_out")
+            self.emit("tp_rc = 0; goto tp_exit;")
+            return
         v = self.ev(s.value)
         if rt is Type.OBJ and self.rmode:
             self.emit(f"*tp_out = {v};")

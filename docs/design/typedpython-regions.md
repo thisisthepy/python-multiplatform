@@ -180,3 +180,37 @@ classes with object-typed fields. Those are real losses, not an absence of work;
    that the main loop calls. `run.py` takes its benchmarks from the hard-coded `BENCHMARKS` table, not from
    a directory listing, so the extra file changes no output of `run.py verify` or `measure` until someone
    registers it; no CI workflow or test reads the directory (`test_frontend*.py` name their files).
+
+## 11. Destination-passing returns (SPEC N-12c step 2, #440; agent proposal, not owner-confirmed)
+
+A region producer `tp_rimpl_<name>(..., tp_region *r, <args>, tp_rptr *tp_out)` already receives
+the slot its result is held in. Before this step a `return Node(make(d - 1), make(d - 1))` evaluated
+each child into a temporary through its own `&tmp`, allocated the parent, copied the temporaries into
+the fields, and finally stored the parent into `*tp_out`. Now:
+
+- `return <New or producer call>` passes `*tp_out` itself as the destination.
+- A region New allocates its node right after the class-global guard, writes the pointer to its
+  destination at once, then evaluates its arguments left to right: a pointer argument that is a New or
+  a producer call is built straight into `&node[i].p` (`cgen._rdest`); other pointer arguments
+  (locals, `None`, field reads) and scalar fields are stored as before.
+- The class-current guard after the arguments stays where it was.
+
+```c
+t1 = tp_region_alloc(tp_r, 2);
+if (t1 == NULL) { tp_rc = 1; goto tp_exit; }
+*tp_out = t1;
+tp_s = tp_rimpl_make(..., tp_r, t2, &t1[0].p);   /* was: &t5, then t1[0].p = t5 */
+tp_s = tp_rimpl_make(..., tp_r, t3, &t1[1].p);
+```
+
+Why this is safe: allocation is not Python-visible, so moving it before the arguments changes no
+observable order (arguments are still evaluated left to right, and a producer is pure). A node whose
+fields are not all written yet is reachable only from its destination; any non-zero return (deopt,
+allocation failure, exception) makes every caller up to the host exit at once, the host frees the
+region and the call is redone interpreted, so a partially built node is never read. Node counts and
+chunk counts are unchanged (the same nodes are allocated, parent before children instead of after).
+
+Fallbacks: a host's consumer-call site (`_host_call`) keeps its own temporary (it already is the
+destination); a pointer field whose argument is not a New or producer call is stored as a value, as
+before.
+
