@@ -1244,6 +1244,38 @@ static TPA_UNUSED int tpa_set_from_keys(const tpa_dict *d, tpa_dict **out)
     return 0;
 }
 
+/* The items of the dict `d` (int, str or bool keys and values) as a new set of 2-tuples, in the dict's order (what
+ * `d.items()` is as the operand of a set operator or a comparison, #443 S2). `kv` is the tuple kinds, "is", "bb", ... */
+static TPA_UNUSED int tpa_set_from_items(const tpa_dict *d, const char *kv, tpa_dict **out)
+{
+    tpa_dict *r = NULL;
+    int64_t i;
+    if (tpa_dict_new(TPA_DK_TUP, TPA_DV_BOOL, 0, &r)) {
+        return -1;
+    }
+    for (i = 0; i < d->nentries; i++) {
+        const tpa_dict_entry *ep = &d->e[i];
+        if (ep->live) {
+            tpa_dw w[2];
+            tpa_dtup *t = NULL;
+            w[0] = ep->key;
+            w[1] = ep->value;
+            if (tpa_dtup_new(kv, 2, w, &t)) {
+                tpa_dict_release(r);
+                return -1;
+            }
+            if (tpa_set_add(r, (tpa_dw)(uintptr_t)t, 0)) {
+                tpa_dtup_release(t);
+                tpa_dict_release(r);
+                return -1;
+            }
+            tpa_dtup_release(t);
+        }
+    }
+    *out = r;
+    return 0;
+}
+
 /* `a | b`: a copy of a, then b's elements added (set_or: copy, then update). */
 static TPA_UNUSED int tpa_set_or(const tpa_dict *a, const tpa_dict *b, tpa_dict **out)
 {

@@ -261,7 +261,7 @@ def _view_misuse(what: str, view: str, kinds: "ir.DictKinds") -> str:
     return (f"{what} is a view, a {_view_type(view, kinds)}: an AOT program uses a view by a `for` loop, "
             "len(), `in`, its truth, print / str / repr / an f-string, binds it to another view name, passes it to a "
             "view parameter or returns it as a view; what a view has beyond that is not yet: a set operator, `<` or a "
-            "comparison of a values() view, a set operator of an items() view, list() of a view except `x = list(d.keys())` "
+            "comparison of a values() view, list() of a view except `x = list(d.keys())` "
             "(an assignment or a return of that call), dict() of keys() or values(), sorted() of items()")
 
 
@@ -3254,7 +3254,7 @@ class _Lowerer:
 
     def kinds_of(self, e: ir.Expr, node: ast.AST | None) -> ir.DictKinds:
         """The key and value types of the DICT expression `e`."""
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys, ir.DictItems)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.kinds_of(e.left, node)
@@ -3450,39 +3450,68 @@ class _Lowerer:
 
     @staticmethod
     def plain_operand(node: ast.expr) -> bool:
-        """`node` runs no code that could change a dict: the only calls in it are `x.keys()` of a name and `set()`."""
+        """`node` runs no code that could change a dict: the only calls in it are `x.keys()` / `x.items()` of a name and
+        `set()`."""
         for x in ast.walk(node):
             if isinstance(x, ast.NamedExpr):
                 return False
             if isinstance(x, ast.Call) and not (
-                    (isinstance(x.func, ast.Attribute) and x.func.attr == "keys" and not x.args and not x.keywords
+                    (isinstance(x.func, ast.Attribute) and x.func.attr in ("keys", "items") and not x.args and not x.keywords
                      and isinstance(x.func.value, ast.Name))
                     or (isinstance(x.func, ast.Name) and x.func.id == "set" and not x.args and not x.keywords)):
                 return False
         return True
 
+    def items_check(self, node: ast.expr, kinds: ir.DictKinds) -> None:
+        """The items of a dict of `kinds` can be the tuples of a set: int, str and bool keys and values (#443 S2)."""
+        line = node.lineno
+        k, v = kinds
+        if v is Type.F64:
+            raise Skip(line, f"`{_src(node)}`: the items of a dict of float are tuples that CPython compares by identity "
+                             "first (a NaN equals itself there), which an AOT program does not have (aot/identity)")
+        if isinstance(v, tuple):
+            raise Skip(line, f"`{_src(node)}`: the items of a dict of dicts are unhashable (CPython raises TypeError "
+                             "when a set operator makes the set), which an AOT program does not reproduce")
+        if v is Type.STR_OPT or v is Type.BYTES or k is Type.BYTES or isinstance(k, tuple):
+            raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
+                             "program yet (a tuple holds ints, strs and bools)")
+
     def keys_operands(self, node: ast.expr, left: ast.expr, right: ast.expr, what: str) -> tuple[ir.Expr, ir.Expr]:
-        """The two operands of a set operator or a comparison of which one is a keys() view (#443 S2): the view is the
-        set of its dict's keys, made where the operand is read (CPython's view reads its dict when the operator runs,
-        so an operand that could change the dict in between is refused). The other operand is a set of those keys'
-        type or another keys() view."""
+        """The two operands of a set operator or a comparison of which one is a keys() or an items() view (#443 S2):
+        the view is the set of its dict's keys (of its items, `(key, value)` tuples), made where the operand is read
+        (CPython's view reads its dict when the operator runs, so an operand that could change the dict in between is
+        refused). The other operand is a set of those (a set of tuples for items) or another view of the same sort."""
         line = node.lineno
         found = [self.view_of(left), self.view_of(right)]
+        sort = next(f for f in found if f is not None)[0]
         for n, f in zip((left, right), found):
-            if f is not None and f[0] != "keys":
-                raise Skip(line, _view_misuse(f"`{_src(n)}`", f[0], self.view_kinds(f[1])))
+            if f is not None and f[0] != sort:
+                raise Skip(line, f"`{_src(node)}` mixes a {sort}() view with a {f[0]}() view: an AOT program takes the "
+                                 "set operators and the comparisons of two views of one sort")
+        if sort not in ("keys", "items"):
+            n0 = left if found[0] is not None else right
+            raise Skip(line, _view_misuse(f"`{_src(n0)}`", sort, self.view_kinds(next(f for f in found if f)[1])))
         if not (self.plain_operand(left) and self.plain_operand(right)):
-            raise Skip(line, f"`{_src(node)}` has a call in an operand of {what} of a keys() view: CPython reads the "
+            raise Skip(line, f"`{_src(node)}` has a call in an operand of {what} of a {sort}() view: CPython reads the "
                              "dict when the operator runs, after both operands, which an AOT program does not "
                              "reproduce for a call that could change it (bind the operand to a name first)")
         first = next(f for f in found if f is not None)
         k = self.view_kinds(first[1])
-        want = (k[0], Type.NONE)
+        if sort == "items":
+            self.items_check(first[1], k)
+            want: ir.DictKinds = ((k[0], k[1]), Type.NONE)           # type: ignore[assignment]
+        else:
+            want = (k[0], Type.NONE)
         out = []
         for n, f in zip((left, right), found):
             if f is not None:
                 kinds = self.view_kinds(f[1])
-                e: ir.Expr = ir.DictKeys(Type.DICT, (kinds[0], Type.NONE), self.view_dict(f[1]))
+                if sort == "items":
+                    self.items_check(f[1], kinds)
+                    e: ir.Expr = ir.DictItems(Type.DICT, ((kinds[0], kinds[1]), Type.NONE),    # type: ignore[arg-type]
+                                              self.view_dict(f[1]))
+                else:
+                    e = ir.DictKeys(Type.DICT, (kinds[0], Type.NONE), self.view_dict(f[1]))
             else:
                 e = self.dict_operand(n, want)
             out.append(self.dict_coerce(e, want, n, what))
@@ -3507,9 +3536,6 @@ class _Lowerer:
                                  "identity first in CPython (a NaN equals itself there), which an AOT program does "
                                  "not have (aot/identity)")
             return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
-        for n, f in ((left, fl), (right, fr)):
-            if f is not None and f[0] != "keys":
-                raise Skip(line, _view_misuse(f"`{_src(n)}`", f[0], self.view_kinds(f[1])))
         a, b = self.keys_operands(node, left, right, "a comparison")
         return ir.SetCompare(Type.BOOL, op, a, b)
 
