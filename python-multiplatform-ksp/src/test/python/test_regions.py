@@ -492,7 +492,7 @@ def scalar(tmp_path_factory):
 def test_scalar_and_pointer_fields_share_one_node(scalar):
     assert scalar.proved.region_variants == ("build", "total")
     assert {f.name: f.regions for f in scalar.proved.functions}["chain_total"] == ("build",)
-    for member in (".i =", ".f =", ".p ="):
+    for member in ("*(int64_t *)(", "*(double *)(", "*(uint8_t *)(", "tp_rlink_set("):    # N-12c step 3 layout
         assert member in scalar.text, member
     m = scalar.m
     ref = m.__typedpython_interpreted__
@@ -710,9 +710,9 @@ def test_the_region_hook_is_compiled_in_only_under_its_flag_before_the_first_fie
     body = text[head:start]
     assert "tp_poll(tp_t, tp_st->breaker)" in body       # after the entry poll
     assert "tp_class_current" not in body                # before the first per-read guard
-    assert "l_node[0].p" not in body
+    assert "tp_rlink_get((const tp_rlink *)(l_node + 0))" not in body
     after = text[end:text.index("tp_exit:", end)]
-    assert after.index("tp_class_current") < after.index("l_node[0].p")
+    assert after.index("tp_class_current") < after.index("tp_rlink_get((const tp_rlink *)(l_node + 0))")
     # without the flag nothing of it is outside the guard: strip every guarded block and it is gone
     unguarded = text[:start] + text[end + len("#endif"):]
     assert HOOK not in unguarded

@@ -720,6 +720,8 @@ class _ModGen:
         # kind of each field ("i64", "f64", "bool", "ref"), read off the producers' `New`s.
         self.rvariants: set[str] = set()
         self.rfield: dict[str, tuple[str, ...]] = {}
+        # SPEC N-12c step 3: per region class (node bytes, node alignment, byte offset of each field)
+        self.rlayout: dict[str, tuple[int, int, tuple[int, ...]]] = {}
         self._init_regions()
 
     def _init_regions(self) -> None:
@@ -747,6 +749,7 @@ class _ModGen:
                                   else "ref" for a in e.args)
                     if None in kinds or self.rfield.setdefault(e.cls, kinds) != kinds:
                         raise CGenError(f"{n}: New {e.cls} has no single region layout")
+        self.rlayout = {c: _region_layout(k) for c, k in self.rfield.items()}
 
     def cls(self, fname: str, name: str) -> ir.ClassDecl:
         cd = self.classes.get(name)
@@ -1375,10 +1378,46 @@ def _impl_call_args(f: ir.Function, fd: str | None = None) -> str:
     return ", ".join(args)
 
 
-def _rdest(node: str, i: int) -> str:
-    """The pointer field slot `i` of region node `node`: the destination a child is built into
-    (SPEC N-12c step 2). One helper so the tests can mutate it."""
-    return f"{node}[{i}].p"
+_RWIDTH = {"i64": 8, "f64": 8, "ref": 4, "bool": 1}
+_RCT = {"i64": "int64_t", "f64": "double", "bool": "uint8_t"}
+
+
+def _region_layout(kinds: tuple[str, ...]) -> tuple[int, int, tuple[int, ...]]:
+    """SPEC N-12c step 3: the compact node layout of a region class. Fields are placed widest first (8-byte
+    scalars, 4-byte links, 1-byte bools), so each is naturally aligned with no padding between them; the
+    node is aligned to its widest field and to 4 at least (a link counts in 4-byte units) and padded to a
+    multiple of that, and is never empty (two nodes never share an address)."""
+    order = sorted(range(len(kinds)), key=lambda i: -_RWIDTH[kinds[i]])
+    offs = [0] * len(kinds)
+    pos = 0
+    for i in order:
+        offs[i] = pos
+        pos += _RWIDTH[kinds[i]]
+    align = max([4] + [_RWIDTH[k] for k in kinds])
+    size = max(align, (pos + align - 1) // align * align)
+    return size, align, tuple(offs)
+
+
+def _rdest(node: str, off: int) -> str:
+    """The link field at byte offset `off` of region node `node`: where a child's link is stored (SPEC
+    N-12c steps 2 and 3). One helper so the tests can mutate it."""
+    return f"(tp_rlink *)({node} + {off})"
+
+
+def _rlink_store(dst: str, v: str) -> str:
+    """C expression: store node `v` (or NULL) into link field `dst`; 0 when the offset leaves the extent
+    (the caller deopts). One helper so the tests can mutate it."""
+    return f"tp_rlink_set({dst}, {v})"
+
+
+def _rlink_load(p: str, off: int) -> str:
+    """C expression: the node (or NULL) that the link at byte offset `off` of node `p` holds."""
+    return f"tp_rlink_get((const tp_rlink *)({p} + {off}))"
+
+
+def _rscalar(p: str, off: int, kind: str) -> str:
+    """C lvalue: the scalar field of kind `kind` at byte offset `off` of node `p`."""
+    return f"*({_RCT[kind]} *)({p} + {off})"
 
 
 def _region_signature(f: ir.Function) -> str:
@@ -1424,6 +1463,23 @@ def _region_stats_functions() -> str:
         "",
         "static PyMethodDef tp_region_stats_def = {\"__typedpython_region_stats__\", tp_region_stats_fn, METH_NOARGS, NULL};",
         "static PyMethodDef tp_region_chunks_def = {\"__typedpython_region_chunks__\", tp_region_chunks_fn, METH_NOARGS, NULL};",
+        "static PyObject *tp_region_bytes_fn(PyObject *tp_module, PyObject *tp_unused)",
+        "{",
+        "    (void)tp_module; (void)tp_unused;",
+        "    return PyLong_FromUnsignedLongLong((unsigned long long)tp_region_bytes());",
+        "}",
+        "",
+        "static PyObject *tp_region_extent_fn(PyObject *tp_module, PyObject *tp_n)",
+        "{",
+        "    long long tp_v = PyLong_AsLongLong(tp_n);",
+        "    (void)tp_module;",
+        "    if (tp_v == -1 && PyErr_Occurred()) return NULL;",
+        "    tp_region_set_extent((int64_t)tp_v);",
+        "    Py_RETURN_NONE;",
+        "}",
+        "",
+        "static PyMethodDef tp_region_bytes_def = {\"__typedpython_region_bytes__\", tp_region_bytes_fn, METH_NOARGS, NULL};",
+        "static PyMethodDef tp_region_extent_def = {\"__typedpython_region_extent__\", tp_region_extent_fn, METH_O, NULL};",
         "static PyMethodDef tp_region_fail_def = {\"__typedpython_region_fail_after__\", tp_region_fail_fn, METH_O, NULL};",
         "",
     ])
@@ -1847,7 +1903,7 @@ class _FnGen:
             p = self._r_ptr_name(op.obj)
             self._rguard(op.cls)
             t = self.tmp(_CT[e.type])
-            self.emit(f"{t} = {p}[{idx}].{'f' if e.type is Type.F64 else 'i'};")
+            self.emit(f"{t} = {_rscalar(p, self.mg.rlayout[op.cls][2][idx], kind[0])};")
             return t
         if e.operand.type is not Type.OBJ or e.type not in _UNBOX:
             raise CGenError(f"{self.f.name}: Unbox {e.operand.type} -> {e.type}")
@@ -2405,7 +2461,7 @@ class _FnGen:
                 raise CGenError(f"{self.f.name}: region field {e.cls}.{e.field} is not a pointer")
             p = self._r_ptr_name(e.obj)
             self._rguard(e.cls)
-            return f"{p}[{idx}].p"
+            return _rlink_load(p, self.mg.rlayout[e.cls][2][idx])
         raise CGenError(f"{self.f.name}: {type(e).__name__} is not a region pointer expression")
 
     def _rnew(self, e: ir.New, dest: str | None = None) -> str:
@@ -2414,8 +2470,9 @@ class _FnGen:
 
         Destination passing (SPEC N-12c step 2): the node is allocated before its arguments are
         evaluated (an allocation is not Python-visible), its pointer is written to `dest` (the slot the
-        caller holds the result in) at once, and each pointer argument that is itself a New or a
-        producer call is built straight into its field slot `_rdest(node, i)`. Arguments are still
+        caller holds the result in) at once, and each pointer argument is stored into its link field
+        `_rdest(node, off)` right after it is built (SPEC N-12c step 3: a link is a 4-byte self-relative
+        offset, so the parent encodes it; a link that leaves the extent is a deopt). Arguments are still
         evaluated left to right; the class guard after them stays where it was. A node is never read
         before the producer returned 0: any other exit frees the region and the host deopts."""
         kinds = self.mg.rfield.get(e.cls)
@@ -2425,18 +2482,20 @@ class _FnGen:
         self.emit(f"tp_s = {self._global_ok(e.cls)};")
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
+        size, align, offs = self.mg.rlayout[e.cls]
         t = self.tmp("tp_rptr")
-        self.emit(f"{t} = tp_region_alloc(tp_r, {len(kinds)});")
+        self.emit(f"{t} = tp_region_alloc(tp_r, {size}, {align});")
         self.emit(f"if ({t} == NULL) {{ tp_rc = 1; goto tp_exit; }}")        # allocation failure: deopt
         if dest is not None:
             self.emit(f"{dest} = {t};")
         for i, (a, kind) in enumerate(zip(e.args, kinds)):
-            if kind == "ref" and isinstance(a, (ir.New, ir.Call)):
-                self._rev(a, _rdest(t, i))                    # built in place: no temporary, no copy
-            elif kind == "ref":
-                self.emit(f"{_rdest(t, i)} = {self._rev(a)};")
+            if kind == "ref":
+                v = self._rev(a)
+                self.emit(f"if (!{_rlink_store(_rdest(t, offs[i]), v)}) {{ tp_rc = 1; goto tp_exit; }}")
+            elif kind == "bool":
+                self.emit(f"{_rscalar(t, offs[i], kind)} = (uint8_t)({self.ev(a.operand)} != 0);")
             else:
-                self.emit(f"{t}[{i}].{'f' if kind == 'f64' else 'i'} = {self.ev(a.operand)};")
+                self.emit(f"{_rscalar(t, offs[i], kind)} = {self.ev(a.operand)};")
         self.emit(f"tp_s = {self._current('NULL', e.cls)};")
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
@@ -4431,6 +4490,12 @@ def _exec_function(mg: _ModGen) -> str:
             "    tp_release(&tp_cf);",
             "    tp_cf = PyCFunction_NewEx(&tp_region_fail_def, tp_module, NULL);",
             "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_fail_after__\", tp_cf) < 0) goto tp_done;",
+            "    tp_release(&tp_cf);",
+            "    tp_cf = PyCFunction_NewEx(&tp_region_bytes_def, tp_module, NULL);",
+            "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_bytes__\", tp_cf) < 0) goto tp_done;",
+            "    tp_release(&tp_cf);",
+            "    tp_cf = PyCFunction_NewEx(&tp_region_extent_def, tp_module, NULL);",
+            "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_extent__\", tp_cf) < 0) goto tp_done;",
             "    tp_release(&tp_cf);",
         ]
     if mg.has_par:

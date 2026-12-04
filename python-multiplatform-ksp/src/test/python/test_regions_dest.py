@@ -91,19 +91,21 @@ def _body(text: str, name: str) -> str:
 
 
 def _check_dest_shape(body: str, n_children: int) -> None:
-    calls = re.findall(r"tp_rimpl_\w+\(tp_module, tp_ts, tp_t, tp_r[^;]*?, &([^;]*?)\);", body)
-    child = [c for c in calls if re.fullmatch(r"\w+\[\d+\]\.p", c)]
-    assert len(child) >= n_children, calls                       # children built into the parent's slots
-    assert len({c.split("[")[1] for c in child}) == len(child), calls
-    # no child result comes back through a temporary that the parent then copies into a field
-    assert not re.search(r"\w+\[\d+\]\.p = tp_\w+;", body), body
+    # SPEC N-12c step 3: a link field is a 4-byte self-relative offset, so a child is built into the
+    # caller's pointer temporary and the parent stores its link right after it (checked against the extent)
+    calls = re.findall(r"tp_rimpl_\w+\(tp_module, tp_ts, tp_t, tp_r[^;]*?, &(tp_\w+)\);\n"
+                       r"[^\n]*if \(tp_s != 0\)[^\n]*\n[^\n]*if \(!tp_rlink_set\(\(tp_rlink \*\)\((\w+) \+ (\d+)\), (tp_\w+)\)\)",
+                       body)
+    child = [c for c in calls if c[0] == c[3]]
+    assert len(child) >= n_children, calls                       # each child linked into its parent at once
+    assert len({c[2] for c in child}) == len(child), calls       # into distinct fields
 
 
 def test_make_passes_the_parent_field_slot_as_the_childs_destination(built):
     body = _body(built.text, "make")
     _check_dest_shape(body, 2)
     # the parent is allocated before its children are built
-    assert body.index("tp_region_alloc") < body.index("[0].p)")
+    assert body.index("tp_region_alloc") < body.index("tp_rlink_set(")
 
 
 def test_a_returned_node_is_written_to_the_callers_destination(built):
@@ -205,7 +207,7 @@ def test_mutant_writing_the_child_to_the_wrong_slot_is_caught(tmp_path, monkeypa
     orig = cgen._rdest
 
     def swapped(t, i):
-        return orig(t, 1 - i)
+        return orig(t, 4 - i)                                     # byte offsets 0 and 4
 
     monkeypatch.setattr(cgen, "_rdest", swapped)
     mut = _build(tmp_path, "rdestmut", VSOURCE)

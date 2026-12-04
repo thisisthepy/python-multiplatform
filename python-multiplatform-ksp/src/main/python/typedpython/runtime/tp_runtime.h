@@ -3913,21 +3913,30 @@ static inline void tp_par_rerun_note(void)
 
 /* ---- Regions (SPEC N-12b, #268; API.md "Regions") ----
  * The objects of a region class that a pure compiled host builds and consumes inside one statement are
- * C structs of 8-byte slots in bump chunks: no PyObject header, no refcount, no GC, no thread but the
- * host's can reach them. A region is a C stack value of the host (one per site); the chunks it grew
- * are reused by the next statement execution and freed once, on the host's exit. Counters are relaxed
- * atomics (the only shared state). */
-typedef union tp_rslot { int64_t i; double f; union tp_rslot *p; } tp_rslot;
-typedef tp_rslot *tp_rptr;
-typedef struct tp_rchunk { struct tp_rchunk *next; size_t cap; size_t used; } tp_rchunk;   /* slots follow */
+ * header-less C nodes in bump chunks: no PyObject header, no refcount, no GC, no thread but the host's can
+ * reach them. A region is a C stack value of the host (one per site); the chunks it grew are reused by
+ * the next statement execution and freed once, on the host's exit. Counters are relaxed atomics (the
+ * only shared state).
+ *
+ * Compact layout (SPEC N-12c step 3): a node's fields are packed with natural alignment (i64 / f64 8
+ * bytes, a link 4 bytes, a bool 1 byte; nodes 4-aligned at least). A link to another node of the region
+ * is a self-relative int32 in 4-byte units: target = (char *)field + 4 * d; d == 0 is None (no node
+ * links to itself at its own field address: a New's arguments cannot name the node). Every store is
+ * checked against the extent (|d| <= tp_region_extent_v, default INT32_MAX): a link that does not fit
+ * is a deopt, exactly like an allocation failure, so Python behaviour never changes. */
+typedef char *tp_rptr;
+typedef int32_t tp_rlink;
+typedef struct tp_rchunk { struct tp_rchunk *next; size_t cap; size_t used; } tp_rchunk;   /* bytes follow */
 typedef struct { tp_rchunk *head; tp_rchunk *cur; uint64_t objs; int open; } tp_region;
 
-#define TP_REGION_FIRST_SLOTS 512u            /* first chunk: 4 KiB */
-#define TP_REGION_MAX_SLOTS (1u << 20)        /* chunks double up to 8 MiB */
+#define TP_REGION_FIRST_BYTES 4096u           /* first chunk: 4 KiB */
+#define TP_REGION_MAX_BYTES (1u << 23)        /* chunks double up to 8 MiB */
 
 static uint64_t tp_region_opened_v = 0, tp_region_freed_v = 0, tp_region_objs_v = 0;
 static uint64_t tp_region_chunks_v = 0, tp_region_chunks_freed_v = 0;   /* chunks malloc'd / freed */
+static uint64_t tp_region_bytes_v = 0;        /* node bytes used by ended statements */
 static int64_t tp_region_fail_v = -1;         /* test hook: the nth allocation fails; -1 off */
+static int64_t tp_region_extent_v = INT32_MAX;   /* largest |link| in 4-byte units (test hook narrows it) */
 
 static inline void tp_region_stats(uint64_t out[3])
 {
@@ -3942,9 +3951,48 @@ static inline void tp_region_chunk_stats(uint64_t out[2])
     out[1] = __atomic_load_n(&tp_region_chunks_freed_v, __ATOMIC_RELAXED);
 }
 
+static inline uint64_t tp_region_bytes(void)
+{
+    return __atomic_load_n(&tp_region_bytes_v, __ATOMIC_RELAXED);
+}
+
 static inline void tp_region_set_fail(int64_t n)
 {
     __atomic_store_n(&tp_region_fail_v, n, __ATOMIC_RELAXED);
+}
+
+static inline void tp_region_set_extent(int64_t n)
+{
+    __atomic_store_n(&tp_region_extent_v, n < 0 || n > INT32_MAX ? (int64_t)INT32_MAX : n, __ATOMIC_RELAXED);
+}
+
+/* The node a link field holds, or NULL for None. */
+static inline tp_rptr tp_rlink_dec(const char *base, tp_rlink d)
+{
+    return d != 0 ? (tp_rptr)(uintptr_t)((intptr_t)(uintptr_t)base + (intptr_t)d * 4) : NULL;
+}
+
+static inline tp_rptr tp_rlink_get(const tp_rlink *f)
+{
+    return tp_rlink_dec((const char *)f, *f);
+}
+
+/* Store node v (or NULL) into link field f: 1, or 0 when the offset does not fit the extent (deopt). */
+static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
+{
+    intptr_t d;
+    int64_t lim;
+    if (v == NULL) {
+        *f = 0;
+        return 1;
+    }
+    d = ((intptr_t)(uintptr_t)v - (intptr_t)(uintptr_t)f) / 4;
+    lim = __atomic_load_n(&tp_region_extent_v, __ATOMIC_RELAXED);
+    if (TP_UNLIKELY(d == 0 || d > lim || d < -lim)) {
+        return 0;
+    }
+    *f = (tp_rlink)d;
+    return 1;
 }
 
 static inline void tp_region_open(tp_region *r)
@@ -3958,7 +4006,8 @@ static inline void tp_region_open(tp_region *r)
     (void)__atomic_fetch_add(&tp_region_opened_v, 1, __ATOMIC_RELAXED);
 }
 
-/* The next chunk with room for n slots (reused when the list has one, else a new malloc'd one), or NULL. */
+/* The next chunk with room for n bytes (reused when the list has one, else a new malloc'd one), or NULL.
+ * A chunk's bytes start 8-aligned (the header is three words), so offset 0 suits every node. */
 static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
 {
     tp_rchunk *c = r->cur;
@@ -3967,14 +4016,14 @@ static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
     if (nx != NULL && nx->cap >= n) {
         nx->used = 0;
     } else {
-        cap = c == NULL ? TP_REGION_FIRST_SLOTS : c->cap * 2u;
-        if (cap > TP_REGION_MAX_SLOTS) {
-            cap = TP_REGION_MAX_SLOTS;
+        cap = c == NULL ? TP_REGION_FIRST_BYTES : c->cap * 2u;
+        if (cap > TP_REGION_MAX_BYTES) {
+            cap = TP_REGION_MAX_BYTES;
         }
         if (cap < n) {
             cap = n;
         }
-        nx = (tp_rchunk *)malloc(sizeof(tp_rchunk) + cap * sizeof(tp_rslot));
+        nx = (tp_rchunk *)malloc(sizeof(tp_rchunk) + cap);
         if (nx == NULL) {
             return NULL;
         }
@@ -3992,36 +4041,50 @@ static inline tp_rptr tp_region_grow(tp_region *r, size_t n)
     r->cur = nx;
     nx->used = n;
     r->objs++;
-    return (tp_rslot *)(void *)(nx + 1);
+    return (tp_rptr)(void *)(nx + 1);
 }
 
-/* n slots (one object), or NULL on failure: the caller deopts and the interpreter redoes the call. */
-static inline tp_rptr tp_region_alloc(tp_region *r, size_t n)
+/* One node of n bytes aligned to `align` (a power of two <= 8), or NULL on failure: the caller deopts
+ * and the interpreter redoes the call. */
+static inline tp_rptr tp_region_alloc(tp_region *r, size_t n, size_t align)
 {
     tp_rchunk *c = r->cur;
-    tp_rslot *p;
+    size_t off;
     if (TP_UNLIKELY((int64_t)__atomic_load_n(&tp_region_fail_v, __ATOMIC_RELAXED) >= 0)) {
         if (__atomic_sub_fetch(&tp_region_fail_v, 1, __ATOMIC_RELAXED) == 0) {
             __atomic_store_n(&tp_region_fail_v, -1, __ATOMIC_RELAXED);
             return NULL;
         }
     }
-    if (c != NULL && c->cap - c->used >= n) {
-        p = (tp_rslot *)(void *)(c + 1) + c->used;
-        c->used += n;
-        r->objs++;
-        return p;
+    if (c != NULL) {
+        off = (c->used + (align - 1u)) & ~(align - 1u);
+        if (off <= c->cap && c->cap - off >= n) {
+            c->used = off + n;
+            r->objs++;
+            return (tp_rptr)(void *)(c + 1) + off;
+        }
     }
     return tp_region_grow(r, n);
 }
 
-/* The statement is over: count it. The chunks stay for the next execution. Idempotent. */
+/* The statement is over: count it (and the node bytes its chunks used). The chunks stay for the next
+ * execution. Idempotent. */
 static inline void tp_region_end(tp_region *r)
 {
     if (r->open) {
+        uint64_t bytes = 0;
+        tp_rchunk *c = r->head;
         r->open = 0;
+        while (c != NULL && r->cur != NULL) {
+            bytes += c->used;
+            if (c == r->cur) {
+                break;
+            }
+            c = c->next;
+        }
         (void)__atomic_fetch_add(&tp_region_freed_v, 1, __ATOMIC_RELAXED);
         (void)__atomic_fetch_add(&tp_region_objs_v, r->objs, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_bytes_v, bytes, __ATOMIC_RELAXED);
         r->objs = 0;
     }
 }
