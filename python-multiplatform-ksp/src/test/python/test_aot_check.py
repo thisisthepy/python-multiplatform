@@ -106,14 +106,13 @@ TABLE = [
     # aot/builtin (pending K: non-constant module-level statement)
     ("aot/builtin", "x = 1\nfor i in range(3):\n    pass\n", (PEND, "K", "For", 2)),
     # aot/class-shape (kept above)
-    # aot/str, aot/container, aot/exception, aot/builtin (pending S)
+    # aot/str, aot/container, aot/builtin (pending S)
     ("aot/str", "def f() -> str:\n    return 'a b'.title()\n", (PEND, "S", "title", 2)),
     ("aot/str", "def f(s: str) -> int:\n    return s.count('a')\n", (PEND, "S", "count", 2)),
     ("aot/str", "def f(s: str) -> str:\n    return s.casefold()\n", (PEND, "S", "casefold", 2)),
     ("aot/container", "def f(e: dict[str, int]) -> int:\n    d = {**e}\n    return 0\n", (PEND, "S", "dict display", 2)),
     ("aot/container", "def f(n: int) -> int:\n    return len([i for i in range(n)])\n", (PEND, "S", "list comprehension", 2)),
-    # (tier S3c: `try` / `finally` compiles; a user exception class is still pending, S3d)
-    ("aot/exception", "class MyError(Exception):\n    pass\n\n\ndef f() -> None:\n    raise MyError()\n", (PEND, "S", "raise", 6)),
+    # (tiers S3c and S3d: `finally` and user exception classes compile, so nothing is reported as aot/exception)
     # (tier S3a: `raise C(msg)` of a built-in class and `assert` compile; a bare `raise`, a non-exception and a class
     # outside the table are errors)
     ("aot/exc-reraise", "def f() -> None:\n    raise\n", (ERR, None, "raise", 2)),
@@ -141,7 +140,7 @@ def test_every_rule_of_the_table_has_a_row():
         "aot/dynamic-code", "aot/import", "aot/identity", "aot/introspection", "aot/generator", "aot/async",
         "aot/closure", "aot/global", "aot/decorator", "aot/with", "aot/match", "aot/class-shape",
         "aot/inheritance", "aot/signal", "aot/set-order", "aot/star-args", "aot/numpy",
-        "aot/builtin-unavailable", "aot/builtin", "aot/str", "aot/container", "aot/exception",
+        "aot/builtin-unavailable", "aot/builtin", "aot/str", "aot/container",
         "aot/threading", "aot/exc-reraise", "aot/exc-type", "aot/exc-base", "aot/exc-args",
     }
 

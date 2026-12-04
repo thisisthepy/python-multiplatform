@@ -902,8 +902,6 @@ REFUSED = [
      "aot/exc-name"),
     ("class E(Exception):\n    pass\n", "    raise ValueError('x') from E()\n", "aot/exc-type"),
     ("class E(Exception):\n    pass\n\n\nclass E(ValueError):\n    pass\n", "    raise E()\n", "aot/redefinition"),
-    ("class E(Exception):\n    pass\n", "    try:\n        return 1\n    except E:\n        return 2\n    finally:\n        pass\n",
-     "aot/exception"),
 ]
 
 
