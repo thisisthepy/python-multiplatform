@@ -470,6 +470,8 @@ class _Checker:
         elif isinstance(s, ast.Delete):
             # tier S2a: `del a[i]`, `del a[i:j:k]` of a list (the front end checks `a` is one)
             for t in s.targets:
+                if isinstance(t, ast.Name):
+                    continue                            # tier D1: `del x` of an instance name (the front end checks it)
                 if self.subscript_target(t) or self.slice_target(t):
                     self.subscript_parts(t)
                     self.inner_receiver(t.value)        # type: ignore[attr-defined]

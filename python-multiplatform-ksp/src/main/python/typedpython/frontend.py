@@ -4032,9 +4032,20 @@ class _Lowerer:
                 self.hoist_ok = False
                 out += self.take() + [ir.DictDelete(d, key)]
                 continue
+            if isinstance(t, ast.Name) and self.is_local(t.id) and t.id in self.params or (
+                    isinstance(t, ast.Name) and t.id in self.bindings):
+                # tier D1 (#443): `del x` of a local that holds a class instance: the name is emptied, then its value released.
+                # Lowered as an assignment of None that the emitter reads as an unbind (the name must not be read again:
+                # the emitter checks every later read of it in the function)
+                cls, _ = self.cls_of_name(t.id)
+                if cls is None:
+                    raise Skip(node.lineno, f"`del {t.id}` is outside the AOT mode (only a name that holds an instance of "
+                                            "a compiled class)")
+                out.append(ir.Assign(t.id, ir.Const(Type.OBJ, None), unbind=True))
+                continue
             if not (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and self.is_list_name(t.value.id)):
                 raise Skip(node.lineno, f"`del {_src(t)}` is outside the AOT mode (only `del a[i]` and `del a[i:j]` of "
-                                        "a list)")
+                                        "a list, and `del x` of a name that holds an instance)")
             array = t.value.id
             self.hoist_ok = False
             self.list_effect(array)

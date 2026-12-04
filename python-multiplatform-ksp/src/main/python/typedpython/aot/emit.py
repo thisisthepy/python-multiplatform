@@ -269,6 +269,8 @@ class _Gen:
         self.findings.extend(self.cls_analysis.findings)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(module, self.cls_analysis)
         self.del_set: frozenset[str] = self.cls_analysis.del_set        # PR-D1a: empty for most programs, C unchanged then
+        if self.del_set:
+            self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
         self.del_slot_cache: dict[str, list[str] | None] = {}
 
     def del_class(self, cls: str | None) -> bool:
@@ -480,6 +482,8 @@ class _Gen:
                 out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
                 out.append(f"    tpa_del_drop(p, &tpa_cls_{mc}_dt);")
                 out.append("}")
+                out.append(f"static void tpa_cls_{mc}_release_v(void *p) TPA_UNUSED;")
+                out.append(f"static void tpa_cls_{mc}_release_v(void *p) {{ tpa_cls_{mc}_release((tpa_cls_{mc} *)p); }}")
                 continue
             tf = self.cls_analysis.tail_field.get(decl.name)
             # review of #508, F1: a class with a field of a class type releases it by a call, which nests; its
@@ -923,6 +927,8 @@ class _Fin:
     cls: str
     argk: str
     needs: set[str] = dataclasses.field(default_factory=set)
+    kp: str = ""            # PR-D1b: the pending exception's keep record while the `finally` block runs, and the handled pointer saved
+    saved: str = ""
 
     @property
     def catch(self) -> str:
@@ -976,6 +982,12 @@ class _Fn:
         self.dictiter_slots: list[str] = []      # ... and `tpa_dict_iter` loop iterators, ended there
         self.dtup_slots: list[str] = []          # ... and `tpa_dtup *` tuple keys, released there
         self.dslots: list[tuple[str, str]] = []  # PR-D1a: (cls, slot) of the DelSet temporaries the current statement holds
+        # PR-D1b: the handlers (and `finally` blocks passing an exception) being emitted, innermost last: (the keep record
+        # variable, the saved handled-exception variable); the depth of that stack at each enclosing catch label / scope
+        self.hscopes: list[tuple[str, str]] = []
+        self.catch_hdepth: list[int] = []
+        self.scope_hdepth: list[int] = []
+        self.fgv: str | None = None              # the frame group a catching frame shares with the exception it caught
         self.assigned: set[str] = assigned_names(f)
         self.regions = g.alloc_plan.fn_regions(f.name)      # PR-O2b: class -> its region in this function
         self.borrowed_locals: set[str] = self._find_borrowed_locals(f)
@@ -2202,11 +2214,38 @@ class _Fn:
         return True
 
     def fail(self) -> str:
+        pre = ""
+        if self.g.del_set:
+            # PR-D1b: the temporaries on the value stack are released first (before any handler runs), newest first;
+            # a handler or `finally` block this failure leaves hands its exception to the new one as its context
+            pre = "".join(f"tpa_cls_{mangle(c)}_release({n}); {n} = NULL; " for c, n in reversed(self.dslots))
+            depth = self.catch_hdepth[-1] if self.catches else 0
+            pre += self.leave_scopes(depth, failing=True)
         if self.catches:                        # tier S3b: inside a `try` body a failure goes to its handlers
             self.catch_used.add(self.catches[-1])
-            return f"{{ goto {self.catches[-1]}; }}"
+            return f"{{ {pre}goto {self.catches[-1]}; }}"
         self.cleanup_used = True
+        if pre:
+            return "{ " + pre + "rc = -1; goto tp_cleanup; }"
         return FAIL
+
+    def leave_scopes(self, depth: int, failing: bool = False) -> str:
+        """PR-D1b: the C text that leaves the handler scopes above `depth` (innermost first): the handled-exception pointer is
+        restored and the handled exception's keep record is released, or, leaving by a failure, handed to the new
+        pending exception as its context."""
+        out = ""
+        for kp, saved in reversed(self.hscopes[depth:]):
+            out += f"tpa_handled = {saved}; "
+            out += (f"tpa_keep_leave_failing({kp}); {kp} = NULL; " if failing else f"tpa_keep_free({kp}); {kp} = NULL; ")
+        return out
+
+    def push_scope(self, what: str, fin: "_Fin | None") -> None:
+        self.scopes.append((what, fin))
+        self.scope_hdepth.append(len(self.hscopes))
+
+    def pop_scope(self) -> None:
+        self.scopes.pop()
+        self.scope_hdepth.pop()
 
     def leave(self) -> None:
         """Leave the function with status 0 through the one cleanup point (tier S3c: through the `finally` blocks around)."""
@@ -3129,22 +3168,32 @@ class _Fn:
     def jump(self, kind: str) -> None:
         """`return`, `break` or `continue`: the plain jump, unless a `try ... finally` lies between here and its target,
         which sets its pending action and runs its `finally` block first (that block then repeats the jump)."""
-        for what, fin in reversed(self.scopes):
+        for idx in range(len(self.scopes) - 1, -1, -1):
+            what, fin = self.scopes[idx]
             if what == "loop" and kind != "return":
+                self.emit_leave(self.scope_hdepth[idx])        # PR-D1b: the handlers of the loop body this jump leaves
                 break
             if what == "fin":
                 assert fin is not None
+                self.emit_leave(self.scope_hdepth[idx])
                 fin.needs.add(kind)
                 code = {"return": PEND_RET, "break": PEND_BREAK, "continue": PEND_CONTINUE}[kind]
                 self.emit(f"{fin.pend} = {code};")
                 self.emit(f"goto {fin.fin};")
                 return
+        else:
+            self.emit_leave(0)
         if kind == "return":
             self.cleanup_used = True
             self.emit("rc = 0;")
             self.emit("goto tp_cleanup;")
         else:
             self.emit(f"{kind};")
+
+    def emit_leave(self, depth: int) -> None:
+        """PR-D1b: a `return`, `break` or `continue` that leaves handlers ends the exceptions they were handling."""
+        if self.g.del_set and len(self.hscopes) > depth:
+            self.emit(self.leave_scopes(depth).rstrip())
 
     def in_fin_scope(self) -> bool:
         return any(what in ("fin", "finbody") for what, _ in self.scopes)
@@ -3163,29 +3212,40 @@ class _Fn:
         rt = self.tmp("tpa_str *", "NULL")
         self.pystr_slots += [t, rt]
         fin = _Fin(n, self.tmp("int", "0"), t, rt, self.tmp("int64_t"), self.tmp("int64_t"))
+        if self.g.del_set:
+            fin.kp = self.tmp("tpa_keep *", "NULL")
+            fin.saved = self.tmp("tpa_keep *", "NULL")
         self.emit(f"{fin.pend} = 0;")
-        self.scopes.append(("fin", fin))
-        self.catches.append(fin.catch)
+        self.push_scope("fin", fin)
+        self.push_catch(fin.catch)
         if s.handlers:
             self.try_plain(ir.Try(s.body, s.handlers, s.orelse))
         else:
             self.stmts(s.body)
-        self.catches.pop()
-        self.scopes.pop()
+        self.pop_catch()
+        self.pop_scope()
         self.emit(f"goto {fin.fin};")
         if fin.catch in self.catch_used:
             self.emit(f"{fin.catch}:;")
             self.emit(f"{fin.pend} = {PEND_EXC};")
+            if fin.kp:
+                self.emit(f"{fin.kp} = tpa_keep_take();")           # PR-D1b: the exception, and its frames, pass the block
             self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
         self.emit(f"{fin.fin}:;")
+        if fin.kp:
+            self.emit(f"{fin.saved} = tpa_handled; if ({fin.pend} == {PEND_EXC}) {{ tpa_handled = {fin.kp}; }}")
+            self.hscopes.append((fin.kp, fin.saved))
         discard = bool(self.out_discard()) and "return" in fin.needs
-        self.scopes.append(("finbody", fin))
+        self.push_scope("finbody", fin)
         if discard:
-            self.catches.append(fin.discard)
+            self.push_catch(fin.discard)
         self.stmts(s.final)
         if discard:
-            self.catches.pop()
-        self.scopes.pop()
+            self.pop_catch()
+        self.pop_scope()
+        if fin.kp:
+            self.hscopes.pop()
+            self.emit(f"tpa_handled = {fin.saved};")
         if discard and fin.discard in self.catch_used:
             self.emit(f"goto {fin.done};")
             self.emit(f"{fin.discard}:;")
@@ -3196,6 +3256,8 @@ class _Fn:
             self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
             self.depth += 1
             self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            if fin.kp:
+                self.emit(f"tpa_keep_put({fin.kp}); {fin.kp} = NULL;")
             self.emit(self.fail())
             self.depth -= 1
             self.emit("}")
@@ -3215,9 +3277,9 @@ class _Fn:
         n = self.tries
         self.tries += 1
         catch, end = f"tp_catch{n}", f"tp_end{n}"
-        self.catches.append(catch)
+        self.push_catch(catch)
         self.stmts(s.body)
-        self.catches.pop()
+        self.pop_catch()
         self.stmts(s.orelse)
         if catch not in self.catch_used:        # nothing in the body can fail: no handler can run
             return
@@ -3227,14 +3289,51 @@ class _Fn:
             test = " || ".join(f"TPA_EXC_IN({c}, {size})" for c, size in h.ranges)
             self.emit(f"{'if' if i == 0 else '} else if'} ({test}) {{")
             self.depth += 1
+            if self.g.del_set:
+                self.handler_enter()                 # PR-D1b: the exception, and the frames it kept, live until the handler ends
             if not (h.body and isinstance(h.body[0], ir.ExcBind)):
                 self.emit("tpa_exc_clear();")
             self.stmts(h.body)
+            if self.g.del_set:
+                self.handler_exit()
             self.depth -= 1
         self.emit("} else {")
         self.emit("    " + self.fail())
         self.emit("}")
         self.emit(f"{end}:;")
+
+    def push_catch(self, label: str) -> None:
+        self.catches.append(label)
+        self.catch_hdepth.append(len(self.hscopes))
+
+    def pop_catch(self) -> None:
+        self.catches.pop()
+        self.catch_hdepth.pop()
+
+    def handler_enter(self) -> None:
+        kp, saved = self.tmp("tpa_keep *", "NULL"), self.tmp("tpa_keep *", "NULL")
+        self.emit(f"{kp} = tpa_keep_take();")
+        if self.del_names():
+            if self.fgv is None:
+                self.fgv = self.tmp("tpa_fgroup *", "NULL")
+            self.emit(f"if ({self.fgv} == NULL) {{ {self.fgv} = tpa_fgroup_new(); }}")
+            self.emit(f"tpa_keep_add_group({kp}, {self.fgv});")       # this frame is in the exception's traceback too
+        self.emit(f"{saved} = tpa_handled; tpa_handled = {kp};")
+        self.hscopes.append((kp, saved))
+
+    def handler_exit(self) -> None:
+        kp, saved = self.hscopes.pop()
+        self.emit(f"tpa_handled = {saved}; tpa_keep_free({kp}); {kp} = NULL;")
+
+    def del_names(self) -> list[tuple[str, str]]:
+        """The parameters and locals of this function that hold an instance of a class in DelSet: (name, class)."""
+        f = self.f
+        if not self.g.del_set:
+            return []
+        names = [(p.name, p.cls) for p in f.params if self.g.del_owned_param(f, p)]
+        names += [(n, f.local_classes[n][0]) for n in f.locals if n in f.local_classes
+                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n)]
+        return names
 
     def st_ExcBind(self, s: ir.ExcBind) -> None:
         self.g.uses_str = True
@@ -3258,6 +3357,8 @@ class _Fn:
         self.emit(f"tpa_exc_reraise(v_{mangle(s.cls)}, v_{mangle(s.argk)}, v_{mangle(s.text)}, v_{mangle(s.rtext)});")
         if s.obj is not None:
             self.emit(f"tpa_exc_set_obj((void *)v_{mangle(s.obj)});")
+        if self.hscopes:
+            self.emit(f"tpa_keep_put({self.hscopes[-1][0]}); {self.hscopes[-1][0]} = NULL;")   # PR-D1b: the same exception again
         self.emit(self.fail())
 
     def st_SysExit(self, s: ir.SysExit) -> None:
@@ -3312,11 +3413,11 @@ class _Fn:
             return
         mark = len(self.dslots)
         if isinstance(s, _LOOPS):
-            self.scopes.append(("loop", None))
+            self.push_scope("loop", None)
             try:
                 m(s)
             finally:
-                self.scopes.pop()
+                self.pop_scope()
         else:
             m(s)
         if len(self.dslots) > mark:
@@ -3385,6 +3486,10 @@ class _Fn:
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
+        if s.unbind:
+            self.check_unbind(s)
+            if self.found:
+                return
         if want is Type.STR_OPT:                       # tier S2a: a str, None or another `str | None`
             self.emit(f"tpa_str_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
             return
@@ -3481,6 +3586,24 @@ class _Fn:
                      "did not converge)")
             return
         self.emit(f"v_{mangle(s.target)} = {v};")
+
+    def check_unbind(self, s: ir.Assign) -> None:
+        """PR-D1a: `del x`. Only the release rules are built: the name must hold an instance of a class in DelSet, the
+        statement must not be inside a loop or a `try`, and the name must not be read again in the function."""
+        if not self.g.del_class(self.target_class(s.target)):
+            self.bad("aot/del-statement", s.target, f"`del {s.target}`: only a name that holds an instance of a class with a "
+                     "finalizer is supported")
+            return
+        if self.scopes or self.catches:
+            self.bad("aot/del-statement", s.target, f"`del {s.target}` inside a loop or `try` is not supported")
+            return
+        for st in self.f.body:
+            for n, cur in rep_mod.walk_stmts(st):
+                if isinstance(n, ir.Local) and n.name == s.target and s.stmt is not None and cur is not None \
+                        and cur > s.stmt:
+                    self.bad("aot/del-statement", s.target, f"`{s.target}` is read after `del {s.target}` (CPython would "
+                             "raise UnboundLocalError)")
+                    return
 
     def target_class(self, name: str) -> str | None:
         if name in self.f.local_classes:
@@ -4812,9 +4935,7 @@ class _Fn:
         f = self.f
         if not self.g.del_set:
             return []
-        names = [(p.name, p.cls) for p in f.params if self.g.del_owned_param(f, p)]
-        names += [(n, f.local_classes[n][0]) for n in f.locals if n in f.local_classes
-                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n)]
+        names = self.del_names()
         if not names:
             return []
         if f.name == MAIN:
@@ -4829,7 +4950,25 @@ class _Fn:
                      "CPython's `co_varnames` of the function)")
             return []
         names.sort(key=lambda x: -order.index(x[0]))                       # type: ignore[union-attr]
-        return [f"    tpa_cls_{mangle(c)}_release(v_{mangle(n)});" for n, c in names]
+        normal = [f"        tpa_cls_{mangle(c)}_release(v_{mangle(n)});" for n, c in names]
+        if self.fgv is not None:
+            normal.append(f"        tpa_fgroup_release({self.fgv}); {self.fgv} = NULL;")
+        if not self.cleanup_used:
+            return [x[4:] for x in normal]                       # no failure can reach the cleanup: nothing to keep
+        # PR-D1b: leaving by a failure, the frame stays alive with the exception (a traceback holds it): the slots move, in
+        # release order, into a frame group on the pending exception; a normal exit releases them
+        failing = ["    if (rc != 0) {"]
+        if self.fgv is not None:
+            failing.append(f"        tpa_fgroup *tp_fg = {self.fgv} != NULL ? {self.fgv} : tpa_fgroup_new();")
+            failing.append(f"        {self.fgv} = NULL;")
+        else:
+            failing.append("        tpa_fgroup *tp_fg = tpa_fgroup_new();")
+        for n, c in names:
+            failing.append(f"        if (v_{mangle(n)} != NULL) {{ tpa_fgroup_add(tp_fg, v_{mangle(n)}, tpa_cls_{mangle(c)}_release_v); "
+                           f"v_{mangle(n)} = NULL; }}")
+        failing.append("        tpa_keep_frame(tp_fg);")
+        failing.append("    } else {")
+        return failing + normal + ["    }"]
 
 
 # --- the module ----------------------------------------------------------------------------------
@@ -4961,8 +5100,18 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
                 "            tpa_exit_hook = NULL;       /* the collection above is the exit hook's */",
                 "            tpa_exit_pending();",
                 "        }"]
+    if g.del_set:
+        # PR-D1b: the exception is printed, then the frames it kept are released (their `__del__` runs), then the program ends
+        out += ["        {",
+                "            int status = tpa_report_uncaught();",
+                "            tpa_keep_free_uncaught();",
+                "            tpa_exc_clear();",
+                "            fflush(stdout);",
+                "            return status;",
+                "        }"]
+    else:
+        out += ["        return tpa_report_uncaught();"]
     out += [
-        "        return tpa_report_uncaught();",
         "    }",
         "    fflush(stdout);",
         "    return 0;",

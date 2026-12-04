@@ -191,7 +191,13 @@ typedef struct {
     /* Tier S3d: the object of a program `raise` of a user exception class (an owned reference, NULL for every runtime
      * error and every built-in class). `text` and `argk` are then also its own fields. */
     void *obj;
+    /* PR-D1b (#443, design 6.3.4): the frames the pending exception keeps alive (CPython's traceback), as released when the
+     * exception dies. NULL for every exception that passed through no frame holding an instance of a class with `__del__`. */
+    struct tpa_keep *keep;
 } tpa_exc_t;
+struct tpa_keep;
+static void tpa_keep_free(struct tpa_keep *k);
+static TPA_THREAD_LOCAL struct tpa_keep *tpa_handled;      /* the exception being handled (or passing a `finally`) */
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
 
@@ -254,6 +260,11 @@ static inline void tpa_exc_clear_text(void)
         void *o = tpa_exc.obj;
         tpa_exc.obj = NULL;
         tpa_exc_obj_release(o);
+    }
+    if (tpa_exc.keep != NULL) {                  /* PR-D1b: the exception dies, the frames it kept are released */
+        struct tpa_keep *k = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(k);
     }
 }
 
@@ -3911,6 +3922,204 @@ static inline void tpa_del_resurrected(void)
 {
     fprintf(stderr, "internal error: an object outlived its __del__ (the resurrection proof failed)\n");
     abort();
+}
+
+/* PR-D1b (#443, design 6.3.4 rule 7): a frame an exception passes through stays alive, with its slots as they were, until the
+ * exception dies. A function that fails and holds instances of a class in DelSet moves them (in release order: the last slot
+ * first, the parameters last) into a frame group on the pending exception's keep record instead of releasing them. A keep
+ * record frees its groups deepest first, then its cause, then its context (`BaseException_clear`: traceback, cause, context),
+ * and the exception that was being handled when it was raised is its context. A group is shared by the exceptions whose
+ * tracebacks hold the frame (a frame that caught one exception and fails with the next is in both chains) and is released
+ * by the last holder. */
+typedef struct tpa_fitem { void *obj; void (*rel)(void *); } tpa_fitem;
+typedef struct tpa_fgroup {
+    int rc;
+    unsigned n, cap;
+    tpa_fitem *it;
+} tpa_fgroup;
+
+typedef struct tpa_keep {
+    int rc;
+    tpa_fgroup **g;
+    unsigned n, cap;
+    struct tpa_keep *cause, *ctx;
+} tpa_keep;
+
+static tpa_fgroup *tpa_fgroup_new(void) TPA_UNUSED;
+static tpa_fgroup *tpa_fgroup_new(void)
+{
+    tpa_fgroup *g = (tpa_fgroup *)calloc(1, sizeof *g);
+    if (g == NULL) {
+        fprintf(stderr, "MemoryError\n");
+        abort();
+    }
+    g->rc = 1;
+    return g;
+}
+
+static void tpa_fgroup_add(tpa_fgroup *g, void *obj, void (*rel)(void *)) TPA_UNUSED;
+static void tpa_fgroup_add(tpa_fgroup *g, void *obj, void (*rel)(void *))
+{
+    if (g->n == g->cap) {
+        unsigned cap = g->cap != 0 ? g->cap * 2 : 4;
+        void *grown = realloc(g->it, cap * sizeof *g->it);
+        if (grown == NULL) {
+            fprintf(stderr, "MemoryError\n");
+            abort();
+        }
+        g->it = (tpa_fitem *)grown;
+        g->cap = cap;
+    }
+    g->it[g->n].obj = obj;
+    g->it[g->n].rel = rel;
+    g->n++;
+}
+
+static void tpa_fgroup_release(tpa_fgroup *g) TPA_UNUSED;
+static void tpa_fgroup_release(tpa_fgroup *g)
+{
+    unsigned i;
+    if (g == NULL || --g->rc > 0) {
+        return;
+    }
+    for (i = 0; i < g->n; i++) {
+        void *o = g->it[i].obj;
+        g->it[i].obj = NULL;
+        g->it[i].rel(o);
+    }
+    free(g->it);
+    free(g);
+}
+
+static tpa_keep *tpa_keep_new(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_new(void)
+{
+    tpa_keep *k = (tpa_keep *)calloc(1, sizeof *k);
+    if (k == NULL) {
+        fprintf(stderr, "MemoryError\n");
+        abort();
+    }
+    k->rc = 1;
+    return k;
+}
+
+static void tpa_keep_free(tpa_keep *k)
+{
+    unsigned i;
+    if (k == NULL || --k->rc > 0) {
+        return;
+    }
+    for (i = 0; i < k->n; i++) {
+        tpa_fgroup *g = k->g[i];
+        k->g[i] = NULL;
+        tpa_fgroup_release(g);
+    }
+    free(k->g);
+    {
+        tpa_keep *cause = k->cause, *ctx = k->ctx;
+        k->cause = k->ctx = NULL;
+        tpa_keep_free(cause);
+        tpa_keep_free(ctx);
+    }
+    free(k);
+}
+
+static void tpa_keep_add_group(tpa_keep *k, tpa_fgroup *g) TPA_UNUSED;
+static void tpa_keep_add_group(tpa_keep *k, tpa_fgroup *g)
+{
+    if (k->n == k->cap) {
+        unsigned cap = k->cap != 0 ? k->cap * 2 : 4;
+        void *grown = realloc(k->g, cap * sizeof *k->g);
+        if (grown == NULL) {
+            fprintf(stderr, "MemoryError\n");
+            abort();
+        }
+        k->g = (tpa_fgroup **)grown;
+        k->cap = cap;
+    }
+    g->rc++;
+    k->g[k->n++] = g;
+}
+
+/* The pending exception's keep record (made on first use); it takes the exception being handled as its context. */
+static tpa_keep *tpa_keep_pending(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_pending(void)
+{
+    if (tpa_exc.keep == NULL) {
+        tpa_exc.keep = tpa_keep_new();
+        if (tpa_handled != NULL) {
+            tpa_handled->rc++;
+            tpa_exc.keep->ctx = tpa_handled;
+        }
+    }
+    return tpa_exc.keep;
+}
+
+/* A failing function hands its frame over: the group joins the pending exception's traceback. */
+static void tpa_keep_frame(tpa_fgroup *g) TPA_UNUSED;
+static void tpa_keep_frame(tpa_fgroup *g)
+{
+    tpa_keep_add_group(tpa_keep_pending(), g);
+    tpa_fgroup_release(g);                      /* the failing frame's own reference */
+}
+
+/* A handler (or a `finally` block that passes an exception) takes the pending exception's keep record out of the record:
+ * the exception lives until the handler ends. The handled exception of the enclosing handler becomes its context. */
+static tpa_keep *tpa_keep_take(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_take(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    tpa_exc.keep = NULL;
+    if (k == NULL) {
+        k = tpa_keep_new();                     /* nothing was kept, but the exception still has a context */
+    }
+    if (k->ctx == NULL && tpa_handled != NULL && tpa_handled != k) {
+        tpa_handled->rc++;
+        k->ctx = tpa_handled;
+    }
+    return k;
+}
+
+/* A bare `raise` (or `raise e`) puts the exception's keep record back as the pending exception's. */
+static void tpa_keep_put(tpa_keep *k) TPA_UNUSED;
+static void tpa_keep_put(tpa_keep *k)
+{
+    if (tpa_exc.keep != NULL && tpa_exc.keep != k) {
+        tpa_keep *old = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(old);
+    }
+    tpa_exc.keep = k;
+}
+
+/* Leave a handler by a failure: a new exception is pending; it takes the handled exception as its context when it has
+ * none, and the handler's own reference is given up (the exception lives as long as the new one does). */
+static void tpa_keep_leave_failing(tpa_keep *k) TPA_UNUSED;
+static void tpa_keep_leave_failing(tpa_keep *k)
+{
+    if (k == NULL) {
+        return;
+    }
+    if (tpa_exc.keep != k) {
+        tpa_keep *p = tpa_keep_pending();
+        if (p->ctx == NULL) {
+            k->rc++;
+            p->ctx = k;
+        }
+    }
+    tpa_keep_free(k);
+}
+
+/* The exit of an uncaught exception: the context chain is released first (measured, CPython 3.15), then the traceback. */
+static void tpa_keep_free_uncaught(void) TPA_UNUSED;
+static void tpa_keep_free_uncaught(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    if (k != NULL) {
+        tpa_keep *ctx = k->ctx;
+        k->ctx = NULL;
+        tpa_keep_free(ctx);
+    }
 }
 
 /* The objects of a region of one type: `TPA_REGION_FOREACH(T, obj, region) { ... }` runs the statement for every

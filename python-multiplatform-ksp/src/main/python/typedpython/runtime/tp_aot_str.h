@@ -1089,12 +1089,21 @@ static TPA_UNUSED int tpa_raise_exit(int status)
 
 static TPA_UNUSED void tpa_exit_pending(void)
 {
+    int status;
     if (tpa_exc.argk == 6 && tpa_exc.text != NULL) {
         tpa_str__write(tpa_exc.text, stderr, 0);
         fputc('\n', stderr);
-        tpa_exit_status(1);
+        status = 1;
     }
-    tpa_exit_status(atoi(tpa_exc.msg));
+    else {
+        status = atoi(tpa_exc.msg);
+    }
+    {                                   /* PR-D1b: the frames SystemExit kept are released (their `__del__` runs) first */
+        tpa_keep *k = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(k);
+    }
+    tpa_exit_status(status);
 }
 #endif
 
