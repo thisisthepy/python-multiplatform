@@ -1367,7 +1367,8 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
     return "|".join(parts) if changed else kind
 
 
-_THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock"}
+_THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
+                   "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock"}
 
 
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:

@@ -156,6 +156,39 @@ class _Sites(ast.NodeTransformer):
 
     def __init__(self, d: "_Desugar") -> None:
         self.d = d
+        self.hidden = 0
+        self.pre: list[ast.stmt] = []                   # statements to run before the one being visited
+
+    def visit(self, node: ast.AST):
+        if not isinstance(node, ast.stmt):
+            return super().visit(node)
+        saved, self.pre = self.pre, []
+        try:
+            got = super().visit(node)
+            if self.pre:
+                got = [*self.pre, *(got if isinstance(got, list) else [got])]
+            return got
+        finally:
+            self.pre = saved
+
+    def visit_Expr(self, node: ast.Expr):
+        """`threading.Thread(...).start()` as a statement: the handle is held in a hidden local first (a method is called on
+        a name or a field, not on the result of a call)."""
+        node = self.generic_visit(node)                 # type: ignore[assignment]
+        v = node.value                                  # type: ignore[attr-defined]
+        if isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and isinstance(v.func.value, ast.Call) \
+                and isinstance(v.func.value.func, ast.Name) and v.func.value.func.id.startswith(SPAWN):
+            self.hidden += 1
+            h = f"_tp_h{self.hidden}"
+            like = node
+            hold = ast.copy_location(ast.AnnAssign(target=ast.Name(id=h, ctx=ast.Store()),
+                                                   annotation=ast.Name(id=THREAD, ctx=ast.Load()), value=v.func.value,
+                                                   simple=1), like)
+            call = ast.copy_location(ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=h, ctx=ast.Load()),
+                                                                                 attr=v.func.attr, ctx=ast.Load()),
+                                                             args=v.args, keywords=v.keywords)), like)
+            return [_at_loc(hold, like), _at_loc(call, like)]
+        return node
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         """`t = threading.Thread(...)` / `lock = threading.Lock()`: the local's class is written out (the type checker
@@ -180,6 +213,7 @@ class _Sites(ast.NodeTransformer):
             return ast.copy_location(ast.Call(func=ast.Name(id=LOCK, ctx=ast.Load()), args=[], keywords=[]), node)
         if kind == "Thread":
             node = self.generic_visit(node)             # type: ignore[assignment]
+            d.pre = self.pre
             return d.thread_site(node)                  # type: ignore[arg-type]
         node = self.generic_visit(node)                 # type: ignore[assignment]
         f = node.func                                   # type: ignore[attr-defined]
@@ -205,7 +239,10 @@ class _Sites(ast.NodeTransformer):
                 node.args, node.keywords = [], []       # type: ignore[attr-defined]
                 if not flag:
                     f.attr = "try_acquire"
-            elif f.attr == "join" and (args or kws) and "join" not in d.user_members:
+            elif f.attr == "join" and "join" not in d.user_members and (
+                    any(k.arg == "timeout" for k in kws)
+                    or any(isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (int, float)))
+                           for a in args)):          # (`"x".join(items)` is the str method)
                 d.refuse(node, "aot/thread-api", "join", "`Thread.join(timeout)` is outside the first threads step "
                          "(`join()` waits for the thread)")
         return node
@@ -218,6 +255,7 @@ class _Desugar:
         self.mods: set[str] = set()                      # names bound to the module `threading`
         self.names: dict[str, str] = {}                  # local name -> "Thread" | "Lock" (from threading import ...)
         self.sites: list[Site] = []
+        self.hidden_names = 0
         self.fns = {s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)}
         self.classes = {s.name for s in tree.body if isinstance(s, ast.ClassDef)}
         self.user_members: set[str] = set()              # attributes some class of the program defines
@@ -232,6 +270,7 @@ class _Desugar:
                         if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
                             self.user_members.add(n.attr)
         self.defs: list[ast.stmt] = []
+        self.pre: list[ast.stmt] = []
 
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
         line = node if isinstance(node, int) else getattr(node, "lineno", 1)
@@ -359,12 +398,24 @@ class _Desugar:
         k = len(self.sites)
         site = Site(k, line, target.id, name, daemon)
         self.sites.append(site)
+        if any(ast.unparse(a) not in _SCALARS for a in anns):
+            # a list or an instance argument is held in a name first (the AOT mode creates a list only into a name)
+            held: list[ast.expr] = []
+            for a, e in zip(anns, elts):
+                self.hidden_names += 1
+                h = f"_tp_a{self.hidden_names}"
+                self.pre.append(_at_loc(ast.AnnAssign(target=ast.Name(id=h, ctx=ast.Store()), annotation=copy.deepcopy(a),
+                                                      value=e, simple=1), node))
+                held.append(ast.Name(id=h, ctx=ast.Load()))
+            elts = held
         fields = "".join(f"    a{i}: {ast.unparse(a)}\n" for i, a in enumerate(anns))
         params = "".join(f", a{i}: {ast.unparse(a)}" for i, a in enumerate(anns))
         stores = "".join(f"        self.a{i} = a{i}\n" for i in range(len(anns))) or "        pass\n"
-        call = ", ".join(f"self.a{i}" for i in range(len(anns)))
+        binds = "".join(f"        p{i}: {ast.unparse(a)} = self.a{i}\n" for i, a in enumerate(anns)
+                        if ast.unparse(a) not in _SCALARS)
+        call = ", ".join(f"self.a{i}" if ast.unparse(a) in _SCALARS else f"p{i}" for i, a in enumerate(anns))
         text = (f"class {site.carrier}:\n{fields}    def __init__(self{params}) -> None:\n{stores}"
-                f"    def run(self) -> None:\n        {target.id}({call})\n"
+                f"    def run(self) -> None:\n{binds}        {target.id}({call})\n"
                 f"def {site.bind}(t: {THREAD}, c: {site.carrier}) -> None:\n    pass\n"
                 f"def {SPAWN}{k}(c: {site.carrier}) -> {THREAD}:\n    t = {THREAD}()\n    {site.bind}(t, c)\n    return t\n")
         new = _parse(text, line)

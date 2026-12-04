@@ -4063,22 +4063,34 @@ class _Fn:
                 return
         sep = None if s.sep is None else self.str_value(s.sep, "print's sep")
         end = None if s.end is None else self.str_value(s.end, "print's end")
+        fail = self.fail
+        if self.g.threaded:
+            # tier T1a: one print is never torn by another thread's: everything that can fail or allocate is made first, then the
+            # output lock is held from the first piece to the newline (a failure inside gives it back first)
+            for items in args:
+                for j, (kind, val) in enumerate(items):
+                    if kind == "repr":
+                        items[j] = ("pystr", self.pstr(val))                          # type: ignore[arg-type]
+                    elif kind == "liststr":
+                        items[j] = ("pystr", self.ev(val))                            # type: ignore[arg-type]
+            self.emit("tpa_out_lock();")
+            fail = lambda: "{ tpa_out_unlock(); " + self.fail() + " }"                # noqa: E731
         for i, items in enumerate(args):
             if i:
                 if sep is None:
                     self.emit("tpa_print_sep();")
                 else:
-                    self.emit(f"if (tpa_str_print({sep})) {self.fail()}")
+                    self.emit(f"if (tpa_str_print({sep})) {fail()}")
             for kind, val in items:
                 if kind == "str":
                     lit, n = _c_string(val)                              # type: ignore[arg-type]
                     self.emit(f"tpa_print_str({lit}, {n});")
                 elif kind == "pystr":
-                    self.emit(f"if (tpa_str_print({val})) {self.fail()}")
+                    self.emit(f"if (tpa_str_print({val})) {fail()}")
                 elif kind == "repr":
-                    self.emit(f"if (tpa_str_print({self.pstr(val)})) {self.fail()}")       # type: ignore[arg-type]
+                    self.emit(f"if (tpa_str_print({self.pstr(val)})) {fail()}")       # type: ignore[arg-type]
                 elif kind == "liststr":
-                    self.emit(f"if (tpa_str_print({self.ev(val)})) {self.fail()}")      # type: ignore[arg-type]
+                    self.emit(f"if (tpa_str_print({self.ev(val)})) {fail()}")      # type: ignore[arg-type]
                 elif kind == "int64_t":
                     self.emit(f"tpa_print_i64({val});")
                 elif kind == "double":
@@ -4087,7 +4099,7 @@ class _Fn:
                     v, prec = val                                        # type: ignore[misc]
                     self.emit(f"tpa_print_f64_fixed({v}, {prec});")
                 elif kind == "tagged":
-                    self.emit(f"if (tpa_print_int({val})) {self.fail()}")
+                    self.emit(f"if (tpa_print_int({val})) {fail()}")
                 elif kind == "owned":
                     buf, n = val                                         # type: ignore[misc]
                     self.emit(f"tpa_print_str({buf}, {n});")
@@ -4098,7 +4110,9 @@ class _Fn:
         if end is None:
             self.emit("tpa_print_end();")
         else:
-            self.emit(f"if (tpa_str_print({end})) {self.fail()}")
+            self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if self.g.threaded:
+            self.emit("tpa_out_unlock();")
 
     def fstring_by_parts(self, f: ir.FString) -> bool:
         """May `print` write this f-string piece by piece (the form before tier S1)? Only when every part is plain
