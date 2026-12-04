@@ -79,6 +79,18 @@ static __forceinline void tp_msvc_st64(volatile void *p, unsigned __int64 v)
     (sizeof(*(p)) == 8 ? (unsigned __int64)_InterlockedExchangeAdd64((volatile __int64 *)(p), (__int64)(v)) \
      : (unsigned __int64)(unsigned int)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define __atomic_sub_fetch(p, v, mo) (__atomic_fetch_add((p), -(v), (mo)) - (unsigned __int64)(v))
+/* pointer-sized only (the region arena cache, 64-bit Windows) */
+#define __atomic_exchange_n(p, v, mo) \
+    ((void *)_InterlockedExchange64((volatile __int64 *)(p), (__int64)(v)))
+static __forceinline int tp_msvc_cas64(volatile void *p, void *expect, unsigned __int64 desired)
+{
+    __int64 e = *(__int64 *)expect;
+    __int64 o = _InterlockedCompareExchange64((volatile __int64 *)p, (__int64)desired, e);
+    if (o == e) return 1;
+    *(__int64 *)expect = o;
+    return 0;
+}
+#define __atomic_compare_exchange_n(p, e, v, weak, so, fo) tp_msvc_cas64((p), (e), (unsigned __int64)(v))
 #endif
 
 #if defined(__GNUC__) || defined(__clang__) || defined(TP_MSVC_ATOMICS)
