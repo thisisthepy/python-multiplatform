@@ -257,7 +257,10 @@ static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
   (`mmap PROT_NONE` / `VirtualAlloc MEM_RESERVE`), committed from its start in the old chunk steps
   (4 KiB, doubling, at most 8 MiB a step; the chunk counters count these steps), so every distance in
   it is under 4 GiB and every link fits; a region that outgrows the reservation is an allocation
-  failure (deopt). On release the arena gives back its pages beyond 1 MiB and is parked in a 16-entry
+  failure (deopt). The 4 GiB reservation is for 64-bit desktops; iOS and Android reserve 256 MiB
+  (`TP_REGION_RESERVE`, a build may override it), because iOS limits reserved address space and some
+  Android devices have a 39-bit address space; a failed reserve or a larger tree deopts the same way
+  (agent proposal, not owner-confirmed). On release the arena gives back its pages beyond 1 MiB and is parked in a 16-entry
   lock-free cache for the next host (else unmapped), so a host that runs many small trees does not pay
   a system call and page faults per call. With 32-bit pointers (every distance fits) or without a
   virtual memory API, a region stays the malloc'd chunk list of N-12b (`-DTP_REGION_NO_ARENA` forces

@@ -157,3 +157,35 @@ def test_mutant_decoding_with_the_wrong_base_is_caught(tmp_path, monkeypatch):
     """)
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode != 0 or r.stdout.strip() != str(mut.ref.vhost(7)), r.stdout
+
+
+def test_mobile_builds_reserve_a_smaller_arena():
+    """iOS and Android reserve 256 MiB per region instead of the desktop 4 GiB; a build may override it."""
+    h = (runtime_dir() / "tp_runtime.h").read_text()
+    assert "#ifndef TP_REGION_RESERVE" in h
+    assert "defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)" in h
+    assert "#define TP_REGION_RESERVE ((size_t)1 << 28)" in h
+
+
+def test_a_region_outgrowing_a_small_reservation_deopts_and_frees(tmp_path):
+    """With a 64 KiB reservation a 2^15-node tree (256 KiB) does not fit: the call deopts, gives the
+    interpreter's result and frees everything; a small tree still runs compiled."""
+    from test_regions_dest import cost, frontend
+    need_runtime()
+    path = tmp_path / "rsmall.py"
+    path.write_text(SOURCE)
+    proved, diags = verify.verify(frontend.lower(path))
+    proved, diags = cost.apply(proved, diags)
+    text = cgen.generate(proved, path, path.name)
+    so = cbuild.build(text, "rsmall", tmp_path / "out", runtime_dir=runtime_dir(),
+                      flags=list(cbuild.DEFAULT_FLAGS) + ["-DTP_REGION_RESERVE=((size_t)1<<16)"])
+    m = cbuild.load("rsmall", so)
+    d0 = m.__typedpython_deopts__
+    a0, c0 = m.__typedpython_region_chunks__()
+    assert m.tree_sum(14) == nodes(14)
+    assert m.__typedpython_deopts__ == d0 + 1
+    a1, c1 = m.__typedpython_region_chunks__()
+    assert a1 - a0 == c1 - c0
+    d1 = m.__typedpython_deopts__
+    assert m.tree_sum(4) == nodes(4)
+    assert m.__typedpython_deopts__ == d1

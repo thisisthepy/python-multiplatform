@@ -3954,7 +3954,19 @@ typedef int32_t tp_rlink;
 
 #ifdef TP_REGION_ARENA
 typedef struct { char *base; size_t used; size_t committed; uint64_t segs; uint64_t objs; int open; } tp_region;
-#define TP_REGION_RESERVE ((size_t)1 << 32)   /* 4 GiB of address space: |link| < 2^30 units */
+#ifndef TP_REGION_RESERVE
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+/* Mobile: iOS limits a process's reserved address space and some Android devices have a 39-bit VA, so a
+ * region reserves 256 MiB there; a region that outgrows it, or a failed reserve, deopts as an allocation
+ * failure does (agent proposal, not owner-confirmed). */
+#define TP_REGION_RESERVE ((size_t)1 << 28)
+#else
+#define TP_REGION_RESERVE ((size_t)1 << 32)   /* 64-bit desktop: 4 GiB of address space, |link| < 2^30 units */
+#endif
+#endif
 #define TP_REGION_CACHE 16
 #define TP_REGION_KEEP ((size_t)1 << 20)      /* a parked arena keeps up to 1 MiB of its pages */
 #define TP_REGION_HDR 16u                     /* arena header: the bytes it has really committed */
