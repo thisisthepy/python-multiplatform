@@ -498,10 +498,8 @@ class _Checker:
                 and n not in self.consts and hasattr(builtins, n))
 
     def try_stmt(self, s: ast.Try) -> None:
-        """Tier S3b (design 4.3.3): `try` / `except` / `else`; `finally` is S3c. The clauses and what the front end
+        """Tier S3b (design 4.3.3): `try` / `except` / `else` / `finally` (S3c). The clauses and what the front end
         cannot see (the uses of the bound name) are checked here and there."""
-        if s.finalbody:
-            self.rep.error(s.finalbody[0], "aot/exception", "finally", "`finally` is not compiled yet (#443 S3c)")
         for b in s.body:
             self.stmt(b)
         for h in s.handlers:
@@ -513,6 +511,8 @@ class _Checker:
                 self.stmt(b)
             self.exc_names.pop()
         for b in s.orelse:
+            self.stmt(b)
+        for b in s.finalbody:               # tier S3c
             self.stmt(b)
 
     def raise_stmt(self, s: ast.Raise) -> None:

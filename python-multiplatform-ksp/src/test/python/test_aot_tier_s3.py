@@ -525,8 +525,8 @@ if __name__ == "__main__":
     assert {f.rule for f in raised.value.findings} >= {"aot/exc-type"}
 
 
-@pytest.mark.parametrize("stmt", ["try:\n        pass\n    finally:\n        pass", "with open('x') as fh:\n        pass"])
-def test_finally_and_with_stay_refused(tmp_path: Path, stmt: str):
+@pytest.mark.parametrize("stmt", ["with open('x') as fh:\n        pass"])
+def test_with_stays_refused(tmp_path: Path, stmt: str):
     src = _write(tmp_path, f"def f() -> int:\n    {stmt}\n    return 0\n\n\ndef main() -> None:\n    print(f())\n\n\n"
                            "if __name__ == \"__main__\":\n    main()\n")
     with pytest.raises(aot.AotError) as raised:

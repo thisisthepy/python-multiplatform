@@ -532,6 +532,7 @@ def _walk_scoped(stmts: tuple[ir.Stmt, ...], stack: tuple[ir.Stmt, ...] = ()):
             yield from _walk_scoped(s.orelse, stack)
             for h in s.handlers:
                 yield from _walk_scoped(h.body, stack)
+            yield from _walk_scoped(s.final, stack)
         elif _is_loop(s):
             yield from _walk_scoped(s.body, stack + (s,))
 

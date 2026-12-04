@@ -3149,6 +3149,16 @@ static TPA_UNUSED int tpa_int_parse_literal(const char *bytes, size_t n, tpa_int
 }
 
 #if !defined(TPA_LIBRARY)
+/* Tier S3c: the exit status `tpa_exit_int` would use, for a `sys.exit` that unwinds through `finally` blocks first. */
+static inline int tpa_exit_int_status(tpa_int code)
+{
+    int64_t v = 0;
+    if (tpa_int_to_i64(code, &v) == 0) {
+        return (int)(v & 0xff);
+    }
+    return 255;
+}
+
 static inline void tpa_exit_int(tpa_int code)
 {
     /* the status is read before the exit hook runs a collection, which may free what `code` borrows from */

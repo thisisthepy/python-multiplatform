@@ -6126,9 +6126,7 @@ class _Lowerer:
         `not None` facts) holds at a handler only for the names nothing in the whole statement assigns: the body may
         have stopped anywhere."""
         line = node.lineno
-        if node.finalbody:
-            raise Skip(line, "`finally` is not compiled yet (#443 S3c) (aot/exception)")
-        killed = _stored_names(node.body) | _stored_names(node.orelse)
+        killed = _stored_names(node.body) | _stored_names(node.orelse) | _stored_names(node.finalbody)
         for h in node.handlers:
             killed |= _stored_names(h.body)
         entry, nn_entry = self.refined, set(self.not_none)
@@ -6148,9 +6146,14 @@ class _Lowerer:
             if bind is not None:
                 hb = (ir.ExcBind(*bind), *hb)
             out.append(ir.Handler(aotexc.handler_ranges(form.classes), hb))
+        final: tuple[ir.Stmt, ...] = ()
+        if node.finalbody:              # tier S3c: it runs after the body stopped anywhere, as a handler starts
+            self.refined = {k: v for k, v in entry.items() if k not in killed}
+            self.not_none = nn_entry - killed
+            final = self.block(node.finalbody)
         self.refined = {k: v for k, v in entry.items() if k not in killed}
         self.not_none = nn_entry - killed
-        return [ir.Try(body, tuple(out), orelse)]
+        return [ir.Try(body, tuple(out), orelse, final)]
 
     def aot_time_sleep(self, node: ast.Call) -> list[ir.Stmt]:
         line = node.lineno
@@ -6468,6 +6471,8 @@ def _diverges(body: tuple[ir.Stmt, ...]) -> bool:
     if isinstance(last, ir.If):
         return _diverges(last.then) and _diverges(last.orelse)
     if isinstance(last, ir.Try):        # tier S3b: the end is reached by the body and the `else`, or by a handler
+        if _diverges(last.final):       # tier S3c: a `finally` that never ends decides
+            return True
         return (_diverges(last.body) or _diverges(last.orelse)) and all(_diverges(h.body) for h in last.handlers)
     return False
 
@@ -6569,6 +6574,8 @@ def _falls_through(body: tuple[ir.Stmt, ...]) -> bool:
     if isinstance(last, ir.If):
         return _falls_through(last.then) or _falls_through(last.orelse)
     if isinstance(last, ir.Try):        # tier S3b
+        if not _falls_through(last.final):
+            return False
         return (_falls_through(last.body) and _falls_through(last.orelse)) or any(_falls_through(h.body) for h in last.handlers)
     if isinstance(last, ir.While):
         forever = isinstance(last.cond, ir.Const) and last.cond.value is True
@@ -6583,7 +6590,8 @@ def _breaks(body: tuple[ir.Stmt, ...]) -> bool:
             return True
         if isinstance(s, ir.If) and (_breaks(s.then) or _breaks(s.orelse)):
             return True
-        if isinstance(s, ir.Try) and (_breaks(s.body) or _breaks(s.orelse) or any(_breaks(h.body) for h in s.handlers)):
+        if isinstance(s, ir.Try) and (_breaks(s.body) or _breaks(s.orelse) or any(_breaks(h.body) for h in s.handlers)
+                                        or _breaks(s.final)):
             return True
     return False
 

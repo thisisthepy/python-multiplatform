@@ -112,7 +112,7 @@ TABLE = [
     ("aot/str", "def f(s: str) -> str:\n    return s.casefold()\n", (PEND, "S", "casefold", 2)),
     ("aot/container", "def f(e: dict[str, int]) -> int:\n    d = {**e}\n    return 0\n", (PEND, "S", "dict display", 2)),
     ("aot/container", "def f(n: int) -> int:\n    return len([i for i in range(n)])\n", (PEND, "S", "list comprehension", 2)),
-    ("aot/exception", "def f() -> None:\n    try:\n        pass\n    finally:\n        pass\n", (PEND, "S", "try", 2)),
+    # (tier S3c: `try` / `finally` compiles; a user exception class is still pending, S3d)
     # (tier S3a: `raise C(msg)` of a built-in class and `assert` compile; a bare `raise`, a non-exception and a class
     # outside the table are errors)
     ("aot/exc-reraise", "def f() -> None:\n    raise\n", (ERR, None, "raise", 2)),

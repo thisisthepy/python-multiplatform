@@ -502,9 +502,7 @@ class _Pass(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
-        # tier S3b: `try` / `except` / `else` compile; `finally` (S3c) and user exception classes (S3d) are pending
-        if node.finalbody:
-            self.pending("S", "aot/exception", "try", node, "`finally` is not compiled yet (#443 S3c)")
+        # tiers S3b and S3c: `try` / `except` / `else` / `finally` compile; user exception classes (S3d) are pending
         for s in node.body:
             self.visit(s)
         for h in node.handlers:
