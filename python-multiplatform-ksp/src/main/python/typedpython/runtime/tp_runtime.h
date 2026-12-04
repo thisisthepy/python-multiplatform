@@ -3926,11 +3926,43 @@ static inline void tp_par_rerun_note(void)
  * is a deopt, exactly like an allocation failure, so Python behaviour never changes. */
 typedef char *tp_rptr;
 typedef int32_t tp_rlink;
+
+/* Where the nodes live. A link must reach from any node of a region to any other, but separate mallocs
+ * land in different allocator zones far more than 8 GiB apart (macOS: 4 KiB and 2 MiB blocks ~30 GiB
+ * apart). So on 64-bit POSIX / Windows a region is ONE contiguous arena: TP_REGION_RESERVE bytes of
+ * address space reserved (no memory), committed from the start in steps as it grows (4 KiB, doubling,
+ * at most 8 MiB per step), and on release trimmed to TP_REGION_KEEP and parked in a small lock-free cache
+ * for the next host (or unmapped when the cache is full). Its first TP_REGION_HDR bytes record how far
+ * it is really committed. Every distance inside it is < 4 GiB, so
+ * every link fits. Elsewhere (32-bit pointers: every distance fits anyway; or no virtual memory API)
+ * a region is the list of malloc'd chunks of N-12b. The "chunk" counters count commit steps / chunks. */
+#if UINTPTR_MAX > 0xFFFFFFFFu && !defined(__EMSCRIPTEN__) && !defined(TP_REGION_NO_ARENA) && (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
+#define TP_REGION_ARENA 1
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#endif
+#endif
+
+#define TP_REGION_FIRST_BYTES 4096u           /* first chunk / commit step: 4 KiB */
+#define TP_REGION_MAX_BYTES (1u << 23)        /* steps double up to 8 MiB */
+
+#ifdef TP_REGION_ARENA
+typedef struct { char *base; size_t used; size_t committed; uint64_t segs; uint64_t objs; int open; } tp_region;
+#define TP_REGION_RESERVE ((size_t)1 << 32)   /* 4 GiB of address space: |link| < 2^30 units */
+#define TP_REGION_CACHE 16
+#define TP_REGION_KEEP ((size_t)1 << 20)      /* a parked arena keeps up to 1 MiB of its pages */
+#define TP_REGION_HDR 16u                     /* arena header: the bytes it has really committed */
+static char *tp_region_cache_v[TP_REGION_CACHE];
+#else
 typedef struct tp_rchunk { struct tp_rchunk *next; size_t cap; size_t used; } tp_rchunk;   /* bytes follow */
 typedef struct { tp_rchunk *head; tp_rchunk *cur; uint64_t objs; int open; } tp_region;
-
-#define TP_REGION_FIRST_BYTES 4096u           /* first chunk: 4 KiB */
-#define TP_REGION_MAX_BYTES (1u << 23)        /* chunks double up to 8 MiB */
+#endif
 
 static uint64_t tp_region_opened_v = 0, tp_region_freed_v = 0, tp_region_objs_v = 0;
 static uint64_t tp_region_chunks_v = 0, tp_region_chunks_freed_v = 0;   /* chunks malloc'd / freed */
@@ -3986,7 +4018,7 @@ static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
         *f = 0;
         return 1;
     }
-    d = ((intptr_t)(uintptr_t)v - (intptr_t)(uintptr_t)f) / 4;
+    d = ((intptr_t)(uintptr_t)v - (intptr_t)(uintptr_t)f) >> 2;   /* exact: both 4-aligned */
     lim = __atomic_load_n(&tp_region_extent_v, __ATOMIC_RELAXED);
     if (TP_UNLIKELY(d == 0 || d > lim || d < -lim)) {
         return 0;
@@ -3995,6 +4027,202 @@ static inline int tp_rlink_set(tp_rlink *f, tp_rptr v)
     return 1;
 }
 
+#ifdef TP_REGION_ARENA
+static size_t tp_rmem_page(void)
+{
+    static size_t pg = 0;
+    size_t v = __atomic_load_n(&pg, __ATOMIC_RELAXED);
+    if (v == 0) {
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        v = (size_t)si.dwPageSize;
+#else
+        long r = sysconf(_SC_PAGESIZE);
+        v = r > 0 ? (size_t)r : 4096u;
+#endif
+        __atomic_store_n(&pg, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+static char *tp_rmem_reserve(void)
+{
+#ifdef _WIN32
+    return (char *)VirtualAlloc(NULL, TP_REGION_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void *p = mmap(NULL, TP_REGION_RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : (char *)p;
+#endif
+}
+
+/* Make [base + a, base + b) usable (whole pages around it): 1, or 0 on failure. */
+static int tp_rmem_commit(char *base, size_t a, size_t b)
+{
+    size_t pg = tp_rmem_page();
+    a &= ~(pg - 1u);
+    b = (b + pg - 1u) & ~(pg - 1u);
+#ifdef _WIN32
+    return VirtualAlloc(base + a, b - a, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(base + a, b - a, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+/* Give the pages from byte a (rounded up to a page) to b back to the system: 1, or 0 on failure. */
+static int tp_rmem_decommit(char *base, size_t a, size_t b)
+{
+    size_t pg = tp_rmem_page();
+    a = (a + pg - 1u) & ~(pg - 1u);
+    b = (b + pg - 1u) & ~(pg - 1u);
+    if (a >= b) {
+        return 1;
+    }
+#ifdef _WIN32
+    return VirtualFree(base + a, b - a, MEM_DECOMMIT) != 0;
+#else
+    return mmap(base + a, b - a, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
+#endif
+}
+
+static void tp_rmem_release(char *base)
+{
+#ifdef _WIN32
+    (void)VirtualFree(base, 0, MEM_RELEASE);
+#else
+    (void)munmap(base, TP_REGION_RESERVE);
+#endif
+}
+
+static inline void tp_region_open(tp_region *r)
+{
+    r->used = r->base != NULL ? TP_REGION_HDR : 0;
+    r->objs = 0;
+    r->open = 1;
+    (void)__atomic_fetch_add(&tp_region_opened_v, 1, __ATOMIC_RELAXED);
+}
+
+/* Slow path of tp_region_alloc: take an arena (cache, else a new reservation) and commit up to off + n. */
+static tp_rptr tp_region_grow(tp_region *r, size_t off, size_t n)
+{
+    size_t need = off + n, step;
+    int k;
+    if (r->base == NULL) {
+        char *b = NULL;
+        for (k = 0; k < TP_REGION_CACHE && b == NULL; k++) {
+            if (__atomic_load_n(&tp_region_cache_v[k], __ATOMIC_RELAXED) != NULL) {
+                b = __atomic_exchange_n(&tp_region_cache_v[k], (char *)NULL, __ATOMIC_ACQUIRE);
+            }
+        }
+        if (b == NULL) {
+            b = tp_rmem_reserve();
+            if (b == NULL) {
+                return NULL;
+            }
+            if (!tp_rmem_commit(b, 0, TP_REGION_FIRST_BYTES)) {
+                tp_rmem_release(b);
+                return NULL;
+            }
+            *(size_t *)(void *)b = TP_REGION_FIRST_BYTES;
+        }
+        r->base = b;
+        r->committed = TP_REGION_FIRST_BYTES;
+        r->segs = 1;
+        (void)__atomic_fetch_add(&tp_region_chunks_v, 1, __ATOMIC_RELAXED);
+        if (off < TP_REGION_HDR) {           /* a fresh region: nodes start after the header */
+            off = TP_REGION_HDR;
+            need = off + n;
+        }
+    }
+    if (need < off || need > TP_REGION_RESERVE) {
+        return NULL;
+    }
+    while (r->committed < need) {
+        step = r->committed < TP_REGION_MAX_BYTES ? r->committed : TP_REGION_MAX_BYTES;
+        if (step > TP_REGION_RESERVE - r->committed) {
+            step = TP_REGION_RESERVE - r->committed;
+        }
+        if (r->committed + step > *(size_t *)(void *)r->base) {     /* pages kept by a parked arena */
+            if (!tp_rmem_commit(r->base, r->committed, r->committed + step)) {
+                return NULL;
+            }
+            *(size_t *)(void *)r->base = r->committed + step;
+        }
+        r->committed += step;
+        r->segs++;
+        (void)__atomic_fetch_add(&tp_region_chunks_v, 1, __ATOMIC_RELAXED);
+    }
+    r->used = need;
+    r->objs++;
+    return r->base + off;
+}
+
+/* One node of n bytes aligned to `align` (a power of two <= 8), or NULL on failure: the caller deopts
+ * and the interpreter redoes the call. */
+static inline tp_rptr tp_region_alloc(tp_region *r, size_t n, size_t align)
+{
+    size_t off;
+    if (TP_UNLIKELY((int64_t)__atomic_load_n(&tp_region_fail_v, __ATOMIC_RELAXED) >= 0)) {
+        if (__atomic_sub_fetch(&tp_region_fail_v, 1, __ATOMIC_RELAXED) == 0) {
+            __atomic_store_n(&tp_region_fail_v, -1, __ATOMIC_RELAXED);
+            return NULL;
+        }
+    }
+    off = (r->used + (align - 1u)) & ~(align - 1u);
+    if (off + n <= r->committed) {
+        r->used = off + n;
+        r->objs++;
+        return r->base + off;
+    }
+    return tp_region_grow(r, off, n);
+}
+
+/* The statement is over: count it and its node bytes. The arena stays for the next execution. Idempotent. */
+static inline void tp_region_end(tp_region *r)
+{
+    if (r->open) {
+        r->open = 0;
+        (void)__atomic_fetch_add(&tp_region_freed_v, 1, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_objs_v, r->objs, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&tp_region_bytes_v, (uint64_t)(r->used > TP_REGION_HDR ? r->used - TP_REGION_HDR : 0),
+                                 __ATOMIC_RELAXED);
+        r->objs = 0;
+    }
+}
+
+/* Every exit of the host: end the open statement, if any, give back its pages beyond TP_REGION_KEEP and
+ * park it in the cache (or unmap it). Idempotent. The logical steps restart at the first one, so the
+ * chunk counters do not depend on what a parked arena kept. */
+static inline void tp_region_free(tp_region *r)
+{
+    char *b = r->base;
+    int k, parked = 0;
+    tp_region_end(r);
+    if (b != NULL) {
+        (void)__atomic_fetch_add(&tp_region_chunks_freed_v, r->segs, __ATOMIC_RELAXED);
+        size_t phys = *(size_t *)(void *)b;
+        int ok = 1;
+        if (phys > TP_REGION_KEEP) {
+            ok = tp_rmem_decommit(b, TP_REGION_KEEP, phys);
+            *(size_t *)(void *)b = (TP_REGION_KEEP + tp_rmem_page() - 1u) & ~(tp_rmem_page() - 1u);
+        }
+        if (ok) {
+            for (k = 0; k < TP_REGION_CACHE && !parked; k++) {
+                char *expect = NULL;
+                parked = __atomic_compare_exchange_n(&tp_region_cache_v[k], &expect, b, 0,
+                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            }
+        }
+        if (!parked) {
+            tp_rmem_release(b);
+        }
+    }
+    r->base = NULL;
+    r->used = 0;
+    r->committed = 0;
+    r->segs = 0;
+}
+#else
 static inline void tp_region_open(tp_region *r)
 {
     r->cur = r->head;
@@ -4103,5 +4331,6 @@ static inline void tp_region_free(tp_region *r)
     r->head = NULL;
     r->cur = NULL;
 }
+#endif /* TP_REGION_ARENA */
 
 #endif /* TP_RUNTIME_H */
