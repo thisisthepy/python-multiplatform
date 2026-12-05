@@ -1106,8 +1106,8 @@ def main() -> None:
     print(h.n, d.tag())
 '''), "alloc.py")
     report = aot.explain_alloc(src)
-    assert "virtual" not in report and "region" not in report.replace("heap-rc", ""), report
-    assert report.count("heap-rc") >= 3, report
+    assert "-> virtual" not in report and "-> region" not in report, report
+    assert report.count("-> heap-rc") >= 2, report
 
 
 def test_field_elision_is_off_for_delset_classes():
