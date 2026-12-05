@@ -2180,14 +2180,19 @@ typedef _Atomic int tpa_int_list_lock_t;
 #if defined(TPA_GROW_INT)
 /* Tier S2a: the growable layout (tp_aot.h, "Native lists"): the items in their own block. A library build shares a
  * list between threads (the lock above), and moving its items under a reader needs the library ABI step of S2a. */
-#if defined(TPA_THREADS)
+#if defined(TPA_THREADS) && defined(TPA_LIBRARY)
 #error "a big-capable list that changes length is not in an AOT library build yet (design 4.3.2, library ABI v2)"
 #endif
+/* Tier T1b: an executable with threads shares a growable list under the same flag lock (the growth and every access to the
+ * items of a shared list take it: generated code goes through `tpa_s_int_*`, which wrap one operation each). */
 typedef struct tpa_int_list {
     tpa_rc_t rc;
     int64_t len;
     int64_t cap;
     tpa_int *d;
+#if defined(TPA_THREADS)
+    tpa_int_list_lock_t lock;
+#endif
 } tpa_int_list;
 #else
 typedef struct tpa_int_list {

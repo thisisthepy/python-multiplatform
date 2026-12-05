@@ -400,6 +400,9 @@ class _Analysis:
                     bodies.append((f"{cn}.{m.name}", m.body))
         for _ in range(60):
             self.changed = False
+            for site in list(self.sites):               # the runtime calls a carrier's `run` (no call is written)
+                if site.kind == "inst" and (site.cls or "").startswith(ARGS):
+                    self.add(("v", f"{site.cls}.run", "self"), {site.id})
             for name, body in bodies:
                 self.fn = name
                 for s in body:

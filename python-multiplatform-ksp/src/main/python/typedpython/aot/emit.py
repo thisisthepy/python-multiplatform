@@ -278,6 +278,7 @@ class _Gen:
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)
         self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
+        self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
 
     def cls_ptr(self, cls: str) -> str:
@@ -357,11 +358,6 @@ class _Gen:
                                        f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
                                        f"({why}): the destructor would run on whichever thread drops the last reference",
                                        None))
-        if "int" in self.grown:
-            out.append(Finding(self.program.rel, 1, "error", None, "aot/thread-share", "list[int]",
-                               "a list[int] that may hold a big int and changes length is not available in a program with "
-                               "threads yet (its items are in a block a growth moves, and only the raw `list[int]` has the "
-                               "locked growth of tier T1b): keep the values inside 64 bits, or fix the length", None))
         unlocked = (Type.OBJ_LIST, Type.DICT_LIST, Type.DICT, *ir.LIST_LISTS)
         for f in self.fns.values():
             types = {p.name: p.type for p in f.params if isinstance(p, (ir.Param, ir.ArrayParam))}
@@ -400,30 +396,89 @@ class _Gen:
         an element read and store with the bounds decided under the lock and the IndexError raised after it, `append` and `pop`
         (which may move the items), the length, and a copy for `print`."""
         out: list[str] = []
+        if "int" in self.shared_raw:
+            used = self.shared_ops
+            idx = ["    if (i < 0) { i += l->len; }"]
+            if ("int", "get") in used:
+                out += ["static int tpa_s_int_get(tpa_int_list *l, int64_t i, tpa_int *out)", "{", "    int ok = 1;",
+                        "    tpa_int w = TPA_INT_ZERO;", "    tpa_int_list__lock(l);", *idx,
+                        "    if (i < 0 || i >= l->len) { ok = 0; } else { w = l->d[i]; tpa_int_retain(w); }",
+                        "    tpa_int_list__unlock(l);",
+                        '    if (!ok) { return tpa_raise(TPA_IndexError, "list index out of range"); }',
+                        "    tpa_int_release(*out);", "    *out = w;", "    return 0;", "}"]
+            if ("int", "set") in used:
+                out += ["static int tpa_s_int_set(tpa_int_list *l, int64_t i, tpa_int v)", "{", "    int ok = 1;",
+                        "    tpa_int old = TPA_INT_ZERO;", "    tpa_int_retain(v);", "    tpa_int_list__lock(l);", *idx,
+                        "    if (i < 0 || i >= l->len) { ok = 0; } else { old = l->d[i]; l->d[i] = v; }",
+                        "    tpa_int_list__unlock(l);",
+                        '    if (!ok) { tpa_int_release(v); return tpa_raise(TPA_IndexError, "list assignment index out of range"); }',
+                        "    tpa_int_release(old);", "    return 0;", "}"]
+            if ("int", "append") in used:
+                out += ["static int tpa_s_int_append(tpa_int_list *l, tpa_int v)", "{", "    int r;", "    tpa_int_list__lock(l);",
+                        "    r = tpa_int_list_append(l, v);", "    tpa_int_list__unlock(l);", "    return r;", "}"]
+            if ("int", "pop") in used:
+                out += ["static int tpa_s_int_pop(tpa_int_list *l, int has, int64_t idx, tpa_int *out)", "{", "    int r;",
+                        "    tpa_int_list__lock(l);", "    r = tpa_int_list_pop(l, has, idx, out);",
+                        "    tpa_int_list__unlock(l);", "    return r;", "}"]
+            if ("int", "copy") in used:
+                out += ["static int tpa_s_int_copy(tpa_int_list *l, tpa_int_list **out)", "{",
+                        "    return tpa_int_list_copy(l, out);", "}"]          # (it locks the source itself)
+            if ("int", "len") in used:
+                out += ["static int64_t tpa_s_int_len(tpa_int_list *l)", "{", "    int64_t n;", "    tpa_int_list__lock(l);",
+                        "    n = l->len;", "    tpa_int_list__unlock(l);", "    return n;", "}"]
+        if "str" in self.shared_raw:
+            used = self.shared_ops
+            idx = ["    if (i < 0) { i += l->len; }"]
+            if ("str", "get") in used:
+                out += ["static int tpa_s_str_get(tpa_str_list *l, int64_t i, tpa_str **out)", "{", "    int ok = 1;",
+                        "    tpa_str *w = NULL;", "    tpa_str_list__lock(l);", *idx,
+                        "    if (i < 0 || i >= l->len) { ok = 0; } else { w = l->d[i]; tpa_str_retain(w); }",
+                        "    tpa_str_list__unlock(l);",
+                        '    if (!ok) { return tpa_raise(TPA_IndexError, "list index out of range"); }',
+                        "    *out = w;", "    return 0;", "}"]
+            if ("str", "set") in used:
+                out += ["static int tpa_s_str_set(tpa_str_list *l, int64_t i, tpa_str *v)", "{", "    int ok = 1;",
+                        "    tpa_str *old = NULL;", "    tpa_str_retain(v);", "    tpa_str_list__lock(l);", *idx,
+                        "    if (i < 0 || i >= l->len) { ok = 0; } else { old = l->d[i]; l->d[i] = v; }",
+                        "    tpa_str_list__unlock(l);",
+                        '    if (!ok) { tpa_str_release(v); return tpa_raise(TPA_IndexError, "list assignment index out of range"); }',
+                        "    tpa_str_release(old);", "    return 0;", "}"]
+            if ("str", "append") in used:
+                out += ["static int tpa_s_str_append(tpa_str_list *l, tpa_str *v)", "{", "    int r;", "    tpa_str_list__lock(l);",
+                        "    r = tpa_str_list_append(l, v);", "    tpa_str_list__unlock(l);", "    return r;", "}"]
+            if ("str", "pop") in used:
+                out += ["static int tpa_s_str_pop(tpa_str_list *l, int has, int64_t idx, tpa_str **out)", "{", "    int r;",
+                        "    tpa_str_list__lock(l);", "    r = tpa_str_list_pop(l, has, idx, out);",
+                        "    tpa_str_list__unlock(l);", "    return r;", "}"]
+            if ("str", "len") in used:
+                out += ["static int64_t tpa_s_str_len(tpa_str_list *l)", "{", "    int64_t n;", "    tpa_str_list__lock(l);",
+                        "    n = l->len;", "    tpa_str_list__unlock(l);", "    return n;", "}"]
         for k, (lt, et) in (("i64", ("tpa_i64_list", "int64_t")), ("f64", ("tpa_f64_list", "double"))):
             if k not in self.shared_raw:
                 continue
-            out += [
-                f"static int tpa_s_{k}_get({lt} *l, int64_t i, {et} *out)",
+            used = self.shared_ops
+            def add(op: str, *lines: str) -> None:
+                if (k, op) in used:
+                    out.extend(lines)
+            add("get", f"static int tpa_s_{k}_get({lt} *l, int64_t i, {et} *out)",
                 "{", "    int ok = 1;", "    tpa_lock_obj(l);", "    if (i < 0) { i += l->len; }",
                 "    if (i < 0 || i >= l->len) { ok = 0; } else { *out = l->d[i]; }", "    tpa_unlock_obj(l);",
-                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list index out of range");', "}",
-                f"static int tpa_s_{k}_set({lt} *l, int64_t i, {et} v)",
+                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list index out of range");', "}")
+            add("set", f"static int tpa_s_{k}_set({lt} *l, int64_t i, {et} v)",
                 "{", "    int ok = 1;", "    tpa_lock_obj(l);", "    if (i < 0) { i += l->len; }",
                 "    if (i < 0 || i >= l->len) { ok = 0; } else { l->d[i] = v; }", "    tpa_unlock_obj(l);",
-                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list assignment index out of range");', "}",
-                f"static int tpa_s_{k}_append({lt} *l, {et} v)",
+                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list assignment index out of range");', "}")
+            add("append", f"static int tpa_s_{k}_append({lt} *l, {et} v)",
                 "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_append(l, v);", "    tpa_unlock_obj(l);",
-                "    return r;", "}",
-                f"static int tpa_s_{k}_pop({lt} *l, int has, int64_t idx, {et} *out)",
+                "    return r;", "}")
+            add("pop", f"static int tpa_s_{k}_pop({lt} *l, int has, int64_t idx, {et} *out)",
                 "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_pop(l, has, idx, out);", "    tpa_unlock_obj(l);",
-                "    return r;", "}",
-                f"static int tpa_s_{k}_copy({lt} *l, {lt} **out)",
+                "    return r;", "}")
+            add("copy", f"static int tpa_s_{k}_copy({lt} *l, {lt} **out)",
                 "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_copy(l, out);", "    tpa_unlock_obj(l);",
-                "    return r;", "}",
-                f"static int64_t tpa_s_{k}_len({lt} *l)",
-                "{", "    int64_t n;", "    tpa_lock_obj(l);", "    n = l->len;", "    tpa_unlock_obj(l);", "    return n;", "}",
-            ]
+                "    return r;", "}")
+            add("len", f"static int64_t tpa_s_{k}_len({lt} *l)",
+                "{", "    int64_t n;", "    tpa_lock_obj(l);", "    n = l->len;", "    tpa_unlock_obj(l);", "    return n;", "}")
         return out
 
     # -- tier S1 (PR-S1a): str literals
@@ -1096,16 +1151,26 @@ class _Fn:
             return self.shared_name(e.name)
         return True
 
+    def shared_str_list(self, e: ir.Expr) -> bool:
+        """Is the list of str `e` possibly shared (the locked growth helpers of tier T1b apply)?"""
+        if not self.shared_expr(e):
+            return False
+        self.g.shared_raw.add("str")
+        self.g.uses_shared = True
+        return True
+
     def shared_raw_list(self, name: str) -> str | None:
-        """The raw kind ("i64" or "f64") when `name` is a raw list that may be shared, else None."""
+        """The kind ("i64", "f64", "int" or "str") when `name` is a list that may be shared and whose operations take the locked
+        helpers (a raw list; a big-capable or str list only when some function changes the length of that kind: a list of fixed
+        length is guarded by its own lock in tp_aot_int.h and tp_aot_str.h), else None."""
         if not self.shared_name(name):
             return None
         t = self.types.get(name)
-        if t not in LIST:
+        if t not in LIST and t not in STR_LISTS:
             return None
         kind = self.kind(name)
-        if kind == "int":
-            return None                       # a big-capable list: its own helpers lock (tp_aot_int.h)
+        if kind in ("int", "str") and kind not in self.g.grown:
+            return None                       # a fixed-length big-capable list: its own helpers lock (tp_aot_int.h)
         self.g.shared_raw.add(kind)
         self.g.uses_shared = True
         return kind
@@ -1266,6 +1331,11 @@ class _Fn:
             n = self.tmp("int64_t")
             self.emit(f"if (tpa_slot_int(v_{mangle(s.array)}->len, {idx}, 1, &{n})) {self.fail()}")
             idx = n
+        if "str" in self.g.grown and self.shared_name(s.array):         # tier T1b: bounds and store under the list's lock
+            self.g.shared_raw.add("str")
+            self.g.shared_ops.add(("str", "set"))
+            self.emit(f"if (tpa_s_str_set(v_{mangle(s.array)}, {idx}, {v})) {self.fail()}")
+            return
         self.emit(f"if (tpa_str_list_store(v_{mangle(s.array)}, {idx}, {v})) {self.fail()}")
 
     def st_ForObjList(self, s: ir.ForObjList) -> None:
@@ -1844,6 +1914,11 @@ class _Fn:
 
     def ev_StrListLen(self, e: ir.StrListLen) -> str:
         v = self.ev(e.value)
+        if "str" in self.g.grown and self.shared_str_list(e.value):       # tier T1b: under the list's lock
+            t = self.tmp("int64_t")
+            self.g.shared_ops.add(("str", "len"))
+            self.emit(f"{t} = tpa_s_str_len({v});")
+            return t
         if "str" in self.g.grown:            # tier S2a: a length that can change is read in evaluation order
             t = self.tmp("int64_t")
             self.emit(f"{t} = ({v})->len;")
@@ -1853,6 +1928,9 @@ class _Fn:
     def ev_StrListIndex(self, e: ir.StrListIndex) -> str:
         lst = self.ev(e.value)
         i = self.raw_index(e.index)
+        if "str" in self.g.grown and self.shared_str_list(e.value):       # tier T1b: bounds and read under the list's lock
+            self.g.shared_ops.add(("str", "get"))
+            return self.pstr(f"tpa_s_str_get({lst}, {i}, @)")
         return self.pstr(f"tpa_str_list_get({lst}, {i}, @)")
 
     def ssize(self, e: ir.Expr) -> str:
@@ -2317,7 +2395,9 @@ class _Fn:
             if isinstance(v, tuple):
                 names += [x for x in v if isinstance(x, str)]
         for nm in names:
-            if self.types.get(nm) in LIST and self.shared_name(nm) and self.kind(nm) != "int":
+            grows = type(n).__name__ in ("ListInsert", "ListExtend", "ListClear", "ListRemove", "ListDelete", "ListSetSlice")
+            risky = self.types.get(nm) in LIST or (grows and self.types.get(nm) in STR_LISTS and "str" in self.g.grown)
+            if risky and self.shared_name(nm):
                 what = {"ListInsert": "insert", "ListExtend": "extend / +=", "ListClear": "clear", "ListSort": "sort",
                         "ListSortKeyed": "sort(key=)", "ListReverse": "reverse", "ListSearch": "index / count / in",
                         "ListRemove": "remove", "ListConcat": "+", "ListRepeat": "*", "ListSlice": "a slice",
@@ -2832,6 +2912,7 @@ class _Fn:
             return "0"
         if self.kind(e.array) in self.g.grown and self.shared_raw_list(e.array):
             t = self.tmp("int64_t")                           # tier T1b: the length of a shared list, read under its lock
+            self.g.shared_ops.add((self.kind(e.array), "len"))
             self.emit(f"{t} = tpa_s_{self.kind(e.array)}_len({found[0]});")
             return t
         if self.kind(e.array) in self.g.grown:
@@ -2850,18 +2931,20 @@ class _Fn:
         if found is None:
             return "0"
         arr, t = found
-        if self.kind(e.array) == "int":
-            return self.index_big(e, arr, idx)
-        elem = LIST[t][1]
-        out = self.tmp(elem)
         shared = self.shared_raw_list(e.array)
         if shared:                                            # tier T1b: bounds and read under the list's lock
             at = idx
             if self.rep(e.index) == TAGGED:
                 at = self.tmp("int64_t")
                 self.emit(f"if (tpa_int_to_index({idx}, &{at})) {self.fail()}")
+            out = self.tslot() if shared == "int" else self.tmp(LIST[t][1])
+            self.g.shared_ops.add((shared, "get"))
             self.emit(f"if (tpa_s_{shared}_get({arr}, {at}, &{out})) {self.fail()}")
             return out
+        if self.kind(e.array) == "int":
+            return self.index_big(e, arr, idx)
+        elem = LIST[t][1]
+        out = self.tmp(elem)
         if self.rep(e.index) == TAGGED:
             # an index that fits is used with the usual check; one that does not raises the reference's IndexError
             slot = self.tmp("int64_t")
@@ -3725,12 +3808,13 @@ class _Fn:
                      "classification did not converge)")
             return
 
-        shared = None if big else self.shared_raw_list(s.array)
+        shared = self.shared_raw_list(s.array)
         if shared:                                            # tier T1b: bounds and store under the list's lock
             at = idx
             if self.rep(s.index) == TAGGED:
                 at = self.tmp("int64_t")
                 self.emit(f"if (tpa_int_to_index({idx}, &{at})) {self.fail()}")
+            self.g.shared_ops.add((shared, "set"))
             self.emit(f"if (tpa_s_{shared}_set({arr}, {at}, {val})) {self.fail()}")
             return
 
@@ -3803,7 +3887,8 @@ class _Fn:
         v = self.list_item_c(s.value, s.array)
         found = self.grow_list(s.array, "an append")
         if found is not None:
-            if self.types.get(s.array) in LIST and self.shared_raw_list(s.array):      # tier T1b: under the list's lock
+            if self.shared_raw_list(s.array):      # tier T1b: under the list's lock
+                self.g.shared_ops.add((found[1], "append"))
                 self.emit(f"if (tpa_s_{found[1]}_append({found[0]}, {v})) {self.fail()}")
                 return
             self.emit(f"if ({self.lop(found[1], 'append')}({found[0]}, {v})) {self.fail()}")
@@ -4021,7 +4106,8 @@ class _Fn:
             return t
         t = (self.tslot() if kind == "int" else self.pslot() if kind == "str"
              else self.tmp("double" if kind == "f64" else "int64_t"))
-        if self.types.get(e.array) in LIST and self.shared_raw_list(e.array):          # tier T1b: under the list's lock
+        if self.shared_raw_list(e.array):          # tier T1b: under the list's lock
+            self.g.shared_ops.add((kind, "pop"))
             self.emit(f"if (tpa_s_{kind}_pop({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
             return t
         self.emit(f"if ({self.lop(kind, 'pop')}({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
@@ -4100,6 +4186,7 @@ class _Fn:
             lt = LIST_C[shared]
             c = self.tmp(f"{lt} *", "NULL")
             self.list_slots.append((shared, c))
+            self.g.shared_ops.add((shared, "copy"))
             self.emit(f"if (tpa_s_{shared}_copy({found[0]}, &{c})) {self.fail()}")
             found = (c, found[1])
         if self.types.get(e.array) is Type.BOOL_ARRAY:

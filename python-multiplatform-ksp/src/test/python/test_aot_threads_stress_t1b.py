@@ -94,13 +94,15 @@ def test_str_field_is_always_a_whole_string(tmp_path: Path):
 
             def __init__(self) -> None:
                 self.label = "w0-0"
-                self.items = [0, 0]
+                row: list[int] = [0, 0]
+                self.items = row
 
 
         def churn(b: Box, k: int, bad: list[int]) -> None:
             for i in range(3000):
                 b.label = "w" + str(k) + "-" + str(i)
-                b.items = [k, i]
+                row: list[int] = [k, i]
+                b.items = row
                 s = b.label
                 if len(s) < 4 or s[0] != "w":
                     bad[0] = bad[0] + 1
@@ -142,9 +144,11 @@ def test_scalar_fields_are_never_torn(tmp_path: Path):
                 else:
                     p.a = 7
                     p.x = 2.5
-                if p.a != 7 and p.a != 123456789012 and p.a != 0:
+                a = p.a
+                x = p.x
+                if a != 7 and a != 123456789012 and a != 0:
                     bad[0] = bad[0] + 1
-                if p.x != 1.5 and p.x != 2.5 and p.x != 0.0:
+                if x != 1.5 and x != 2.5 and x != 0.0:
                     bad[0] = bad[0] + 1
 
 
