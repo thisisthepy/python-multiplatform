@@ -1003,7 +1003,7 @@ under ASan on every program; the failure-injection run above.
   - *`sys.exit`*: a program that contains a `finally` anywhere lowers every `sys.exit` and `raise SystemExit` as a raise
     of `SystemExit` that unwinds through the `finally` blocks and cleanup points, and `main` turns it into the status
     (`tpa_exit_pending`, after the cycle collection the entry already ran). The status is the low 32 bits of the code (the
-    OS keeps the low 8 on POSIX), 255 for an int outside 64 bits, 1 with the message on stderr for a `str`. A program with
+    OS keeps the low 8 on POSIX), -1 for an int outside 64 bits (255 on POSIX, 0xFFFFFFFF on Windows, as CPython), 1 with the message on stderr for a `str`. A program with
     no `finally` keeps the direct exit and byte-identical C. `except SystemExit` stays refused, and `except Exception` does
     not match it.
   - *PEP 765*: CPython 3.14 and later warn at compile time about `return`, `break` and `continue` that leave a `finally`

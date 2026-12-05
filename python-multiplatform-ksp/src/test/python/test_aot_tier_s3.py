@@ -431,7 +431,7 @@ if __name__ == "__main__":
     assert nat.stdout == py.stdout
     assert nat.stdout.replace(b"\r\n", b"\n") == b"line 0\nline 1\nline 2\n"    # Windows text-mode stdout writes CRLF
     assert _last(nat.stderr) == _last(py.stderr) == b"ValueError: boom"
-    assert nat.stderr == b"ValueError: boom\n"                   # option A: the final line only (owner decision D4)
+    assert nat.stderr.replace(b"\r\n", b"\n") == b"ValueError: boom\n"                   # option A: the final line only (owner decision D4)
 
 
 def test_class_table_ids_are_pre_order_and_subtrees_are_contiguous():

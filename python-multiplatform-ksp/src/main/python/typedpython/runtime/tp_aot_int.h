@@ -3156,7 +3156,7 @@ static inline int tpa_exit_int_status(tpa_int code)
     if (tpa_int_to_i64(code, &v) == 0) {
         return (int)(uint32_t)(uint64_t)v;       /* the low 32 bits: the OS keeps the low 8 on POSIX, Windows all of them */
     }
-    return 255;
+    return -1;          /* past 64 bits CPython exits with -1: 255 on POSIX, 0xFFFFFFFF on Windows */
 }
 
 static inline void tpa_exit_int(tpa_int code)
@@ -3166,7 +3166,7 @@ static inline void tpa_exit_int(tpa_int code)
     if (tpa_int_to_i64(code, &v) == 0) {
         tpa_exit_status((int)(uint32_t)(uint64_t)v);    /* low 32 bits, as tpa_exit_i64 */
     }
-    tpa_exit_status(255);
+    tpa_exit_status(-1);    /* past 64 bits: -1, as CPython */
 }
 #endif
 
