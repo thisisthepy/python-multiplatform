@@ -1184,4 +1184,4 @@ def test_mutant_statement_end_temporaries(tmp_path: Path, monkeypatch):
 def test_mutant_borrowed_field_elision(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(classes_mod.ClassAnalysis, "field_elidable",
                         lambda self, cls, f: cls not in self.cyclic_classes and (cls, f) in self.immutable_fields)
-    assert detects(tmp_path, ["rebind_reads_owner", "chain_partial", "while_walk"], BODIES_NORMAL)
+    assert detects(tmp_path, ["two_fields_order", "del_reads_next"], BODIES_NORMAL)
