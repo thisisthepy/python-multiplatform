@@ -14,11 +14,20 @@ from pathlib import Path
 
 from test_aot_tier_s1 import _env, _need_cc, _write
 from test_aot_tier_t1a import HEAD, MAIN
+import pytest
+
 from typedpython import aot
+from typedpython.aot import cc as cc_mod
 
 
 def run_ok(tmp_path: Path, source: str, expect: bytes, repeat: int = 3) -> None:
     _need_cc()
+    if cc_mod.thread_sanitizing():
+        probe = tmp_path / "tsan_probe.c"
+        probe.write_text("int main(void) { return 0; }\n")
+        cmd, _ = cc_mod.command(probe, tmp_path / "tsan_probe")
+        if subprocess.run(cmd, capture_output=True).returncode != 0:
+            pytest.skip("this compiler cannot build with -fsanitize=thread")
     src = _write(tmp_path, HEAD + textwrap.dedent(source).lstrip() + MAIN)
     exe = aot.build(src, tmp_path / "stress_bin")
     for _ in range(repeat):
@@ -26,6 +35,39 @@ def run_ok(tmp_path: Path, source: str, expect: bytes, repeat: int = 3) -> None:
         assert r.returncode == 0, r.stderr[-2500:]
         assert r.stdout == expect, (r.stdout[-500:], r.stderr[-800:])
         assert b"ThreadSanitizer" not in r.stderr and b"AddressSanitizer" not in r.stderr
+
+
+def test_mutant_nothing_shared_is_caught_by_the_invariants(tmp_path: Path, monkeypatch):
+    """With the analysis answering "nothing is shared" the appends take no lock: the invariant fails, the sanitizer reports
+    (ThreadSanitizer: a race; AddressSanitizer: a use after free of the moved block), or the program dies."""
+    from typedpython.aot import escape
+    _need_cc()
+    src = _write(tmp_path, HEAD + textwrap.dedent("""
+        def writer(out: list[int], k: int) -> None:
+            for j in range(20000):
+                out.append(j)
+
+
+        def main() -> None:
+            out: list[int] = []
+            ts: list[threading.Thread] = []
+            for k in range(4):
+                t = threading.Thread(target=writer, args=(out, k))
+                ts.append(t)
+                t.start()
+            for t in ts:
+                t.join()
+            print(len(out))
+    """) + MAIN)
+    monkeypatch.setattr(escape, "MUTANT_NOTHING_SHARED", True)
+    bad = aot.build(src, tmp_path / "bad")
+    caught = False
+    for _ in range(30):
+        r = subprocess.run([str(bad)], capture_output=True, env=_env(), timeout=120)
+        if r.returncode != 0 or r.stdout != b"80000\n":
+            caught = True
+            break
+    assert caught, "a build that shares nothing was not distinguished from the real one"
 
 
 def test_list_append_read_store_invariants(tmp_path: Path):

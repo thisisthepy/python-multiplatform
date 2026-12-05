@@ -1560,6 +1560,62 @@ same helper if a stress test shows starvation).
     macOS (clang) and ran with no report. LeakSanitizer exists only on Linux, so the leak check of handles, arguments and
     exceptions is the CI sanitizer job's.
 
+- **T1b as built (agent proposal, not owner-confirmed; `test_aot_tier_t1b.py`, `test_aot_threads_stress_t1b.py`).** What
+  landed on top of T1a, and where it differs from the design above. Shared objects are accepted; a program without a `Thread`
+  generates the C it generated before (T1a pins hashes).
+  - *Analysis* (`aot/escape.py`, run by the emitter only when the program has a `Thread`): the Andersen points-to analysis of
+    the design, on the desugared module. Allocation sites are list, dict and set displays, comprehensions, `[x] * n`,
+    class instantiations, `Lock()` and the Thread handle; a method call is resolved by the method name over every class
+    that has it (types are not needed for soundness); a carrier's `run` is called by the runtime, so its `self` is seeded.
+    Roots: R1 (an argument of a `Thread`), R2 (a module slot a thread target reads; it travels as an argument, so the
+    root is read off the arguments, with its own report text), R3 (`Lock` and Thread sites), R4 (closure over fields and
+    elements). `aot.explain_shared(entry)` and `python -m typedpython aot-build ENTRY.py --report` print, per site,
+    `heap-rc (shared)` with the first root and its line, or `heap-rc (local)`, or `transfer`.
+  - *Deviation, contexts*: there are no `M` / `T_k` / MANY contexts. They are only needed for R2, and a slot reaches a thread
+    only through an argument here, so R1 and R2 cover it. A thread whose arguments are all fresh and content-free
+    (`args=([0] * n, k)`) keeps its transfer; a fresh object that holds any reference (`C(row)`, `[a, b]` of instances) is
+    not a transfer, because the reference may also be held by the creator.
+  - *Deviation, counts*: reference counts of a threaded program are still all atomic (T1a's mode). Splitting them into atomic
+    and local per site needs the emitter to pick the count macro at every retain and release; it is not done, and the
+    analysis result is not used for counts. This costs speed in a threaded program only, never correctness.
+  - *Deviation, locks*: the lock of a raw `list[int]` / `list[float]` / `list[bool]` and of an instance's reference fields is
+    one of 64 cache-line spin flags chosen by the object's address (`tpa_lock_obj` in `tp_aot.h`), not a word in the
+    object: the layout and the library ABI do not change. Every critical section touches one object, so two objects on a
+    stripe only wait for each other (L1 holds). A big-capable `list[int]` and a `list[str]` use the flag they already
+    carry (`tpa_int_list__lock`, `tpa_str_list__lock`), and the growable layout of a big-capable list gets that flag too (the
+    `#error` stays for a library build). Element read, element store, `len`, `append`, `pop` and `print` of a shared
+    list run under the lock with the bounds decided under it and IndexError raised after the unlock (L2). `len` of a
+    growable shared list takes the lock too (the design had one relaxed load). A list that cannot change length reads its
+    length without a lock.
+  - *What a shared list may do*: the operations above and a `for` over it (an index loop). `insert`, `extend` / `+=`, `clear`,
+    `sort`, `reverse`, `remove`, `del`, a slice (read or store), `index` / `count` / `in`, `+`, `*` and `==` / `<` on a raw
+    or big-capable list that may be shared are `aot/thread-share` naming the operation; on a list of str only the length
+    changing ones are (the reads are the pinned forms of `tp_aot_str.h`). A shared list of instances, of dicts or of lists,
+    a shared dict or set (T1c) and a shared instance of a class with a field of those kinds are `aot/thread-share`; a shared
+    instance of a cyclic-capable class is `aot/thread-cycle`; one of a class with `__del__` is `aot/thread-share`.
+  - *Instances*: a class with a shared site is heap-rc everywhere (the allocation classifier is given the class set, so no
+    site of it is virtual or region; this is per class, not per site). On a shared object a scalar field is loaded and
+    stored with relaxed atomics (`tpa_fld_*`), a mutable reference field (str, container, instance, big int) under the
+    stripe lock, the old value being released inside it (a deviation from L2: the release runs only runtime code that takes
+    no lock). A field assigned only in `__init__` keeps the elided read (O1 rule 3 stays valid), and a read of a mutable
+    field already retained into a slot, so elision is off for every load from a shared source that can change.
+  - *Module slots* (decision 3, inside T1b): `NAME: T = expr` of a container, instance or Lock type (`NAME = Lock()` too)
+    at module level is moved to the top of the entry block and each module function that reads it, or calls one that does, or
+    starts a thread whose target does, takes it as an extra trailing parameter of the same name; calls and the `Thread`
+    arguments pass it on. So the typed machinery and the analysis carry it, and there is no run-time global. A second
+    assignment, `global`, a default or keyword parameter on a reader, a call of a reader with keywords and a read from a
+    method are `aot/global`. `start()` outside a function or the entry block is `aot/thread-start-site`.
+  - *`with lock:`* (only in a program that imports `threading`; otherwise `aot/with` as before) is `_w: Lock = expr; _w.acquire();
+    try: body finally: _w.release()`, `as x` binds the result of `acquire`, `with a, b:` nests. A context expression that is not a
+    Lock is the front end's type error.
+  - *Not in T1b*: shared dict and set and `Event` (T1c; `Event` is `aot/thread-api`), `sort` and the other list operations
+    above on a shared list, a shared list of instances, counts split by site, thread contexts.
+  - *Tests*: `test_aot_tier_t1b.py` (differential with `threaded_diff`; `outcome_set` with a hand-written bound checked against
+    CPython samples first; the report tests, R1 to R4 each positive and negative; refusals; a mutant whose analysis says
+    nothing is shared) and `test_aot_threads_stress_t1b.py` (invariants of appends, pops, reference fields and scalar
+    fields under many threads, run with `TP_SANITIZE=1`; `TP_SANITIZE=thread` is a new opt-in mode of `aot/cc.py` that builds
+    with `-fsanitize=thread`, used on macOS clang).
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes

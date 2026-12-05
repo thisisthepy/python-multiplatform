@@ -33,8 +33,19 @@ SANITIZE_FLAGS: tuple[str, ...] = ("-fsanitize=address,undefined", "-fno-sanitiz
                                    "-fno-omit-frame-pointer", "-DTP_CHECK_PROVEN")
 
 
+# TP_SANITIZE=thread (tier T1b, opt-in): ThreadSanitizer instead of AddressSanitizer and UBSan (the two cannot be combined). A
+# data race on a shared list, a field or a count is a report and a non-zero exit status (66). It needs a compiler with
+# `-fsanitize=thread` (clang on macOS and Linux, GCC on Linux); a program the compiler cannot build with it is skipped by
+# the stress test, never failed.
+TSAN_FLAGS: tuple[str, ...] = ("-fsanitize=thread", "-g", "-fno-omit-frame-pointer")
+
+
 def sanitizing() -> bool:
     return os.environ.get("TP_SANITIZE") == "1"
+
+
+def thread_sanitizing() -> bool:
+    return os.environ.get("TP_SANITIZE") == "thread"
 
 
 def _sanitized(cmd: list[str]) -> list[str]:
@@ -79,6 +90,8 @@ def command(c_file: Path, out: Path, obj_dir: Path | None = None,
     cc = cbuild.compiler()
     if sanitizing():
         cc = _sanitized(cc)
+    elif thread_sanitizing():
+        cc = [*cc, *[f for f in TSAN_FLAGS if f not in cc]]
     link = ["-lm"]
     if sys.platform.startswith("linux") and _uses_threads(c_file):
         link.append("-pthread")                 # tier T1a: older glibc keeps pthread_create in libpthread

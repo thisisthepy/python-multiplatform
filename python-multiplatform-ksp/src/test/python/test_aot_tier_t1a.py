@@ -813,21 +813,13 @@ def test_refused_thread_args(tmp_path: Path, case):
 
 
 THREAD_SHARE = [
-    ("named_list", "def f(xs: list[int]) -> None:\n    pass\n\n\ndef main() -> None:\n    shared: list[int] = [1]\n"
-                   "    t = threading.Thread(target=f, args=(shared,))\n"),
-    ("named_instance", "class C:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
-                       "def f(c: C) -> None:\n    pass\n\n\ndef main() -> None:\n    c = C(1)\n"
-                       "    t = threading.Thread(target=f, args=(c,))\n"),
+    # (T1b: a named list, a named instance, a call result and an instance holding a list are shared objects now, see
+    # test_aot_tier_t1b.py; what stays refused is what has no lock yet)
     ("named_dict", "def f(d: dict[str, int]) -> None:\n    pass\n\n\ndef main() -> None:\n    d: dict[str, int] = {}\n"
                    "    t = threading.Thread(target=f, args=(d,))\n"),
-    ("call_result", "def mk() -> list[int]:\n    return [1]\n\n\ndef f(xs: list[int]) -> None:\n    pass\n\n\n"
-                    "def main() -> None:\n    t = threading.Thread(target=f, args=(mk(),))\n"),
     ("fresh_list_of_instances", "class C:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
                                 "def f(cs: list[C]) -> None:\n    pass\n\n\ndef main() -> None:\n"
                                 "    t = threading.Thread(target=f, args=([C(1), C(2)],))\n"),
-    ("fresh_instance_holding_a_list", "class C:\n    xs: list[int]\n\n    def __init__(self, xs: list[int]) -> None:\n"
-                                      "        self.xs = xs\n\n\ndef f(c: C) -> None:\n    pass\n\n\ndef main() -> None:\n"
-                                      "    row: list[int] = [1]\n    t = threading.Thread(target=f, args=(C(row),))\n"),
 ]
 
 
@@ -878,12 +870,10 @@ def test_refused_on_a_target_without_threads(tmp_path: Path):
     aot.generate(src, target="x86_64")            # the same program is fine for a target with threads
 
 
-def test_with_lock_is_still_refused(tmp_path: Path):
-    """`with lock:` is T1b's (it needs the `finally` lowering and the Lock as a context manager)."""
+def test_with_lock_is_accepted_since_t1b(tmp_path: Path):
+    """`with lock:` was `aot/statement` in T1a; T1b lowers it to acquire and `try / finally` release."""
     src = _write(tmp_path, HEAD + "def main() -> None:\n    lk = threading.Lock()\n    with lk:\n        print(1)\n" + MAIN)
-    with pytest.raises(aot.AotError) as raised:
-        aot.generate(src)
-    assert {(f.rule, f.name) for f in raised.value.findings} == {("aot/statement", "with")}
+    assert "tpa_lock_acquire" in aot.generate(src)
 
 
 def test_the_exception_header_is_one_flag():
