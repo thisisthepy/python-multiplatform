@@ -87,6 +87,7 @@ class AllocPlan:
     sites: list[AllocSite] = field(default_factory=list)
     regions: dict[tuple[str, str], RegionInfo] = field(default_factory=dict)
     region_reasons: dict[tuple[str, str], str] = field(default_factory=dict)
+    shared_classes: frozenset[str] = frozenset()      # tier T1b: a class with a site shared between threads: heap-rc only
 
     def is_virtual(self, fn_name: str, local_name: str) -> bool:
         return (fn_name, local_name) in self.virtual_locals
@@ -359,9 +360,11 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
     return None
 
 
-def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan:
-    """Analyze every `ir.New` site in `module` and return an `AllocPlan`."""
-    plan = AllocPlan()
+def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
+                  shared_classes: frozenset[str] = frozenset()) -> AllocPlan:
+    """Analyze every `ir.New` site in `module` and return an `AllocPlan`. `shared_classes` (tier T1b, design 4.4.1): classes
+    with an object shared between threads: such a site is `heap-rc`, never virtual or region."""
+    plan = AllocPlan(shared_classes=shared_classes)
     if not class_analysis.classes:
         return plan
 
@@ -423,6 +426,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                     reason = f"unknown class: {cls_name}"
                 elif class_analysis.classes[cls_name].is_exc:
                     reason = "exception object"                 # tier S3d: counted, released through its own destructor
+                elif cls_name in shared_classes:
+                    reason = "shared between threads (T1b)"
                 elif class_analysis.classes[cls_name].native:
                     reason = "thread object"                    # tier T1a: the runtime holds it (a Lock, a Thread, a carrier)
                 elif f"{cls_name}.__del__" in funcs_by_name:
@@ -624,6 +629,8 @@ class _RegionAnalysis:
             return f"unknown class: {cls}"
         if f"{cls}.__del__" in self.funcs:
             return "class defines __del__"
+        if cls in self.plan.shared_classes:
+            return "shared between threads (T1b)"
         if _has_list_field(self.ca, cls):
             return "class holds a list (tier S2a)"
         if cls not in self.plan.init_maps:

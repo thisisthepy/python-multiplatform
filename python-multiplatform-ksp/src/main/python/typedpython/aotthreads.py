@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ast
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 LOCK = "_tp_Lock"
 THREAD = "_tp_Thread"
@@ -70,6 +70,7 @@ class Site:
     target: str
     name: str | None
     daemon: bool
+    slots: dict[int, str] = field(default_factory=dict)     # T1b: argument index -> the module slot passed implicitly
 
     @property
     def bind(self) -> str:
@@ -171,6 +172,32 @@ class _Sites(ast.NodeTransformer):
         finally:
             self.pre = saved
 
+    def visit_With(self, node: ast.With):
+        """T1b: `with lock:` is `_l = lock; _l.acquire(); try: body finally: _l.release()` (4.4.1; CPython's `Lock.__enter__`
+        returns True and `__exit__` returns None, so nothing is suppressed). `with a, b:` is `with a: with b:`. The hidden
+        name is annotated `Lock`, so a context expression of another type is a type error of the front end."""
+        node = self.generic_visit(node)                  # type: ignore[assignment]
+        body: list[ast.stmt] = list(node.body)           # type: ignore[attr-defined]
+        for item in reversed(node.items):                # type: ignore[attr-defined]
+            self.d.with_count += 1
+            h = f"_tp_w{self.d.with_count}"
+            like = node
+
+            def name(ctx: ast.expr_context) -> ast.Name:
+                return ast.Name(id=h, ctx=ctx)
+
+            def method(attr: str) -> ast.Call:
+                return ast.Call(func=ast.Attribute(value=name(ast.Load()), attr=attr, ctx=ast.Load()), args=[], keywords=[])
+            hold = ast.AnnAssign(target=name(ast.Store()), annotation=ast.Name(id=LOCK, ctx=ast.Load()),
+                                 value=item.context_expr, simple=1)
+            if item.optional_vars is not None:
+                enter: ast.stmt = ast.Assign(targets=[item.optional_vars], value=method("acquire"))
+            else:
+                enter = ast.Expr(value=method("acquire"))
+            leave = ast.Try(body=body, handlers=[], orelse=[], finalbody=[ast.Expr(value=method("release"))])
+            body = [_at_loc(x, like) for x in (hold, enter, leave)]       # type: ignore[misc]
+        return body
+
     def visit_Expr(self, node: ast.Expr):
         """`threading.Thread(...).start()` as a statement: the handle is held in a hidden local first (a method is called on
         a name or a field, not on the result of a call)."""
@@ -271,6 +298,8 @@ class _Desugar:
                             self.user_members.add(n.attr)
         self.defs: list[ast.stmt] = []
         self.pre: list[ast.stmt] = []
+        self.with_count = 0
+        self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
 
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
         line = node if isinstance(node, int) else getattr(node, "lineno", 1)
@@ -312,6 +341,129 @@ class _Desugar:
                 body.append(s)
         self.tree.body = body
         return first
+
+    # -- T1b: single-assignment module slots
+
+    def slot_ann(self, s: ast.stmt) -> tuple[str, ast.expr] | None:
+        """(name, annotation) when `s` is a module slot: `X: T = <expr>` of a container or instance type, or `X = Lock()`."""
+        if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is not None:
+            if isinstance(s.value, ast.Constant) or ast.unparse(s.annotation) in ("int", "float", "bool", "str"):
+                return None
+            return s.target.id, s.annotation
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) \
+                and isinstance(s.value, ast.Call) and self.callee(s.value.func) == "Lock":
+            return s.targets[0].id, ast.Name(id=LOCK, ctx=ast.Load())
+        return None
+
+    def slots(self) -> None:
+        """A module-level `name: T = <expression>` of container, instance or Lock type is evaluated once, at the top of the
+        entry block, and never rebound. Each function that reads it (directly or through a call, or by starting a thread
+        whose target does) takes it as an extra trailing parameter of the same name and every call passes it on, so the
+        existing typed machinery (parameters, borrowing, counts) carries it and the escape analysis sees where it goes."""
+        tree = self.tree
+        slot: dict[str, tuple[ast.stmt, ast.expr]] = {}
+        order: list[str] = []
+        for s in tree.body:
+            got = self.slot_ann(s)
+            if got is not None:
+                if got[0] in slot or got[0] in self.fns or got[0] in self.classes:
+                    self.refuse(s, "aot/global", got[0], f"the module slot `{got[0]}` is assigned twice: a slot is assigned once")
+                    continue
+                slot[got[0]] = (s, got[1])
+                order.append(got[0])
+        if not slot:
+            return
+        direct: dict[str, set[str]] = {}
+        calls: dict[str, set[str]] = {}
+        for fname, f in self.fns.items():
+            params = {a.arg for a in f.args.args}
+            stored = {n.id for n in ast.walk(f) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            for n in ast.walk(f):
+                if isinstance(n, ast.Global) and any(x in slot for x in n.names):
+                    self.refuse(n, "aot/global", ", ".join(n.names), "a module slot is never rebound (`global` is refused): "
+                                "keep a changing value inside the list or the instance it holds")
+            direct[fname] = {n.id for n in ast.walk(f) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                             and n.id in slot and n.id not in params and n.id not in stored}
+            c: set[str] = set()
+            for n in ast.walk(f):
+                if isinstance(n, ast.Call):
+                    if isinstance(n.func, ast.Name) and n.func.id in self.fns:
+                        c.add(n.func.id)
+                    if self.callee(n.func) == "Thread":
+                        for k in n.keywords:
+                            if k.arg == "target" and isinstance(k.value, ast.Name) and k.value.id in self.fns:
+                                c.add(k.value.id)
+            calls[fname] = c
+        need = {f: set(d) for f, d in direct.items()}
+        changed = True
+        while changed:
+            changed = False
+            for f, cs in calls.items():
+                for g in cs:
+                    if not need[g] <= need[f]:
+                        need[f] |= need[g]
+                        changed = True
+        for c in tree.body:
+            if isinstance(c, ast.ClassDef):
+                for n in ast.walk(c):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and (n.id in slot or (n.id in self.fns and need.get(n.id))):
+                        self.refuse(n, "aot/global", n.id, f"`{n.id}` needs a module slot, which only module-level functions "
+                                    "can read here (a method cannot take it as a parameter): pass the object in")
+        for fname, f in self.fns.items():
+            if not need[fname]:
+                continue
+            if f.args.defaults or f.args.kwonlyargs or f.args.vararg or f.args.kwarg:
+                self.refuse(f, "aot/global", fname, f"`{fname}` reads a module slot and takes a default, keyword-only, `*args` or "
+                            "`**kwargs` parameter: a slot reader takes plain positional parameters")
+                continue
+            mine = [n for n in order if n in need[fname]]
+            self.needs[fname] = mine
+            for n in mine:
+                f.args.args.append(ast.arg(arg=n, annotation=copy.deepcopy(slot[n][1])))
+        main_if = None
+        for s in tree.body:
+            if isinstance(s, ast.If) and isinstance(s.test, ast.Compare) and isinstance(s.test.left, ast.Name) \
+                    and s.test.left.id == "__name__":
+                main_if = s
+        scopes: list[list[ast.stmt]] = [f.body for f in self.fns.values()]
+        if main_if is not None:
+            scopes.append(main_if.body)
+
+        class Pass(ast.NodeTransformer):
+            def visit_Call(self_, node: ast.Call) -> ast.AST:          # noqa: N805
+                node = self_.generic_visit(node)                       # type: ignore[assignment]
+                if isinstance(node.func, ast.Name) and node.func.id in self.needs:       # type: ignore[attr-defined]
+                    if node.keywords:                                                   # type: ignore[attr-defined]
+                        self.refuse(node, "aot/global", node.func.id, "a call of a module-slot reader passes its arguments "   # type: ignore[attr-defined]
+                                    "by position")
+                    else:
+                        node.args = list(node.args) + [ast.Name(id=n, ctx=ast.Load()) for n in self.needs[node.func.id]]   # type: ignore[attr-defined]
+                return node
+
+        for body in scopes:
+            for i, st in enumerate(body):
+                body[i] = Pass().visit(st)
+        moved = [slot[n][0] for n in order]
+        tree.body = [s for s in tree.body if not any(s is m for m in moved)]
+        if main_if is not None:
+            main_if.body[0:0] = moved
+        else:
+            tree.body.extend(moved)
+
+    def start_sites(self) -> None:
+        """`Thread(...)` is started in a function or in the `if __name__ == "__main__":` block, never in a module body that
+        runs at import (4.4.1: no thread runs while an import is in progress, and every module slot is assigned first)."""
+        for s in self.tree.body:
+            if isinstance(s, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(s, ast.If) and isinstance(s.test, ast.Compare) and isinstance(s.test.left, ast.Name) \
+                    and s.test.left.id == "__name__":
+                continue
+            for n in ast.walk(s):
+                if isinstance(n, ast.Call) and self.callee(n.func) == "Thread":
+                    self.refuse(n, "aot/thread-start-site", "Thread", "a thread is created and started in a function or in "
+                                "the `if __name__ == \"__main__\":` block, not in a module body that runs at import")
+                    break
 
     # -- a Thread(...) construction
 
@@ -358,11 +510,13 @@ class _Desugar:
         else:
             self.refuse(node, "aot/thread-args", "args", "`args=` is a tuple display `(a, b)`")
             return node
-        if len(elts) != len(fa.args):
+        slots = self.needs.get(target.id, [])           # T1b: the module slots the target reads travel as extra arguments
+        if len(elts) != len(fa.args) - len(slots):
             self.refuse(node, "aot/thread-args", target.id,
                         f"`Thread(target={target.id}, args=...)` passes {len(elts)} argument(s) and `{target.id}` takes "
-                        f"{len(fa.args)} (CPython would raise TypeError in the new thread)")
+                        f"{len(fa.args) - len(slots)} (CPython would raise TypeError in the new thread)")
             return node
+        elts = elts + [ast.Name(id=n, ctx=ast.Load()) for n in slots]
         name = None
         if "name" in kw:
             v = kw["name"]
@@ -384,24 +538,19 @@ class _Desugar:
             if p.annotation is None:
                 self.refuse(node, "aot/thread-args", target.id, f"the parameter `{p.arg}` of `{target.id}` has no type annotation")
                 return node
-            ann = copy.deepcopy(p.annotation)
-            text = ast.unparse(ann)
-            if text not in _SCALARS and not self.fresh(e):
-                self.refuse(e, "aot/thread-share", p.arg,
-                            f"argument {i} of `Thread(target={target.id})` (`{p.arg}: {text}`) is not an int, float, bool, "
-                            "str, a Lock or a fresh allocation made in the call: a thread of this step shares no mutable "
-                            "object with its creator")
-                bad = True
-            anns.append(ann)
+            anns.append(copy.deepcopy(p.annotation))
         if bad:
             return node
         k = len(self.sites)
-        site = Site(k, line, target.id, name, daemon)
+        site = Site(k, line, target.id, name, daemon, {len(elts) - len(slots) + i: n for i, n in enumerate(slots)})
         self.sites.append(site)
         if any(ast.unparse(a) not in _SCALARS for a in anns):
             # a list or an instance argument is held in a name first (the AOT mode creates a list only into a name)
             held: list[ast.expr] = []
             for a, e in zip(anns, elts):
+                if isinstance(e, (ast.Name, ast.Constant)):
+                    held.append(e)
+                    continue
                 self.hidden_names += 1
                 h = f"_tp_a{self.hidden_names}"
                 self.pre.append(_at_loc(ast.AnnAssign(target=ast.Name(id=h, ctx=ast.Store()), annotation=copy.deepcopy(a),
@@ -439,6 +588,8 @@ class _Desugar:
             self.refuse(first, "aot/thread-platform", "threading",
                         f"`threading` is not available for the target `{target}` (no thread primitive)")
             return first
+        self.start_sites()
+        self.slots()
         self.tree.body = _Names(self).visit(self.tree) .body                          # type: ignore[attr-defined]
         self.tree.body = _Sites(self).visit(self.tree).body                           # type: ignore[attr-defined]
         return first

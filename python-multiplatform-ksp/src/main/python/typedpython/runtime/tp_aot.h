@@ -118,6 +118,101 @@ typedef int64_t tpa_rc_t;
 #define TPA_RC_LOAD(l) ((l)->rc)
 #endif
 
+/* Tier T1b (design 4.4.1, agent proposal, not owner-confirmed): the locks and field accesses of objects shared between
+ * threads. Only a program the thread-escape analysis found a shared container or instance in defines TPA_SHARED, so every
+ * other program (and a library build) is byte for byte what it was.
+ *
+ * Stripe locks. One spin lock guards the content of a container (a growable list's length and items) or the mutable
+ * reference fields of an instance. The word is not in the object (no layout, no library ABI change) but in a table of
+ * TPA_STRIPES flags chosen by the object's address. The rules that make this safe (design L1 to L3): (L1) a stripe lock is
+ * a leaf: the code between lock and unlock reads or writes the object's memory, retains or releases a counted value
+ * and calls the allocator, takes no other stripe lock (an operation touches one object), no program Lock, blocks on nothing
+ * and runs no program code, so the wait for a stripe is bounded by a critical section of runtime C; (L2) an operation that
+ * can raise decides under the lock and raises after the unlock; (L3) no callback exists under a lock (the keys and hashes are
+ * those of the provided types). Two unrelated objects on one stripe only wait for each other, never deadlock. The flag is
+ * acquired with an exchange (acquire order) and released with a store (release order); a waiter pauses the CPU and yields its
+ * time slice after 64 failed tries. */
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+#define TPA_STRIPES 64
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef volatile long tpa_stripe_t;
+#define TPA__STRIPE_TRY(f) (_InterlockedExchange((f), 1) == 0)
+#define TPA__STRIPE_CLEAR(f) ((void)_InterlockedExchange((f), 0))
+#if defined(_M_ARM64)
+#define TPA__STRIPE_RELAX() __yield()
+#else
+#define TPA__STRIPE_RELAX() _mm_pause()
+#endif
+#define TPA__STRIPE_YIELD() ((void)0)
+#else
+typedef _Atomic int tpa_stripe_t;
+#define TPA__STRIPE_TRY(f) (atomic_exchange_explicit((f), 1, memory_order_acquire) == 0)
+#define TPA__STRIPE_CLEAR(f) atomic_store_explicit((f), 0, memory_order_release)
+#if defined(__x86_64__) || defined(__i386__)
+#define TPA__STRIPE_RELAX() __asm__ volatile("pause")
+#elif defined(__aarch64__)
+#define TPA__STRIPE_RELAX() __asm__ volatile("yield" ::: "memory")
+#else
+#define TPA__STRIPE_RELAX() ((void)0)
+#endif
+#define TPA__STRIPE_YIELD() ((void)sched_yield())
+#endif
+typedef struct { tpa_stripe_t flag; char pad[60]; } tpa_stripe_slot;     /* one cache line each */
+static tpa_stripe_slot tpa__stripes[TPA_STRIPES];
+
+static inline tpa_stripe_t *tpa__stripe_of(const void *p)
+{
+    return &tpa__stripes[((uintptr_t)p >> 4) % TPA_STRIPES].flag;
+}
+
+static inline void tpa_lock_obj(const void *p)
+{
+    tpa_stripe_t *f = tpa__stripe_of(p);
+    unsigned spins = 0;
+    while (!TPA__STRIPE_TRY(f)) {
+        TPA__STRIPE_RELAX();
+        if (++spins >= 64u) {
+            TPA__STRIPE_YIELD();
+            spins = 0;
+        }
+    }
+}
+
+static inline void tpa_unlock_obj(const void *p)
+{
+    TPA__STRIPE_CLEAR(tpa__stripe_of(p));
+}
+
+/* Scalar fields of a shared instance and the length of a shared list: relaxed atomic loads and stores (a racing reader sees
+ * the old or the new value, never a torn one, and the C program has no data race the compiler may exploit). */
+#if defined(_MSC_VER) && !defined(__clang__)      /* x86-64 and ARM64 loads and stores of one aligned word are single instructions */
+static inline int64_t tpa_fld_ld_i64(const int64_t *p) { return *(const volatile int64_t *)p; }
+static inline void tpa_fld_st_i64(int64_t *p, int64_t v) { *(volatile int64_t *)p = v; }
+static inline uint8_t tpa_fld_ld_u8(const uint8_t *p) { return *(const volatile uint8_t *)p; }
+static inline void tpa_fld_st_u8(uint8_t *p, uint8_t v) { *(volatile uint8_t *)p = v; }
+static inline double tpa_fld_ld_f64(const double *p) { return *(const volatile double *)p; }
+static inline void tpa_fld_st_f64(double *p, double v) { *(volatile double *)p = v; }
+#else
+static inline int64_t tpa_fld_ld_i64(const int64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void tpa_fld_st_i64(int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline uint8_t tpa_fld_ld_u8(const uint8_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void tpa_fld_st_u8(uint8_t *p, uint8_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline double tpa_fld_ld_f64(const double *p)
+{
+    int64_t w = __atomic_load_n((const int64_t *)(const void *)p, __ATOMIC_RELAXED);
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d;
+}
+static inline void tpa_fld_st_f64(double *p, double v)
+{
+    int64_t w;
+    memcpy(&w, &v, sizeof w);
+    __atomic_store_n((int64_t *)(void *)p, w, __ATOMIC_RELAXED);
+}
+#endif
+#endif
+
 #if defined(TPA_LIBRARY)
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define TPA_EXPORT __declspec(dllexport)

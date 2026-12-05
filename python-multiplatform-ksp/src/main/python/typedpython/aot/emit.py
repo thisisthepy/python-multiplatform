@@ -55,6 +55,7 @@ import re
 from typedpython import ir, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
+from typedpython.aot import escape as escape_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -271,7 +272,13 @@ class _Gen:
         class_lines = {c.name: c.lineno for c in program.classes}
         self.cls_analysis = classes_mod.analyze_classes(module, program.rel, class_lines, tagged_fields)
         self.findings.extend(self.cls_analysis.findings)
-        self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(module, self.cls_analysis)
+        # tier T1b: the thread-escape analysis (aot/escape.py): which sites, and so which variables, may be shared
+        self.escape = escape_mod.analyze(program.tree, program.threads) if self.threaded else escape_mod.Result()
+        self.shared_classes = escape_mod.shared_classes(self.escape)
+        self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
+            module, self.cls_analysis, self.shared_classes)
+        self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
+        self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
 
     def cls_ptr(self, cls: str) -> str:
         return f"tpa_cls_{mangle(cls)} *"
@@ -322,49 +329,58 @@ class _Gen:
         return dict(getattr(self.program, "threads", {}) or {})
 
     def thread_carrier_findings(self) -> list[Finding]:
-        """What may cross a thread boundary in T1a (no shared mutable data): scalars, strs, Locks and a fresh container or
-        instance whose content is scalars and strs only. Anything else is `aot/thread-share`; a cyclic-capable class is
-        `aot/thread-cycle` (the collector is per thread)."""
+        """What may be shared between threads (tier T1b, design 4.4.1): a shared dict or set is T1c, an instance of a
+        cyclic-capable class is `aot/thread-cycle` (the collector belongs to one thread), an instance of a class with a
+        `__del__` would run it on whichever thread drops the last reference, and a variable that may hold a shared container
+        of a kind without a lock (a list of instances, dicts, lists of lists) is `aot/thread-share`."""
         out: list[Finding] = []
+        esc = self.escape
+        if not esc.threads:
+            return out
         classes = {c.name: c for c in self.module.classes}
-        flat = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES, Type.F64_ARRAY, Type.I64_ARRAY,
-                Type.BOOL_ARRAY, Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)
-
-        def ok(fd: ir.FieldDecl, depth: int) -> str | None:
-            if fd.type in flat:
-                return None
-            if fd.type is Type.DICT:
-                return None if fd.kinds is not None and not isinstance(fd.kinds[1], tuple) else "a dict that holds a dict"
-            if fd.type is Type.OBJ and fd.cls is not None:
-                c = classes.get(fd.cls)
-                if c is not None and c.native == "lock":
-                    return None
-                if c is None or c.native or depth > 0:
-                    return f"an instance of `{fd.cls}`"
-                if self.cls_analysis.is_cyclic(fd.cls):
-                    return f"cyclic"
-                for g in c.field_decls:
-                    if g.type not in (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES):
-                        return f"an instance of `{fd.cls}` holding a field `{g.name}` that is not an int, float, bool or str"
-                return None
-            return f"a value of the type {fd.type.value}"
-
-        for site in self.sites_by_bind.values():
-            c = classes.get(site.carrier)                           # type: ignore[attr-defined]
-            if c is None:
+        for site in esc.sites:
+            if site.id not in esc.shared or (site.cls or "").startswith("_tp_"):
                 continue
-            for i, fd in enumerate(c.field_decls):
-                why = ok(fd, 0)
-                if why == "cyclic":
-                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-cycle",     # type: ignore[attr-defined]
-                                       fd.cls or fd.name, f"argument {i} of the thread started for `{site.target}` is an "  # type: ignore[attr-defined]
-                                       f"instance of the cyclic-capable class `{fd.cls}`: the cycle collector belongs to one "
-                                       "thread, so such an object cannot be handed to another", None))
-                elif why is not None:
-                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", fd.name,    # type: ignore[attr-defined]
-                                       f"argument {i} of the thread started for `{site.target}` is {why}: a thread of this "  # type: ignore[attr-defined]
-                                       "step shares no mutable object with its creator (ints, floats, bools, strs, Locks "
-                                       "and fresh containers of those)", None))
+            why = esc.shared[site.id]
+            if site.kind in ("dict", "set"):
+                out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.target or site.kind,
+                                   f"a {site.kind} shared between threads ({why}): shared dicts and sets are tier T1c, not "
+                                   "provided yet (keep one in a single thread, or share a list or an instance)", None))
+            elif site.kind == "inst" and site.cls in classes:
+                if self.cls_analysis.is_cyclic(site.cls):
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-cycle", site.cls,
+                                       f"an instance of the cyclic-capable class `{site.cls}` is shared between threads "
+                                       f"({why}): the cycle collector belongs to one thread, so such an object cannot be "
+                                       "handed to another (pass a plain acyclic value, or an id)", None))
+                elif f"{site.cls}.__del__" in self.fns:
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.cls,
+                                       f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
+                                       f"({why}): the destructor would run on whichever thread drops the last reference",
+                                       None))
+        if "int" in self.grown:
+            out.append(Finding(self.program.rel, 1, "error", None, "aot/thread-share", "list[int]",
+                               "a list[int] that may hold a big int and changes length is not available in a program with "
+                               "threads yet (its items are in a block a growth moves, and only the raw `list[int]` has the "
+                               "locked growth of tier T1b): keep the values inside 64 bits, or fix the length", None))
+        unlocked = (Type.OBJ_LIST, Type.DICT_LIST, Type.DICT, *ir.LIST_LISTS)
+        for f in self.fns.values():
+            types = {p.name: p.type for p in f.params if isinstance(p, (ir.Param, ir.ArrayParam))}
+            types.update(f.locals)
+            for name, t in types.items():
+                if t in unlocked and esc.shared_var(f.name, name) and not name.startswith("_tp_"):
+                    line = getattr(f, "source_line", 1)
+                    out.append(Finding(self.program.rel, line, "error", None, "aot/thread-share", name,
+                                       f"`{name}` ({t.value}) may be shared between threads, and a container of that kind has "
+                                       "no lock yet (shared lists of int, float, bool, str and instances' fields are provided; "
+                                       "lists of lists, of instances and dicts are tier T1c)", None))
+        for c in self.module.classes:
+            if c.name not in self.shared_classes:
+                continue
+            for fd in c.field_decls:
+                if fd.type in unlocked:
+                    out.append(Finding(self.program.rel, {k.name: k.lineno for k in self.program.classes}.get(c.name, 1), "error", None, "aot/thread-share", fd.name,
+                                       f"the field `{c.name}.{fd.name}` ({fd.type.value}) is reachable from another thread, "
+                                       "and a container of that kind has no lock yet (tier T1c)", None))
         return out
 
     def thread_trampolines(self) -> list[str]:
@@ -375,6 +391,39 @@ class _Gen:
             out.append(f"static int tpa_thr_run_{mc}(void *c) {{ return tpf_{mangle(site.carrier + '.run')}"     # type: ignore[attr-defined]
                        f"((tpa_cls_{mc} *)c); }}")
             out.append(f"static void tpa_thr_drop_{mc}(void *c) {{ tpa_cls_{mc}_release((tpa_cls_{mc} *)c); }}")
+        return out
+
+    # -- tier T1b: the locked helpers of a raw list shared between threads
+
+    def shared_helpers(self) -> list[str]:
+        """The wrappers of a raw list kind (`i64`, `f64`) that run one operation under the object's stripe lock (tp_aot.h):
+        an element read and store with the bounds decided under the lock and the IndexError raised after it, `append` and `pop`
+        (which may move the items), the length, and a copy for `print`."""
+        out: list[str] = []
+        for k, (lt, et) in (("i64", ("tpa_i64_list", "int64_t")), ("f64", ("tpa_f64_list", "double"))):
+            if k not in self.shared_raw:
+                continue
+            out += [
+                f"static int tpa_s_{k}_get({lt} *l, int64_t i, {et} *out)",
+                "{", "    int ok = 1;", "    tpa_lock_obj(l);", "    if (i < 0) { i += l->len; }",
+                "    if (i < 0 || i >= l->len) { ok = 0; } else { *out = l->d[i]; }", "    tpa_unlock_obj(l);",
+                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list index out of range");', "}",
+                f"static int tpa_s_{k}_set({lt} *l, int64_t i, {et} v)",
+                "{", "    int ok = 1;", "    tpa_lock_obj(l);", "    if (i < 0) { i += l->len; }",
+                "    if (i < 0 || i >= l->len) { ok = 0; } else { l->d[i] = v; }", "    tpa_unlock_obj(l);",
+                '    return ok ? 0 : tpa_raise(TPA_IndexError, "list assignment index out of range");', "}",
+                f"static int tpa_s_{k}_append({lt} *l, {et} v)",
+                "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_append(l, v);", "    tpa_unlock_obj(l);",
+                "    return r;", "}",
+                f"static int tpa_s_{k}_pop({lt} *l, int has, int64_t idx, {et} *out)",
+                "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_pop(l, has, idx, out);", "    tpa_unlock_obj(l);",
+                "    return r;", "}",
+                f"static int tpa_s_{k}_copy({lt} *l, {lt} **out)",
+                "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_copy(l, out);", "    tpa_unlock_obj(l);",
+                "    return r;", "}",
+                f"static int64_t tpa_s_{k}_len({lt} *l)",
+                "{", "    int64_t n;", "    tpa_lock_obj(l);", "    n = l->len;", "    tpa_unlock_obj(l);", "    return n;", "}",
+            ]
         return out
 
     # -- tier S1 (PR-S1a): str literals
@@ -1031,6 +1080,35 @@ class _Fn:
                         and not self.is_region_local(v.obj.name)):
                     out.add(s.target)
         return out
+
+    # -- tier T1b: shared operands
+
+    def shared_name(self, name: str) -> bool:
+        """May the variable `name` hold an object shared between threads? (False in a program without threads.)"""
+        return self.g.threaded and self.g.escape.shared_var(self.f.name, name)
+
+    def shared_expr(self, e: ir.Expr) -> bool:
+        """The same for an expression: a local by its name, anything else (a field read, a call) conservatively when its
+        class may be shared."""
+        if not self.g.threaded:
+            return False
+        if isinstance(e, ir.Local):
+            return self.shared_name(e.name)
+        return True
+
+    def shared_raw_list(self, name: str) -> str | None:
+        """The raw kind ("i64" or "f64") when `name` is a raw list that may be shared, else None."""
+        if not self.shared_name(name):
+            return None
+        t = self.types.get(name)
+        if t not in LIST:
+            return None
+        kind = self.kind(name)
+        if kind == "int":
+            return None                       # a big-capable list: its own helpers lock (tp_aot_int.h)
+        self.g.shared_raw.add(kind)
+        self.g.uses_shared = True
+        return kind
 
     # -- PR-O2b scope regions
 
@@ -2220,10 +2298,42 @@ class _Fn:
 
     # -- expressions
 
+    # tier T1b: the list operations that take no lock yet. On a raw list that may be shared they are refused (an element read
+    # and store, `len`, `append`, `pop` and `print` of the list are provided).
+    _UNLOCKED = ("ListInsert", "ListExtend", "ListClear", "ListSort", "ListSortKeyed", "ListReverse", "ListSearch",
+                 "ListRemove", "ListConcat", "ListRepeat", "ListSlice", "ListDelete", "ListSetSlice", "ListCompare")
+
+    def refuse_shared_op(self, n: object) -> bool:
+        """True (and a finding) when `n` is a list operation without a lock applied to a raw list that may be shared."""
+        if not self.g.threaded or type(n).__name__ not in self._UNLOCKED:
+            return False
+        names: list[str] = []
+        for attr in ("array", "other", "left", "right", "src"):
+            v = getattr(n, attr, None)
+            if isinstance(v, str):
+                names.append(v)
+        for attr in ("arrays", "keys"):
+            v = getattr(n, attr, None)
+            if isinstance(v, tuple):
+                names += [x for x in v if isinstance(x, str)]
+        for nm in names:
+            if self.types.get(nm) in LIST and self.shared_name(nm) and self.kind(nm) != "int":
+                what = {"ListInsert": "insert", "ListExtend": "extend / +=", "ListClear": "clear", "ListSort": "sort",
+                        "ListSortKeyed": "sort(key=)", "ListReverse": "reverse", "ListSearch": "index / count / in",
+                        "ListRemove": "remove", "ListConcat": "+", "ListRepeat": "*", "ListSlice": "a slice",
+                        "ListDelete": "del", "ListSetSlice": "a slice store", "ListCompare": "== / <"}[type(n).__name__]
+                self.bad("aot/thread-share", nm, f"`{what}` on `{nm}`, a list that may be shared between threads, is not provided "
+                         "yet (a shared list takes an element read and store, `len`, `append`, `pop` and `print`; the rest is "
+                         "tier T1c): copy it into a list of the thread first, or guard the work with a Lock and a local copy")
+                return True
+        return False
+
     def ev(self, e: ir.Expr) -> str:
         m = getattr(self, "ev_" + type(e).__name__, None)
         if m is None:
             return self.node_error(e)
+        if self.refuse_shared_op(e):
+            return "0"
         return m(e)
 
     def node_error(self, e: object) -> str:
@@ -2263,6 +2373,16 @@ class _Fn:
         right = self.ev(e.right)
         return f"({left} != {right})" if e.negate else f"({left} == {right})"
 
+    def fld_guard(self, obj_e: ir.Expr, cls: str, obj: str, fd: ir.FieldDecl) -> tuple[str, str]:
+        """Tier T1b: the lock and unlock statements (empty text when none is needed) around the read or the write of a field
+        whose object may be shared between threads: a mutable reference field (a load that retains, a store that exchanges
+        and releases) is guarded by the object's stripe lock, a scalar field by relaxed atomic accesses (the empty text
+        here, the caller picks the atomic form). A field no thread can reach is not touched."""
+        if cls not in self.g.shared_classes or not self.shared_expr(obj_e):
+            return "", ""
+        self.g.uses_shared = True
+        return f"tpa_lock_obj({obj}); ", f" tpa_unlock_obj({obj});"
+
     def ev_FieldGet(self, e: ir.FieldGet) -> str:
         fd = self.g.cls_analysis.field_map.get((e.cls, e.field))
         if fd is None:
@@ -2300,31 +2420,36 @@ class _Fn:
         region_obj = self.expr_region_cls(e.obj) is not None      # PR-O2b: the object lives in a region
         obj = self.ev(e.obj)
         mf = mangle(e.field)
+        lk, ul = self.fld_guard(e.obj, e.cls, obj, fd)               # tier T1b: a field of an object that may be shared
         if fd.type in (Type.F64, Type.BOOL):
+            if lk:
+                return f"{'tpa_fld_ld_f64' if fd.type is Type.F64 else 'tpa_fld_ld_u8'}(&{obj}->f_{mf})"
             return f"({obj}->f_{mf})"
         if fd.type is Type.I64:
             if self.g.reps.field(e.cls, e.field) == TAGGED:
                 t = self.tslot()
-                self.emit(f"tpa_int_set(&{t}, {obj}->f_{mf});")
+                self.emit(f"{lk}tpa_int_set(&{t}, {obj}->f_{mf});{ul}")
                 return t
+            if lk:
+                return f"tpa_fld_ld_i64(&{obj}->f_{mf})"
             return f"({obj}->f_{mf})"
         if fd.type is Type.OBJ_LIST:
             # tier S2a: a list field is never immutable (review B4/S1): the list is held by a counted slot while it is
             # in use, so a call that rebinds the field cannot free it under the expression
             t = self.olslot()
-            self.emit(f"tpa_obj_list_set(&{t}, {obj}->f_{mf});")
+            self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
         if fd.type is Type.DICT:
             t = self.dslot()                               # tier S2b: held as a list field is, for the same reason
-            self.emit(f"tpa_dict_set(&{t}, {obj}->f_{mf});")
+            self.emit(f"{lk}tpa_dict_set(&{t}, {obj}->f_{mf});{ul}")
             return t
         if fd.type is Type.DICT_LIST:
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
-            self.emit(f"tpa_obj_list_set(&{t}, {obj}->f_{mf});")
+            self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
         if fd.type is Type.STR_LIST:
             t = self.lslot()                               # #443 S2: a list of str, held as a list field is
-            self.emit(f"tpa_str_list_set(&{t}, {obj}->f_{mf});")
+            self.emit(f"{lk}tpa_str_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             # a field that may be rebound while the value is in use is held by a slot; an immutable field of an
@@ -2333,7 +2458,7 @@ class _Fn:
                     and isinstance(e.obj, ir.Local) and e.obj.name not in self.assigned):
                 return f"({obj}->f_{mf})"
             t = self.pslot()
-            self.emit(f"tpa_str_set(&{t}, {obj}->f_{mf});")
+            self.emit(f"{lk}tpa_str_set(&{t}, {obj}->f_{mf});{ul}")
             return t
         if fd.type in LIST:
             kind = "f64" if fd.type is Type.F64_ARRAY else (
@@ -2343,7 +2468,7 @@ class _Fn:
                 return f"({obj}->f_{mf})"
             t = self.tmp(list_ptr(kind), "NULL")
             self.list_slots.append((kind, t))
-            self.emit(f"{lfn(kind, 'release')}({t}); {t} = {obj}->f_{mf}; {lfn(kind, 'retain')}({t});")
+            self.emit(f"{lk}{lfn(kind, 'release')}({t}); {t} = {obj}->f_{mf}; {lfn(kind, 'retain')}({t});{ul}")
             return t
         assert fd.cls is not None
         if region_obj:
@@ -2352,7 +2477,7 @@ class _Fn:
             # an owned heap object held by a region object: a mutable field, retained into a temporary
             t = self.oslot(fd.cls)
             mc = mangle(fd.cls)
-            self.emit(f"tpa_cls_{mc}_release({t}); {t} = {obj}->f_{mf}; tpa_cls_{mc}_retain({t});")
+            self.emit(f"{lk}tpa_cls_{mc}_release({t}); {t} = {obj}->f_{mf}; tpa_cls_{mc}_retain({t});{ul}")
             return t
         if (self.g.cls_analysis.field_elidable(e.cls, e.field)
                 and isinstance(e.obj, ir.Local) and e.obj.name not in self.assigned):
@@ -2361,7 +2486,7 @@ class _Fn:
         # temporary (elision conditions 3 and 4).
         t = self.oslot(fd.cls)
         mc = mangle(fd.cls)
-        self.emit(f"tpa_cls_{mc}_release({t}); {t} = {obj}->f_{mf}; tpa_cls_{mc}_retain({t});")
+        self.emit(f"{lk}tpa_cls_{mc}_release({t}); {t} = {obj}->f_{mf}; tpa_cls_{mc}_retain({t});{ul}")
         return t
 
     def ev_New(self, e: ir.New) -> str:
@@ -2705,6 +2830,10 @@ class _Fn:
         found = self.list_of(e.array, "len()")
         if not found:
             return "0"
+        if self.kind(e.array) in self.g.grown and self.shared_raw_list(e.array):
+            t = self.tmp("int64_t")                           # tier T1b: the length of a shared list, read under its lock
+            self.emit(f"{t} = tpa_s_{self.kind(e.array)}_len({found[0]});")
+            return t
         if self.kind(e.array) in self.g.grown:
             # tier S2a: a length that can change is read here, in evaluation order (`print(len(a), a.pop())` prints
             # the length before the pop), as an element read is
@@ -2725,6 +2854,14 @@ class _Fn:
             return self.index_big(e, arr, idx)
         elem = LIST[t][1]
         out = self.tmp(elem)
+        shared = self.shared_raw_list(e.array)
+        if shared:                                            # tier T1b: bounds and read under the list's lock
+            at = idx
+            if self.rep(e.index) == TAGGED:
+                at = self.tmp("int64_t")
+                self.emit(f"if (tpa_int_to_index({idx}, &{at})) {self.fail()}")
+            self.emit(f"if (tpa_s_{shared}_get({arr}, {at}, &{out})) {self.fail()}")
+            return out
         if self.rep(e.index) == TAGGED:
             # an index that fits is used with the usual check; one that does not raises the reference's IndexError
             slot = self.tmp("int64_t")
@@ -3214,6 +3351,8 @@ class _Fn:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
             return
+        if self.refuse_shared_op(s):
+            return
         if isinstance(s, _LOOPS):
             self.scopes.append(("loop", None))
             try:
@@ -3508,34 +3647,42 @@ class _Fn:
         region_obj = self.expr_region_cls(s.obj) is not None      # as ev_FieldGet: a region object, however it is named
         if isinstance(s.obj, ir.Local) and self.is_virtual(s.obj.name):
             lval = self.vfield(s.obj.name, s.field)
+            lk = ul = ""
         else:
             obj = self.ev(s.obj)
             lval = f"{obj}->f_{mangle(s.field)}"
+            lk, ul = self.fld_guard(s.obj, s.cls, obj, fd)         # tier T1b
         if fd.type in (Type.F64, Type.BOOL):
             val = self.ev(s.value)
-            self.emit(f"{lval} = {val};")
+            if lk:
+                self.emit(f"{'tpa_fld_st_f64' if fd.type is Type.F64 else 'tpa_fld_st_u8'}(&{lval}, {val});")
+            else:
+                self.emit(f"{lval} = {val};")
         elif fd.type is Type.I64:
             if self.g.reps.field(s.cls, s.field) == TAGGED:
                 val = self.tagged(s.value)
-                self.emit(f"tpa_int_set(&{lval}, {val});")
+                self.emit(f"{lk}tpa_int_set(&{lval}, {val});{ul}")
             else:
                 val = self.ev(s.value)
-                self.emit(f"{lval} = {val};")
+                if lk:
+                    self.emit(f"tpa_fld_st_i64(&{lval}, {val});")
+                else:
+                    self.emit(f"{lval} = {val};")
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             val = self.ev(s.value) if fd.type is Type.STR_OPT else self.str_value(s.value, f"the value stored into .{s.field}")
-            self.emit(f"tpa_str_set(&{lval}, {val});")         # the new reference is held before the old is released
+            self.emit(f"{lk}tpa_str_set(&{lval}, {val});{ul}")         # the new reference is held before the old is released
         elif fd.type is Type.OBJ_LIST:
             val = self.ev(s.value)
-            self.emit(f"tpa_obj_list_set(&{lval}, {val});")    # tier S2a (the new reference first)
+            self.emit(f"{lk}tpa_obj_list_set(&{lval}, {val});{ul}")    # tier S2a (the new reference first)
         elif fd.type is Type.DICT:
             val = self.ev(s.value)
-            self.emit(f"tpa_dict_set(&{lval}, {val});")        # tier S2b (the new reference first)
+            self.emit(f"{lk}tpa_dict_set(&{lval}, {val});{ul}")        # tier S2b (the new reference first)
         elif fd.type is Type.DICT_LIST:
             val = self.ev(s.value)
-            self.emit(f"tpa_obj_list_set(&{lval}, {val});")    # tier S2b (the new reference first)
+            self.emit(f"{lk}tpa_obj_list_set(&{lval}, {val});{ul}")    # tier S2b (the new reference first)
         elif fd.type is Type.STR_LIST:
             val = self.ev(s.value)
-            self.emit(f"tpa_str_list_set(&{lval}, {val});")    # #443 S2 (the new reference first)
+            self.emit(f"{lk}tpa_str_list_set(&{lval}, {val});{ul}")    # #443 S2 (the new reference first)
         elif fd.type in LIST:
             kind = "f64" if fd.type is Type.F64_ARRAY else (
                 "int" if self.g.reps.field_list_big(s.cls, s.field) else "i64")
@@ -3546,8 +3693,7 @@ class _Fn:
                 self.bind_kind = None
             if not owned:
                 self.emit(f"{lfn(kind, 'retain')}({val});")
-            self.emit(f"{lfn(kind, 'release')}({lval});")
-            self.emit(f"{lval} = {val};")
+            self.emit(f"{lk}{lfn(kind, 'release')}({lval}); {lval} = {val};{ul}")
         else:
             assert fd.cls is not None
             mc = mangle(fd.cls)
@@ -3562,8 +3708,7 @@ class _Fn:
             tmp = self.tmp(self.g.cls_ptr(fd.cls), "NULL")
             self.emit(f"{tmp} = {val};")
             self.emit(f"tpa_cls_{mc}_retain({tmp});")
-            self.emit(f"tpa_cls_{mc}_release({lval});")
-            self.emit(f"{lval} = {tmp};")
+            self.emit(f"{lk}tpa_cls_{mc}_release({lval}); {lval} = {tmp};{ul}")
 
     def st_StoreIndex(self, s: ir.StoreIndex) -> None:
         """`a[i] = v`: CPython evaluates the value, then the list, then the index; an out-of-range index
@@ -3578,6 +3723,15 @@ class _Fn:
         if not big and t is Type.I64_ARRAY and s.value.type is Type.I64 and self.rep(s.value) == TAGGED:
             self.bad("aot/type", s.array, f"a TAGGED value is stored into the raw list `{s.array}` (the list "
                      "classification did not converge)")
+            return
+
+        shared = None if big else self.shared_raw_list(s.array)
+        if shared:                                            # tier T1b: bounds and store under the list's lock
+            at = idx
+            if self.rep(s.index) == TAGGED:
+                at = self.tmp("int64_t")
+                self.emit(f"if (tpa_int_to_index({idx}, &{at})) {self.fail()}")
+            self.emit(f"if (tpa_s_{shared}_set({arr}, {at}, {val})) {self.fail()}")
             return
 
         def put(at: str) -> None:
@@ -3649,6 +3803,9 @@ class _Fn:
         v = self.list_item_c(s.value, s.array)
         found = self.grow_list(s.array, "an append")
         if found is not None:
+            if self.types.get(s.array) in LIST and self.shared_raw_list(s.array):      # tier T1b: under the list's lock
+                self.emit(f"if (tpa_s_{found[1]}_append({found[0]}, {v})) {self.fail()}")
+                return
             self.emit(f"if ({self.lop(found[1], 'append')}({found[0]}, {v})) {self.fail()}")
 
     def st_ListInsert(self, s: ir.ListInsert) -> None:
@@ -3864,6 +4021,9 @@ class _Fn:
             return t
         t = (self.tslot() if kind == "int" else self.pslot() if kind == "str"
              else self.tmp("double" if kind == "f64" else "int64_t"))
+        if self.types.get(e.array) in LIST and self.shared_raw_list(e.array):          # tier T1b: under the list's lock
+            self.emit(f"if (tpa_s_{kind}_pop({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
+            return t
         self.emit(f"if ({self.lop(kind, 'pop')}({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
         return t
 
@@ -3935,6 +4095,13 @@ class _Fn:
         if found is None:
             return "NULL"
         self.g.uses_str = True
+        shared = self.shared_raw_list(e.array)
+        if shared:                                    # tier T1b: the text of a copy made under the list's lock
+            lt = LIST_C[shared]
+            c = self.tmp(f"{lt} *", "NULL")
+            self.list_slots.append((shared, c))
+            self.emit(f"if (tpa_s_{shared}_copy({found[0]}, &{c})) {self.fail()}")
+            found = (c, found[1])
         if self.types.get(e.array) is Type.BOOL_ARRAY:
             return self.pstr(f"tpa_bool_list_repr({found[0]}, @)")     # tier S2c: True / False
         if self.types.get(e.array) is Type.BYTES_LIST:
@@ -4709,6 +4876,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         # tier S2a: a list kind whose length the program changes takes the growable layout (none: the C as before)
         *[f"#define TPA_GROW_{k.upper()} 1" for k in g.grown_kinds()],
         *(["#define TPA_THREADS 1"] if g.threaded else []),          # tier T1a: a program that starts a thread counts atomically
+        *(["#define TPA_SHARED 1"] if g.threaded and g.uses_shared else []),      # tier T1b: stripe locks and field atomics
         *exc_names_defs(module, ""),
         '#include "tp_aot.h"',
     ]
@@ -4733,6 +4901,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += prototypes
     out.append("")
     out += class_ctors
+    out += g.shared_helpers()                      # tier T1b: the locked operations of a shared raw list
     out += g.thread_trampolines()
     for b in bodies:
         out += [*b, ""]

@@ -191,6 +191,20 @@ def explain_lists(entry: Path, *, exports: list[str] | None = None, prefix: str 
     return out[0]
 
 
+def explain_shared(entry: Path) -> str:
+    """The report of the thread-escape analysis (`--report`, tier T1b; agent proposal, not owner-confirmed): every allocation
+    site of a program that starts threads with `heap-rc (shared)` and the root (R1 to R4 of design 4.4.1) that made it
+    shared, `heap-rc (local)` otherwise, and a fresh argument handed to a thread (a transfer). A program without a
+    `Thread` reports `no threads`. Nothing is generated; raises AotError as `generate` does."""
+    from typedpython.aot import escape
+    from typedpython.aot import program as program_mod
+
+    program = program_mod.analyze(Path(entry))
+    if program.findings:
+        raise AotError(program.findings)
+    return escape.analyze(program.tree, program.threads).report()
+
+
 def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
     """The diagnostic of `--explain-alloc` (SPEC N-17, #493): every class allocation site in the
     program with its chosen strategy (`virtual`, `region`, `heap-rc` or `heap-gc`) and reason. Nothing is
