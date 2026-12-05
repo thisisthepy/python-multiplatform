@@ -732,7 +732,8 @@ if __name__ == "__main__":
         aot.generate(p)
     rules = {(f.rule, f.name) for f in exc.value.findings}
     assert ("aot/cycle-del", "Ring") in rules
-    assert any(r == "aot/front-end" and n == "Ring.__del__" for r, n in rules)
+    # PR-D1a: the front end now accepts `def __del__(self) -> None` in AOT, so only the cycle rule refuses the program
+    assert not any(r == "aot/front-end" and n == "Ring.__del__" for r, n in rules)
     assert not any(r == "aot/cycle-possible" for r, _ in rules)
 
 
