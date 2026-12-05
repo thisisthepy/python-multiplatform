@@ -1061,7 +1061,7 @@ def test_default_deferral_mutant_changes_the_tree_order(tmp_path: Path):
 REFUSE_EXPECTED = {
     "del-call": "aot/del-call", "del-resurrect": "aot/del-resurrect", "del-resurrect-return": "aot/del-resurrect",
     "del-field-order": "aot/del-field-order", "del-global": "aot/del-global", "del-global-main": "aot/del-global",
-    "del-exit": "aot/del-exit", "del-cycle-reach": "aot/del-cycle-reach", "del-container": "aot/del-container",
+    "del-exit": "aot/del-exit", "del-cycle-reach": "aot/del-cycle-reach",   # (a list of D: accepted since D1c)
     "del-inherit": "aot/del-inherit", "del-param-signature": "aot/parameters", "cycle-del": "aot/cycle-del",
     "del-read-after": "aot/del-statement", "del-in-loop": "aot/del-statement", "del-exc-class": "aot/exc-override",
     "del-exc-escape": "aot/exc-use",

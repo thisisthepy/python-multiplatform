@@ -2560,7 +2560,13 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
  * and list_ass_slice). `P` is the function prefix, `L` the list type, `CT` the item type, `RET` / `REL` retain and
  * release an item (nothing for a list of numbers), `RESIZE` the list's resize. The list is left whole (its length and
  * every slot) before any removed item is released, CPython's order (the S2 review, S3). */
-#define TPA__DEF_LIST_SPLICE(P, L, CT, RET, REL, RESIZE)                                           \
+#define TPA__NO_DOWN(l) 0
+#if defined(TPA_DEL_SLICE_UP)
+#define TPA__SLICE_DOWN_OK 0                    /* tests only: the mutant that releases a contiguous slice upward */
+#else
+#define TPA__SLICE_DOWN_OK 1
+#endif
+#define TPA__DEF_LIST_SPLICE(P, L, CT, RET, REL, RESIZE, DOWN)                                    \
     static TPA_UNUSED int P##delitem(L *l, int64_t i)                                             \
     {                                                                                             \
         int64_t slot, n = l->len;                                                                 \
@@ -2580,6 +2586,7 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
     {                                                                                             \
         int64_t first, by, n, k, w, len = l->len;                                                 \
         CT *gone;                                                                                 \
+        int contig = (!(has & TPA_SLICE_STEP) || step == 1) && TPA__SLICE_DOWN_OK;                 \
         if (tpa__slice(len, start, stop, step, has, &first, &by, &n)) {                           \
             return -1;                                                                            \
         }                                                                                         \
@@ -2603,8 +2610,15 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
         if (RESIZE(l, len - n)) {                                                                 \
             l->len = len - n;                                                                     \
         }                                                                                         \
-        for (k = 0; k < n; k++) {                                                                 \
-            REL(gone[k]);                                                                         \
+        if (DOWN(l) && contig) {        /* list_ass_slice: a contiguous run goes highest first */  \
+            for (k = n - 1; k >= 0; k--) {                                                        \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
+        }                                                                                         \
+        else {                                                                                    \
+            for (k = 0; k < n; k++) {                                                             \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
         }                                                                                         \
         free(gone);                                                                               \
         return 0;                                                                                 \
@@ -2670,8 +2684,15 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
                 l->d[first + k * by] = items[k];                                                  \
             }                                                                                     \
         }                                                                                         \
-        for (k = 0; k < n; k++) {                                                                 \
-            REL(gone[k]);                                                                         \
+        if (DOWN(l) && by == 1 && TPA__SLICE_DOWN_OK) {                                           \
+            for (k = n - 1; k >= 0; k--) {                                                        \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
+        }                                                                                         \
+        else {                                                                                    \
+            for (k = 0; k < n; k++) {                                                             \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
         }                                                                                         \
         free(items);                                                                              \
         free(gone);                                                                               \
@@ -2679,10 +2700,10 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
     }
 #define TPA__NO_OWN(x) ((void)(x))
 #if defined(TPA_GROW_F64)
-TPA__DEF_LIST_SPLICE(tpa_f64_, tpa_f64_list, double, TPA__NO_OWN, TPA__NO_OWN, tpa_f64__resize)
+TPA__DEF_LIST_SPLICE(tpa_f64_, tpa_f64_list, double, TPA__NO_OWN, TPA__NO_OWN, tpa_f64__resize, TPA__NO_DOWN)
 #endif
 #if defined(TPA_GROW_I64)
-TPA__DEF_LIST_SPLICE(tpa_i64_, tpa_i64_list, int64_t, TPA__NO_OWN, TPA__NO_OWN, tpa_i64__resize)
+TPA__DEF_LIST_SPLICE(tpa_i64_, tpa_i64_list, int64_t, TPA__NO_OWN, TPA__NO_OWN, tpa_i64__resize, TPA__NO_DOWN)
 #endif
 
 /* Tier S2a: a list of instances of one compiled class (`list[C]`, ir OBJ_LIST): owned references in a block that
@@ -2701,7 +2722,15 @@ struct tpa_obj_list {
     tpa_obj_fn rel;
     void (*free_self)(tpa_obj_list *l);     /* frees the list object once its items are gone: plain, or (a list of a
                                              * cyclic-capable class, tp_aot_gc.h) untracked first */
+    int down;                               /* PR-D1c (6.3.4): the items are instances of a class with a finalizer; they are
+                                             * released from the highest index down, as CPython releases a list's items */
 };
+
+#if defined(TPA_DEL_LIST_UP)
+#define TPA_OBJ_LIST_DOWN(l) ((void)(l), 0)             /* tests only: the mutant that releases a list upward */
+#else
+#define TPA_OBJ_LIST_DOWN(l) ((l)->down)
+#endif
 
 static void tpa_obj_list__free_plain(tpa_obj_list *l)
 {
@@ -2796,15 +2825,25 @@ static TPA_UNUSED void tpa_obj_list_release(tpa_obj_list *l)
         int64_t i, n = l->len;
         void **d = l->d;
         tpa_obj_fn rel = l->rel;                /* (read before the list object is freed) */
+        int down = TPA_OBJ_LIST_DOWN(l);
         l->d = NULL;
         l->len = 0;
         /* The order is not what keeps this safe: nothing reaches a list whose count is 0, and a release runs no
          * user code. Its effect is that a tracked list leaves the collector's list, and its block is freed, before
          * the item releases below cascade (they may free other tracked objects and their lists). */
         l->free_self(l);
-        for (i = 0; i < n; i++) {
-            if (d[i] != NULL) {
-                rel(d[i]);
+        if (down) {                             /* PR-D1c: a list of finalizable instances, highest index first */
+            for (i = n - 1; i >= 0; i--) {
+                if (d[i] != NULL) {
+                    rel(d[i]);
+                }
+            }
+        }
+        else {
+            for (i = 0; i < n; i++) {
+                if (d[i] != NULL) {
+                    rel(d[i]);
+                }
             }
         }
         free(d);
@@ -2918,11 +2957,19 @@ static TPA_UNUSED void tpa_obj_list_clear(tpa_obj_list *l)
 {
     int64_t i, n = l->len;
     void **d = l->d;
+    int down = TPA_OBJ_LIST_DOWN(l);
     l->d = NULL;
     l->len = 0;
     l->cap = 0;
-    for (i = 0; i < n; i++) {
-        l->rel(d[i]);
+    if (down) {                                 /* PR-D1c: list_clear releases from the highest index down */
+        for (i = n - 1; i >= 0; i--) {
+            l->rel(d[i]);
+        }
+    }
+    else {
+        for (i = 0; i < n; i++) {
+            l->rel(d[i]);
+        }
     }
     free(d);
 }
@@ -3016,7 +3063,7 @@ static TPA_UNUSED int tpa_obj_list_remove(tpa_obj_list *l, const void *v)
 
 #define TPA__OBJ_RET(x) l->ret(x)
 #define TPA__OBJ_REL(x) l->rel(x)
-TPA__DEF_LIST_SPLICE(tpa_obj_list_, tpa_obj_list, void *, TPA__OBJ_RET, TPA__OBJ_REL, tpa_obj_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_obj_list_, tpa_obj_list, void *, TPA__OBJ_RET, TPA__OBJ_REL, tpa_obj_list__resize, TPA_OBJ_LIST_DOWN)
 
 /* Tier S2a: the outcome of a list comparison (Objects/listobject.c list_richcompare) once the first differing pair,
  * or the lengths, give `c` (<0, 0, >0); `op` 0..5 is == != < <= > >=. */
@@ -3798,6 +3845,9 @@ struct tpa_del_vt {
     void *(*field)(void *obj, unsigned i, const tpa_del_vt **cvt);
     unsigned n;
 };
+
+static void tpa_obj_list_release_v(void *p) TPA_UNUSED;
+static void tpa_obj_list_release_v(void *p) { tpa_obj_list_release((tpa_obj_list *)p); }     /* PR-D1c: a frame group item */
 
 typedef struct tpa_del_frame {
     void *obj;

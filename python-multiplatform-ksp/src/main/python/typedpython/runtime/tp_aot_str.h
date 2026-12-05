@@ -1530,7 +1530,7 @@ static TPA_UNUSED int tpa_str_list_pop(tpa_str_list *l, int has_index, int64_t i
 
 #define TPA__STR_RET(x) tpa_str_retain(x)
 #define TPA__STR_REL(x) tpa_str_release(x)
-TPA__DEF_LIST_SPLICE(tpa_str_list__sp_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_str_list__sp_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize, TPA__NO_DOWN)
 #define tpa_str_list_delitem tpa_str_list__sp_delitem
 #define tpa_str_list_delslice tpa_str_list__sp_delslice
 #if defined(TPA_THREADS)

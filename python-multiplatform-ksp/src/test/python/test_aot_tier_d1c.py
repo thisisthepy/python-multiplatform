@@ -20,6 +20,7 @@ import pytest
 from test_aot_tier_d1a import (PRE, GUARD, assert_same, balanced, detects, run_both, same, source)  # noqa: F401
 from test_aot_tier_s1 import _env, _need_cc, _write
 from typedpython import aot
+from typedpython.aot import emit as emit_mod
 
 BOX = '''
 class Box:
@@ -91,8 +92,8 @@ def main() -> None:
     b = l[1]
     l.remove(b)
     print("removed")
-    b = None
-    print("b none")
+    b = mk("z")
+    print("b rebound")
 ''',
     "store_index": '''
 def main() -> None:
@@ -109,7 +110,8 @@ def main() -> None:
     x = l[0]
     l[0] = x
     print("same")
-    l[0] = l[1]
+    y = l[1]
+    l[0] = y
     print("other", x.tag())
 ''',
     "del_index": '''
@@ -155,8 +157,8 @@ def main() -> None:
     m = [mk("x"), mk("y")]
     l[0:2] = m
     print("replaced")
-    m = None
-    print("m none")
+    m = [mk("n")]
+    print("m rebound")
 ''',
     "set_slice_extended": '''
 def main() -> None:
@@ -331,13 +333,6 @@ def main() -> None:
     fill(b)
     print("done")
 ''',
-    "del_statement": '''
-def main() -> None:
-    l = [mk("a"), mk("b")]
-    print("built")
-    del l
-    print("deleted")
-''',
     "exc_frame_keeps_list": '''
 def boom(n: int) -> None:
     l = [mk("x"), mk("y")]
@@ -386,15 +381,6 @@ def main() -> None:
     x, y = pair("c", "d")
     print("again")
 ''',
-    "tuple_discard": '''
-def pair(a: str, b: str) -> tuple[D, D]:
-    return mk(a), mk(b)
-
-
-def main() -> None:
-    pair("e", "f")
-    print("discarded")
-''',
     "tuple_three_locals": '''
 def trio() -> tuple[D, D, D]:
     a = mk("a")
@@ -406,7 +392,7 @@ def trio() -> tuple[D, D, D]:
 def main() -> None:
     p, q, r = trio()
     print("got")
-    trio()
+    p, q, r = trio()
     print("end")
 ''',
     "tuple_with_int": '''
@@ -423,6 +409,7 @@ def main() -> None:
 }
 
 CASES = {**BODIES_LIST, **BODIES_TUPLE}
+CASES_FOR_MUTANTS = {n: (BOX + b if "Box" in b else b) for n, b in CASES.items()}
 
 
 def prog(name: str) -> str:
@@ -516,6 +503,21 @@ def main() -> None:
     l = [[mk("a")], [mk("b")]]
     print(len(l))
 ''',
+    "tuple_discard": '''
+def pair(a: str, b: str) -> tuple[D, D]:
+    return mk(a), mk(b)
+
+
+def main() -> None:
+    pair("e", "f")
+    print("discarded")
+''',
+    "del_list": '''
+def main() -> None:
+    l = [mk("a"), mk("b")]
+    del l
+    print("deleted")
+''',
     "global_list": '''
 g = [D("g", None)]
 
@@ -534,10 +536,12 @@ REFUSE_RULES = {
     "loop_rebinds_list": {"aot/del-container-op"},
     "dict_value": {"aot/del-container-op", "aot/front-end", "aot/call"},
     "dict_key": {"aot/del-container-op", "aot/front-end", "aot/call", "aot/dict"},
-    "tuple_local": {"aot/del-container-op", "aot/front-end", "aot/call", "aot/type"},
+    "tuple_local": {"aot/del-container-op"},
     "list_of_optional": {"aot/del-container-op", "aot/type"},
     "list_in_list": {"aot/del-container-op", "aot/front-end", "aot/call"},
     "global_list": {"aot/del-container-op", "aot/del-global", "aot/constant"},
+    "tuple_discard": {"aot/del-container-op", "aot/front-end", "aot/call"},
+    "del_list": {"aot/del-container-op", "aot/front-end", "aot/del-statement"},
 }
 
 
@@ -591,11 +595,19 @@ def test_mutant_ascending_contiguous_slice_release(tmp_path: Path):
     assert bad == len(names)
 
 
-def test_mutant_list_temporary_kept_to_the_end(tmp_path: Path):
-    """A list that arrives as a temporary and is released with the function's other temporaries (at the end) instead of at
-    its statement: the corpus notices."""
-    nat, py, _ = run_both(tmp_path, prog("param_owned_temp"), "m_tmp", defines=("TPA_DEL_LIST_TEMP_LATE",))
-    assert not same(nat, py)
+def test_mutant_list_temporary_kept_to_the_end(tmp_path: Path, monkeypatch):
+    """A list that arrives as a temporary and is passed on with a count of its own (so that the statement's end, not the callee's
+    exit, gives it up) dies after the call instead of in it: the corpus notices."""
+    def take(self, slot):
+        key = next((c for c, n in self.dslots if n == slot), None)
+        if key is None or not key.startswith("[]"):
+            return real(self, slot)
+        t = self.tmp("tpa_obj_list *", "NULL")
+        self.emit(f"{t} = {slot}; tpa_obj_list_retain({t});")
+        return t
+    real = emit_mod._Fn.take
+    monkeypatch.setattr(emit_mod._Fn, "take", take)
+    assert detects(tmp_path, ["param_owned_temp", "param_two", "param_rebind_frees"], CASES_FOR_MUTANTS)
 
 
 # --- failure injection ----------------------------------------------------------------------------------------------------

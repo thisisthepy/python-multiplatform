@@ -537,13 +537,11 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
         if decl.is_exc:
             report(lines.get(c, 1), "aot/del-exc-class", c, f"exception class `{c}` holds or has a finalizer: not supported")
         for fd in decl.field_decls:
-            if fd.type is Type.OBJ_LIST and fd.cls in del_set:
-                report(lines.get(c, 1), "aot/del-container", f"{c}.{fd.name}",
-                       f"field `{c}.{fd.name}` is a list of `{fd.cls}`, whose release order is not supported yet (D1c)")
-            elif fd.type in (Type.DICT, Type.DICT_LIST, Type.STR_LIST) or fd.type in ir.LIST_LISTS:
+            if fd.type in (Type.DICT, Type.DICT_LIST, Type.STR_LIST) or fd.type in ir.LIST_LISTS:
                 if fd.cls in del_set:
-                    report(lines.get(c, 1), "aot/del-container", f"{c}.{fd.name}",
-                           f"field `{c}.{fd.name}` is a container of `{fd.cls}` (D1c)")
+                    report(lines.get(c, 1), "aot/del-container-op", f"{c}.{fd.name}",
+                           f"field `{c}.{fd.name}` is a container of `{fd.cls}`: only a list of instances releases in a "
+                           "measured order (D1c)")
         # field order: __init__ stores every field once, in straight line (trivial init), the order is the release order
         init_fn = funcs_by_name.get(f"{c}.__init__")
         if init_fn is None:
