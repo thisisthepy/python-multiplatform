@@ -474,8 +474,9 @@ def lib_run(tmp_path: Path, name: str, defines: tuple[str, ...] = ()):
     mod = _write(tmp_path, LIB_PRE + LIB_SOURCES[name], f"lib_{name}.py")
     files = aot.build_library(mod, tmp_path / "out", exports=["run"], prefix="kit", emit_c=tmp_path / "kit.c")
     calls = [str(n) for n in LIB_CALLS[name]]
-    nat = subprocess.run([sys.executable, "-c", CHILD_LIB, str(files.library), *calls], capture_output=True, env=_env())
-    py = subprocess.run([sys.executable, "-c", CHILD_REF, str(mod), *calls], capture_output=True)
+    nat = subprocess.run([sys.executable, "-c", CHILD_LIB, str(files.library), *calls], capture_output=True, env=_env(),
+                         timeout=120)
+    py = subprocess.run([sys.executable, "-c", CHILD_REF, str(mod), *calls], capture_output=True, timeout=120)
     return nat, py, tmp_path / "kit.c"
 
 

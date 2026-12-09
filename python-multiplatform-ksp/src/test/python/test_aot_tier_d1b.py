@@ -561,7 +561,7 @@ def test_uncaught_exception_prints_then_releases_its_frames(tmp_path: Path):
     nat, py, _ = run_both(tmp_path, source(BODIES_UNWIND["exc_uncaught"]), "uncaught")
     assert nat.returncode == 1 == py.returncode
     assert _last(nat.stderr) == b"ValueError: x"
-    assert nat.stdout == b"del a\ndel b\n"
+    assert nat.stdout.replace(b"\r\n", b"\n") == b"del a\ndel b\n"
 
 
 @pytest.mark.parametrize("name", list(BODIES_INJECT))
@@ -575,7 +575,7 @@ def test_failure_injection_keeps_every_finalizer_balanced(tmp_path: Path, name: 
     for n in range(0, 120):
         env = _env()
         env["TPA_FAIL_AT"] = str(n)
-        got = subprocess.run([str(exe)], capture_output=True, env=env)
+        got = subprocess.run([str(exe)], capture_output=True, env=env, timeout=60)
         assert got.returncode in (0, 1), (n, got.returncode, got.stderr[-800:])
         assert b"Sanitizer" not in got.stderr and b"runtime error" not in got.stderr, (n, got.stderr[-800:])
         m = re.search(rb"new=(\d+) freed=(\d+)", got.stderr)

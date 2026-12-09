@@ -68,8 +68,8 @@ def run_both(tmp_path: Path, src_text: str, name: str = "prog", defines: tuple[s
     _need_cc()
     src = _write(tmp_path, src_text, f"{name}.py")
     exe = aot.build(src, tmp_path / f"{name}_bin", defines=defines)
-    nat = subprocess.run([str(exe)], capture_output=True, env=env or _env())
-    py = subprocess.run([sys.executable, str(src)], capture_output=True)
+    nat = subprocess.run([str(exe)], capture_output=True, env=env or _env(), timeout=120)
+    py = subprocess.run([sys.executable, str(src)], capture_output=True, timeout=120)
     stats = [x for x in nat.stderr.splitlines() if x.startswith(b"tpa_del:")]
     nat.stderr = b"\n".join(x for x in nat.stderr.splitlines() if not x.startswith(b"tpa_del:"))
     return nat, py, stats
@@ -1040,8 +1040,8 @@ def test_chain_of_a_million_runs_in_constant_c_stack(tmp_path: Path):
     if os.environ.get("TP_SANITIZE") == "1" or sys.platform == "win32":
         small_stack = None                            # (ASan needs its own stack room; Windows has no rlimit and no
                                                       # preexec_fn, and its main thread keeps the 1 MB default stack)
-    nat = subprocess.run([str(exe)], capture_output=True, env=_env(), preexec_fn=small_stack)
-    py = subprocess.run([sys.executable, str(src)], capture_output=True)
+    nat = subprocess.run([str(exe)], capture_output=True, env=_env(), preexec_fn=small_stack, timeout=120)
+    py = subprocess.run([sys.executable, str(src)], capture_output=True, timeout=120)
     assert_same(nat, py, "chain_1m")
 
 

@@ -30,6 +30,12 @@ HEAD = "import sys\nimport threading\nimport time\n\n\n"
 MAIN = "\n\nif __name__ == \"__main__\":\n    main()\n"
 
 
+def lf(raw: bytes) -> bytes:
+    """Standard output with Windows line ends (a program's text-mode stdout and CPython's both write CRLF there) as LF, for
+    a comparison with a literal; two outputs of one platform are compared as they are."""
+    return raw.replace(b"\r\n", b"\n")
+
+
 def reduce_stderr(raw: bytes) -> list[str]:
     """The reduction of 4.4.1: drop the `Traceback` lines and every indented line (frames, source, carets); what remains is
     the `Exception in thread <name>:` lines and the final `Class: message` lines, compared as a multiset."""
@@ -257,7 +263,7 @@ def test_import_forms(tmp_path: Path):
         py = _py(path, [])
         nat = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=60)
         assert (nat.returncode, nat.stdout, reduce_stderr(nat.stderr)) == (py.returncode, py.stdout, reduce_stderr(py.stderr))
-        assert py.stdout == b"worker 7\nworker 8\ndone False\n"
+        assert lf(py.stdout) == b"worker 7\nworker 8\ndone False\n"
 
 
 # --- arguments -------------------------------------------------------------------------------------------------------
@@ -636,7 +642,7 @@ def test_daemon_thread_is_not_waited_for(tmp_path: Path):
     exe = tmp_path / (src.stem + "_bin")
     t0 = __import__("time").monotonic()
     done = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=20)
-    assert done.stdout == b"before\n"
+    assert lf(done.stdout) == b"before\n"
     assert __import__("time").monotonic() - t0 < 10        # it did not wait the 30 seconds
 
 
@@ -897,9 +903,9 @@ def test_mutant_join_as_noop_is_caught(tmp_path: Path, monkeypatch):
     """) + MAIN
     src = _write(tmp_path, source)
     py = _py(src, [])
-    assert py.stdout == b"worker finished\nafter join\n"
+    assert lf(py.stdout) == b"worker finished\nafter join\n"
     good = aot.build(src, tmp_path / "good")
-    assert subprocess.run([str(good)], capture_output=True, env=_env()).stdout == py.stdout
+    assert subprocess.run([str(good)], capture_output=True, env=_env(), timeout=60).stdout == py.stdout
     # the same program against a runtime whose join returns at once
     rt = tmp_path / "rt"
     shutil.copytree(cc_mod.RUNTIME_DIR, rt)
@@ -910,5 +916,5 @@ def test_mutant_join_as_noop_is_caught(tmp_path: Path, monkeypatch):
                                    "    return 0;\n    tpa_mtx_lock(&t->m);\n    while (!t->done) {"), encoding="utf-8")
     monkeypatch.setattr(cc_mod, "RUNTIME_DIR", rt)
     bad = aot.build(src, tmp_path / "bad")
-    out = subprocess.run([str(bad)], capture_output=True, env=_env()).stdout
+    out = subprocess.run([str(bad)], capture_output=True, env=_env(), timeout=60).stdout
     assert out != py.stdout and out.startswith(b"after join")        # the output test changed: the mutant is caught

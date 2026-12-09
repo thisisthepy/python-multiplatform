@@ -1167,5 +1167,5 @@ def test_threaded_c_compiles_for_windows_with_mingw(tmp_path: Path):
     c_file = tmp_path / "w.c"
     c_file.write_text(aot.generate(src), encoding="utf-8")
     r = subprocess.run([MINGW, "-std=c11", "-fsyntax-only", "-Wno-unknown-pragmas", "-Werror=implicit-function-declaration",
-                        f"-I{cc_mod.RUNTIME_DIR}", str(c_file)], capture_output=True, text=True)
+                        f"-I{cc_mod.RUNTIME_DIR}", str(c_file)], capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stderr[-3000:]

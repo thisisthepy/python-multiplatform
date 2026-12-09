@@ -624,7 +624,7 @@ def test_failure_injection_keeps_every_finalizer_balanced(tmp_path: Path, name: 
     for n in range(0, 80):
         env = _env()
         env["TPA_FAIL_AT"] = str(n)
-        got = subprocess.run([str(exe)], capture_output=True, env=env)
+        got = subprocess.run([str(exe)], capture_output=True, env=env, timeout=60)
         assert got.returncode in (0, 1), (name, n, got.returncode, got.stderr[-800:])
         assert b"Sanitizer" not in got.stderr and b"runtime error" not in got.stderr, (n, got.stderr[-800:])
         m = re.search(rb"new=(\d+) freed=(\d+)", got.stderr)

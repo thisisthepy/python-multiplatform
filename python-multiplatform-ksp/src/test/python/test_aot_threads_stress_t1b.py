@@ -13,7 +13,7 @@ import textwrap
 from pathlib import Path
 
 from test_aot_tier_s1 import _env, _need_cc, _write
-from test_aot_tier_t1a import HEAD, MAIN
+from test_aot_tier_t1a import HEAD, MAIN, lf
 import pytest
 
 from typedpython import aot
@@ -26,14 +26,14 @@ def run_ok(tmp_path: Path, source: str, expect: bytes, repeat: int = 3) -> None:
         probe = tmp_path / "tsan_probe.c"
         probe.write_text("int main(void) { return 0; }\n")
         cmd, _ = cc_mod.command(probe, tmp_path / "tsan_probe")
-        if subprocess.run(cmd, capture_output=True).returncode != 0:
+        if subprocess.run(cmd, capture_output=True, timeout=300).returncode != 0:
             pytest.skip("this compiler cannot build with -fsanitize=thread")
     src = _write(tmp_path, HEAD + textwrap.dedent(source).lstrip() + MAIN)
     exe = aot.build(src, tmp_path / "stress_bin")
     for _ in range(repeat):
         r = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=120)
         assert r.returncode == 0, r.stderr[-2500:]
-        assert r.stdout == expect, (r.stdout[-500:], r.stderr[-800:])
+        assert lf(r.stdout) == expect, (r.stdout[-500:], r.stderr[-800:])
         assert b"ThreadSanitizer" not in r.stderr and b"AddressSanitizer" not in r.stderr
 
 
@@ -64,7 +64,7 @@ def test_mutant_nothing_shared_is_caught_by_the_invariants(tmp_path: Path, monke
     caught = False
     for _ in range(30):
         r = subprocess.run([str(bad)], capture_output=True, env=_env(), timeout=120)
-        if r.returncode != 0 or r.stdout != b"80000\n":
+        if r.returncode != 0 or lf(r.stdout) != b"80000\n":      # (lf: on Windows a raw CRLF would always differ)
             caught = True
             break
     assert caught, "a build that shares nothing was not distinguished from the real one"

@@ -16,9 +16,11 @@ on:
 
 jobs:
   test:
-    # ubuntu and macOS run the whole suite in one job. Windows runs it in two shards: MSVC compilation
+    # ubuntu and macOS run the whole suite in one job. Windows runs it in six shards: MSVC compilation
     # made one windows job take 40 minutes (CI run 43798264662; the slowest tests are compile-heavy
-    # ones of every area), and the job has to stay under 30. .github/scripts/typedpython/shard.py
+    # ones of every area), and the job has to stay under 30. The AOT threads and `__del__` tiers (#443)
+    # added about 500 compile-heavy tests: two shards reached the 60 minute limit at 56% and 64% (CI run
+    # 48251914182, steady progress, no faulthandler dump), about 190 minutes in all. .github/scripts/typedpython/shard.py
     # deals the test files out and checks, in every shard job, that the shards are disjoint and that
     # together they are exactly the test files.
     name: TypedPython tests (${{ matrix.os }}${{ matrix.shard != 'all' && format(', shard {0}', matrix.shard) || '' }})
@@ -40,10 +42,22 @@ jobs:
           # vcvars64.bat by cbuild.py), so the C runtime header is compiled by a second compiler family.
           - os: windows-latest
             venv_python: .venv/Scripts/python.exe
-            shard: 1/2
+            shard: 1/6
           - os: windows-latest
             venv_python: .venv/Scripts/python.exe
-            shard: 2/2
+            shard: 2/6
+          - os: windows-latest
+            venv_python: .venv/Scripts/python.exe
+            shard: 3/6
+          - os: windows-latest
+            venv_python: .venv/Scripts/python.exe
+            shard: 4/6
+          - os: windows-latest
+            venv_python: .venv/Scripts/python.exe
+            shard: 5/6
+          - os: windows-latest
+            venv_python: .venv/Scripts/python.exe
+            shard: 6/6
     defaults:
       run:
         shell: bash
