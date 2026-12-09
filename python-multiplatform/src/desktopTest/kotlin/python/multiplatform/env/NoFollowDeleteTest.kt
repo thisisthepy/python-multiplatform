@@ -13,7 +13,21 @@ class NoFollowDeleteTest {
         Files.createTempDirectory(File("build").apply { mkdirs() }.absoluteFile.toPath(), "nofollow").toFile()
 
     @Test
-    fun aLinkToAnOutsideDirectoryIsRemovedButItsTargetSurvives() {
+    fun aLinkToAnOutsideDirectoryIsRemovedButItsTargetSurvives() = linkScenario(::deleteWithoutFollowingLinks)
+
+    /**
+     * #606: the java.io.File walk that Android API 24 and 25 use, where java.nio.file is missing.
+     * It tells a link from a directory by its canonical path, which resolves links on Linux,
+     * macOS and Android but not on Windows. No Windows JDK reaches this walk (every one has
+     * `File.toPath()`), so the test runs where the walk can run.
+     */
+    @Test
+    fun theLegacyWalkAlsoLeavesALinkTargetAlone() {
+        if (System.getProperty("os.name").startsWith("Windows")) return
+        linkScenario(::deleteWithoutFollowingLinksLegacy)
+    }
+
+    private fun linkScenario(delete: (File) -> Unit) {
         val work = scratch()
         try {
             val outside = File(work, "outside").apply { mkdirs() }
@@ -23,7 +37,7 @@ class NoFollowDeleteTest {
             Files.createSymbolicLink(File(victim, "escape").toPath(), outside.toPath())
             Files.createSymbolicLink(File(victim, "dangling").toPath(), File(work, "nowhere").toPath())
 
-            deleteWithoutFollowingLinks(victim)
+            delete(victim)
 
             assertFalse(victim.exists(), "the directory itself should be gone")
             assertTrue(keep.isFile, "the link was followed: its target's content was deleted")
@@ -35,5 +49,6 @@ class NoFollowDeleteTest {
     @Test
     fun aMissingPathIsNotAnError() {
         deleteWithoutFollowingLinks(File(scratch(), "absent"))
+        deleteWithoutFollowingLinksLegacy(File(scratch(), "absent"))
     }
 }

@@ -422,6 +422,22 @@ Losing the fast path on the re-entrant half is not the tragedy it appears. Those
 work, importing a module or running a statement dwarfs a 40ns transition, whereas the leaf
 calls, where the transition genuinely dominates, are exactly the ones that keep it.
 
+### Below API 26 there is no @CriticalNative (#606)
+
+minSdk is 24 (Gemstone's floor). ART honours `@CriticalNative` and `@FastNative` from API 26;
+on API 24 and 25 both annotations are ignored and every native method is called with the
+ordinary JNI prologue, `JNIEnv*` and `jclass` ahead of its arguments. `@FastNative` wrappers
+already take both, so they are unaffected. The `@CriticalNative` registrations point straight at
+a CPython symbol, which then reads `JNIEnv*` as its first argument: on an API 24 emulator the
+first test died with SIGSEGV in `PyUnicode_AsUTF8AndSize`.
+
+`CustomJNI_OnLoad` (`jni_onload.def`) reads `ro.build.version.sdk` and, below 26, swaps each
+`@CriticalNative` entry for its twin in `preApi26Twins`: the existing `f_*` wrapper with the
+same name and descriptor. The Kotlin declarations do not change. 
+`JniCallConventionClassificationTest.everyCriticalNativeRegistrationHasAJniPrologueTwinBelowApi26`
+fails the desktop build when a `@CriticalNative` declaration has no twin, and the Android
+emulator job runs the instrumented suite on API 24 as well as 34.
+
 ## Desktop vs Android, measured
 
 > The first two tables below are the **pre-fix** desktop numbers (reflective `invoke`); the desktop
