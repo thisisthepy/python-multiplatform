@@ -143,7 +143,7 @@ typedef volatile long tpa_stripe_t;
 #else
 #define TPA__STRIPE_RELAX() _mm_pause()
 #endif
-#define TPA__STRIPE_YIELD() ((void)0)
+#define TPA__STRIPE_YIELD() ((void)SwitchToThread())  /* (a waiter gives its time slice to a preempted holder) */
 #else
 typedef _Atomic int tpa_stripe_t;
 #define TPA__STRIPE_TRY(f) (atomic_exchange_explicit((f), 1, memory_order_acquire) == 0)
@@ -155,7 +155,11 @@ typedef _Atomic int tpa_stripe_t;
 #else
 #define TPA__STRIPE_RELAX() ((void)0)
 #endif
+#if defined(_WIN32)                    /* MinGW, clang on Windows: no sched_yield */
+#define TPA__STRIPE_YIELD() ((void)SwitchToThread())
+#else
 #define TPA__STRIPE_YIELD() ((void)sched_yield())
+#endif
 #endif
 typedef struct { tpa_stripe_t flag; char pad[60]; } tpa_stripe_slot;     /* one cache line each */
 static tpa_stripe_slot tpa__stripes[TPA_STRIPES];

@@ -2173,7 +2173,7 @@ typedef _Atomic int tpa_int_list_lock_t;
 #if !defined(_WIN32)                    /* <sched.h> comes from tp_aot.h, with the other thread headers */
 #define TPA_INT_LIST__YIELD() ((void)sched_yield())
 #else
-#define TPA_INT_LIST__YIELD() ((void)0)
+#define TPA_INT_LIST__YIELD() ((void)SwitchToThread())   /* <windows.h> comes from tp_aot.h */
 #endif
 #endif
 
