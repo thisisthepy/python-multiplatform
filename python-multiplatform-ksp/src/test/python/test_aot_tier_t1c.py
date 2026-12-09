@@ -1130,3 +1130,42 @@ def test_programs_without_threads_have_no_container_locks(tmp_path: Path):
     """) + MAIN)
     text = aot.generate(src)
     assert "TPA_SHARED" not in text and "tpa_hold_io" not in text and "tpa_lock_obj" not in text
+
+
+MINGW = "x86_64-w64-mingw32-gcc"
+
+
+@pytest.mark.skipif(__import__("shutil").which(MINGW) is None, reason="needs the MinGW-w64 cross compiler")
+def test_threaded_c_compiles_for_windows_with_mingw(tmp_path: Path):
+    """The Windows branches of the thread runtime (SRW locks, `_beginthreadex`, the stripe and list lock yields, which call
+    `SwitchToThread` there: MinGW and clang on Windows have no `sched_yield`) compile against the Windows headers. The CI's
+    Windows job builds with MSVC; this catches a POSIX call left in a `_WIN32` path on any machine with the cross compiler."""
+    from typedpython.aot import cc as cc_mod
+    src = _write(tmp_path, HEAD + textwrap.dedent('''
+        def work(xs: list[int], d: dict[str, int], ps: list[tuple[int, str]], lk: threading.Lock, ev: threading.Event) -> None:
+            ev.wait()
+            for i in range(10):
+                with lk:
+                    xs.append(i)
+                    d[str(i)] = i
+                ps.append((i, str(i)))
+            xs.sort()
+
+
+        def main() -> None:
+            xs: list[int] = []
+            d: dict[str, int] = {}
+            ps: list[tuple[int, str]] = []
+            lk = threading.Lock()
+            ev = threading.Event()
+            t = threading.Thread(target=work, args=(xs, d, ps, lk, ev))
+            t.start()
+            ev.set()
+            t.join()
+            print(len(xs), len(d), len(ps))
+    ''').lstrip() + MAIN)
+    c_file = tmp_path / "w.c"
+    c_file.write_text(aot.generate(src), encoding="utf-8")
+    r = subprocess.run([MINGW, "-std=c11", "-fsyntax-only", "-Wno-unknown-pragmas", "-Werror=implicit-function-declaration",
+                        f"-I{cc_mod.RUNTIME_DIR}", str(c_file)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
