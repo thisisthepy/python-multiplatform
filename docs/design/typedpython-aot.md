@@ -1665,10 +1665,31 @@ same helper if a stress test shows starvation).
     class field of type `list[list[int]]` / `list[list[float]]` / `list[list[str]]` is now accepted (the carrier holds its
     arguments in fields), with `self.rows = []` and `self.names = []` for a `list[str]` field, and a loop over a local
     annotated `list[list[T]]` is lowered as one over a parameter is (S2c only saw parameters and Pyrefly-typed locals).
-  - *Not provided: a shared list of tuples.* A `list[tuple[...]]` is held as one list per element position (tuples.py), so
-    a tuple-level operation is one operation per column list; another thread could see a tuple half appended. A list of
-    tuples that may be shared is `aot/thread-share` naming it (a list of tuples local to one thread is accepted). Sharing
-    one list per element, or a list of instances, is the supported form.
+  - *A shared list of tuples.* A `list[tuple[...]]` is held as one list per element position (tuples.py), so a
+    tuple-level operation is one operation per element list. Every operation on a list of tuples another thread may reach
+    takes ONE lock that guards all its element lists: the address stripe of its first element list (`tpa_lock_obj`), the
+    same object for every alias, parameter and Thread argument of the list. The thread-escape analysis answers for the
+    list as one site (`aot/escape.py` maps an element list `ps__1` to `ps`), and the tuple pass, given that answer
+    (`frontend.lower(..., tuple_shared=)`), writes a critical section (`ir.TupleLock`, start and end) around the element
+    list statements of each operation: `append`, `insert`, `extend` / `+=`, `pop` (bound, unpacked or not), `clear`,
+    `reverse`, `remove` (the search and the delete in one section), `L[i] = t`, `del`, `sort` / `sort(reverse=)` (the
+    key copies and the sort) and the keyed sort, a slice, `+`, `*`, `list(L)`, the search loop of `in` / `count` /
+    `index`, the repr loop of `print` / `str` / f-strings, `==` and the ordering comparisons (two lists: both locks in
+    stripe order, `tpa_lock_obj2`). A whole item read inside an expression (`print(ps[i])`, `ps[i] == t`, `f(ps[i])`)
+    is read into temporaries in one section just before the statement; an item read whole and bound (`t = ps[i]`, `a, b
+    = ps.pop()`) is read in one section. One element of an item (`ps[i][0]`) and `len(ps)` take the lock around that one
+    read. A `for a, b in ps` step reads the length and every element of the item in one section and runs the body
+    outside it (CPython's list iterator: a list another thread shortens ends the loop, never an IndexError). Inside a
+    section the element list operations take no lock of their own; the section runs no program code, prints nothing and
+    takes no other container lock (the emitter checks the C it wrote for each section and refuses otherwise), a failure
+    gives the lock back first (L2), and an old element a store or a `del` drops is released inside it, as for the other
+    containers. A list of tuples field of a shared instance is one field per element position: binding it (`xs = o.ps`)
+    and storing it (`o.ps = ys`) take the instance's stripe for all the element fields at once. A list of tuples the
+    analysis keeps in one thread takes no lock, and a program without a Thread gets the C it got before.
+    *Deviation*: an item of a shared list of tuples read whole inside a statement is read before the statement runs, so a
+    program call evaluated earlier in the same statement (which could change the list) or a `while` condition
+    (evaluated again at every step) is refused (the tuple pass leaves the function uncompiled, `aot/front-end`, with the
+    message "bind the item to a name first"); comparing a shared list of tuples in an expression is read the same way.
   - *Releases under a lock (L2 deviation, as T1b's fields)*: an old element overwritten by a store, the items dropped by
     `clear` / `del` / a slice store and an old field value are released inside the critical section. The release runs
     only runtime code that takes no lock (a str, a list or dict of scalars and strs, an acyclic instance without
@@ -1684,19 +1705,23 @@ same helper if a stress test shows starvation).
     `test_popping_bound_rows_in_a_loop_releases_each_row_once` runs it under AddressSanitizer.
   - *The threads subset after T1c*: `threading.Thread(target=f, args=(...), name=..., daemon=...)` with `start()` and
     `join()`; `Lock` with `acquire()` / `acquire(blocking)`, `release()`, `locked()` and `with lock:`; `Event` with `set()`,
-    `clear()`, `is_set()` and `wait()`; every container kind of the AOT mode shared between threads except a list of
-    tuples; module slots of those types. *Every refusal*: `aot/thread-api` (any other `threading` or `_thread` name, a
+    `clear()`, `is_set()` and `wait()`; every container kind of the AOT mode shared between threads, a list of tuples
+    included; module slots of those types. *Every refusal*: `aot/thread-api` (any other `threading` or `_thread` name, a
     Thread subclass, `kwargs=` / `group=`, `daemon` / `name` / `ident` / `native_id` / `is_alive` / `run` of a handle,
     `join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`, an argument to `Lock()` or `Event()`), `aot/thread-args`
     (target not a module function, an argument count mismatch, `args=` not a tuple display, positional Thread arguments, a
-    non-constant `name=` or `daemon=`, a target parameter without an annotation), `aot/thread-share` (a shared list of
-    tuples; an operation needing more than two container locks), `aot/thread-cycle` (an instance of a cyclic-capable class
+    non-constant `name=` or `daemon=`, a target parameter without an annotation), `aot/thread-share` (an operation needing more
+    than two container locks, or a container lock inside the section of a list of tuples), `aot/front-end` for an item
+    of a shared list of tuples read whole after a program call in the same statement or in a `while` condition, `aot/thread-cycle` (an instance of a cyclic-capable class
     crossing threads), `aot/thread-start-site` (`start()` outside a function or the entry block), `aot/global` (the module
     slot forms of T1b), `aot/library-thread` (`aot-lib`), `aot/thread-platform` (wasm).
   - *Tests*: `test_aot_tier_t1c.py` (differential with `threaded_diff`; racy programs with `outcome_lines`, each predicate
     checked against CPython 3.15t first; refusals; the lint) and `test_aot_threads_stress_t1c.py` (dict, set and list
     churn, a str sort against appends, a list of lists and dict fields churn, an Event ping-pong; run plain, with
-    `TP_SANITIZE=1` and with `TP_SANITIZE=thread`).
+    `TP_SANITIZE=1` and with `TP_SANITIZE=thread`). A shared list of tuples: `test_aot_tier_t1c.py` (appends from many
+    threads, every operation in a worker, whole items under a racing reader, a loop against pops, a list of tuples field
+    of a shared instance, the one escape site, the lint of its sections) and `test_aot_threads_stress_t1c.py` (appends,
+    inserts, pops and a sort against readers; every item seen is whole).
 
 ### 4.5 Provided standard library
 
