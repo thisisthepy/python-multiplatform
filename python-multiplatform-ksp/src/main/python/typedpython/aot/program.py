@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from typedpython import aotexc, aotthreads, frontend
-from typedpython.aotcheck import Finding
+from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
 MATH_FUNCTIONS = {
@@ -472,6 +472,8 @@ class _Checker:
         elif isinstance(s, ast.Delete):
             # tier S2a: `del a[i]`, `del a[i:j:k]` of a list (the front end checks `a` is one)
             for t in s.targets:
+                if isinstance(t, ast.Name):
+                    continue                            # tier D1: `del x` of an instance name (the front end checks it)
                 if self.subscript_target(t) or self.slice_target(t):
                     self.subscript_parts(t)
                     self.inner_receiver(t.value)        # type: ignore[attr-defined]
@@ -1395,6 +1397,13 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     has_time = False
     main_guards: list[ast.If] = []
     seen_names: dict[str, int] = {}
+    finalizers = finalizer_classes(tree.body)          # PR-D1d: what a default, a class attribute or a global may not hold
+
+    def del_defaults(fn: ast.FunctionDef, owner: str) -> None:
+        for d in fn.args.defaults + [d for d in fn.args.kw_defaults if d is not None]:
+            if makes_finalizable(d, finalizers):
+                rep.error(d, "aot/del-global", owner, f"a default value of `{owner}` holds an instance of a class with "
+                          "`__del__`: CPython finalises it at interpreter shutdown in no defined order")
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str) and i == 0:
             continue
@@ -1417,11 +1426,18 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                       "`from collections.abc import KeysView, ValuesView, ItemsView` are supported in the AOT mode")
         elif isinstance(s, ast.FunctionDef):
             program.functions.append(s)
+            del_defaults(s, s.name)
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
         elif isinstance(s, ast.ClassDef):
             program.classes.append(s)
+            for x in s.body:
+                if isinstance(x, ast.FunctionDef):
+                    del_defaults(x, f"{s.name}.{x.name}")
+                elif isinstance(x, (ast.Assign, ast.AnnAssign)) and makes_finalizable(x.value, finalizers):
+                    rep.error(x, "aot/del-global", s.name, f"a class attribute of `{s.name}` holds an instance of a class "
+                              "with `__del__`: CPython finalises it at interpreter shutdown in no defined order")
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
@@ -1432,15 +1448,26 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                 rep.error(s, "aot/class", s.name, f"class `{s.name}` has a metaclass or class keyword")
             bases = [b for b in s.bases if not (isinstance(b, ast.Name) and b.id == "object")]
             if bases:
-                rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                          "(inheritance is outside PR-O1)")
+                has_del = lambda c: any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)   # noqa: E731
+                base_del = any(isinstance(b, ast.Name) and any(c.name == b.id and has_del(c) for c in program.classes)
+                               for b in bases)
+                if has_del(s) or base_del:         # PR-D1a: inheritance from or of a class with a finalizer
+                    rep.error(s, "aot/del-inherit", s.name, f"class `{s.name}` is, or inherits from, a class with `__del__` "
+                              "(inheritance of a finalizer is outside the AOT mode)")
+                else:
+                    rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
+                              "(inheritance is outside PR-O1)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
             try:
                 _, v = frontend.aot_constant(s, program.consts)
             except ValueError as e:
-                rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
+                if makes_finalizable(s.value, finalizers):
+                    rep.error(s, "aot/del-global", name, f"the module global `{name}` holds an instance of a class with "
+                              "`__del__`: CPython finalises globals at shutdown in no defined order")
+                else:
+                    rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
             else:
                 if name in seen_names:
                     rep.error(s, "aot/redefinition", name, f"`{name}` is bound twice at module level "

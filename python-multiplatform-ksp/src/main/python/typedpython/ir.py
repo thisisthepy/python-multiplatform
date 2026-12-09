@@ -706,6 +706,7 @@ class Stmt:
 class Assign(Stmt):
     target: str
     value: Expr
+    unbind: bool = False        # tier D1: this is `del target` (a name emptied), not an assignment of None
 
 
 @dataclass(frozen=True)

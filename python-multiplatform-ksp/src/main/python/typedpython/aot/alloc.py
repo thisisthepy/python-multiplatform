@@ -372,8 +372,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
 
     # Precompute simple __init__ maps for every class
     for cname in class_analysis.classes:
-        if f"{cname}.__del__" in funcs_by_name:
-            continue
+        if f"{cname}.__del__" in funcs_by_name or cname in class_analysis.del_set:
+            continue                                     # (PR-D1a: a class in DelSet is never virtual nor region)
         init_fn = funcs_by_name.get(f"{cname}.__init__")
         imap = _simple_init_map(cname, init_fn)
         if imap is not None:
@@ -430,8 +430,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
                     reason = "shared between threads (T1b)"
                 elif class_analysis.classes[cls_name].native:
                     reason = "thread object"                    # tier T1a: the runtime holds it (a Lock, a Thread, a carrier)
-                elif f"{cls_name}.__del__" in funcs_by_name:
-                    reason = "class defines __del__"
+                elif f"{cls_name}.__del__" in funcs_by_name or cls_name in class_analysis.del_set:
+                    reason = "class defines __del__" if f"{cls_name}.__del__" in funcs_by_name else "heap-rc (del)"
                 elif _has_list_field(class_analysis, cls_name):
                     reason = "class holds a list (tier S2a: its fields stay counted references of a heap object)"
                 elif cls_name not in plan.init_maps:
@@ -632,6 +632,8 @@ class _RegionAnalysis:
             return "class defines __del__"
         if cls in self.plan.shared_classes:
             return "shared between threads (T1b)"
+        if cls in self.ca.del_set:
+            return "heap-rc (del)"
         if _has_list_field(self.ca, cls):
             return "class holds a list (tier S2a)"
         if cls not in self.plan.init_maps:

@@ -197,6 +197,8 @@ class ClassAnalysis:
     tail_field: dict[str, str | None] = field(default_factory=dict)
     cyclic_classes: frozenset[str] = field(default_factory=frozenset)      # PR-O2c: tracked by the collector
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
+    del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
+    del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
     findings: list[Finding] = field(default_factory=list)
 
     def field_immutable(self, cls: str, fname: str) -> bool:
@@ -207,7 +209,8 @@ class ClassAnalysis:
         immutable-after-init and `cls` is not cyclic-capable (PR-O2c: at a collector safepoint no tracked
         object may be kept alive solely by an uncounted reference, so a tracked class's fields are always
         retained when read, immutable or not)."""
-        return cls not in self.cyclic_classes and (cls, fname) in self.immutable_fields
+        return (cls not in self.cyclic_classes and cls not in self.del_set      # PR-D1a: counts are exact for DelSet
+                and (cls, fname) in self.immutable_fields)
 
     def is_cyclic(self, cls: str) -> bool:
         return cls in self.cyclic_classes
@@ -357,7 +360,12 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
                 last_self = fd.name
         tail_field[cname] = last_self
 
+    del_set, del_fields = _del_analysis(module, rel, lines, classes, field_map, edges, cyclic_classes,
+                                        funcs_by_name, findings)
+
     return ClassAnalysis(
+        del_set=frozenset(del_set),
+        del_fields=del_fields,
         classes=classes,
         field_map=field_map,
         immutable_fields=frozenset(immutable_fields),
@@ -370,3 +378,225 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
         cycle_reasons=cycle_reasons,
         findings=findings,
     )
+
+
+# --- PR-D1a (#443, docs/design/typedpython-aot.md 6.3.4): the del-reachable classes and what a finalizer may do -----------
+
+def _escapes_param(fns: dict[str, ir.Function], fn: ir.Function, index: int, memo: dict[tuple[str, int], bool]) -> bool:
+    """True if parameter `index` of `fn` is stored, returned, captured or otherwise kept: any use but a field read or
+    write on it, an identity test, or an argument position of a callee that does not keep it (an optimistic fixpoint
+    on a recursive call: the escape itself appears at a direct site)."""
+    key = (fn.name, index)
+    if key in memo:
+        return memo[key]
+    memo[key] = False
+    name = fn.params[index].name if index < len(fn.params) else None
+    if name is None:
+        memo[key] = True
+        return True
+
+    def esc(e: ir.Expr) -> bool:
+        if isinstance(e, ir.Local):
+            return e.name == name                     # a bare occurrence in a position nothing above made safe
+        if isinstance(e, ir.FieldGet):
+            if isinstance(e.obj, ir.Local) and e.obj.name == name:
+                return False
+            return esc(e.obj)
+        if isinstance(e, ir.Is):
+            return any(esc(x) for x in (e.left, e.right) if not (isinstance(x, ir.Local) and x.name == name))
+        if isinstance(e, ir.Call):
+            callee = fns.get(e.function)
+            for i, a in enumerate(e.args):
+                if isinstance(a, ir.Local) and a.name == name:
+                    if callee is None or _escapes_param(fns, callee, i, memo):
+                        return True
+                elif esc(a):
+                    return True
+            return False
+        for attr in EXPR_CHILD_ATTRS:
+            sub = getattr(e, attr, None)
+            if isinstance(sub, ir.Expr) and esc(sub):
+                return True
+        for attr in EXPR_CHILD_SEQS:
+            subs = getattr(e, attr, None)
+            if isinstance(subs, tuple) and any(isinstance(x, ir.Expr) and esc(x) for x in subs):
+                return True
+        return False
+
+    for st in _walk_stmts(fn.body):
+        if isinstance(st, ir.FieldSet):
+            if not (isinstance(st.obj, ir.Local) and st.obj.name == name) and esc(st.obj):
+                memo[key] = True
+                return True
+            if esc(st.value):
+                memo[key] = True
+                return True
+            continue
+        if isinstance(st, ir.Assign) and st.target == name:
+            continue
+        for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "array"):
+            v = getattr(st, attr, None)
+            if isinstance(v, ir.Expr) and esc(v):
+                memo[key] = True
+                return True
+            if isinstance(v, tuple) and any(isinstance(x, ir.Expr) and esc(x) for x in v):
+                memo[key] = True
+                return True
+    return False
+
+
+def _reachable_calls(fns: dict[str, ir.Function], start: ir.Function) -> list[ir.Function]:
+    seen: dict[str, ir.Function] = {}
+    todo = [start]
+    while todo:
+        f = todo.pop()
+        if f.name in seen:
+            continue
+        seen[f.name] = f
+        for st in _walk_stmts(f.body):
+            for n in _stmt_exprs(st):
+                for sub in _all_exprs(n):
+                    if isinstance(sub, ir.Call) and sub.function in fns:
+                        todo.append(fns[sub.function])
+    return list(seen.values())
+
+
+def _all_exprs(e: ir.Expr):
+    yield e
+    for attr in EXPR_CHILD_ATTRS:
+        sub = getattr(e, attr, None)
+        if isinstance(sub, ir.Expr):
+            yield from _all_exprs(sub)
+    for attr in EXPR_CHILD_SEQS:
+        subs = getattr(e, attr, None)
+        if isinstance(subs, tuple):
+            for x in subs:
+                if isinstance(x, ir.Expr):
+                    yield from _all_exprs(x)
+
+
+def _stmt_exprs(st: ir.Stmt):
+    for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "obj", "values"):
+        v = getattr(st, attr, None)
+        if isinstance(v, ir.Expr):
+            yield v
+        elif isinstance(v, tuple):
+            for x in v:
+                if isinstance(x, ir.Expr):
+                    yield x
+
+
+def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],
+                  field_map: dict[tuple[str, str], ir.FieldDecl], edges: dict[str, set[str]],
+                  cyclic: set[str], funcs_by_name: dict[str, ir.Function], findings: list[Finding]
+                  ) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+    """DelSet: a class with `__del__` and every class that reaches one through a field (6.3.4). Every refusal of the
+    design's subset that is about a class or a finalizer's body is reported here (the rest are the emitter's)."""
+    roots = {c for c, d in classes.items() if d.has_del}
+    if not roots:
+        return set(), {}
+    del_set = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for c, outs in edges.items():
+            if c not in del_set and outs & del_set:
+                del_set.add(c)
+                changed = True
+
+    def report(line: int, rule: str, name: str, message: str) -> None:
+        findings.append(Finding(rel, line, "error", None, rule, name, message, None))
+
+    # reach: no cyclic-capable class may hold a DelSet class (the collector would release it at a moment CPython does
+    # not choose)
+    reach: dict[str, set[str]] = {}
+
+    def reachable(c: str) -> set[str]:
+        if c in reach:
+            return reach[c]
+        out: set[str] = set()
+        todo = [c]
+        while todo:
+            x = todo.pop()
+            for y in edges.get(x, ()):
+                if y not in out:
+                    out.add(y)
+                    todo.append(y)
+        reach[c] = out
+        return out
+
+    for c in sorted(cyclic):
+        hit = sorted((reachable(c) & del_set) - {c})
+        if hit or (c in del_set and not classes[c].has_del):
+            tgt = hit[0] if hit else c
+            report(lines.get(c, 1), "aot/del-cycle-reach", c,
+                   f"class `{c}` may form a reference cycle and holds `{tgt}`, which has a finalizer; the cycle collector "
+                   "runs when CPython's own thresholds say, so the finalizer's moment is not reproducible")
+    # DelSet members: containers and exceptions are out of D1a/D1b
+    for c in sorted(del_set):
+        decl = classes[c]
+        if decl.is_exc:
+            report(lines.get(c, 1), "aot/del-exc-class", c, f"exception class `{c}` holds or has a finalizer: not supported")
+        for fd in decl.field_decls:
+            if fd.type in (Type.DICT, Type.DICT_LIST, Type.STR_LIST) or fd.type in ir.LIST_LISTS:
+                if fd.cls in del_set:
+                    report(lines.get(c, 1), "aot/del-container-op", f"{c}.{fd.name}",
+                           f"field `{c}.{fd.name}` is a container of `{fd.cls}`: only a list of instances releases in a "
+                           "measured order (D1c)")
+        # field order: __init__ stores every field once, in straight line (trivial init), the order is the release order
+        init_fn = funcs_by_name.get(f"{c}.__init__")
+        if init_fn is None:
+            if decl.field_decls:
+                report(lines.get(c, 1), "aot/del-field-order", c,
+                       f"class `{c}` has fields but no `__init__`: the order its fields are stored in is not defined")
+            order: tuple[str, ...] = ()
+        else:
+            order_l = [st.field for st in init_fn.body if isinstance(st, ir.FieldSet)]
+            if not decl.trivial_init or len(order_l) != len(decl.field_decls) or len(set(order_l)) != len(order_l) \
+                    or len(order_l) != len(init_fn.body):
+                report(init_fn.source_line, "aot/del-field-order", c,
+                       f"`{c}.__init__` must store every field exactly once, unconditionally, in straight-line "
+                       "statements (a store of a parameter): the release order of the fields is that order")
+            order = tuple(order_l)
+        _DEL_FIELDS[c] = order
+    for r in sorted(roots):
+        fn = funcs_by_name.get(f"{r}.__del__")
+        if fn is None:
+            continue
+        _check_finalizer(module, rel, r, fn, funcs_by_name, report)
+    findings.extend(del_call_findings(module, rel, funcs_by_name))
+    out_fields = {c: _DEL_FIELDS.pop(c) for c in list(_DEL_FIELDS)}
+    return del_set, out_fields
+
+
+_DEL_FIELDS: dict[str, tuple[str, ...]] = {}
+
+
+def _check_finalizer(module: ir.Module, rel: str, cls: str, fn: ir.Function, fns: dict[str, ir.Function],
+                     report) -> None:
+    memo: dict[tuple[str, int], bool] = {}
+    if _escapes_param(fns, fn, 0, memo):
+        report(fn.source_line, "aot/del-resurrect", f"{cls}.__del__",
+               f"`{cls}.__del__` lets `self` outlive the call (stored, returned, captured or passed to a function that "
+               "keeps it): a resurrected object is outside the subset")
+    for f in _reachable_calls(fns, fn):
+        for st in _walk_stmts(f.body):
+            if isinstance(st, ir.SysExit) or (isinstance(st, ir.Raise) and st.kind == "SystemExit"):
+                report(f.source_line, "aot/del-exit", f"{cls}.__del__",
+                       f"`sys.exit` or `raise SystemExit` is reachable from `{cls}.__del__` (CPython would print it as "
+                       "an ignored exception)")
+                return
+
+
+def del_call_findings(module: ir.Module, rel: str, fns: dict[str, ir.Function]) -> list[Finding]:
+    """An explicit `x.__del__()`: CPython would run the finalizer again at the release."""
+    out: list[Finding] = []
+    for f in module.functions:
+        for st in _walk_stmts(f.body):
+            for n in _stmt_exprs(st):
+                for sub in _all_exprs(n):
+                    if isinstance(sub, ir.Call) and sub.function.endswith(".__del__"):
+                        out.append(Finding(rel, f.source_line, "error", None, "aot/del-call", sub.function,
+                                           f"`{sub.function}` is called explicitly; the finalizer would run a second time "
+                                           "at the release", f.name))
+    return out

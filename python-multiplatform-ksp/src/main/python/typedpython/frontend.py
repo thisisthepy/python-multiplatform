@@ -1429,6 +1429,14 @@ def _targets(
     return found
 
 
+def _del_shape(fn: ast.FunctionDef) -> bool:
+    """tier D1 (#443): `def __del__(self) -> None:` exactly (one positional parameter, no default, no decorator)."""
+    a = fn.args
+    return (fn.name == "__del__" and len(a.args) == 1 and not a.posonlyargs and not a.kwonlyargs and a.vararg is None
+            and a.kwarg is None and not a.defaults and not fn.decorator_list
+            and isinstance(fn.returns, ast.Constant) and fn.returns.value is None)
+
+
 def _method_targets(
     tree: ast.Module, info: _ModuleInfo, aot: bool = False,
 ) -> list[tuple[str, ast.FunctionDef, str | None]]:
@@ -1457,7 +1465,8 @@ def _method_targets(
             if st.decorator_list:
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
-            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None)):
+            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None
+                                                            or _del_shape(st))):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:
@@ -4033,9 +4042,20 @@ class _Lowerer:
                 self.hoist_ok = False
                 out += self.take() + [ir.DictDelete(d, key)]
                 continue
+            if isinstance(t, ast.Name) and self.is_local(t.id) and t.id in self.params or (
+                    isinstance(t, ast.Name) and t.id in self.bindings):
+                # tier D1 (#443): `del x` of a local that holds a class instance: the name is emptied, then its value released.
+                # Lowered as an assignment of None that the emitter reads as an unbind (the name must not be read again:
+                # the emitter checks every later read of it in the function)
+                cls, _ = self.cls_of_name(t.id)
+                if cls is None:
+                    raise Skip(node.lineno, f"`del {t.id}` is outside the AOT mode (only a name that holds an instance of "
+                                            "a compiled class)")
+                out.append(ir.Assign(t.id, ir.Const(Type.OBJ, None), unbind=True))
+                continue
             if not (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and self.is_list_name(t.value.id)):
                 raise Skip(node.lineno, f"`del {_src(t)}` is outside the AOT mode (only `del a[i]` and `del a[i:j]` of "
-                                        "a list)")
+                                        "a list, and `del x` of a name that holds an instance)")
             array = t.value.id
             self.hoist_ok = False
             self.list_effect(array)

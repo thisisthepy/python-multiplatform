@@ -57,6 +57,7 @@ from typedpython import ir, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
+from typedpython.aot import delplan
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -281,6 +282,28 @@ class _Gen:
         self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
+        self.del_set: frozenset[str] = self.cls_analysis.del_set        # PR-D1a: empty for most programs, C unchanged then
+        if self.del_set:
+            self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
+        self.del_slot_cache: dict[str, list[str] | None] = {}
+
+    def del_class(self, cls: str | None) -> bool:
+        return cls is not None and cls in self.del_set
+
+    def del_owned_param(self, f: ir.Function, p: object) -> bool:
+        """PR-D1a: a parameter whose class is in DelSet is owned by the callee, as in CPython (the caller passes +1, a
+        temporary is moved); `__init__`'s `self` is the constructor's own reference and stays borrowed."""
+        if isinstance(p, ir.Param) and p.type is Type.OBJ_LIST and p.cls in self.del_set \
+                and not f.name.endswith(".__init__"):
+            return True            # PR-D1c: a list of such instances is owned by the callee too (a constructor borrows it)
+        return (isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls in self.del_set
+                and not (f.name.endswith(".__init__") and f.params and p is f.params[0]))
+
+    def del_slots(self, f: ir.Function) -> list[str] | None:
+        if f.name not in self.del_slot_cache:
+            node = self.bodies.get(f.name)
+            self.del_slot_cache[f.name] = delplan.slot_order(node) if isinstance(node, ast.FunctionDef) else None
+        return self.del_slot_cache[f.name]
 
     def cls_ptr(self, cls: str) -> str:
         return f"tpa_cls_{mangle(cls)} *"
@@ -698,6 +721,18 @@ class _Gen:
                 out.append("    p->xdtor(p);")
                 out.append("}")
                 continue
+            if decl.name in self.del_set:
+                # PR-D1a (6.3.4): exact release, `__del__` first, then the fields in `__init__` order; no deferral
+                out.append(f"static const tpa_del_vt tpa_cls_{mc}_dt;")
+                out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p)")
+                out.append("{")
+                out.append("    if (p == NULL) return;")
+                out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
+                out.append(f"    tpa_del_drop(p, &tpa_cls_{mc}_dt);")
+                out.append("}")
+                out.append(f"static void tpa_cls_{mc}_release_v(void *p) TPA_UNUSED;")
+                out.append(f"static void tpa_cls_{mc}_release_v(void *p) {{ tpa_cls_{mc}_release((tpa_cls_{mc} *)p); }}")
+                continue
             tf = self.cls_analysis.tail_field.get(decl.name)
             # review of #508, F1: a class with a field of a class type releases it by a call, which nests; its
             # release counts the depth and parks the object past TPA_TRASH_LIMIT (`tpa_trash_*`, tp_aot.h), the
@@ -898,10 +933,16 @@ class _Gen:
             else:
                 out.append(f"    tpa_cls_{mc} *obj = (tpa_cls_{mc} *)calloc(1, sizeof(tpa_cls_{mc}));")
             out.append("    if (obj == NULL) {")
+            if init_fn is not None:
+                for p in init_fn.params[1:]:
+                    if self.del_owned_param(init_fn, p):         # PR-D1a: the constructor owns what it was given
+                        out.append(f"        tpa_cls_{mangle(p.cls)}_release(a_{mangle(p.name)});")
             out.append('        tpa_raise(TPA_MemoryError, "");')
             out.append("        return -1;")
             out.append("    }")
             out.append("    obj->rc = 1;")
+            if decl.has_del:
+                out.append("    TPA_DEL_NEW();")
             if decl.is_exc or decl.native in _NAT:
                 out.append(f"    obj->xdtor = tpa_cls_{mc}_dtor;")
             if self.gc_class(decl.name):
@@ -917,7 +958,53 @@ class _Gen:
             out.append("    *out = obj;")
             out.append("    return 0;")
             out.append("}")
+            if decl.name in self.del_set:
+                out += self._emit_del_vt(decl)
         out.append("")
+        return out
+
+    def _emit_del_vt(self, decl: ir.ClassDecl) -> list[str]:
+        """PR-D1a: the class record the explicit-stack release reads (runtime `tpa_del_drop`): the finalizer call and the
+        fields' release in `__init__` order (a class-typed field of a class in DelSet hands the object back when its
+        count reached zero; everything else is released in place)."""
+        mc = mangle(decl.name)
+        order = self.cls_analysis.del_fields.get(decl.name, ())
+        cases: list[list[str]] = []
+        for fname in order:
+            fd = self.cls_analysis.field_map[(decl.name, fname)]
+            mf = mangle(fd.name)
+            body: list[str] = []
+            if fd.type is Type.OBJ and fd.cls in self.del_set:
+                cm = mangle(fd.cls)
+                body += [f"tpa_cls_{cm} *c = p->f_{mf};", f"p->f_{mf} = NULL;",
+                         f"if (c != NULL && TPA_RC_DEC_IS_ZERO(c)) {{ *cvt = &tpa_cls_{cm}_dt; return c; }}", "return NULL;"]
+            else:
+                tmp: list[str] = []
+                self._emit_field_release(tmp, "", decl.name, fd)
+                if not tmp:
+                    continue
+                body += tmp + ["return NULL;"]
+            cases.append(body)
+        out = [f"static void *tpa_cls_{mc}_dfield(void *v, unsigned i, const tpa_del_vt **cvt) TPA_UNUSED;",
+               f"static void *tpa_cls_{mc}_dfield(void *v, unsigned i, const tpa_del_vt **cvt)", "{",
+               f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;", "    (void)p; (void)cvt;", "    switch (i) {"]
+        for i, body in enumerate(cases):
+            out.append(f"    case {i}: {{")
+            out += [f"        {x}" for x in body]
+            out.append("    }")
+        out += ["    default: return NULL;", "    }", "}"]
+        run = "NULL"
+        if decl.has_del:
+            run = f"tpa_cls_{mc}_drun"
+            fn = f"tpf_{mangle(decl.name + '.__del__')}"
+            out += [f"static void tpa_cls_{mc}_drun(void *v)", "{",
+                    f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;", "    tpa_del_ctx c;", "    int st;",
+                    "    tpa_del_enter(&c);",
+                    "    TPA_RC_INC(p);                          /* the count is 1 during the call */",
+                    "    TPA_RC_INC(p);                          /* ... and the callee owns `self` */",
+                    f"    st = {fn}(p);", "    tpa_del_leave(&c, st);",
+                    "    if (TPA_RC_LOAD(p) != 1) { tpa_del_resurrected(); }", "    TPA_DEL_FREED();", "}"]
+        out.append(f"static const tpa_del_vt tpa_cls_{mc}_dt = {{ {run}, tpa_cls_{mc}_dfield, {len(cases)}u }};")
         return out
 
     def tuple_kinds(self, f: ir.Function) -> tuple[Type, ...] | None:
@@ -989,7 +1076,11 @@ class _Gen:
         if self.tagged_param(f, p):
             return p.name in assigned_names(f)                                   # type: ignore[attr-defined]
         if isinstance(p, ir.Param) and p.type is Type.OBJ and p.cls is not None:
+            if self.del_owned_param(f, p):
+                return False                       # PR-D1a: owned by the callee already, no borrowed original
             return p.name in assigned_names(f)
+        if isinstance(p, ir.Param) and p.type is Type.OBJ_LIST and self.del_owned_param(f, p):
+            return False                           # PR-D1c: owned by the callee already, no borrowed original
         if isinstance(p, ir.Param) and p.type in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES, Type.OBJ_LIST, Type.DICT,
                                                   Type.DICT_LIST, *ir.LIST_LISTS):
             return p.name in assigned_names(f)                                   # tier S1, S2a, S2b
@@ -1086,6 +1177,8 @@ class _Fin:
     cls: str
     argk: str
     needs: set[str] = dataclasses.field(default_factory=set)
+    kp: str = ""            # PR-D1b: the pending exception's keep record while the `finally` block runs, and the handled pointer saved
+    saved: str = ""
 
     @property
     def catch(self) -> str:
@@ -1140,6 +1233,18 @@ class _Fn:
         self.dict_slots: list[str] = []          # tier S2b: `tpa_dict *` temporaries, the same
         self.dictiter_slots: list[str] = []      # ... and `tpa_dict_iter` loop iterators, ended there
         self.dtup_slots: list[str] = []          # ... and `tpa_dtup *` tuple keys, released there
+        self.dslots: list[tuple[str, str]] = []  # PR-D1a: (cls, slot) of the DelSet temporaries the current statement holds
+        self.hidden_pending: list[str] = []      # PR-D1c: hidden list names bound in the current source statement
+        # PR-D1b: the handlers (and `finally` blocks passing an exception) being emitted, innermost last: (the keep record
+        # variable, the saved handled-exception variable); the depth of that stack at each enclosing catch label / scope
+        self.hscopes: list[tuple[str, str]] = []
+        self.catch_hdepth: list[int] = []
+        self.scope_hdepth: list[int] = []
+        self.fgv: str | None = None              # the frame group a catching frame shares with the exception it caught
+        # PR-D1d: the entry's top-level statements, each with whether it can fail (the shutdown check of its globals)
+        self.top: list[tuple[ir.Stmt, int | None, bool]] = []
+        self.fails = 0
+        self.nest = 0                            # the statements being emitted around the current one
         self.assigned: set[str] = assigned_names(f)
         self.regions = g.alloc_plan.fn_regions(f.name)      # PR-O2b: class -> its region in this function
         self.borrowed_locals: set[str] = self._find_borrowed_locals(f)
@@ -1332,7 +1437,151 @@ class _Fn:
     def oslot(self, cls: str) -> str:
         t = self.tmp(self.g.cls_ptr(cls), "NULL")
         self.obj_slots.append((cls, t))
+        if cls in self.g.del_set:
+            self.dslots.append((cls, t))
         return t
+
+    def dlslot(self, cls: str) -> str:
+        """PR-D1c: a list-of-instances temporary of a class in DelSet, emptied now: like an instance temporary it is moved into
+        its consumer or released at the end of its statement (never kept to the end of the function)."""
+        t = self.olslot()
+        self.dslots.append(("[]" + cls, t))
+        return t
+
+    @staticmethod
+    def drel(key: str) -> str:
+        """The release function of what a `dslots` entry holds: an instance of the class `key`, or a list (`[]` + class)."""
+        return "tpa_obj_list_release" if key.startswith("[]") else f"tpa_cls_{mangle(key)}_release"
+
+    def list_cls(self, e: ir.Expr) -> str | None:
+        """The element class of the list `e` (an OBJ_LIST expression), when the front end says."""
+        if isinstance(e, ir.ObjListDisplay):
+            return e.cls
+        if isinstance(e, ir.Local):
+            c = self.f.list_classes.get(e.name)
+            if c is not None:
+                return c
+            return next((p.cls for p in self.f.params if isinstance(p, ir.Param) and p.name == e.name), None)
+        if isinstance(e, ir.Call):
+            callee = self.g.fns.get(e.function)
+            return callee.return_cls if callee is not None else None
+        if isinstance(e, ir.FieldGet):
+            fd = self.g.cls_analysis.field_map.get((e.cls, e.field))
+            return fd.cls if fd is not None else None
+        return None
+
+    def dlist(self, e: ir.Expr) -> str | None:
+        """The DelSet element class of the list `e` evaluates to (None when `e` is not such a list)."""
+        if not self.g.del_set or e.type is not Type.OBJ_LIST:
+            return None
+        c = self.list_cls(e)
+        return c if c in self.g.del_set else None
+
+    def dlist_name(self, name: str) -> str | None:
+        """The DelSet element class of the list local or parameter `name`."""
+        if not self.g.del_set or self.types.get(name) is not Type.OBJ_LIST:
+            return None
+        c = self.f.list_classes.get(name) or next(
+            (p.cls for p in self.f.params if isinstance(p, ir.Param) and p.name == name), None)
+        return c if c in self.g.del_set else None
+
+    # -- PR-D1a (6.3.4): exact counts for the classes in DelSet. A temporary that holds a DelSet object is released where
+    # CPython pops it: moved into its consumer (a call argument, a binding, a field store, a return), or released at once
+    # after its last use (an attribute load, an identity test), or at the end of the statement (an unused result).
+
+    def expr_class(self, e: ir.Expr) -> str | None:
+        """The class of the instance `e` evaluates to, when the front end says (None otherwise)."""
+        if isinstance(e, ir.Local):
+            if e.name in self.f.local_classes:
+                return self.f.local_classes[e.name][0]
+            for p in self.f.params:
+                if isinstance(p, ir.Param) and p.name == e.name:
+                    return p.cls
+            return None
+        if isinstance(e, ir.FieldGet):
+            fd = self.g.cls_analysis.field_map.get((e.cls, e.field))
+            return fd.cls if fd is not None else None
+        if isinstance(e, ir.New):
+            return e.cls
+        if isinstance(e, ir.Call):
+            callee = self.g.fns.get(e.function)
+            return callee.return_cls if callee is not None else None
+        if isinstance(e, ir.ObjListIndex):
+            return e.cls
+        if isinstance(e, ir.ListPop):
+            return self.dlist_name(e.array) and self.f.list_classes.get(e.array) or next(
+                (p.cls for p in self.f.params if isinstance(p, ir.Param) and p.name == e.array), None)
+        return None
+
+    def dcls(self, e: ir.Expr) -> str | None:
+        """The DelSet class of the instance `e` evaluates to (None when `e` is not one)."""
+        if not self.g.del_set or e.type is not Type.OBJ:
+            return None
+        c = self.expr_class(e)
+        return c if c in self.g.del_set else None
+
+    def drelease(self, cls: str, slot: str) -> None:
+        """Give up the reference a DelSet temporary holds, now (the slot is emptied first, as CPython's pop is)."""
+        mc = mangle(cls)
+        self.dslots = [x for x in self.dslots if x[1] != slot]
+        t = self.tmp(self.g.cls_ptr(cls), "NULL")
+        self.emit(f"{t} = {slot}; {slot} = NULL; tpa_cls_{mc}_release({t});")
+
+    def own_obj(self, e: ir.Expr) -> str:
+        """A C expression holding an owned reference to the DelSet instance `e` (a slot, or `NULL` for None): a name is
+        retained into a fresh slot, a field read, a constructor and a call already left their reference in a slot."""
+        if isinstance(e, ir.Const) and e.value is None:
+            return "NULL"
+        lc = self.dlist(e)
+        if lc is not None:                          # PR-D1c: a list of instances of a class in DelSet
+            if isinstance(e, ir.Local):
+                t = self.dlslot(lc)
+                self.emit(f"{t} = {self.ev(e)}; tpa_obj_list_retain({t});")
+                return t
+            if isinstance(e, (ir.ObjListDisplay, ir.Call, ir.FieldGet)):
+                v = self.ev(e)
+                if not any(x[1] == v for x in self.dslots):
+                    self.bad("aot/del-container-op", "list", "a list of a class with a finalizer is not held by a counted slot")
+                    return "NULL"
+                return v
+            self.bad("aot/del-container-op", "list", "a list of a class with a finalizer is used in a way the exact release "
+                     "rules do not cover")
+            return "NULL"
+        cls = self.dcls(e)
+        if cls is None:
+            self.bad("aot/del-shape", "instance", "a value of a class with a finalizer is used in a way the exact release "
+                     "rules do not cover")
+            return "NULL"
+        if isinstance(e, ir.Local):
+            t = self.oslot(cls)
+            self.emit(f"{t} = {self.ev(e)}; tpa_cls_{mangle(cls)}_retain({t});")
+            return t
+        if isinstance(e, (ir.FieldGet, ir.New, ir.Call, ir.ObjListIndex, ir.ListPop)):
+            v = self.ev(e)
+            if not any(x[1] == v for x in self.dslots):
+                self.bad("aot/del-shape", "instance", "a field read of a class with a finalizer is not held by a counted slot")
+                return "NULL"
+            return v
+        self.bad("aot/del-shape", "instance", "a value of a class with a finalizer is used in a way the exact release "
+                 "rules do not cover")
+        return "NULL"
+
+    def take(self, slot: str) -> str:
+        """Move the reference out of `slot` into a fresh variable (the consumer owns it from here)."""
+        if slot == "NULL":
+            return "NULL"
+        key = next(c for c, n in self.dslots if n == slot)
+        self.dslots = [x for x in self.dslots if x[1] != slot]
+        t = self.tmp("tpa_obj_list *" if key.startswith("[]") else self.g.cls_ptr(key), "NULL")
+        self.emit(f"{t} = {slot}; {slot} = NULL;")
+        return t
+
+    def flush_dslots(self, mark: int) -> None:
+        """The end of a statement: what is still held by a DelSet temporary is released, newest first."""
+        pending = self.dslots[mark:]
+        del self.dslots[mark:]
+        for cls, slot in reversed(pending):
+            self.emit(f"{self.drel(cls)}({slot}); {slot} = NULL;")
 
     def is_virtual(self, name: str) -> bool:
         return self.g.alloc_plan.is_virtual(self.f.name, name)
@@ -1392,15 +1641,38 @@ class _Fn:
         return f"tpa_cls_{mangle(cls)}__vret, tpa_cls_{mangle(cls)}__vrel"
 
     def ev_ObjListDisplay(self, e: ir.ObjListDisplay) -> str:
-        vals = [self.ev(x) for x in e.elements]            # (each a borrowed instance, held by its own slot)
+        if e.cls in self.g.del_set:
+            vals = [self.own_obj(x) for x in e.elements]       # PR-D1c: each element's reference moves into the list
+        else:
+            vals = [self.ev(x) for x in e.elements]            # (each a borrowed instance, held by its own slot)
+        if self.found:
+            return "NULL"
         t = self.olslot()
         alloc = "tpa_obj_list_alloc_gc" if self.g.gc_class(e.cls) else "tpa_obj_list_alloc"     # (review B4)
         self.emit(f"if ({alloc}({len(vals)}, {self.obj_fns(e.cls)}, &{t})) {self.fail()}")
         for i, v in enumerate(vals):
-            self.emit(f"tpa_cls_{mangle(e.cls)}_retain({v}); {t}->d[{i}] = {v};")
+            if e.cls in self.g.del_set:
+                self.emit(f"{t}->d[{i}] = {v}; {v} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] != v]
+            else:
+                self.emit(f"tpa_cls_{mangle(e.cls)}_retain({v}); {t}->d[{i}] = {v};")
+        if e.cls in self.g.del_set:
+            self.emit(f"{t}->down = 1;")             # PR-D1c: released from the highest index down
+            self.dslots.append(("[]" + e.cls, t))     # ... the statement releases it (or moves it), not the function's end
         return t
 
+    def dlist_operand(self, value: ir.Expr, what: str) -> bool:
+        """PR-D1c: the operand of `len`, an index or a loop is a list name: a temporary list would be released where CPython
+        pops it, which only a list name (held by its slot) lets the emitter ignore."""
+        if self.dlist(value) is None or isinstance(value, ir.Local):
+            return True
+        self.bad("aot/del-container-op", what, f"a temporary list of a class with a finalizer is the operand of {what}: "
+                 "bind it to a name first")
+        return False
+
     def ev_ObjListLen(self, e: ir.ObjListLen) -> str:
+        if not self.dlist_operand(e.value, "len()"):
+            return "0"
         v = self.ev(e.value)
         t = self.tmp("int64_t")
         with self.guard(self.lk_objlist(e.value, v)):     # tier T1c
@@ -1408,6 +1680,8 @@ class _Fn:
         return t
 
     def ev_ObjListIndex(self, e: ir.ObjListIndex) -> str:
+        if not self.dlist_operand(e.value, "an index"):
+            return "NULL"
         lst = self.ev(e.value)
         idx = self.index_c(e.index, "tpa_int_to_ssize") if self.rep(e.index) != TAGGED else None
         big = self.ev(e.index) if idx is None else None
@@ -1451,8 +1725,24 @@ class _Fn:
         """`for var in value` over a list of instances: the list is held for the loop, its length read at every step,
         `var` takes a new reference to each item in turn (CPython's list iterator)."""
         held = self.tmp("tpa_obj_list *", "NULL")
-        self.objlist_slots.append(held)
-        self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
+        hidden_held = False
+        if self.dlist(s.value) is not None:
+            # PR-D1c: the name holds the list for the whole loop (the body may not rebind it), so the iterator borrows it:
+            # a count it kept would release the list after the locals instead of with its name
+            if not self.dlist_operand(s.value, "a loop") or self.loop_rebinds(s.value.name, s.body):      # type: ignore[attr-defined]
+                if not self.found:
+                    self.bad("aot/del-container-op", "loop", "the body of a loop over a list of a class with a finalizer "
+                             "rebinds that list")
+                return
+            if self.hidden_list(s.value.name):                    # type: ignore[attr-defined]
+                self.objlist_slots.append(held)                   # (a hidden name is released inside the body: the loop holds it)
+                self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
+                hidden_held = True
+            else:
+                self.emit(f"{held} = {self.ev(s.value)};")
+        else:
+            self.objlist_slots.append(held)
+            self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
         cls = self.f.local_classes.get(s.var, (None, False))[0]
         if cls is None:
             self.bad("aot/type", s.var, f"the class of the loop variable `{s.var}` is not known")
@@ -1481,6 +1771,21 @@ class _Fn:
         self.stmts(s.body)
         self.depth -= 1
         self.emit("}")
+        if hidden_held:
+            self.emit(f"tpa_obj_list_release({held}); {held} = NULL;")
+
+    @staticmethod
+    def loop_rebinds(name: str, body) -> bool:
+        """Does a statement of `body` bind the name `name` (an assignment, an unpacking or a loop variable)?"""
+        for st in body:
+            for n in rep_mod.walk(st):
+                if isinstance(n, ir.Assign) and n.target == name:
+                    return True
+                if isinstance(n, ir.Unpack) and name in n.targets:
+                    return True
+                if isinstance(n, (ir.ForRange, ir.ForObjList, ir.ForStr, ir.ForObj)) and getattr(n, "var", None) == name:
+                    return True
+        return False
 
     # -- tier S2b: dicts (runtime/tp_aot_dict.h). `ev` of a DICT node is a borrowed `tpa_dict *`: a name, or a slot that
     # owns the dict until the slot is next written or the function leaves. A key or a value crosses the runtime as a
@@ -2493,15 +2798,44 @@ class _Fn:
         return True
 
     def fail(self) -> str:
+        self.fails += 1
+        pre = ""
+        if self.g.del_set:
+            # PR-D1b: the temporaries on the value stack are released first (before any handler runs), newest first;
+            # a handler or `finally` block this failure leaves hands its exception to the new one as its context
+            pre = "".join(f"{self.drel(c)}({n}); {n} = NULL; " for c, n in reversed(self.dslots))
+            depth = self.catch_hdepth[-1] if self.catches else 0
+            pre += self.leave_scopes(depth, failing=True)
         if self.catches:                        # tier S3b: inside a `try` body a failure goes to its handlers
             self.catch_used.add(self.catches[-1])
-            out = f"{{ goto {self.catches[-1]}; }}"
+            target = f"goto {self.catches[-1]};"
         else:
             self.cleanup_used = True
-            out = FAIL
-        if self.held:                           # tier T1c: a failure under a container lock gives the lock back first
-            return "{ " + " ".join(reversed(self.held)) + " " + out + " }"
+            target = "rc = -1; goto tp_cleanup;"
+        # tier T1c: a failure under a container lock gives the lock back first; then (PR-D1b) the value stack is released,
+        # outside the lock (L2: a release that can reach zero runs no `__del__` under a container lock)
+        unlock = " ".join(reversed(self.held)) + " " if self.held else ""
+        if not unlock and not pre and not self.catches:
+            return FAIL
+        return "{ " + unlock + pre + target + " }"
+
+    def leave_scopes(self, depth: int, failing: bool = False) -> str:
+        """PR-D1b: the C text that leaves the handler scopes above `depth` (innermost first): the handled-exception pointer is
+        restored and the handled exception's keep record is released, or, leaving by a failure, handed to the new
+        pending exception as its context."""
+        out = ""
+        for kp, saved in reversed(self.hscopes[depth:]):
+            out += f"tpa_handled = {saved}; "
+            out += (f"tpa_keep_leave_failing({kp}); {kp} = NULL; " if failing else f"tpa_keep_free({kp}); {kp} = NULL; ")
         return out
+
+    def push_scope(self, what: str, fin: "_Fin | None") -> None:
+        self.scopes.append((what, fin))
+        self.scope_hdepth.append(len(self.hscopes))
+
+    def pop_scope(self) -> None:
+        self.scopes.pop()
+        self.scope_hdepth.pop()
 
     def leave(self) -> None:
         """Leave the function with status 0 through the one cleanup point (tier S3c: through the `finally` blocks around)."""
@@ -2569,6 +2903,10 @@ class _Fn:
         m = getattr(self, "ev_" + type(e).__name__, None)
         if m is None:
             return self.node_error(e)
+        if self.g.del_set and e.type is Type.OBJ and not isinstance(
+                e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop)):
+            return self.bad("aot/del-shape", type(e).__name__, "an instance expression of this shape is outside what the exact "
+                            "release rules of a class with a finalizer cover")
         return m(e)
 
     def node_error(self, e: object) -> str:
@@ -2604,6 +2942,15 @@ class _Fn:
         return self.bad("aot/str", "str", "a string object other than a str value has no AOT form")
 
     def ev_Is(self, e: ir.Is) -> str:
+        if self.g.del_set and (self.dcls(e.left) or self.dcls(e.right)):
+            vals = [(x, self.ev(x)) for x in (e.left, e.right)]
+            t = self.tmp(CTYPE[Type.BOOL])
+            self.emit(f"{t} = ({vals[0][1]} {'!=' if e.negate else '=='} {vals[1][1]});")
+            for x, v in reversed(vals):
+                c = self.dcls(x)
+                if c is not None and not isinstance(x, ir.Local):
+                    self.drelease(c, v)               # an identity test pops its operands at once
+            return t
         left = self.ev(e.left)
         right = self.ev(e.right)
         return f"({left} != {right})" if e.negate else f"({left} == {right})"
@@ -2627,6 +2974,25 @@ class _Fn:
         return f"tpa_lock_obj({obj}); ", f" tpa_unlock_obj({obj});"
 
     def ev_FieldGet(self, e: ir.FieldGet) -> str:
+        if not self.g.del_set or e.cls not in self.g.del_set or isinstance(e.obj, ir.Local) or self.dcls(e.obj) is None:
+            return self.field_get(e)
+        # PR-D1a: the object is a temporary (a call result, a constructor, another field read): CPython pops it right
+        # after the load, so what was read is copied out and the temporary released at once
+        obj = self.ev(e.obj)
+        if not any(x[1] == obj for x in self.dslots):
+            return self.bad("aot/del-shape", e.field, "an attribute of a temporary that no counted slot holds")
+        fd = self.g.cls_analysis.field_map.get((e.cls, e.field))
+        r = self.field_get(e, obj)
+        mf = mangle(e.field)
+        if fd is not None and r == f"({obj}->f_{mf})":
+            ct = CTYPE[fd.type] if fd.type in CTYPE else "int64_t"
+            t = self.tmp(ct)
+            self.emit(f"{t} = {r};")
+            r = t
+        self.drelease(self.dcls(e.obj) or "", obj)
+        return r
+
+    def field_get(self, e: ir.FieldGet, pre: str | None = None) -> str:
         fd = self.g.cls_analysis.field_map.get((e.cls, e.field))
         if fd is None:
             return self.bad("aot/type", e.field, f"unknown field `{e.cls}.{e.field}`")
@@ -2661,7 +3027,7 @@ class _Fn:
             self.emit(f"tpa_cls_{mc}_release({t}); {t} = {vf}; tpa_cls_{mc}_retain({t});")
             return t
         region_obj = self.expr_region_cls(e.obj) is not None      # PR-O2b: the object lives in a region
-        obj = self.ev(e.obj)
+        obj = pre if pre is not None else self.ev(e.obj)
         mf = mangle(e.field)
         lk, ul = self.fld_guard(e.obj, e.cls, obj, fd)               # tier T1b: a field of an object that may be shared
         if fd.type in (Type.F64, Type.BOOL):
@@ -2681,6 +3047,8 @@ class _Fn:
             # in use, so a call that rebinds the field cannot free it under the expression
             t = self.olslot()
             self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
+            if fd.cls in self.g.del_set:
+                self.dslots.append(("[]" + fd.cls, t))     # PR-D1c: released with its statement
             return t
         if fd.type is Type.DICT:
             t = self.dslot()                               # tier S2b: held as a list field is, for the same reason
@@ -2737,6 +3105,7 @@ class _Fn:
             return self._emit_region_new(e)
         init_fn = self.g.fns.get(f"{e.cls}.__init__")
         args: list[str] = []
+        moves: list[tuple[int, str]] = []
         if init_fn is not None:
             ok = True
             for p, a in zip(init_fn.params[1:], e.args):
@@ -2753,6 +3122,9 @@ class _Fn:
                         args.append(f"v_{mangle(a.name)}")
                 elif isinstance(p, ir.Param) and self.g.tagged_param(init_fn, p):
                     args.append(self.tagged(a))
+                elif self.g.del_owned_param(init_fn, p):
+                    moves.append((len(args), self.own_obj(a)))       # PR-D1a: the constructor owns it
+                    args.append("NULL")
                 else:
                     if not self.no_region(a, f"the {e.cls} constructor (a heap object)"):
                         ok = False
@@ -2763,6 +3135,8 @@ class _Fn:
                                  f"`{p.name}` of `{init_fn.name}` (the representation did not converge)")
             if not ok:
                 return "NULL"
+            for i, slot in moves:
+                args[i] = self.take(slot)
         else:
             for a in e.args:
                 if not self.no_region(a, f"the {e.cls} constructor (a heap object)"):
@@ -3233,9 +3607,15 @@ class _Fn:
             return None
         out: list[str] = []
         ok = True
+        moves: list[tuple[int, str]] = []
         for p, a in zip(callee.params, e.args):
             if not self.no_region(a, f"the call of {e.function}"):
                 ok = False
+            if self.g.del_owned_param(callee, p):
+                # PR-D1a: the callee owns the parameter; the reference moves in, after every argument is evaluated
+                moves.append((len(out), self.own_obj(a)))
+                out.append("NULL")
+                continue
             if isinstance(p, ir.ArrayParam):
                 if not (isinstance(a, ir.Local) and a.type is p.type and a.name in self.types):
                     ok = False
@@ -3260,6 +3640,8 @@ class _Fn:
                     ok = False
                     self.bad("aot/type", e.function, f"a TAGGED int is passed for the RAW parameter `{p.name}` of "
                              f"`{e.function}` (the representation did not converge)")
+        for i, slot in moves:
+            out[i] = self.take(slot)
         return out if ok else None
 
     def ev_Call(self, e: ir.Call) -> str:
@@ -3288,6 +3670,8 @@ class _Fn:
         if callee.returns is Type.OBJ_LIST:
             t = self.olslot()
             self.emit(f"if ({name}({', '.join(args + ['&' + t])})) {self.fail()}")
+            if callee.return_cls in self.g.del_set:
+                self.dslots.append(("[]" + callee.return_cls, t))       # PR-D1c: released with its statement, or moved
             return t
         if callee.returns is Type.DICT:
             t = self.dslot()
@@ -3427,22 +3811,32 @@ class _Fn:
     def jump(self, kind: str) -> None:
         """`return`, `break` or `continue`: the plain jump, unless a `try ... finally` lies between here and its target,
         which sets its pending action and runs its `finally` block first (that block then repeats the jump)."""
-        for what, fin in reversed(self.scopes):
+        for idx in range(len(self.scopes) - 1, -1, -1):
+            what, fin = self.scopes[idx]
             if what == "loop" and kind != "return":
+                self.emit_leave(self.scope_hdepth[idx])        # PR-D1b: the handlers of the loop body this jump leaves
                 break
             if what == "fin":
                 assert fin is not None
+                self.emit_leave(self.scope_hdepth[idx])
                 fin.needs.add(kind)
                 code = {"return": PEND_RET, "break": PEND_BREAK, "continue": PEND_CONTINUE}[kind]
                 self.emit(f"{fin.pend} = {code};")
                 self.emit(f"goto {fin.fin};")
                 return
+        else:
+            self.emit_leave(0)
         if kind == "return":
             self.cleanup_used = True
             self.emit("rc = 0;")
             self.emit("goto tp_cleanup;")
         else:
             self.emit(f"{kind};")
+
+    def emit_leave(self, depth: int) -> None:
+        """PR-D1b: a `return`, `break` or `continue` that leaves handlers ends the exceptions they were handling."""
+        if self.g.del_set and len(self.hscopes) > depth:
+            self.emit(self.leave_scopes(depth).rstrip())
 
     def in_fin_scope(self) -> bool:
         return any(what in ("fin", "finbody") for what, _ in self.scopes)
@@ -3461,29 +3855,40 @@ class _Fn:
         rt = self.tmp("tpa_str *", "NULL")
         self.pystr_slots += [t, rt]
         fin = _Fin(n, self.tmp("int", "0"), t, rt, self.tmp("int64_t"), self.tmp("int64_t"))
+        if self.g.del_set:
+            fin.kp = self.tmp("tpa_keep *", "NULL")
+            fin.saved = self.tmp("tpa_keep *", "NULL")
         self.emit(f"{fin.pend} = 0;")
-        self.scopes.append(("fin", fin))
-        self.catches.append(fin.catch)
+        self.push_scope("fin", fin)
+        self.push_catch(fin.catch)
         if s.handlers:
             self.try_plain(ir.Try(s.body, s.handlers, s.orelse))
         else:
             self.stmts(s.body)
-        self.catches.pop()
-        self.scopes.pop()
+        self.pop_catch()
+        self.pop_scope()
         self.emit(f"goto {fin.fin};")
         if fin.catch in self.catch_used:
             self.emit(f"{fin.catch}:;")
             self.emit(f"{fin.pend} = {PEND_EXC};")
+            if fin.kp:
+                self.emit(f"{fin.kp} = tpa_keep_take();")           # PR-D1b: the exception, and its frames, pass the block
             self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
         self.emit(f"{fin.fin}:;")
+        if fin.kp:
+            self.emit(f"{fin.saved} = tpa_handled; if ({fin.pend} == {PEND_EXC}) {{ tpa_handled = {fin.kp}; }}")
+            self.hscopes.append((fin.kp, fin.saved))
         discard = bool(self.out_discard()) and "return" in fin.needs
-        self.scopes.append(("finbody", fin))
+        self.push_scope("finbody", fin)
         if discard:
-            self.catches.append(fin.discard)
+            self.push_catch(fin.discard)
         self.stmts(s.final)
         if discard:
-            self.catches.pop()
-        self.scopes.pop()
+            self.pop_catch()
+        self.pop_scope()
+        if fin.kp:
+            self.hscopes.pop()
+            self.emit(f"tpa_handled = {fin.saved};")
         if discard and fin.discard in self.catch_used:
             self.emit(f"goto {fin.done};")
             self.emit(f"{fin.discard}:;")
@@ -3494,6 +3899,8 @@ class _Fn:
             self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
             self.depth += 1
             self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            if fin.kp:
+                self.emit(f"tpa_keep_put({fin.kp}); {fin.kp} = NULL;")
             self.emit(self.fail())
             self.depth -= 1
             self.emit("}")
@@ -3513,9 +3920,9 @@ class _Fn:
         n = self.tries
         self.tries += 1
         catch, end = f"tp_catch{n}", f"tp_end{n}"
-        self.catches.append(catch)
+        self.push_catch(catch)
         self.stmts(s.body)
-        self.catches.pop()
+        self.pop_catch()
         self.stmts(s.orelse)
         if catch not in self.catch_used:        # nothing in the body can fail: no handler can run
             return
@@ -3525,14 +3932,55 @@ class _Fn:
             test = " || ".join(f"TPA_EXC_IN({c}, {size})" for c, size in h.ranges)
             self.emit(f"{'if' if i == 0 else '} else if'} ({test}) {{")
             self.depth += 1
+            if self.g.del_set:
+                self.handler_enter()                 # PR-D1b: the exception, and the frames it kept, live until the handler ends
             if not (h.body and isinstance(h.body[0], ir.ExcBind)):
                 self.emit("tpa_exc_clear();")
             self.stmts(h.body)
+            if self.g.del_set:
+                self.handler_exit()
             self.depth -= 1
         self.emit("} else {")
         self.emit("    " + self.fail())
         self.emit("}")
         self.emit(f"{end}:;")
+
+    def push_catch(self, label: str) -> None:
+        self.catches.append(label)
+        self.catch_hdepth.append(len(self.hscopes))
+
+    def pop_catch(self) -> None:
+        self.catches.pop()
+        self.catch_hdepth.pop()
+
+    def handler_enter(self) -> None:
+        kp, saved = self.tmp("tpa_keep *", "NULL"), self.tmp("tpa_keep *", "NULL")
+        self.emit(f"{kp} = tpa_keep_take();")
+        if self.del_names():
+            if self.fgv is None:
+                self.fgv = self.tmp("tpa_fgroup *", "NULL")
+            self.emit(f"if ({self.fgv} == NULL) {{ {self.fgv} = tpa_fgroup_new(); }}")
+            self.emit(f"tpa_keep_add_group({kp}, {self.fgv});")       # this frame is in the exception's traceback too
+        self.emit(f"{saved} = tpa_handled; tpa_handled = {kp};")
+        self.hscopes.append((kp, saved))
+
+    def handler_exit(self) -> None:
+        kp, saved = self.hscopes.pop()
+        self.emit(f"tpa_handled = {saved}; tpa_keep_free({kp}); {kp} = NULL;")
+
+    def del_names(self) -> list[tuple[str, str]]:
+        """The parameters and locals of this function that hold an instance of a class in DelSet: (name, class); a list of such
+        instances (PR-D1c) is (name, `[]` + class)."""
+        f = self.f
+        if not self.g.del_set:
+            return []
+        names = [(p.name, ("[]" + p.cls) if p.type is Type.OBJ_LIST else p.cls) for p in f.params
+                 if self.g.del_owned_param(f, p)]
+        names += [(n, f.local_classes[n][0]) for n in f.locals if n in f.local_classes
+                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n)]
+        names += [(n, "[]" + f.list_classes[n]) for n in f.locals if f.locals[n] is Type.OBJ_LIST
+                  and f.list_classes.get(n) in self.g.del_set and not self.hidden_list(n)]
+        return names
 
     def st_ExcBind(self, s: ir.ExcBind) -> None:
         self.g.uses_str = True
@@ -3556,6 +4004,8 @@ class _Fn:
         self.emit(f"tpa_exc_reraise(v_{mangle(s.cls)}, v_{mangle(s.argk)}, v_{mangle(s.text)}, v_{mangle(s.rtext)});")
         if s.obj is not None:
             self.emit(f"tpa_exc_set_obj((void *)v_{mangle(s.obj)});")
+        if self.hscopes:
+            self.emit(f"tpa_keep_put({self.hscopes[-1][0]}); {self.hscopes[-1][0]} = NULL;")   # PR-D1b: the same exception again
         self.emit(self.fail())
 
     def st_SysExit(self, s: ir.SysExit) -> None:
@@ -3597,8 +4047,25 @@ class _Fn:
     # -- statements
 
     def stmts(self, ss) -> None:
-        for s in ss:
+        if not self.g.del_set:
+            for s in ss:
+                self.stmt(s)
+            return
+        ss = list(ss)
+        for i, s in enumerate(ss):
             self.stmt(s)
+            if self.hidden_pending and (i + 1 >= len(ss) or ss[i + 1].stmt != s.stmt):
+                for n in self.hidden_pending:      # PR-D1c: the source statement is over: a list the front end held in a hidden
+                    self.emit(f"tpa_obj_list_release(v_{mangle(n)}); v_{mangle(n)} = NULL;")      # name goes where CPython pops it
+                self.hidden_pending = []
+
+    def hidden_list(self, name: str) -> bool:
+        """PR-D1c: a list of a class in DelSet that the front end holds in a hidden name (`_tpN`, a field read it needs twice):
+        CPython holds it on the value stack until its statement is over, so the name is released there, not in slot order."""
+        if not name.startswith("_tp") or self.dlist_name(name) is None:
+            return False
+        order = self.g.del_slots(self.f)
+        return order is not None and name not in order
 
     def stmt(self, s: ir.Stmt) -> None:
         if s.stmt is not None:
@@ -3608,14 +4075,30 @@ class _Fn:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
             return
-        if isinstance(s, _LOOPS):
-            self.scopes.append(("loop", None))
-            try:
+        mark = len(self.dslots)
+        fails = self.fails
+        top, cur = self.nest == 0, self.cur
+        self.nest += 1
+        try:
+            if isinstance(s, _LOOPS):
+                self.push_scope("loop", None)
+                try:
+                    m(s)
+                finally:
+                    self.pop_scope()
+            else:
                 m(s)
-            finally:
-                self.scopes.pop()
-            return
-        m(s)
+        finally:
+            self.nest -= 1
+        if top and self.f.name == MAIN and self.g.del_set:
+            self.top.append((s, cur, self.fails > fails))
+        if len(self.dslots) > mark:
+            if isinstance(s, (ir.If, ir.Try, *_LOOPS)):
+                self.bad("aot/del-shape", "instance", "a temporary instance of a class with a finalizer is held by a "
+                         "condition or loop header")
+                del self.dslots[mark:]
+            else:
+                self.flush_dslots(mark)                  # PR-D1a: an unused result is released right after its statement
 
     def block(self, ss) -> None:
         self.depth += 1
@@ -3706,6 +4189,10 @@ class _Fn:
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
+        if s.unbind:
+            self.check_unbind(s)
+            if self.found:
+                return
         if want is Type.STR_OPT:                       # tier S2a: a str, None or another `str | None`
             self.emit(f"tpa_str_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
             return
@@ -3720,6 +4207,9 @@ class _Fn:
                 self.bad("aot/type", s.target, f"`{s.target}` is a dict but is assigned a {s.value.type.value}")
                 return
             self.emit(f"tpa_dict_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
+            return
+        if want is Type.OBJ_LIST and self.dlist_name(s.target) and (s.unbind or s.value.type is Type.OBJ_LIST):
+            self.assign_del_list(s)                     # PR-D1c: bind by moving, then release what the name held
             return
         if want is Type.OBJ_LIST:                       # tier S2a: a list of class instances, shared by the name
             if s.value.type is not Type.OBJ_LIST:
@@ -3761,6 +4251,9 @@ class _Fn:
             self.emit(f"{lfn(x, 'release')}(v_{mangle(s.target)});")   # the old binding, after the new one is held
             self.emit(f"v_{mangle(s.target)} = {val};")
             return
+        if want is Type.OBJ and self.g.del_class(self.target_class(s.target)):
+            self.assign_del(s)                          # PR-D1a: bind by moving, then release what the name held
+            return
         if want is Type.OBJ and s.target in self.f.local_classes:
             cls = self.f.local_classes[s.target][0]
             if self.is_virtual(s.target) and isinstance(s.value, ir.New):
@@ -3799,6 +4292,62 @@ class _Fn:
                      "did not converge)")
             return
         self.emit(f"v_{mangle(s.target)} = {v};")
+
+    def check_unbind(self, s: ir.Assign) -> None:
+        """PR-D1a: `del x`. Only the release rules are built: the name must hold an instance of a class in DelSet, the
+        statement must not be inside a loop or a `try`, and the name must not be read again in the function."""
+        if not self.g.del_class(self.target_class(s.target)) and not self.dlist_name(s.target):
+            self.bad("aot/del-statement", s.target, f"`del {s.target}`: only a name that holds an instance of a class with a "
+                     "finalizer, or a list of them, is supported")
+            return
+        if self.scopes or self.catches:
+            self.bad("aot/del-statement", s.target, f"`del {s.target}` inside a loop or `try` is not supported")
+            return
+        for st in self.f.body:
+            for n, cur in rep_mod.walk_stmts(st):
+                if isinstance(n, ir.Local) and n.name == s.target and s.stmt is not None and cur is not None \
+                        and cur > s.stmt:
+                    self.bad("aot/del-statement", s.target, f"`{s.target}` is read after `del {s.target}` (CPython would "
+                             "raise UnboundLocalError)")
+                    return
+
+    def target_class(self, name: str) -> str | None:
+        if name in self.f.local_classes:
+            return self.f.local_classes[name][0]
+        for p in self.f.params:
+            if isinstance(p, ir.Param) and p.name == name:
+                return p.cls
+        return None
+
+    def assign_del_list(self, s: ir.Assign) -> None:
+        """PR-D1c: `l = value` (or `del l`) for a list of instances of a class in DelSet: as `assign_del`, the new list is
+        held first, then it moves into the name and the old list is released, its items from the highest index down."""
+        slot = self.own_obj(s.value)
+        if self.found:
+            return
+        old = self.tmp("tpa_obj_list *", "NULL")
+        self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
+        if slot != "NULL":
+            self.emit(f"{slot} = NULL;")
+            self.dslots = [x for x in self.dslots if x[1] != slot]
+        self.emit(f"tpa_obj_list_release({old});")
+        if self.hidden_list(s.target) and s.target not in self.hidden_pending:
+            self.hidden_pending.append(s.target)
+
+    def assign_del(self, s: ir.Assign) -> None:
+        """`x = value` for a name of a DelSet class: the new value is held first, then it moves into the name and the old
+        value is released (a `__del__` that reads the owner sees the new one; CPython's STORE_FAST)."""
+        cls = self.target_class(s.target) or ""
+        mc = mangle(cls)
+        slot = self.own_obj(s.value)
+        if self.found:
+            return
+        old = self.tmp(self.g.cls_ptr(cls), "NULL")
+        self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
+        if slot != "NULL":
+            self.emit(f"{slot} = NULL;")
+            self.dslots = [x for x in self.dslots if x[1] != slot]
+        self.emit(f"tpa_cls_{mc}_release({old});")
 
     def _eval_new_args(self, cls: str, e: ir.New, init_fn: ir.Function | None
                        ) -> list[tuple[str, bool, str | None]] | None:
@@ -3931,6 +4480,32 @@ class _Fn:
             self.bad("aot/type", s.field, f"unknown field `{s.cls}.{s.field}`")
             return
         region_obj = self.expr_region_cls(s.obj) is not None      # as ev_FieldGet: a region object, however it is named
+        if fd.type is Type.OBJ and self.g.del_class(fd.cls):
+            # PR-D1a: the value is evaluated first (CPython), moves into the field, the old value is released after the store
+            slot = self.own_obj(s.value)
+            obj = self.ev(s.obj)
+            if self.found:
+                return
+            old = self.tmp(self.g.cls_ptr(fd.cls), "NULL")
+            self.emit(f"{old} = {obj}->f_{mangle(s.field)}; {obj}->f_{mangle(s.field)} = {slot};")
+            if slot != "NULL":
+                self.emit(f"{slot} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] != slot]
+            self.emit(f"tpa_cls_{mangle(fd.cls)}_release({old});")
+            return
+        if fd.type is Type.OBJ_LIST and fd.cls in self.g.del_set:
+            # PR-D1c: the list moves into the field, the old list is released after the store (its items highest first)
+            slot = self.own_obj(s.value)
+            obj = self.ev(s.obj)
+            if self.found:
+                return
+            old = self.tmp("tpa_obj_list *", "NULL")
+            self.emit(f"{old} = {obj}->f_{mangle(s.field)}; {obj}->f_{mangle(s.field)} = {slot};")
+            if slot != "NULL":
+                self.emit(f"{slot} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] != slot]
+            self.emit(f"tpa_obj_list_release({old});")
+            return
         if isinstance(s.obj, ir.Local) and self.is_virtual(s.obj.name):
             lval = self.vfield(s.obj.name, s.field)
             lk = ul = ""
@@ -4811,6 +5386,16 @@ class _Fn:
         if returns is Type.OBJ and self.f.return_cls is not None:
             cls = self.f.return_cls
             mc = mangle(cls)
+            if cls in self.g.del_set:
+                slot = self.own_obj(s.value)             # PR-D1a: the caller gets the reference this slot holds
+                if self.found:
+                    return
+                self.emit(f"*out = {slot};")
+                if slot != "NULL":
+                    self.emit(f"{slot} = NULL;")
+                    self.dslots = [x for x in self.dslots if x[1] != slot]
+                self.leave()
+                return
             val = self.ev(s.value)
             if not self.no_region(s.value, "a return"):
                 return
@@ -4832,6 +5417,16 @@ class _Fn:
             if not owned:
                 self.emit(f"{lfn(x, 'retain')}({val});")   # the caller gets its own reference
             self.emit(f"*out = {val};")
+            self.leave()
+            return
+        if returns is Type.OBJ_LIST and self.f.return_cls in self.g.del_set:
+            slot = self.own_obj(s.value)                  # PR-D1c: the caller gets the reference this slot holds
+            if self.found:
+                return
+            self.emit(f"*out = {slot};")
+            if slot != "NULL":
+                self.emit(f"{slot} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] != slot]
             self.leave()
             return
         if returns is Type.OBJ_LIST:
@@ -4922,6 +5517,12 @@ class _Fn:
             elif v.type is Type.OBJ:
                 # #443 S2 step B: an instance element; the allocation analysis keeps it off a region (it escapes)
                 cls = self.f.tuple_cls[i]
+                if cls in self.g.del_set:
+                    slot = self.own_obj(v)               # PR-D1c: the caller gets the reference this slot holds
+                    if self.found:
+                        return
+                    vals.append(("move", slot))
+                    continue
                 val = self.ev(v)
                 if cls is None or not self.no_region(v, f"element {i} of the returned tuple"):
                     return
@@ -4931,6 +5532,10 @@ class _Fn:
             else:
                 vals.append(("", self.ev(v)))
         for i, (held, v) in enumerate(vals):     # (every value evaluated first: nothing is written on a failure)
+            if held == "move":
+                self.emit(f"*out{i} = {v}; {v} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] != v]
+                continue
             if held == "int":
                 self.emit(f"tpa_int_retain({v});")
             elif held == "str":
@@ -4983,6 +5588,11 @@ class _Fn:
                         or self.is_virtual(target) or target in self.borrowed_locals:
                     self.bad("aot/type", target, f"`{target}` is not a heap local of class `{cls}`, which "
                              f"`{call.function}` returns there")
+                    continue
+                if cls in self.g.del_set:             # PR-D1c: the element is stored first, the old value released after
+                    old = self.tmp(self.g.cls_ptr(cls), "NULL")       # type: ignore[arg-type]
+                    self.emit(f"{old} = v_{mangle(target)}; v_{mangle(target)} = {t}; {t} = NULL;")
+                    self.emit(f"tpa_cls_{mangle(cls)}_release({old});")
                     continue
                 self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(target)});")      # type: ignore[arg-type]
                 self.emit(f"v_{mangle(target)} = {t};")
@@ -5076,6 +5686,7 @@ class _Fn:
             else:
                 self.emit(f"tpa_int_set(&v_{mangle(p.name)}, pv_{mangle(p.name)});")     # type: ignore[union-attr]
         self.stmts(f.body)
+        del_rel = self.del_releases()
         if self.found:
             return None
         decls = []
@@ -5114,7 +5725,8 @@ class _Fn:
                 continue
             if t is Type.OBJ_LIST:
                 decls.append(f"    tpa_obj_list *v_{mangle(name)} TPA_UNUSED = NULL;")
-                releases.append(f"    tpa_obj_list_release(v_{mangle(name)});")
+                if f.list_classes.get(name) not in self.g.del_set or self.hidden_list(name):   # (PR-D1c: a list of DelSet items goes in slot order)
+                    releases.append(f"    tpa_obj_list_release(v_{mangle(name)});")
                 continue
             if t is Type.DICT:
                 decls.append(f"    tpa_dict *v_{mangle(name)} TPA_UNUSED = NULL;")
@@ -5164,7 +5776,7 @@ class _Fn:
                 else:
                     mc = mangle(cls)
                     decls.append(f"    tpa_cls_{mc} *v_{mangle(name)} TPA_UNUSED = NULL;")
-                    if name not in self.borrowed_locals:
+                    if name not in self.borrowed_locals and cls not in self.g.del_set:
                         releases.append(f"    tpa_cls_{mc}_release(v_{mangle(name)});")
             elif self.tagged_name(name):
                 decls.append(f"    tpa_int v_{mangle(name)} TPA_UNUSED = TPA_INT_ZERO;")
@@ -5200,7 +5812,104 @@ class _Fn:
             decls.append(f"    tpa_region {self.region_var(cls)} TPA_UNUSED = TPA_REGION_INIT;")
             releases.append(f"    {self.g.region_struct(f.name, cls)}_free(&{self.region_var(cls)});")
         tail = ["tp_cleanup:"] if self.cleanup_used else []
-        return [self.g.signature(f), "{", "    int rc = 0;", *decls, *self.lines, *tail, *releases, "    return rc;", "}"]
+        return [self.g.signature(f), "{", "    int rc = 0;", *decls, *self.lines, *tail, *del_rel, *releases, "    return rc;", "}"]
+
+    def main_globals_unbound(self, names: list[str]) -> bool:
+        """PR-D1d: the shutdown rule (design 6.3.4, rule 9). A name of the entry's main guard is a module global, and CPython
+        releases the globals still bound at the end at interpreter shutdown, in no defined order. So each global that holds
+        an instance of a class in DelSet (or a list of them) must be unbound, by a top-level `del NAME` or `NAME = None`,
+        after the last statement that binds it; and where the entry can fail (an uncaught exception or `sys.exit` releases
+        the frames it kept first, then the globals) at most one may be bound. True when the rule holds (else the findings
+        are `aot/del-global`)."""
+        want = set(names)
+        bound: dict[str, int | None] = {}            # bound global -> the statement that last bound it
+        ok = True
+
+        def unbinds(n: ir.Stmt) -> bool:
+            return n.unbind or (isinstance(n.value, ir.Const) and n.value.value is None)    # type: ignore[attr-defined]
+        for s, cur, can_fail in self.top:
+            inside: dict[str, int | None] = {}
+            if isinstance(s, ir.Assign):
+                pass
+            else:
+                for n in rep_mod.walk(s):
+                    if isinstance(n, ir.Assign) and n.target in want and not unbinds(n):
+                        inside[n.target] = cur
+            alive = set(bound) | set(inside)
+            if can_fail and len(alive) > 1 and ok:
+                self.cur = cur
+                shown = ", ".join(f"`{x}`" for x in sorted(alive))
+                self.bad("aot/del-global", sorted(alive)[0], f"the module globals {shown} hold instances of a class with a "
+                         "finalizer while this statement can fail: an uncaught exception or `sys.exit` would leave both to "
+                         "interpreter shutdown, which finalises them in no defined order (unbind one first)")
+                ok = False
+            if isinstance(s, ir.Assign) and s.target in want:
+                if unbinds(s):
+                    bound.pop(s.target, None)
+                else:
+                    bound[s.target] = cur
+            bound.update(inside)
+        for name, cur in bound.items():
+            self.cur = cur
+            self.bad("aot/del-global", name, f"the module global `{name}` holds an instance of a class with a finalizer "
+                     "at the end of the main guard, where CPython finalises it at interpreter shutdown in no defined "
+                     f"order: unbind it with a top-level `del {name}` (or `{name} = None`) after its last binding")
+            ok = False
+        return ok
+
+    def del_releases(self) -> list[str]:
+        """PR-D1a: the release of the names that hold a DelSet instance at function exit: the last name first and the
+        parameters last, the reverse of CPython's `co_varnames` (read from CPython itself, `delplan`)."""
+        f = self.f
+        if not self.g.del_set:
+            return []
+        names = self.del_names()
+        if not names:
+            return []
+        if f.name == MAIN:
+            if not self.main_globals_unbound([n for n, _ in names]):
+                return []
+            order = [n for n, _ in names]        # (at most one is bound where the entry can fail: the order is moot)
+        else:
+            order = self.g.del_slots(f)
+        missing = [n for n, _ in names if order is None or n not in order]
+        if missing:
+            node = self.g.bodies.get(f.name)
+            if isinstance(node, ast.FunctionDef) and any(isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp,
+                                                                         ast.GeneratorExp)) for n in ast.walk(node)):
+                self.bad("aot/del-container-op", missing[0], "a comprehension over a container of a class with a "
+                         "finalizer: the release order of its hidden iteration state is not measured")
+                return []
+            if re.fullmatch(r"\w+__\d+", missing[0]):
+                self.bad("aot/del-container-op", missing[0], "a tuple held in a name, with a member of a class with a "
+                         "finalizer: only `a, b = f()` of a returned tuple is supported")
+                return []
+            self.bad("aot/del-slot-order", missing[0], f"the slot order of `{missing[0]}` is not known (it is not one of "
+                     "CPython's `co_varnames` of the function)")
+            return []
+        names.sort(key=lambda x: -order.index(x[0]))                       # type: ignore[union-attr]
+        normal = [f"        {self.drel(c)}(v_{mangle(n)});" for n, c in names]
+        if f.name == MAIN:
+            normal = []           # PR-D1d: `main_globals_unbound` proved every global unbound at the end; nothing is left
+        if self.fgv is not None:
+            normal.append(f"        tpa_fgroup_release({self.fgv}); {self.fgv} = NULL;")
+        if not self.cleanup_used:
+            return [x[4:] for x in normal]                       # no failure can reach the cleanup: nothing to keep
+        # PR-D1b: leaving by a failure, the frame stays alive with the exception (a traceback holds it): the slots move, in
+        # release order, into a frame group on the pending exception; a normal exit releases them
+        failing = ["    if (rc != 0) {"]
+        if self.fgv is not None:
+            failing.append(f"        tpa_fgroup *tp_fg = {self.fgv} != NULL ? {self.fgv} : tpa_fgroup_new();")
+            failing.append(f"        {self.fgv} = NULL;")
+        else:
+            failing.append("        tpa_fgroup *tp_fg = tpa_fgroup_new();")
+        for n, c in names:
+            rv = "tpa_obj_list_release_v" if c.startswith("[]") else f"tpa_cls_{mangle(c)}_release_v"
+            failing.append(f"        if (v_{mangle(n)} != NULL) {{ tpa_fgroup_add(tp_fg, v_{mangle(n)}, {rv}); "
+                           f"v_{mangle(n)} = NULL; }}")
+        failing.append("        tpa_keep_frame(tp_fg);")
+        failing.append("    } else {")
+        return failing + normal + ["    }"]
 
 
 # --- the module ----------------------------------------------------------------------------------
@@ -5358,8 +6067,18 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
                 "            tpa_exit_hook = NULL;       /* the collection above is the exit hook's */",
                 "            tpa_exit_pending();",
                 "        }"]
+    if g.del_set:
+        # PR-D1b: the exception is printed, then the frames it kept are released (their `__del__` runs), then the program ends
+        out += ["        {",
+                "            int status = tpa_report_uncaught();",
+                "            tpa_keep_free_uncaught();",
+                "            tpa_exc_clear();",
+                "            fflush(stdout);",
+                "            return status;",
+                "        }"]
+    else:
+        out += ["        return tpa_report_uncaught();"]
     out += [
-        "        return tpa_report_uncaught();",
         "    }",
         "    fflush(stdout);",
         "    return 0;",

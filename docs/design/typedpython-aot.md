@@ -2226,6 +2226,311 @@ matter more than on a desktop. Pinning the thread to a big core or a real-time s
 The AOT runtime's `time.perf_counter` on macOS now reads the same nanosecond clock as CPython; it read whole
 microseconds before, too coarse for these measurements.
 
+### 6.3.4 Tier O step 3 (PR-D1a to D1d): acyclic `__del__`
+
+Design for PR-D1, acyclic `__del__` (agent proposal, written 2026-12-05; **not owner-confirmed**, leader review
+pending). Owner put acyclic `__del__` into 1.0, after S3 (exceptions; its design is section 4.3.3 on branch
+`feat/443-s3-exceptions`, not yet on develop). Today the front end refuses `__del__` in AOT and 6.3.2 item 3 names
+`aot/cycle-del` for the cyclic case. Principle 1 applies in full: the binary calls `__del__` at the same points, in the
+same order, as CPython, or the build refuses the program. Everything below marked "measured" was run on 2026-12-05 on
+CPython 3.15.0rc1 macOS arm64, the default build and the free-threaded build (3.15t, the reference of the tests); the two
+builds agree on every in-function rule and disagree only at interpreter shutdown (below).
+
+**What CPython does (the specification).** CPython calls `__del__` when the reference count of an instance reaches zero
+(and, for cyclic garbage, from the collector, which the acyclic restriction keeps out of the picture). The point is
+exact, so the events are listed, each one measured:
+
+1. *Binding.* `x = new` stores the new value first and then releases the old one (a `__del__` that reads the owner sees
+   the new value). `del x` empties the slot first, then releases. A field overwrite is the same as a local rebind.
+2. *Function exit.* After the return value is computed, the frame releases its slots in **reverse slot order**: the last
+   local first, the parameters last. The slot order is the one of `co_varnames` (parameters, then locals by first
+   appearance). A loop variable is released when the next iteration rebinds it, not at loop end.
+3. *Call arguments.* Arguments are owned by the callee's frame (the stack reference moves into it), so a temporary
+   argument dies at the callee's exit, after the callee's own locals, in reverse parameter order (`g(D("p"), D("q"))`:
+   `q`, then `p`), and a callee that rebinds or `del`s a parameter can free a temporary at that statement.
+   `self` of a method called on a temporary is the same.
+4. *Temporaries.* An unused call result is released right after the statement (`g()`, `D("x")` as a statement). A
+   temporary whose only use is an attribute load is released right after the load (`print(D("a").n)` runs `__del__`
+   before `print`). A temporary on the value stack when an exception starts to unwind is released before the handler
+   runs, top of stack first (`f(D("s1"), boom())`: `s1` dies before `except` is entered).
+5. *Releasing one object.* `__del__` runs first, with every field intact; then the fields are released in the order they
+   were first stored in `__init__`; then the memory is freed. A field that holds the last reference to another instance
+   runs that instance's `__del__` nested inside, so a chain `N(4) -> N(3) -> ...` runs `4, 3, 2, 1, 0`.
+6. *Containers.* A list releases its elements from the highest index down when it dies, is `clear`ed, `l[:] = []`,
+   `*= 0`, `del l[a:b]` or `l[a:b] = []`; `l[i] = v` stores `v` then releases the old element; `pop` and `remove`
+   hand the element out. A tuple releases highest index first. A dict releases its entries in insertion order, key before
+   value, when it dies or is `clear`ed; `del d[k]` and `d[k] = v` release the old value after the store.
+7. *A traceback keeps frames alive.* A frame that an exception passes through stays alive, with its slots as they were at
+   that moment, until the exception object dies: the end of the handler (`as e` or not), or, for an exception raised in a
+   handler, until the new exception that holds it as `__context__` or `__cause__` dies. When it dies, the frames are
+   released deepest first, each in reverse slot order (a catching frame that is also in the chain of a later
+   exception is released with the last holder: measured `c1-z` before `c2-q`). Consequence: after `except E as e:` a
+   local of the raising function is **not** released at the raise, and `o = None` in the handler does not free an object
+   the callee's frame holds. `BaseException_clear` order: traceback, cause, context.
+8. *Exceptions in `__del__`.* An exception that leaves `__del__` is not propagated. CPython 3.15 writes to stderr
+   `Exception ignored while calling deallocator <function D.__del__ at 0x...>:` (the wording differs in older versions),
+   the traceback (and, inside a handler, the `During handling ...` chain), and the final line `Class: message`; the exit
+   status is untouched and execution goes on. A pending exception is saved around the call and restored.
+9. *Interpreter shutdown.* Module globals still alive at the end are finalised by the garbage collector, not by
+   reference counting, and the order is not specified: on the default build it follows the collector's list (the globals dict
+   is still intact while the objects finalise, so it is not a clear in dict order), and on 3.15t it follows the heap walk (a different order for the same program). With
+   several modules the order mixes the modules. A frame's objects kept by the exception that ended the program are
+   released before this step. `sys.exit` unwinds as `SystemExit` through the same rule 7.
+10. *Deep cascades.* CPython's trashcan defers a nested release past a depth that depends on the C stack: measured 51,870
+    levels at 8 MB, and 50 in CPython 3.12. With a branching structure the order of `__del__` calls then differs from the
+    nested order. Below the threshold the order is exactly the nested order.
+
+**The subset (what the verifier accepts).** A class `C` may define `def __del__(self) -> None:` (exactly that
+signature, no decorator, no other parameter; the body is the ordinary subset). Define the set **`DelSet`** of
+*del-reachable types*: a class with `__del__`, and any class, `C | None`, native list, dict, tuple or exception record
+whose field or element type is del-reachable (the type graph of 6.3.1, followed downward). Every rule below is about
+`DelSet`; a program with an empty `DelSet` compiles to the C it compiled to before (the guard every tier uses).
+
+- *Acyclic.* A class in `DelSet` is accepted only if it and everything it reaches pass the 6.3.1 proof (the type graph
+  has no cycle through it, or its component is immutable-after-init; `__del__` counts as outside `__init__`, so an
+  assignment in `__del__` is a mutation), **and** no cyclic-capable class (6.3.2 item 3) reaches it. The second clause
+  matters: a `D` held by a collected cycle would be released when the collector runs, a moment CPython chooses by its
+  own thresholds; it is `aot/del-cycle-reach`. A `__del__` on a cyclic-capable class stays `aot/cycle-del`.
+- *Resurrection: refused.* In `__del__`, `self` may be read, may be the receiver of methods, and may be passed on only to
+  functions whose escape summary says the parameter is not stored, returned or captured (the `__init__` `self` escape
+  analysis of 6.3.1, extended to callees). Anything else, or storing a field's object elsewhere that would keep `self`
+  reachable, is `aot/del-resurrect`. A resurrected object is a CPython feature (PEP 442: the finalizer runs once, the
+  object lives on) the subset does not need; refusing it keeps "the count is 1 after `__del__`" provable, and a
+  debug build checks it (`TP_CHECK_PROVEN`, fatal). Storing a **field's** object (`global_list.append(self.child)`) is not
+  resurrection and is accepted: the child just lives on and has its own count.
+- *Reads of the fields being released.* Fine: `__del__` runs before any field is released, with rc held at 1, so it sees
+  exactly what CPython's finalizer sees. A `__del__` that reads state outside the object sees the state at that moment,
+  which is exact because the release points are exact.
+- *Other refusals.* `x.__del__()` called explicitly (`aot/del-call`; CPython would run it again at the release);
+  `sys.exit` or `raise SystemExit` reachable from `__del__` (`aot/del-exit`); `__del__` on an exception class (S3's `aot/exc-...`, unchanged); inheritance from or of a class with
+  `__del__` (`aot/del-inherit`, until tier O inheritance has its own design); a class in `DelSet` reachable from a
+  `Thread` target or a `parallel=True` loop (`aot/del-thread`, until T1: with atomic counts the last release may happen on
+  any thread, which CPython 3.15t also leaves unordered); an exception value that outlives its handler
+  (`saved = e`, returned or stored: `aot/del-exc-escape`, so the frame-retention of rule 7 ends at the handler).
+- *Field order.* Rule 5 needs the order of first store. A class in `DelSet` is accepted only if `__init__` assigns every
+  field exactly once, unconditionally, in straight-line statements at its top level (no store in a branch or loop, no
+  earlier `return`), and no other method introduces a field (`aot/del-field-order`). The release function releases fields in
+  that order, whatever the C struct order is.
+- *Containers of `DelSet` elements.* Only the operations of rule 6 are accepted; any other mutation of such a container
+  (`sort`, `reverse`, `insert`, slice assignment with elements, `extend` of a computed iterable) is `aot/del-container-op`
+  until the table of its release order is measured and tested. Dict and set keys of class type stay refused (identity
+  hash, section 4.2).
+
+**Allocation, counts, calling convention.**
+
+- A class in `DelSet` is always heap reference counted: not virtual (N-12a), not in a region (N-12b/c), reported as
+  `heap-rc (del)` by `--explain-alloc`. This is wider than 6.3.2, which names only a class with `__del__`: a region or
+  virtual object that held a `D` field would release it when the region ends, not when the last reference goes.
+  Region analysis therefore treats `DelSet` like the escape of R4 (a region object cannot hold one, and a class in
+  `DelSet` is never allocated in a region), and the default mode's N-12 analysis keeps refusing regions for `__del__`
+  classes (checked in PR-D1d, not assumed).
+- Counts are exact for `DelSet`: 6.3.1 elision rules 3 and 4 (borrowed field reads and field arguments) are **off**
+  (`ClassAnalysis.field_elidable` is false for every field of a class in `DelSet`), because the elided pair can move the
+  final release to the owner's release, a different point from CPython's when the local outlives the owner in slot
+  order. Rule 2 (a single consumption moves) stays; it changes no release point.
+- **Owned parameters.** Parameters of a type in `DelSet` are owned by the callee, as in CPython: the caller passes +1
+  (a temporary is moved, another value is retained), the callee releases them at exit after its locals in reverse slot
+  order. The rest of the program keeps borrowed parameters. This is the one change of calling convention; it applies per
+  parameter type, so the benchmarks' code is unchanged, and it is what makes rule 3 (a callee that rebinds a parameter
+  frees a temporary) and rule 7 (the failing callee's frame holds its arguments) come out right.
+- **Slot order from CPython itself.** The compiler runs in CPython 3.15, so for each function it takes `co_varnames` from
+  `compile()` of the function's source: no re-implementation of the symtable order. The build records the CPython minor it
+  used and a differential test pins the order.
+- **Release points are emitted where CPython pops, not at statement end.** The emitter releases an owned temporary at its
+  consumption (rule 4), a call's owned argument temporaries immediately after the call in reverse order (the callee
+  releases them in CPython; here the callee already did if the parameter is owned), and the locals at `tp_cleanup:` in
+  reverse slot order, not in the order the emitter happens to list them.
+- **Releasing a class in `DelSet`: exact order, no deferral.** `TPA_TRASH_LIMIT` (6.3.1) parks an object when nesting is
+  deep, which changes the order of frees and is invisible only because nothing observed it. For a class in `DelSet` it
+  would be visible, so its release does not defer: it uses an explicit work stack on the heap (frame: object, next field
+  index) and replays CPython's nested order exactly, in constant C stack. Classes outside `DelSet` keep the deferral (they
+  cannot reach a `__del__`). A `__del__` that itself drops objects starts its own nested drain (C recursion bounded by the
+  program's recursion, D4 (4)). CPython's own deferral (rule 10) is not copied: it depends on stack size and version, and
+  differs from the nested order only beyond ~50,000 levels; this is an accepted, documented difference (open decision 2).
+- **Running `__del__`.** The generated `drop` of a class with `__del__` sets rc to 1, calls `C___del__(self)`, checks rc is
+  still 1 (the resurrection proof; fatal under `TP_CHECK_PROVEN`), then releases the fields in field order and frees. Before
+  the call it saves the thread-local error record (and its `obj`, S3) into locals and restores it afterwards, so a release
+  during an unwind does not lose or double the pending exception.
+
+**An exception raised in `__del__`: the stderr rule.** The first line CPython writes holds an address
+(`<function D.__del__ at 0x5fb0e3eac80>`), which no binary can reproduce, and its wording changed between versions
+(`Exception ignored in:` before 3.15's `while calling deallocator`). Options:
+
+- **(A) Final line only (recommended).** When `__del__` returns -1, the runtime writes the same line
+  `tpa_report_uncaught` writes, `Class: message` (`Class` for an empty message, S3's class naming), to stderr, without
+  flushing stdout and without exiting, clears the record, and the release continues. This is the D4 (1) rule applied to a
+  second place, it equals CPython's **last** stderr line (the line the tests compare, which comes after the `During
+  handling` chain too), and the exit status stays 0 as in CPython. The dropped lines are the header, the traceback and the
+  chain text. D4 (1) names "the traceback lines of an uncaught exception"; this is an ignored exception, so the
+  reading needs the owner's one-line confirmation (open decision 1).
+- (B) Also write a header without the address, `Exception ignored while calling deallocator <function D.__del__>:`.
+  Not recommended: it matches no CPython version byte for byte and invites a parser to trust it.
+- (C) Full CPython text. Impossible (the address), and the traceback needs S3 option (C).
+
+The frames kept by that exception (rule 7) are released right after the line is written, before the interrupted release
+goes on, as CPython frees the exception when the unraisable hook returns. An exception raised in `__del__` while another
+is propagating does not replace it (the save and restore above). `sys.exit` and `raise SystemExit` inside the code
+`__del__` reaches are refused (`aot/del-exit`), because CPython would print `SystemExit` as ignored.
+
+**Exceptions and frames (PR-D1b, needs S3).** Rule 7 is observable (`del` after `caught`), so in a program with a
+non-empty `DelSet` the unwinding keeps frames:
+
+- At `tp_cleanup` with rc = -1, a function does not release its owned slots of types in `DelSet` (parameters and
+  locals); it moves them, in slot order, into a **frame group** `{rc, items[]}` appended to the pending exception's keep
+  list (`tpa_exc_obj.keep`, the exception materialised through `tpa_exc_take()` when a group is non-empty: a runtime error
+  with nothing to keep stays lazy). Slots that hold no `DelSet` value, and temporaries (released at the failure point, rule
+  4, with the record saved), are as before.
+- The exception object frees its groups deepest first (the order they were appended), each group's slots in reverse
+  order, and clears them in the order of `BaseException_clear`: groups, cause, context. The chain pointers
+  `__context__` and `__cause__` are kept **internally** (not readable, S3's `aot/exc-chain` unchanged) only in a program
+  with a non-empty `DelSet`: a raise while a handler is active (the thread-local handled-exception pointer, set at handler
+  entry, restored at exit) sets `ctx`, `raise X from Y` sets `cause`. A catching frame is added to the exception's chain
+  as a shared group so that a frame in two chains is freed with the last holder (the `c1-z`, `c2-q` case).
+- Handler end releases `e` (and an exception caught with no `as`), which runs the groups. An uncaught exception is
+  printed (final line, D4), then its groups are released, then the program ends: no global is alive by the shutdown rule
+  below, so the output after that point is empty. `sys.exit` is lowered as `raise SystemExit` unwinding to the entry
+  (S3 point 2) whenever the `DelSet` is non-empty, so the kept frames and the exit status come out as above.
+- A function that holds a `DelSet` slot and may fail is **not inlined** (an inlined frame has no group of its own).
+
+**Shutdown and globals.** Rule 9 has no specification, so the verifier refuses what depends on it: a module global whose
+type is in `DelSet` is `aot/del-global` unless the entry module's body unbinds it before it ends, on every path: a
+top-level `del NAME`, or `NAME = None` for a `C | None` slot, placed unconditionally after the last statement that can
+bind it. Objects then die by reference counting at a known point and nothing is left for the collector. Library modules
+(not the entry) may not hold such a global at all (a module body runs once, so there is no later point). In practice
+`def main():` with locals, called under the main guard, has no such global. The `del NAME` of a module global is a
+front-end addition (open decision 3). Function defaults and class attributes holding a `DelSet` value are
+`aot/del-global` too (CPython releases them at shutdown, in the same unordered phase).
+
+**Library builds (`aot-lib`).** No class handle crosses the C-ABI yet (6.3.1), no module global may hold a `DelSet` value
+(above), and an exported function runs to completion, so every instance dies inside the exported call, at the points
+above, and `__del__` runs inside the downcall, on the calling thread. An error inside `__del__` follows the same rule
+(A): the line goes to stderr, not into `last_error` (the call did not fail, as in CPython); a host that has no stderr
+(Android) gets nothing, the same as `print` today (open decision 9 asks whether to add a hook). `sys.exit` stays refused.
+An exported signature that mentions a class in `DelSet` is `aot/library-type` for now.
+
+**What this design does not cover.** `weakref`, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
+inheritance; objects shared between threads (T1); cyclic classes with `__del__` (PEP 442 finalization order); a `with`
+statement (refused by S3).
+
+**Order (each step one PR, red tests first, the pattern of every tier).** The tests live in
+`python-multiplatform-ksp/src/test/python/`; each program runs under CPython 3.15t and as an AOT binary and compares
+stdout bytes, exit status and the last stderr line.
+
+- **D1a, `test_aot_tier_d1a.py`: front end, verifier, counts, normal control flow.** Accept `__del__`; `DelSet`; the
+  acyclicity and resurrection proofs; refusals (`aot/del-cycle-reach`, `del-resurrect`, `del-call`, `del-inherit`,
+  `del-field-order`, `del-global`, `del-thread`, one test each with the finding code and line); exact counts; owned
+  parameters; temporaries released at consumption; locals in reverse slot order from `co_varnames`; fields in `__init__`
+  order; the explicit-stack release with a 1,000,000 chain and a branching tree (order equals the nested order, ASan stack
+  flat); no region or virtual for `DelSet`. Functions that hold a `DelSet` slot and may fail are `aot/del-unwind` until
+  D1b, so D1a is not shipped alone.
+- **D1b, `test_aot_tier_d1b.py`: unwinding, exceptions in `__del__`, `sys.exit`.** Frame groups, the handled-exception
+  pointer, context and cause chain, uncaught and `SystemExit` paths, `finally`, the save and restore of the pending record,
+  the rule (A) line, `TPA_FAIL_AT=n` injection with a balance counter (`-DTPA_DEL_STATS`: `__del__` calls equal
+  constructions) and LeakSanitizer.
+- **D1c, `test_aot_tier_d1c.py`: containers.** `list`, `tuple`, `dict` of class elements: every row of rule 6 as a
+  program, plus `aot/del-container-op` for the rest.
+- **D1d, `test_aot_tier_d1d.py`: library, shutdown, default-mode parity.** `aot-lib` build with `__del__` in an exported
+  call; `del NAME` of globals and `aot/del-global`; a default-mode (`@compiled`) check that N-12 still refuses regions for
+  `__del__` classes; `aot-check` sync (0 blocking findings on the benchmarks, the compile-set diff of the benchmarks
+  against develop, no change in `binary_trees.py`).
+
+**Done when.**
+
+- A corpus of at least 80 programs (every numbered rule of the specification above, each with the rebinding, `del`,
+  scope end, container, field overwrite, cascade, exception and `sys.exit` variants) prints the same stdout, exit status
+  and last stderr line as CPython 3.15t; red first (every program refused with the finding named) then green.
+- A mutant test per release rule (forward local order, statement-end temporaries, borrowed field elision, deferral past
+  1000, groups released at the raise) fails the corpus, as `test_aot_release_depth.py` does for the bound.
+- ASan, UBSan and LeakSanitizer (`typedpython.yml` `sanitizers` job) clean on the whole corpus, including the injected
+  failures; no program leaves an object whose `__del__` did not run.
+- The benchmarks' generated C and measured numbers are unchanged (a program with an empty `DelSet` is the guard).
+
+**D1a/D1b as built (agent proposal, not owner-confirmed; `test_aot_tier_d1a.py`, `test_aot_tier_d1b.py`).** What landed, and
+where it differs from the design above. Every choice marked "recommended" there was taken.
+
+- *Landed.* `DelSet` (`classes.py`, `ClassAnalysis.del_set`), the refusals, heap counted classes (`alloc.py`: never virtual, never
+  region, `heap-rc (del)`), elision off, owned parameters, release at the points of rules 1 to 5, the explicit work stack
+  (`tpa_del_drop`, `tp_aot.h`), `rc` 1 around the call with the pending record saved and restored, rule (A) for an exception that
+  leaves `__del__`, frame groups, the keep record with the context chain, handler and `finally` scopes, `sys.exit` as a
+  SystemExit that unwinds, `del x`. D1c (containers) and D1d (library, shutdown) were refused in D1a and D1b:
+  `aot/del-container`, `aot/del-library`, `aot/del-global` (D1d replaced the last two, below).
+- *Slot order* comes from `compile()` of the function in CPython itself (`aot/delplan.py`); a name that is not one of its
+  `co_varnames` is `aot/del-slot-order`.
+- *Release points.* A temporary holding an instance is moved into its consumer (call argument, constructor argument, binding,
+  field store, return), released at once after an identity test, or released at the end of its statement (an unused result). The
+  front end already refuses an attribute or a method call on a call result or a constructor (`aot/attribute`, `aot/call`), so no
+  other temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
+  statement, newest first, before a handler runs or the frame is handed over.
+- *`__init__` of a class in DelSet* must be the trivial one (`trivial_init`: each field stored once from the parameter of its
+  slot), else `aot/del-field-order`: an `__init__` that can fail half way would run `__del__` on a half built object, whose
+  fields CPython reports as missing attributes. The constructor owns the parameters of a class in DelSet (`tpa_cls_<C>_new`).
+- *`del x`* (open decision 3 asked only for module globals): a front end addition for a local or parameter that holds an
+  instance (`ir.Assign.unbind`). Accepted only outside loops and `try`, and only if the name is not read again later in the
+  function (`aot/del-statement`); CPython would raise UnboundLocalError. A global is still `aot/del-global` (a module global
+  holding an instance, or an instance in the main guard), with no top-level `del NAME` escape yet (D1d added it, below).
+- *Frame groups.* A failing function moves its DelSet slots, in release order (last slot first, parameters last), into a group on
+  the pending exception's keep record (`tpa_exc.keep`). A handler (with or without `as`) takes the record, so the frames live to
+  the end of the handler; a function that catches shares one group with the exception it caught (`fgv`), so a frame that fails
+  from its own handler is released with the last holder (`c1-z` before `c2-q`). The exception being handled is the context of
+  the next one raised or passing a `finally`; a handler left by a failure hands its record to the new exception. The record is
+  freed groups first, then cause, then context (`BaseException_clear`).
+- *Uncaught chained exception.* Measured (CPython 3.15t, two exceptions, one context link): the frames of the context are released
+  before those of the final exception (`del a1, del a2, del b`), the opposite of the handler-end order. `tpa_keep_free_uncaught`
+  does that for one level of context; a longer chain at the top is untested.
+- *Not covered, refused or vacuous.* `aot/del-thread`: no thread construct exists in this tree yet (T1 will have to add it).
+  `aot/del-exc-escape`: S3 already refuses an exception value that outlives its handler (`aot/exc-use`). `aot/del-inherit`:
+  AOT refuses every base class; the rule fires first for a class that defines or inherits `__del__`. `x.__del__()` is
+  `aot/del-call`. A class with `__del__` that is an exception is S3's `aot/exc-override`. A `raise` that leaves a handler through
+  `raise e` of an outer binding is not distinguished from a bare `raise` (the innermost handler's record is put back).
+- *Test switches.* `-DTPA_DEL_STATS` (constructions and finalizers of a class with `__del__`, printed at exit), `-DTPA_DEL_DEFER=n`
+  (the deferral mutant), `-DTPA_FAIL_AT` as before.
+
+**D1d as built (agent proposal, not owner-confirmed; `test_aot_tier_d1d.py`).** Open decisions 3 and 9 were taken as
+recommended: top-level `del NAME` and `NAME = None` are the way out of `aot/del-global`, and the ignored-exception line of a
+library goes to standard error.
+
+- *Shutdown.* A name of the main guard that holds an instance of a class in DelSet (or a list of them) is a module global. The
+  entry (`_Fn.main_globals_unbound`, `aot/emit.py`) walks the guard's top-level statements in order: a top-level `del NAME`
+  or `NAME = None` unbinds the global, any other assignment binds it, and an assignment inside a nested block (`if`, loop,
+  `try`) binds it while a `del` there does not unbind it. A global still bound after the last statement is `aot/del-global`;
+  so is a statement that can fail (one that emits a failure path) while two or more globals are bound, since an uncaught
+  exception or `sys.exit` would leave both to shutdown, whose order is unspecified. With at most one bound, a failure keeps
+  the global in the entry's frame group, which is released after the deeper frames (CPython: the kept frames first, then the
+  globals). A normal end of the guard releases nothing (every global is proved unbound).
+- *Defaults, class attributes, module globals.* A default value of a function or method, a class attribute and a module-level
+  assignment whose expression constructs a class with a finalizer, or a class whose field annotations name one (the AST share
+  of DelSet, `aotcheck.finalizer_classes`), are `aot/del-global`, in the AOT front end and in `aot-check`.
+- *Library.* `aot/del-library` is gone. An exported signature (a parameter or the result, a list of them included) that
+  names such a class is `aot/library-type`. The library compiles the methods of every class with a finalizer and of every
+  class the reached code names (`library.reachable`; before D1d no user class could be used inside a library). A failed
+  exported call releases the frames its exception kept before it returns (`tpa_lib_drop_keep`, in `tp_aot.h`, under
+  `TPA_LIBRARY`); the class and message stay for `last_error`. An error that leaves `__del__` is written by rule (A) and
+  does not set `last_error`.
+- *Default mode.* N-12 still keeps a class with `__del__` out of a region (checked by a test, not assumed).
+- *Benchmarks.* The compiled functions of every benchmark are the ones `origin/develop`'s emitter produces, and
+  `binary_trees.py` generates the same C (its hash is pinned).
+
+**Open decisions.**
+
+1. Stderr rule for an exception raised in `__del__`: recommend (A), the final `Class: message` line only (D4 (1) names
+   only uncaught exceptions; owner to confirm one line).
+2. A cascade deeper than CPython's own trashcan threshold (51,870 levels at 8 MB measured, 50 in 3.12, stack-size
+   dependent): AOT never defers for `DelSet` classes and keeps the nested order; accept as a documented difference?
+3. Shutdown: refuse any `DelSet` global alive at the end (`aot/del-global`), with top-level `del NAME` or `= None` as
+   the way out (CPython's order there is collector-driven and differs between the default and the free-threaded build).
+   Add `del NAME` of a module global to the front end?
+4. Frame retention by tracebacks (rule 7) and the internal `__context__` / `__cause__` chain: emulate (recommended,
+   PR-D1b) or refuse every program that has both a `DelSet` and a `raise` inside a handler. This extends S3, which calls
+   the chain unreadable.
+5. An exception value outliving its handler: refuse (`aot/del-exc-escape`).
+6. Explicit `x.__del__()`: refuse (`aot/del-call`).
+7. Objects of `DelSet` shared with threads: refuse until T1 designs it.
+8. Slot order taken from the host CPython 3.15 `co_varnames` at build time (recommended) versus re-implementing the
+   symtable order.
+9. Library builds: the ignored-exception line goes to stderr (recommended) or to a host hook; Android has no stderr.
+10. Owned-parameter calling convention for `DelSet` types (a per-type change of the convention of 6.3.1): confirm.
+11. Whether D1a may merge before D1b (recommended: no; 1.0 ships D1a to D1d together).
+
 ### 6.4 Exceptions
 
 A function returns a status, as the generated C does today; the current exception (class id, message
