@@ -2132,10 +2132,15 @@ matches CPython.
      drop frees it; `-DTP_CHECK_PROVEN` turns the opposite case into a fatal error. Under `TPA_THREADS` the collector's state is thread-local:
      a tracked object is touched only by the thread that created it (`aot/library-mutable-class` keeps
      mutable classes, transitively, out of the library boundary; AOT has no mutable globals), so one
-     thread's collection never sees another thread's objects. Tier T's shared objects (section 7) must add
-     the shared-object locking before a tracked object may be shared; this collector is not a
-     stop-the-world collector. The library output never emitted class structs (before this step), so the
-     collector is linked by executables only today; the runtime compiles in both builds.
+     thread's collection never sees another thread's objects. Tier T keeps this true: an instance of a
+     cyclic-capable class never crosses threads, shared or as a fresh argument (`aot/thread-cycle`, 4.4.1),
+     so this collector is not a stop-the-world collector. Under `TPA_THREADS` and `-DTP_CHECK_PROVEN` (the
+     sanitizer job) the header records the state of the thread that tracked it and `tpa_gc_untrack` stops
+     with a fatal error when another thread releases it, so the assumption is checked (review of #503,
+     note 5; `test_aot_tier_o2c.py`). The trigger's `count` is floored at zero, so it counts allocations
+     since it last touched zero, at least as eager as the plain net count (note 4). The library output
+     never emitted class structs (before this step), so the collector is linked by executables only today;
+     the runtime compiles in both builds.
 4. **Diagnostics (`--explain-alloc` / `aot-check`).**
    - Every allocation site's chosen strategy (`virtual`, `region`, `heap-rc`, `heap-gc`) and the
      concrete reason for any fallback from `virtual` or `region` to `heap` (e.g. non-inlined method,
