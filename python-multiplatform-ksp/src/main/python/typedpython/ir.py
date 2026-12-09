@@ -1061,11 +1061,82 @@ class Raise(Stmt):
 
     kind: str
     message: str
+    # Tier S3a (#443): a `raise C(arg)` of the program. `value` is the argument (a STR, or for KeyError an I64, F64,
+    # BOOL or STR), whose `str()` (for KeyError its `repr()`: `repr_value`) is the message; None: `message` stands.
+    value: Expr | None = None
+    repr_value: bool = False
+    raw: bool = False       # tier S3b: the argument is not a str (an `assert` message that is a number), so `repr(e)` shows its text
+    # Tier S3d: `raise E(...)` of a user exception class `E` (`kind`): the object (a class local of an `is_exc` class); its
+    # text and argument kind are its hidden fields. The record takes a reference to it.
+    obj: Expr | None = None
+
+
+@dataclass(frozen=True)
+class Handler(Stmt):
+    """One `except` clause of a `Try` (AOT mode, tier S3b, docs/design/typedpython-aot.md 4.3.3). `ranges` are the
+    `(class id, size)` of every class the clause names (`aotexc.ID` / `aotexc.SIZE`): it takes the pending exception
+    when its class id is inside one of them (a class and its subclasses are one contiguous range). `body` begins with
+    an `ExcBind` when the clause binds the exception (`as e`, or a bare `raise` in it needs the exception back)."""
+
+    ranges: tuple[tuple[int, int], ...]
+    body: tuple[Stmt, ...]
+
+
+@dataclass(frozen=True)
+class Try(Stmt):
+    """`try: body / except ...: / else: orelse / finally: final` (AOT mode, tiers S3b and S3c). A failure anywhere in `body`
+    (a runtime error or a `raise`) leaves it at once and goes to the first `Handler` that matches; none matches: the
+    exception goes on to the enclosing `Try`, or out of the function. `orelse` runs when `body` ends normally and is
+    not covered by the handlers (an exception in it goes outward). The handlers' bodies are not covered either."""
+
+    body: tuple[Stmt, ...]
+    handlers: tuple[Handler, ...]
+    orelse: tuple[Stmt, ...] = ()
+    # Tier S3c: the `finally` block, emitted once. It runs after the body, the matching handler and the `else` on every
+    # path out of them (normal end, `return`, `break`, `continue`, an exception); `handlers` may then be empty.
+    final: tuple[Stmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExcBind(Stmt):
+    """First statement of a binding `Handler`: the pending exception moves into hidden locals. `text` (STR) is
+    `str(e)`, `cls` (I64) its class id, `argk` (I64) how it was built (`tpa_exc_t.argk`) and `rtext` (STR, NULL unless
+    `argk` is 4) the finished `repr(e)` of a UnicodeEncodeError or UnicodeDecodeError, which has five constructor
+    arguments; `repr` and `name` (STR, or None when the handler never reads them) are `repr(e)` and
+    `type(e).__name__`."""
+
+    text: str
+    cls: str
+    argk: str
+    rtext: str
+    repr: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class Reraise(Stmt):
+    """`raise` of a bound exception (a bare `raise` inside its handler, or `raise e`): the exception held in the three
+    hidden locals of an `ExcBind` is the pending one again. The path ends here."""
+
+    text: str
+    cls: str
+    argk: str
+    rtext: str
+    obj: str | None = None   # tier S3d: the hidden object local the handler took (None: the program has no user exception)
+
+
+@dataclass(frozen=True)
+class ExcObj(Expr):
+    """Tier S3d, first statement of a handler that binds: the pending exception's object (a user exception class instance,
+    or NULL for a runtime error) as an owned reference of class `cls`; the record gives it up. Type OBJ."""
+
+    cls: str
 
 
 @dataclass(frozen=True)
 class SysExit(Stmt):
-    """`sys.exit([code])` (AOT executable mode only; refused in `aot-lib`). `code` is I64 or None."""
+    """`sys.exit([code])` (AOT executable mode only; refused in `aot-lib`). `code` is I64, a STR (tier S3a: the text is
+    written to standard error, status 1) or None."""
 
     code: Expr | None = None
 
@@ -2064,6 +2135,10 @@ class ClassDecl:
     # freeing a region would skip the finalizer.
     has_del: bool = False
     field_decls: tuple[FieldDecl, ...] = ()
+    # Tier S3d (AOT): a user exception class: its objects start `{rc, destructor, text, argk}`, are released through the
+    # destructor stored in the object, and `exc_id` is its class id (0 for the pseudo class of a handler's object slot).
+    is_exc: bool = False
+    exc_id: int = 0
 
 
 @dataclass(frozen=True)

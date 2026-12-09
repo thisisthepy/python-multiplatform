@@ -327,7 +327,16 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
             if res is not None:
                 return res
         elif isinstance(stmt, ir.Raise):
-            pass                                        # (no expression)
+            if stmt.value is not None:
+                res = _check_expr(stmt.value)
+                if res is not None:
+                    return res
+            if stmt.obj is not None:                    # tier S3d: the record keeps a reference to the exception object
+                if isinstance(stmt.obj, ir.Local) and stmt.obj.name == var_name:
+                    return "escapes via raise"
+                res = _check_expr(stmt.obj)
+                if res is not None:
+                    return res
         elif isinstance(stmt, ir.SysExit):
             if stmt.code is not None:
                 res = _check_expr(stmt.code)
@@ -402,7 +411,9 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                             ))
                 # Evaluate promotion criteria for `v = ir.New(cls_name, args)`
                 reason: str | None = None
-                if v in param_names:
+                if any(isinstance(x, ir.Try) for x in all_stmts):
+                    reason = "function with try/except"          # tier S3b
+                elif v in param_names:
                     reason = "reassigned or branch-merged"
                 elif v not in fn.local_classes:
                     reason = "not a typed class local"
@@ -410,6 +421,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                     reason = "reassigned or branch-merged"
                 elif cls_name not in class_analysis.classes:
                     reason = f"unknown class: {cls_name}"
+                elif class_analysis.classes[cls_name].is_exc:
+                    reason = "exception object"                 # tier S3d: counted, released through its own destructor
                 elif f"{cls_name}.__del__" in funcs_by_name:
                     reason = "class defines __del__"
                 elif _has_list_field(class_analysis, cls_name):
@@ -522,6 +535,12 @@ def _walk_scoped(stmts: tuple[ir.Stmt, ...], stack: tuple[ir.Stmt, ...] = ()):
         if isinstance(s, ir.If):
             yield from _walk_scoped(s.then, stack)
             yield from _walk_scoped(s.orelse, stack)
+        elif isinstance(s, ir.Try):                     # tier S3b
+            yield from _walk_scoped(s.body, stack)
+            yield from _walk_scoped(s.orelse, stack)
+            for h in s.handlers:
+                yield from _walk_scoped(h.body, stack)
+            yield from _walk_scoped(s.final, stack)
         elif _is_loop(s):
             yield from _walk_scoped(s.body, stack + (s,))
 
@@ -860,6 +879,15 @@ class _RegionAnalysis:
 
     def run(self) -> None:
         sites: set[str] = set()
+        if any(isinstance(s, ir.Try) for s in self.stmts):
+            # tier S3b: a failure may leave a loop iteration or the body of a `try` anywhere, which the scope analysis
+            # does not follow: every object of the function is an ordinary counted heap object
+            for s in self.stmts:
+                for e in _stmt_exprs(s):
+                    for sub in _walk_exprs_in_expr(e):
+                        if isinstance(sub, ir.New):
+                            self.plan.region_reasons[(self.fn.name, sub.cls)] = "function with try/except"
+            return
         for s in self.stmts:
             if isinstance(s, ir.Assign) and isinstance(s.value, ir.New) and s.target in self.virtual:
                 for a in s.value.args:                       # the arguments of a virtual site may hold sites
@@ -869,6 +897,9 @@ class _RegionAnalysis:
                 sites.update(sub.cls for sub in _walk_exprs_in_expr(e) if isinstance(sub, ir.New))
         for c in sorted(sites):
             why = self.candidate_reason(c)
+            decl = self.ca.classes.get(c)
+            if why is None and decl is not None and decl.is_exc:
+                why = "exception object"                       # tier S3d: the record outlives the function
             if why is not None:
                 self.plan.region_reasons[(self.fn.name, c)] = why
             else:

@@ -3149,14 +3149,24 @@ static TPA_UNUSED int tpa_int_parse_literal(const char *bytes, size_t n, tpa_int
 }
 
 #if !defined(TPA_LIBRARY)
+/* Tier S3c: the exit status `tpa_exit_int` would use, for a `sys.exit` that unwinds through `finally` blocks first. */
+static inline int tpa_exit_int_status(tpa_int code)
+{
+    int64_t v = 0;
+    if (tpa_int_to_i64(code, &v) == 0) {
+        return (int)(uint32_t)(uint64_t)v;       /* the low 32 bits: the OS keeps the low 8 on POSIX, Windows all of them */
+    }
+    return -1;          /* past 64 bits CPython exits with -1: 255 on POSIX, 0xFFFFFFFF on Windows */
+}
+
 static inline void tpa_exit_int(tpa_int code)
 {
     /* the status is read before the exit hook runs a collection, which may free what `code` borrows from */
     int64_t v = 0;
     if (tpa_int_to_i64(code, &v) == 0) {
-        tpa_exit_status((int)(v & 0xff));
+        tpa_exit_status((int)(uint32_t)(uint64_t)v);    /* low 32 bits, as tpa_exit_i64 */
     }
-    tpa_exit_status(255);
+    tpa_exit_status(-1);    /* past 64 bits: -1, as CPython */
 }
 #endif
 

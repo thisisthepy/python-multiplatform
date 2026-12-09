@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -467,6 +467,9 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     tree = ast.parse(source, filename=str(path))
     if aot:
         aot_entry(tree)
+        aot_asserts(tree)
+        aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
+        aot_exceptions(tree)
         for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
             if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
                 for n in ast.walk(fn):
@@ -643,6 +646,54 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     fn.end_lineno, fn.end_col_offset = block.end_lineno, block.end_col_offset
     tree.body[at] = fn
     return fn
+
+
+class _AssertRewrite(ast.NodeTransformer):
+    def visit_Assert(self, node: ast.Assert) -> ast.AST:
+        # `assert c, m` is `if c: pass / else: raise AssertionError(m)`: the message is evaluated only when `c` is false, the
+        # text of the exception is `str(m)` (`AssertionError(5)` has the text '5', `AssertionError(None)` 'None'),
+        # and the branch that raises is what narrows (`assert x is not None`, `assert 0 <= i < n`) like a guard.
+        self.generic_visit(node)
+        args: list[ast.expr] = []
+        if node.msg is not None:
+            msg = node.msg
+            if not (isinstance(msg, ast.JoinedStr) or isinstance(msg, ast.Constant) and isinstance(msg.value, str)):
+                msg = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="str", ctx=ast.Load()), msg),
+                                                 args=[msg], keywords=[]), msg)
+                msg.tp_assert_msg = True                # type: ignore[attr-defined]   (aot_raise: `AssertionError(m)`'s repr)
+            args = [msg]
+        exc = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="AssertionError", ctx=ast.Load()), node),
+                                         args=args, keywords=[]), node)
+        fail = ast.copy_location(ast.Raise(exc=exc, cause=None), node)
+        # (`if c: pass / else: raise`, not `if not c:`: a `not` of an `and` / `or` of non-bool operands is no condition)
+        return ast.copy_location(ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[fail]), node)
+
+
+def aot_asserts(tree: ast.Module) -> None:
+    """AOT mode, tier S3a (design 4.3.3): every `assert` of the module becomes the `if` / `raise` it means."""
+    _AssertRewrite().visit(tree)
+    ast.fix_missing_locations(tree)
+
+
+def aot_exceptions(tree: ast.Module) -> None:
+    """AOT mode, tier S3b (design 4.3.3): the uses of the names `except ... as e` binds become hidden locals
+    (`aotexc.rewrite_function`), in every function and method of the module."""
+    module_names = {n.id for s in tree.body for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                    and not isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    module_names |= {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    module_names |= {a.asname or a.name.split(".")[0] for s in tree.body if isinstance(s, (ast.Import, ast.ImportFrom))
+                     for a in s.names}
+
+    def builtin(name: str) -> bool:
+        return name not in module_names and hasattr(__import__("builtins"), name)
+
+    for s in tree.body:
+        if isinstance(s, ast.FunctionDef):
+            aotexc.rewrite_function(s, builtin)
+        elif isinstance(s, ast.ClassDef):
+            for m in s.body:
+                if isinstance(m, ast.FunctionDef):
+                    aotexc.rewrite_function(m, builtin)
 
 
 # --- AOT mode: a search of a list of instances of a class with __eq__ (#443 S2) --------------------------------------
@@ -1251,7 +1302,9 @@ def _class_decl(
                 return f"{at}: field `{f}` has unsupported AOT type `{_src(annotated_anns[f])}`"
             decls_list.append(fd)
         field_decls = tuple(decls_list)
-    return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls)
+    exc_id = getattr(node, "tp_exc_id", None)             # tier S3d: set by aotexc.desugar
+    return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls,
+                        exc_id is not None, exc_id or 0)
 
 
 def _assigned_attributes(n: ast.AST) -> list[ast.Attribute]:
@@ -1844,6 +1897,9 @@ class _Lowerer:
         self.dict_want: ir.DictKinds | None = None         # ... and what a dict display being lowered must hold
         self.view_call_ok = False   # ... a call of a function returning a view is lowered as the view's dict
         self.temps: dict[str, Type] = {}
+        for hidden, kind in (getattr(self.fn, "tp_hidden", None) or {}).items():    # tier S3b: what `except ... as e` binds
+            self.temps[hidden] = Type.STR if kind == "str" else Type.I64
+        self.handler_vars: list[str | None] = []    # tier S3b: the name each enclosing `except` handler binds
         self.pre: list[ir.Stmt] = []
         self.hoist_ok = True
         self.impure = False      # an effect outside the locals
@@ -1856,6 +1912,9 @@ class _Lowerer:
     # --- entry ---
 
     def run(self) -> ir.Function:
+        refusal = getattr(self.fn, "tp_refusal", None)
+        if refusal is not None:                         # tier S3b: a use of the exception a handler binds that is not compiled
+            raise Skip(*refusal)
         body = self.block(self.fn.body)
         if self.sig.returns != Type.NONE and _falls_through(body):
             last = self.fn.body[-1]
@@ -2198,11 +2257,18 @@ class _Lowerer:
         if self.info.aot and isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
             kind, message = node.tp_builtin_raise                           # type: ignore[attr-defined]
             return [ir.Raise(kind, message)]   # tier S2c: the error a builtin raises, made by a rewrite of the AST
+        if self.info.aot and isinstance(node, ast.Raise):
+            return self.aot_raise(node)                                 # tier S3a: the program's own `raise`
+        if self.info.aot and isinstance(node, ast.Try):
+            return self.aot_try(node)                                   # tier S3b: try / except / else
         if isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Constant):
                 return []  # a docstring or a bare literal: no effect
             if self.info.aot and _is_print_call(node.value) and self.builtin("print"):
                 return self.print_stmt(node.value)
+            if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id == aotexc.SETARGS:
+                return self.aot_setargs(node.value)                     # tier S3d: BaseException.__init__(self, *args)
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == comprehensions.KEYSORT:
                 return self.keyed_sort_stmt(node.value)                 # tier S2c: the marker comprehensions.py wrote
@@ -5573,6 +5639,10 @@ class _Lowerer:
             if plain and len(node.args) == 1 and name == "len" and self.builtin("len") \
                     and isinstance(node.args[0], ast.Name) and node.args[0].id in self.arrays:
                 return ir.Len(Type.I64, node.args[0].id)
+            if self.info.aot and plain and name == aotexc.EXC_TAKE and len(node.args) == 1:
+                cls = node.args[0].value                                  # type: ignore[attr-defined]
+                self.hoist_ok = False
+                return ir.ExcObj(Type.OBJ, cls)                           # tier S3d: the pending exception's object
             if self.info.aot and plain and name == tuples.TUPLE_INDEX and len(node.args) >= 2:
                 return self.tuple_index(node)
             if self.info.aot and plain and name == ranges.RANGE_INDEX and len(node.args) == 2:
@@ -5612,6 +5682,13 @@ class _Lowerer:
                     init = self.env.get(f"{new_cls}.__init__")
                     init_params = list(init.params[1:]) if init is not None else []
                     for k, a in enumerate(node.args):
+                        if getattr(node, "tp_builtin_init", False):
+                            msg = self.value(a)
+                            if msg.type is not Type.STR:
+                                raise Skip(line, f"`{new_cls}({_src(a)})`: `{new_cls}` has no `__init__` of its own, so it "
+                                                 "takes no argument or one str message (aot/exc-args)")
+                            new_args.append(msg)
+                            continue
                         if isinstance(a, ast.Name) and a.id in self.arrays:
                             new_args.append(ir.Local(self.arrays[a.id], a.id))
                         elif k < len(init_params):
@@ -6015,20 +6092,155 @@ class _Lowerer:
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
 
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
-        line = node.lineno
-        if not node.args:
+        return self.aot_exit(node.args, node.lineno)
+
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+        if not args:
             return [ir.SysExit(None)]
-        if len(node.args) != 1:
+        if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
-        arg = node.args[0]
+        arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
             return [ir.SysExit(None)]
         val = self.value(arg)
         if val.type == Type.BOOL:
             val = ir.BoolToInt(Type.I64, val)
-        if val.type != Type.I64:
-            raise Skip(line, f"sys.exit() expects an int or None, not {TYPE_NAME[val.type]}")
-        return self.take() + [ir.SysExit(val)]
+        if val.type not in (Type.I64, Type.STR):
+            raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
+        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+
+    def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
+        `aotexc`; `raise SystemExit(...)` is `sys.exit(...)`. The argument is evaluated, then the exception is
+        raised, as CPython constructs the instance first. Tier S3b: a bare `raise` and `raise e` in a handler raise the
+        exception it holds again; `raise X from Y` evaluates `Y` (its arguments) and drops it."""
+        line = node.lineno
+        handlers = frozenset(v for v in self.handler_vars if v) if self.handler_vars else None
+        form = aotexc.classify_raise(node, self.builtin, handlers)
+        if isinstance(form, aotexc.Refusal):
+            raise Skip(line, f"{form.message} ({form.rule})")
+        if form.cls in aotexc.USER:                                   # tier S3d: `raise _tpN` of a user exception object
+            cause = form.cause
+            while isinstance(cause, aotexc.RaiseForm):
+                if cause.args:
+                    cv = self.value(cause.args[0])
+                    if cv.type is not Type.STR and not (cause.cls == "KeyError" and cv.type in (Type.I64, Type.F64, Type.BOOL)):
+                        raise Skip(line, f"`from {cause.cls}({_src(cause.args[0])})`: the argument is a "
+                                         f"{TYPE_NAME.get(cv.type, cv.type.value)} (aot/exc-args)")
+                    self.temp(cv)
+                cause = cause.cause
+            obj = self.value(node.exc)                                # type: ignore[arg-type]
+            return self.take() + [ir.Raise(form.cls, "", None, False, False, obj)]
+        if form.cls == "":
+            held = getattr(node, "tp_reraise", None)
+            if held is None:
+                raise Skip(line, "`raise` of an exception the handler does not hold (aot/exc-use)")
+            return [ir.Reraise(*held)]
+        if form.cls == "SystemExit":
+            return self.aot_exit(form.args, line)
+        arg = form.args[0] if form.args else None
+        val = None
+        raw = False
+        if arg is not None and getattr(arg, "tp_assert_msg", False):
+            # `assert c, m` of a `m` that is not a str literal: AssertionError(m), whose text is str(m); its repr shows `m`
+            # as it is (`AssertionError(7)`, `AssertionError('a')` for a str)
+            inner = arg.args[0]                                         # type: ignore[attr-defined]
+            iv = self.value(inner)
+            if iv.type is Type.STR:
+                val = iv
+            elif iv.type in (Type.I64, Type.F64, Type.BOOL):
+                val, raw = ir.StrOf(Type.STR, iv, repr=False), True
+            else:
+                raise Skip(line, f"`assert ..., {_src(inner)}`: the message is a {TYPE_NAME.get(iv.type, iv.type.value)}, "
+                                 "the AOT mode takes a str, int, float or bool (aot/exc-args)")
+        elif arg is not None:
+            val = self.value(arg)
+        if arg is not None:
+            keyerror = form.cls == "KeyError"
+            if val.type not in ((Type.STR, Type.I64, Type.F64, Type.BOOL) if keyerror else (Type.STR,)):
+                raise Skip(line, f"`{form.cls}({_src(arg)})`: the argument is a {TYPE_NAME.get(val.type, val.type.value)}, "
+                                 f"the AOT mode takes {'an int, float, bool or str' if keyerror else 'a str'} (aot/exc-args)")
+        cause = form.cause
+        while isinstance(cause, aotexc.RaiseForm):
+            if cause.args:                      # `from C(msg)`: `msg` is evaluated (after the exception's own argument)
+                if val is not None and not isinstance(val, (ir.Const, ir.Local)):
+                    val = self.temp(val)
+                cv = self.value(cause.args[0])
+                if cv.type is not Type.STR and not (cause.cls == "KeyError" and cv.type in (Type.I64, Type.F64, Type.BOOL)):
+                    raise Skip(line, f"`from {cause.cls}({_src(cause.args[0])})`: the argument is a "
+                                     f"{TYPE_NAME.get(cv.type, cv.type.value)} (aot/exc-args)")
+                self.temp(cv)
+            cause = cause.cause
+        if val is None:
+            return [ir.Raise(form.cls, "")]
+        return self.take() + [ir.Raise(form.cls, "", val, form.cls == "KeyError", raw)]
+
+    def aot_setargs(self, node: ast.Call) -> list[ir.Stmt]:
+        """Tier S3d: `BaseException.__init__(self, *args)` of a user exception object: `args` becomes what it is given, so
+        the text of `str(e)` is `''` for none, `str(a)` for one, the repr of the tuple for more, and `argk` records how
+        CPython shows it in `repr(e)` (0 none, 1 one str, 3 one number or bool, 2 a tuple)."""
+        line = node.lineno
+        selfn, cls = node.args[0], node.args[1].value                  # type: ignore[attr-defined]
+        vals: list[ir.Expr] = []
+        for a in node.args[2:]:
+            v = self.value(a)
+            if v.type not in (Type.STR, Type.I64, Type.F64, Type.BOOL):
+                raise Skip(line, f"`{_src(a)}`: an exception's argument is a str, int, float or bool, not a "
+                                 f"{TYPE_NAME.get(v.type, v.type.value)} (aot/exc-args)")
+            if len(node.args) > 3 and not isinstance(v, (ir.Const, ir.Local)):
+                v = self.temp(v)
+            vals.append(v)
+        if not vals:
+            text: ir.Expr = ir.Const(Type.STR, "")
+            argk = 0
+        elif len(vals) == 1:
+            text, argk = (vals[0], 1) if vals[0].type is Type.STR else (ir.StrOf(Type.STR, vals[0], repr=False), 3)
+        else:
+            text, argk = ir.Const(Type.STR, "("), 2
+            for i, v in enumerate(vals):
+                if i:
+                    text = ir.StrConcat(Type.STR, text, ir.Const(Type.STR, ", "))
+                text = ir.StrConcat(Type.STR, text, ir.StrOf(Type.STR, v, repr=True))
+            text = ir.StrConcat(Type.STR, text, ir.Const(Type.STR, ")"))
+        obj = ir.Local(Type.OBJ, selfn.id)                             # type: ignore[attr-defined]
+        self.impure = True
+        return self.take() + [ir.FieldSet(obj, cls, aotexc.TEXT_FIELD, text),
+                              ir.FieldSet(obj, cls, aotexc.ARGK_FIELD, ir.Const(Type.I64, argk))]
+
+    def aot_try(self, node: ast.Try) -> list[ir.Stmt]:
+        """Tier S3b (design 4.3.3): `try` / `except` / `else`. What is known at the head of the `try` (interval guards,
+        `not None` facts) holds at a handler only for the names nothing in the whole statement assigns: the body may
+        have stopped anywhere."""
+        line = node.lineno
+        killed = _stored_names(node.body) | _stored_names(node.orelse) | _stored_names(node.finalbody)
+        for h in node.handlers:
+            killed |= _stored_names(h.body)
+        entry, nn_entry = self.refined, set(self.not_none)
+        body = self.block(node.body)
+        orelse = self.block(node.orelse)
+        out: list[ir.Handler] = []
+        for h in node.handlers:
+            form = aotexc.classify_except(h, self.builtin)
+            if isinstance(form, aotexc.Refusal):
+                raise Skip(h.lineno, f"{form.message} ({form.rule})")
+            self.refined = {k: v for k, v in entry.items() if k not in killed}
+            self.not_none = nn_entry - killed
+            self.handler_vars.append(h.name)
+            hb = self.block(h.body)
+            self.handler_vars.pop()
+            bind = getattr(h, "tp_bind", None)
+            if bind is not None:
+                hb = (ir.ExcBind(*bind), *hb)
+            out.append(ir.Handler(aotexc.handler_ranges(form.classes), hb))
+        final: tuple[ir.Stmt, ...] = ()
+        if node.finalbody:              # tier S3c: it runs after the body stopped anywhere, as a handler starts
+            self.refined = {k: v for k, v in entry.items() if k not in killed}
+            self.not_none = nn_entry - killed
+            final = self.block(node.finalbody)
+        self.refined = {k: v for k, v in entry.items() if k not in killed}
+        self.not_none = nn_entry - killed
+        return [ir.Try(body, tuple(out), orelse, final)]
 
     def aot_time_sleep(self, node: ast.Call) -> list[ir.Stmt]:
         line = node.lineno
@@ -6341,10 +6553,14 @@ def _diverges(body: tuple[ir.Stmt, ...]) -> bool:
     if not body:
         return False
     last = body[-1]
-    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Break, ir.Continue, ir.SysExit, ir.Raise)):  # (AOT: ...)
+    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Break, ir.Continue, ir.SysExit, ir.Raise, ir.Reraise)):  # (AOT: ...)
         return True
     if isinstance(last, ir.If):
         return _diverges(last.then) and _diverges(last.orelse)
+    if isinstance(last, ir.Try):        # tier S3b: the end is reached by the body and the `else`, or by a handler
+        if _diverges(last.final):       # tier S3c: a `finally` that never ends decides
+            return True
+        return (_diverges(last.body) or _diverges(last.orelse)) and all(_diverges(h.body) for h in last.handlers)
     return False
 
 
@@ -6440,10 +6656,14 @@ def _falls_through(body: tuple[ir.Stmt, ...]) -> bool:
     if not body:
         return True
     last = body[-1]
-    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Raise)):       # (a Raise: the error a builtin raises)
+    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Raise, ir.Reraise)):       # (a Raise: the error a builtin raises)
         return False
     if isinstance(last, ir.If):
         return _falls_through(last.then) or _falls_through(last.orelse)
+    if isinstance(last, ir.Try):        # tier S3b
+        if not _falls_through(last.final):
+            return False
+        return (_falls_through(last.body) and _falls_through(last.orelse)) or any(_falls_through(h.body) for h in last.handlers)
     if isinstance(last, ir.While):
         forever = isinstance(last.cond, ir.Const) and last.cond.value is True
         return not forever or _breaks(last.body)
@@ -6456,6 +6676,9 @@ def _breaks(body: tuple[ir.Stmt, ...]) -> bool:
         if isinstance(s, ir.Break):
             return True
         if isinstance(s, ir.If) and (_breaks(s.then) or _breaks(s.orelse)):
+            return True
+        if isinstance(s, ir.Try) and (_breaks(s.body) or _breaks(s.orelse) or any(_breaks(h.body) for h in s.handlers)
+                                        or _breaks(s.final)):
             return True
     return False
 

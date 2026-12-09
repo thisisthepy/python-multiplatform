@@ -699,6 +699,403 @@ a list in a class field, a list in a list), the in-loop mutation rules, the cycl
 `TPA_GC_STRESS`, LeakSanitizer on everything, the library ABI v2 fixture, and a timsort mutant (one changed
 `MIN_GALLOP` must change the order of a NaN-holding list).
 
+#### 4.3.3 Tier S step 3 (PR-S3a to S3d): exceptions, `sys.exit` as `SystemExit`
+
+Design for PR-S3 (agent proposal, written 2026-12-05; **not owner-confirmed**, leader review pending). Tier S3 is in
+1.0 (owner, 2026-11-21 21:55). Facts about develop at 6d8745d3, read from the code:
+
+- Runtime failures already work: every generated function returns 0 or -1 with `tpa_exc{kind, msg[1024]}`
+  (thread-local, `runtime/tp_aot.h`), `FAIL` is `{ rc = -1; goto tp_cleanup; }`, and the one cleanup point per function
+  releases every owned local. The ten kinds (`TPA_ZeroDivisionError` .. `TPA_UnicodeDecodeError`) are flat, with no
+  hierarchy. `ir.Raise(kind, message)` exists only for the errors a rewrite of a builtin makes (`min([])`); a `raise`,
+  `try` or `assert` of the program is refused by the front end (`aot/program.py` names them, `frontend.py` lines 364 to 366).
+- An uncaught failure at the entry calls `tpa_report_uncaught()`: flush stdout, write `Class: message` (or `Class` for an
+  empty message) and a newline to stderr, exit status 1. No traceback lines, as owner decision D4. The tests of every
+  tier compare the exit status and the **last line** of stderr with CPython's (`_last()` in `test_aot_tier_s1.py` and
+  the others); none compares the full stderr of a failing program.
+- `sys.exit(n)` is `ir.SysExit` and a direct call of `tpa_exit_i64(n)` (status `n & 0xff`) after the exit hook
+  (cycle collection) and `fflush`; it accepts an int, a bool or None only, and is refused in `aot-lib`. It runs no
+  `finally` block and cannot be caught, which is correct only while the program has neither.
+
+**The subset.**
+
+- `raise`: `raise C(msg)`, `raise C()`, `raise C` and `raise e` where `C` is a built-in exception class of the table
+  below or a user class, and `e` is a local, parameter or result of exception type. The argument list of a built-in is
+  zero arguments or one `str` (so `str(e)` is that string, or `''`, and `e.args` is `(msg,)` or `()`); `KeyError(x)`
+  takes one `int`, `str`, `bool` or fixed tuple of those (its `str` is the `repr`, as CPython). Any other argument type is
+  the compile error `aot/exc-args`. `raise` of anything that is not an exception instance is `TypeError` in CPython;
+  the verifier knows the static type, so it is a compile error here (`aot/exc-type`).
+- User exception classes: `class E(B):` with `B` one of `Exception`, `ArithmeticError`, `LookupError`, `ValueError`,
+  `TypeError`, `RuntimeError`, `AssertionError`, `IndexError`, `ZeroDivisionError`, `OverflowError`, or another user
+  exception class (single inheritance only; the class id of section 4.2). Fields typed `int`, `float`, `bool`, `str`
+  or `str | None`, set in `__init__` (which may call `super().__init__(msg)`), plain methods. Refused: a field of
+  class or container type (keeps every exception acyclic and out of regions, section 6.3.2 R4), overriding `__str__`,
+  `__repr__` or any inherited method other than `__init__` (`aot/exc-override`; a later step may allow `__str__`), a
+  base of `KeyError`, `SystemExit`, `BaseException`, `KeyboardInterrupt`, `StopIteration`, `OSError` and the `Unicode*`
+  family (their `str` and `args` rules differ; `aot/exc-base`), multiple inheritance, a metaclass.
+- CPython subtlety kept exactly: `BaseException.__new__` records `args` from the arguments of the **call**, whether or
+  not the user's `__init__` passes them on. `class E(Exception): def __init__(self, code: int): self.code = code` then
+  `str(E(3))` is `'3'` and `str(E(3, 'a'))` would be `"(3, 'a')"` (a TypeError from `__init__` first, here). So the text
+  of `str(e)` is computed at the construction site from the static types of the call arguments: no argument `''`, one
+  argument `str(arg)` (the `repr` for `KeyError`), more than one the `repr` of their tuple.
+- `try` / `except` / `else` / `finally`, any nesting, in any function, with `return`, `break` and `continue` inside
+  any part. `except C:`, `except C as e:`, `except (C1, C2) as e:` (every class named, no expression computing the
+  class). Handlers are tested in order, first match wins, as CPython. The name `e` is bound to the exception and is
+  **unbound at the end of the handler** (CPython does `del e`); a read of `e` after the handler, or any rebinding of a
+  name `e` that existed before, is `aot/exc-name`.
+- Bare `raise` inside a handler (re-raises the exception being handled), `raise X from Y` and `raise X from None`: the
+  cause expression is evaluated and released and `__cause__`, `__context__`, `__suppress_context__` are not
+  readable (`aot/exc-chain`); they change only the traceback lines D4 already drops. A bare `raise` outside a handler is
+  CPython's `RuntimeError: No active exception to reraise`, a compile error here (`aot/exc-reraise`).
+- `assert cond` and `assert cond, msg` (`msg` of type `str`, `int`, `float`, `bool`: `AssertionError(str(msg))`,
+  evaluated only when `cond` is false; no `-O`, the test is always on). `assert x is not None` becomes a narrowing
+  (the open item S2a left for S3).
+- The class table the compiler knows (ids below): `BaseException` (root, never caught: below), `Exception`,
+  `ArithmeticError` > `ZeroDivisionError`, `OverflowError`; `LookupError` > `IndexError`, `KeyError`; `ValueError` >
+  `UnicodeError` > `UnicodeEncodeError`, `UnicodeDecodeError`; `TypeError`; `RuntimeError`; `AssertionError`;
+  `MemoryError`; `SystemExit`. A runtime operation raises the class and message it raises today, so `except
+  LookupError` catches the `IndexError` of `s[9]` and the `KeyError` of `d[k]`, `except ArithmeticError` the
+  `ZeroDivisionError` and `OverflowError`, and `except Exception` every one of them but `SystemExit`.
+- `str(e)`, `repr(e)` (`ValueError('x')`, `E('x')`), `f"{e}"`, `type(e).__name__`, `e.field` of the class the handler
+  names (the static class: a tuple of classes gives the common base, and a field of a subclass is a compile error);
+  `isinstance(e, C)` for exception classes. `e.args` only as `tuple[str]` when every construction site of the class
+  passes at most one `str` (decided by the closed world; otherwise `aot/exc-args`). Not accepted: `__traceback__`,
+  `with_traceback`, `add_note` / `__notes__`, `e.__class__` assignment, `sys.exc_info`, `traceback`, `warnings`.
+- `with`: refused (`aot/with`, as the other statements of section 4.3). There are no context managers in the provided
+  library, and a user one needs `__enter__` / `__exit__` plus the suppression rule; a later step may add them on top
+  of this design.
+- Refused because the program could observe what AOT does not do (principle 1): a bare `except:` and `except
+  BaseException` (they also catch `KeyboardInterrupt`, which AOT never raises, D4 and section 7: `aot/exc-base`),
+  `except RecursionError` (recursion runs to the C stack limit, D4: `aot/exc-recursion`), `except SystemExit` (v1,
+  `aot/exc-systemexit`; its `.code` is a union type), `except*` / `ExceptionGroup`, and an exception instance used as a dict key or set element (identity hash).
+
+**`sys.exit` as `SystemExit`.** CPython's `sys.exit(arg)` raises `SystemExit(arg)`, so `finally` blocks run and
+destructors run during the unwind. The lowering depends on the whole program, which the closed world gives:
+
+1. A program with no `finally` anywhere and no handler that can catch `SystemExit` (none can, `except SystemExit`,
+   bare and `BaseException` being refused) keeps the direct `tpa_exit_*` call: the generated C is unchanged, and so is
+   every existing exit test.
+2. A program with a `finally` lowers every `sys.exit` (and `raise SystemExit(...)`) as `tpa_raise(TPA_SystemExit, ...)`
+   plus a normal `FAIL` with the code kept in the record. It unwinds through the `finally` blocks and cleanup points
+   (so a `__del__` runs exactly when CPython runs it), and the entry function turns it into the status instead of an
+   error line, as `Py_RunMain` does.
+
+The status rules, each in a differential test: `None` or no argument 0; an `int` (and `bool`) the process status, with
+CPython's `exit()` semantics (low 8 bits on POSIX, the full 32-bit `int` on Windows: the current `code & 0xff` must be
+checked there, an open item for the Windows job); a `str` is printed to stderr with a newline and the status is 1
+(`sys.exit("msg")`, a new accepted argument type; any other argument type `aot/exc-type`); `raise SystemExit` and
+`raise SystemExit(n)` equal `sys.exit`. In a library (`aot-lib`) both stay refused (`aot/library-exit`, as today). An
+unwind caused by `SystemExit` runs the same exit hook and `fflush` calls as today before `exit()`. `KeyboardInterrupt`
+stays as section 7 and D4 say: not catchable, death by SIGINT.
+
+**The uncaught exception: what is printed (the decision the owner has partly made already).** CPython prints
+`Traceback (most recent call last):`, one `  File "...", line N, in f` line and the source line per frame, then
+`Class: message`, and for a chained exception two more blocks with "The above exception was the direct cause" or
+"During handling ... another exception occurred". Options:
+
+- **(A) Final line only (recommended; this is decision D4 and what `tpa_report_uncaught` does today).** Standard
+  error is `Class: message\n` (`Class\n` when the message is empty), exit status 1. Class naming is CPython's:
+  a built-in without module, a class defined in the entry module without module (`__main__` is not printed), a class of
+  another project module as `module.Class`. A message with a lone surrogate or non-ASCII text is written
+  with `backslashreplace` (section 4.3.1). Justification: the owner answered the exact question on 2026-11-16 (D4 (1)):
+  "the traceback lines of an uncaught exception" are an accepted difference, "the final `Class: message` line and the
+  exit status are kept"; section 6.3.2 already relies on it (no traceback frames, so nothing keeps a region pointer
+  alive). Standard output and the exit status are identical to CPython's, which is what the principle of section 2
+  names and what every test compares. The only observer of the dropped lines is a parent process reading the whole
+  stderr.
+- (B) Also print the first line `Traceback (most recent call last):` before the final line. Cheap, but a header with no
+  frame lines is a worse lie than no header (a parser sees an empty traceback), and D4 does not ask for it. Not
+  recommended.
+- (C) Full tracebacks: a static table of (function, file, line, source text) per call site and a frame list in the
+  record. Needs the source text in the binary, a per-call-site line push on every status check (a cost on the hot
+  path the benchmarks measure), the inlined and regioned functions to report as separate frames, and CPython 3.13+
+  traceback details (the `~~~^^^` caret lines, which depend on the AST column ranges). It contradicts the size goal of the
+  mode and D4's decision. Only if the owner withdraws D4(1).
+
+Recommendation (A), with no new owner decision needed; the open question is only whether the owner reads D4(1) to cover
+the chained-exception text too (it is a traceback line by line; this note assumes yes). The tests keep comparing the
+last line, as every tier does.
+
+**Runtime representation.**
+
+- *Class ids.* Every exception class gets a dense id by a pre-order walk of the class tree (parents first, children
+  in definition order), so a class and all its subclasses are the contiguous range `[id, id + subtree_size)`. `except
+  C` is `tpa_exc.cls - C_id < C_size` (one unsigned subtraction and compare, no table, no loop), a tuple of classes is
+  the same test per member. Only the classes a program names or raises are emitted (principle 4); the ten kinds of
+  `tp_aot.h` change from flat ints to the built-in part of that numbering, with the same `tpa_exc_name` text (the
+  library reads the name, never the number, so ABI v2 is unchanged).
+- *The record.* `tpa_exc` (thread-local) becomes `{ int32 kind; char msg[1024]; tpa_exc_obj *obj; }`. A runtime
+  operation keeps writing `kind` and `msg` through `tpa_raise` (no allocation, no change to the hundred raise sites,
+  the failure path stays cheap). A **program** `raise` stores the exception instance in `obj` (owned reference) and sets
+  `kind` to its class id. Materialisation is lazy: when a handler binds `as e`, or a bare `raise`, `raise e` or a
+  `finally` must hold the exception while other code runs, the record is converted to an object by `tpa_exc_take()`
+  (builds `tpa_exc_obj` from `kind` and `msg`, clears the record, moves ownership out). `except C:` with no `as` never
+  allocates.
+- *The object.* An exception instance is an ordinary tier O heap-reference-counted class instance
+  (`tpa_rc_t rc; int32 cls;` then the base fields `tpa_str *text`, then the user fields), with the O1 rules (retain,
+  release, `__del__` refused on exception classes) and the generated per-class destructor releasing `text` and `str`
+  fields. It is acyclic by the field rule above, so it is never tracked by the collector and never a region or virtual
+  object (the allocation classifier reports `heap-rc (exception)`); a failure to allocate it is the preallocated
+  immortal `MemoryError` object, so raising under memory exhaustion cannot itself fail. `text` is `str(e)` computed at the construction site
+  (rule above), so the final line and `str(e)` read one field. A long message is not truncated for a program raise
+  (the `msg[1024]` buffer is only the runtime's fast path, whose messages are bounded as today).
+- *Ownership.* The record owns at most one exception. `raise` moves the new reference in (an exception already
+  pending is released first: a raise inside a handler replaces it, CPython keeps it only as `__context__`, which is
+  unreadable here). `tpa_exc_take()` moves it out into the handler's `e` slot, a local of the function like any
+  owned local, released at the handler's end on every path (fall through, `break`, `continue`, `return`, a new raise)
+  and at `tp_cleanup`. The thread-local record never holds a pointer into a region (section 6.3.2): a region
+  object is never a field of an exception.
+- *Threads.* The record is per thread, as today; an exception that ends a worker is T1's concern (below). A
+  `parallel=True` worker keeps today's rule: it touches no exception object.
+
+**Codegen.**
+
+- A `try` body is a lexically known set of failing operations. Inside it `self.fail()` returns
+  `{ rc = -1; goto tp_catch_N; }` instead of `FAIL`; outside nothing changes (a function with no `try` generates the C it
+  generated before, the guard every earlier tier used). The handler label, entered with the record set, runs
+  `tpa_exc_take()` only if some handler binds `as`, then the tests in order; no match falls to the enclosing
+  construct's label (the next outer `try`, or `tp_cleanup`, the status still -1), so a handler that does not match
+  re-raises with no extra work.
+- Named owned locals need nothing: they are released only at `tp_cleanup`, which is the existing design, so a jump
+  from the middle of the body to a handler cannot leak or double-free them. The place that needs care is a **temporary**:
+  today a failing operation jumps to cleanup, where every temporary is released; after S3 the function goes on running, so
+  a temporary live at the failing operation must be released and cleared at handler entry (the emitter already knows
+  each statement's temporaries) or the next write leaks it. Step S3b's test is LeakSanitizer with a failure injected at
+  every status check of a corpus (`TPA_FAIL_AT=n`, tests only), the same technique `TPA_GC_STRESS` uses for collection
+  points.
+- `finally` is emitted **once**, not copied to each exit. Every way into it records why in a local `int tp_fin_k`:
+  0 fall through, 1 exception pending (the exception object moved into a local `tp_fin_exc`, so the finally body may
+  raise, catch and call freely with the thread-local record free), 2 `return` (the value kept in a local `tp_fin_ret`),
+  3 `break`, 4 `continue` (one id per enclosing loop level). After the body a `switch` resumes the pending action. A
+  `return`, `break`, `continue` or `raise` inside the `finally` body replaces the pending action, and the pending
+  exception or return value is released: CPython's rule (a `return` in `finally` swallows the exception), differential-tested.
+  `try`/`except`/`finally` is lowered as `try { try/except } finally` as CPython does, and an `else` clause runs only on
+  fall through of the body, outside the handlers' coverage (an exception in `else` is not caught by that `try`'s handlers).
+- Loops: `break` / `continue` out of a `try` body with a `finally` goes through the finally with the action code; with no
+  `finally` it is the plain `goto`. `return` in a `try` body with a `finally` stores the value and jumps to the `finally`.
+- `assert` is `if (!cond) { raise AssertionError(msg) }` through the same `raise` path.
+- Deopt, regions, guards: none involved. AOT has no deopt; a region-owning function frees its region once at `tp_cleanup`,
+  which every exit, including a handled exception that continues the function, reaches exactly once (the rule of
+  section 6.3.2 is unchanged; an exception handled **inside** the region's scope leaves the region alive, as CPython
+  would leave the objects alive).
+- Overflow and the `TP_CHECK_PROVEN` abort are not exceptions of the program (a wrong proof is a compiler bug) and stay
+  as they are; the int promotions of section 5 raise `OverflowError` only where CPython does.
+- Library build: an uncaught exception in an exported function is recorded and returned as -1 as today, whatever
+  the `try`s inside it; the class name in `last_error` is the exception's CPython-style name (`E`, `mod.E`). Exception
+  objects never cross the boundary (the Kotlin wrapper gets the name and text only, section 8.2), `raise SystemExit` and
+  `sys.exit` stay refused, and an exception class in an exported signature is `aot/library-type`. An exported function whose
+  caller catches the Kotlin exception sees what it saw before S3.
+
+**What is not in S3, and what follows it.** `__del__` and "Exception ignored in" (acyclic `__del__`, step after S3):
+a failure inside `__del__` is not propagated; CPython writes `Exception ignored in: <function C.__del__ at 0x...>`
+plus a traceback to stderr and goes on. The first line holds an address, which no AOT binary can reproduce, so that
+PR needs its own stderr rule (its own owner decision); S3 refuses `__del__` on exception classes so it does not
+arise here. T1 (`threading`): an exception that ends a thread prints `Exception in thread Thread-1
+(f):` plus a traceback and the process goes on with status 0 unless the main thread fails. Both reuse this record
+and class table; both are separate designs.
+
+**Tests (PR-S3, `test_aot_tier_s3.py`, `_s3b.py`, `_s3c.py`, `_s3d.py`).** The pattern of every tier: a corpus of programs run
+under CPython 3.15t and as AOT binaries, comparing stdout bytes, exit status and the last stderr line (and, for
+programs that catch everything, the full stdout); red first (every program refused with the `aot/exc-*` finding named
+in the test); each refusal has its own test (finding code and line); leaks under LeakSanitizer and use after free
+under ASan on every program; the failure-injection run above.
+
+**Order (each step one PR, red tests first).**
+
+- **S3a, `test_aot_tier_s3.py`: raise, uncaught, class table, `sys.exit`.** Hierarchy and numbering (the ten kinds
+  renumbered, `tpa_exc_name` unchanged, library tests unchanged), `raise C(msg)` / `raise C()` of the built-in
+  classes, `assert` and its narrowing, the final-line rules (empty message, class qualification, backslashreplace), the
+  uncaught `raise` at the entry, `sys.exit` with a `str` argument and status rules (incl. `raise SystemExit`, direct
+  `exit` kept when the program has no `finally`), the refusal findings. Done when: the corpus (every raise form with
+  every message shape, exit statuses 0, 1, 2, 255, 256, a negative int, a str) matches CPython; the benchmarks'
+  compiled-function set is unchanged (the bench check of the leader's list); every earlier AOT test file is green.
+- **S3a as built (agent proposal, not owner-confirmed; `test_aot_tier_s3.py`).** What landed, and where it differs
+  from the text above (each difference keeps CPython's behaviour or refuses):
+  - *Class table*: `typedpython/aotexc.py` holds it (pre-order ids 1 to 17: `BaseException` 1, `Exception` 2,
+    `ArithmeticError` 3, `ZeroDivisionError` 4, `OverflowError` 5, `LookupError` 6, `IndexError` 7, `KeyError` 8,
+    `ValueError` 9, `UnicodeError` 10, `UnicodeEncodeError` 11, `UnicodeDecodeError` 12, `TypeError` 13, `RuntimeError`
+    14, `AssertionError` 15, `MemoryError` 16, `SystemExit` 17, size = subtree length) and `runtime/tp_aot.h` carries the
+    same numbers as `TPA_<Class>`; a test keeps the two and CPython's `__base__` chain equal. `tpa_exc_name` text and
+    the library ABI are unchanged (the library reads the name, never the number).
+  - *Record*: not `tpa_exc_obj *obj` yet (no handler can bind an exception before S3b). A program `raise C(arg)` stores
+    the message `tpa_str` (owned, `tpa_exc.text`) and a UTF-8 copy cut at 1023 bytes in `msg` (a NUL ends it, a lone
+    surrogate is its `\uXXXX` escape) for the library's `last_error`; the uncaught report writes the whole text, so a
+    long message is not truncated there. Only a program that raises with an argument links the hooks (`tpa_raise_str`);
+    a runtime `tpa_raise` and the library's clear release a stored text.
+  - *`raise` accepted*: `raise C`, `raise C()` and `raise C(msg)` for every class of the table except `SystemExit`
+    (below) and `UnicodeEncodeError` / `UnicodeDecodeError` (five constructor arguments in CPython, so
+    `UnicodeEncodeError('x')` is a TypeError there: `aot/exc-args`). `msg` must be a `str` (not `str | None`); `KeyError`
+    also takes an `int`, `float` or `bool` and its text is the `repr` (the fixed-tuple form of the text above is not
+    taken: `aot/exc-args`). `raise BaseException(...)` compiles (its uncaught line is `BaseException: msg`).
+  - *`assert`*: a rewrite of the parsed tree before lowering, `assert c, m` is `if c: pass / else: raise
+    AssertionError(m)` with `str(m)` unless `m` is a `str` literal or f-string (`AssertionError(5)` has the text `5`,
+    `AssertionError(None)` the text `None`; the message is evaluated only on failure). The `if` form (not `if not c`)
+    keeps `assert a and b` of non-bool operands a condition, and the existing narrowing of a diverging branch gives
+    `assert x is not None` (the open item S2a left) and `assert 0 <= i < n` for free. No `-O`.
+  - *Uncaught*: option A as written; `tpa_report_uncaught` flushes stdout, writes `Class: text` (or `Class` when the
+    text is empty) through the stderr writer (backslashreplace), status 1. The differential tests compare the status,
+    stdout bytes and the last stderr line for every class with every message shape (empty, newline, non-ASCII, astral,
+    lone surrogate, NUL, over 1024 bytes, f-string, `KeyError` reprs).
+  - *`sys.exit` / `SystemExit`*: the direct `tpa_exit_*` call is kept (there is no `finally` yet, S3c decides the
+    unwind). `sys.exit(str)` and `raise SystemExit(str)` write the text and a newline to stderr and exit with 1
+    (the empty string writes an empty line, as CPython). `raise SystemExit`, `SystemExit()`, `SystemExit(n)`,
+    `SystemExit(None)`, `SystemExit(bool)` equal `sys.exit`; `SystemExit(a, b)`, any other argument type
+    (`sys.exit(1.5)`) and a keyword are refused; both stay `aot/library-exit` in `aot-lib`, where `raise` of the other
+    classes and `assert` compile and the failure is returned as -1 with the class name and text.
+  - *Refusal codes of S3a*: `aot/exc-args` (argument count or type, keyword, star, a non-raisable class form),
+    `aot/exc-type` (anything that is not a built-in exception class: `raise 5`, `raise s`, `raise f`, a program class
+    until S3d, an unknown name, `sys.exit` of a type that is not an int, bool, str or None), `aot/exc-reraise` (a bare
+    `raise`, always outside a handler until S3b), `aot/exc-base` (a built-in class outside the table such as
+    `KeyboardInterrupt`, `StopIteration`, `OSError`, `NotImplementedError`), `aot/exception` (`raise ... from ...`, and in
+    `aot-check` a program class, both for S3b / S3d). `try`, `with`, and the other S3b to S3d forms keep their refusal
+    (`aot/statement` in the build, `aot/exception` pending in `aot-check`).
+- **S3b, `test_aot_tier_s3b.py`: try/except/else.** Labels and status checks, `except C`, `as e` (take, unbind,
+  release), tuples, hierarchy matching (`LookupError` catches `KeyError` and `IndexError` from the runtime), bare
+  `raise`, `raise ... from`, `str(e)`, `repr(e)`, handlers in loops with `break` / `continue` / `return`, nested `try`,
+  re-raise from a handler, an exception in `else`, temporaries released (the failure-injection run). Done when: every
+  runtime error message of tiers S1 to S2c is also caught and its `str(e)` equals CPython's; LeakSanitizer and ASan clean
+  under failure injection at every status check of the corpus; a function with no `try` generates the C it did before.
+- **S3b as built (agent proposal, not owner-confirmed; `test_aot_tier_s3b.py`).** What landed, and where it differs
+  from the text above:
+  - *Accepted*: `try` / `except` / `else` with `except C`, `except (A, B)`, `except C as e`; a handler matches by the
+    contiguous id range of the class (`TPA_EXC_IN(id, size)`); a bare `raise` and `raise e` in a handler raise the
+    caught exception again; `raise X from Y` evaluates the cause (its arguments) and drops it (a cause is not
+    readable); `break`, `continue` and `return` in the body, handler and `else`; nested `try`; a `raise` inside a
+    handler. A failure in the body jumps to the handler chain; no handler matching continues as a failure of the
+    enclosing construct. `e` is unbound after the handler.
+  - *Uses of `e`*: `str(e)`, `repr(e)`, `f"{e}"`, `f"{e!r}"`, `print(e)`, `type(e).__name__`, `isinstance(e, C)` and
+    `isinstance(e, (A, B))` are compiled; any other use (`e.args`, `e.__traceback__`, `z = e`, a call argument, a
+    comparison, a format spec) is `aot/exc-use`; a read after the handler, rebinding an existing name with `as`, or
+    the same name in a nested handler is `aot/exc-name`.
+  - *Representation*: no new expression nodes. New statements `Try`, `Handler`, `ExcBind`, `Reraise`. A caught
+    exception is a set of hidden function locals (text, class id, `argk`, `rtext`, and a repr / name string when used)
+    declared through the lowerer's temporaries; `aotexc.rewrite_function` rewrites the uses of `e` on the AST first.
+    `argk` records how CPython built the arguments (0 none, 1 one str, 2 the raw tuple of the two OverflowError
+    sites, 3 one non-str argument such as `KeyError(5)` or `AssertionError(7)`, 4 a finished repr in `rtext` for the
+    two Unicode errors), so `repr(e)` is CPython's for every runtime error of S1 to S2c.
+  - *Deviations*: temporaries stay owned by their function-level slots until rewritten or the function cleanup (no
+    release at handler entry); a function with a `try` is not planned for virtual or region allocation (reason
+    "function with try/except"); `tpa_raise_raw` gives the two `OverflowError(34, ...)` sites their tuple text.
+  - *Test hook*: `-DTPA_FAIL_AT` with the environment variable `TPA_FAIL_AT=n` makes the n-th string allocation raise
+    `MemoryError` (failure injection). LeakSanitizer is not available on macOS, so the leak half runs on Linux CI;
+    ASan runs everywhere.
+  - *Still refused*: `finally` (`aot/exception`, S3c), bare `except:` and `except BaseException` and an exception
+    class outside the table (`aot/exc-base`), `except SystemExit` (`aot/exc-systemexit`), `except RecursionError`
+    (`aot/exc-recursion`), `except*` and `with` (`aot/statement`), a user exception class (S3d), a non-class
+    expression in `except` (`aot/exc-type`), a bare `raise` outside a handler (`aot/exc-reraise`), `e.args`.
+  - *Unchanged C*: a function with no `try` generates byte-identical C (tested).
+- **S3c, `test_aot_tier_s3c.py`: finally and the unwind of `sys.exit`.** The `tp_fin_k` lowering, every combination of
+  `return` / `break` / `continue` / `raise` in body, handler and `finally`, a `return` in `finally`, `sys.exit` inside
+  `try` / `finally` (the finally output appears, the status is CPython's), the exit hook after the unwind. Done when:
+  a generated matrix of nested try/finally shapes (at least 500 programs, deterministic seed) matches CPython's
+  stdout and status; no leak; the exit-hook order test passes.
+- **S3c as built (agent proposal, not owner-confirmed; `test_aot_tier_s3c.py`).** What landed, and where it differs
+  from the text above:
+  - *Accepted*: `try / finally` and `try / except / else / finally`, any nesting, in any function (also an `aot-lib`
+    export). `ir.Try` gained `final`; `handlers` may be empty. The `finally` block is emitted once. Each `try ... finally`
+    has an `int` pending-action local (0 end, 1 exception, 2 return, 3 break, 4 continue). Every way out of the covered
+    part (body, handlers, `else`) sets it and goes to the block; afterwards it raises the exception again, or repeats the
+    return, `break` or `continue` outward (through an enclosing `finally` first). A scope stack of loops and `finally`
+    constructs in the emitter decides where a jump goes; a `break` or `continue` stays a plain C jump when no `finally`
+    lies between it and its loop.
+  - *Pending exception*: moved into four hidden locals at the block's entry (`tpa_exc_bind`), so the block may raise and
+    catch its own exceptions; an exception raised in the block replaces it; a `return`, `break` or `continue` in the block
+    drops it (CPython 3.15 does the same).
+  - *Pending return*: the value is stored in `*out` at the `return`, then the block runs. A `return`, `break`, `continue` or
+    exception in the block releases that stored value first. A tuple return holding a str, list, instance or big int,
+    inside a `try` with `finally` or in its `finally` block, is refused at build time (`aot/finally-return`; `aot-check`
+    does not predict it); scalar tuples and every single-value return type are accepted.
+  - *`sys.exit`*: a program that contains a `finally` anywhere lowers every `sys.exit` and `raise SystemExit` as a raise
+    of `SystemExit` that unwinds through the `finally` blocks and cleanup points, and `main` turns it into the status
+    (`tpa_exit_pending`, after the cycle collection the entry already ran). The status is the low 32 bits of the code (the
+    OS keeps the low 8 on POSIX), -1 for an int outside 64 bits (255 on POSIX, 0xFFFFFFFF on Windows, as CPython), 1 with the message on stderr for a `str`. A program with
+    no `finally` keeps the direct exit and byte-identical C. `except SystemExit` stays refused, and `except Exception` does
+    not match it.
+  - *PEP 765*: CPython 3.14 and later warn at compile time about `return`, `break` and `continue` that leave a `finally`
+    block (SyntaxWarning on stderr). The AOT mode compiles those programs with CPython's runtime behaviour and does not
+    write the warning, so a successful run differs from CPython only in that compile-time stderr text. The tests run the
+    reference with `-W ignore::SyntaxWarning`.
+  - *Still refused*: a bare `raise` in a `finally` outside a handler (`aot/exc-reraise`). The matrix generator avoids code
+    on which Pyrefly infers `Never` (an assignment in a `finally` that no normal path reaches), which the front end
+    reports as `aot/front-end`.
+  - *Tests*: hand-written differential programs for every combination of `return` / `break` / `continue` / `raise` /
+    `sys.exit` in body, handler and `finally`, every return type through a `finally`, the exit hook after the unwind,
+    failure injection (`TPA_FAIL_AT`) over a corpus with pending returns and a pending exit, and a generated matrix of 520
+    nested try / finally programs (seeded, 26 per compiled program, each run for five inputs in one process and once
+    uncaught) compared with CPython on status, stdout and the last stderr line.
+- **S3d, `test_aot_tier_s3d.py`: user exception classes.** Single inheritance of exception classes (the class id walk
+  with user classes), fields, `__init__` with and without `super().__init__`, the `args` rule from the call, `e.field`,
+  `isinstance`, `e.args`, a user class that subclasses a user class and is caught by the base, the library boundary
+  names and `last_error` for user classes. Done when: the corpus matches CPython including `str` / `repr` / the final line
+  of every constructor shape; the refusals (`aot/exc-override`, `aot/exc-base`, class-typed field) have tests; `test_aot_lib*.py`
+  green.
+- **S3d as built (agent proposal, not owner-confirmed; `test_aot_tier_s3d.py`).** What landed, and where it differs
+  from the text above (each difference keeps CPython's behaviour or refuses):
+  - *Representation*: not a new object model. `typedpython/aotexc.py` `desugar(tree)` runs on the parsed module (the program
+    check, `aot-check` and the front end each call it) and turns every user exception class into a plain compiled class: no
+    base, the hidden fields `_tp_text` (the `str(e)` text) and `_tp_argk` (how CPython built `args`, as `tpa_exc.argk`) first,
+    then the fields of the whole chain (base fields first, so a pointer of a base class reads a subclass object), a flat
+    `__init__` and the methods of the chain copied in. `super().__init__(...)` is inlined (a user base's body, its parameters
+    bound to fresh locals) or, for a built-in base, becomes the marker statement `_tp_setargs(self, "E", args...)` that the
+    front end lowers by the argument types. `raise E(a)` is `_tpN: E = E(a)` plus `raise _tpN`. New IR: `ClassDecl.is_exc` /
+    `exc_id`, `Raise.obj`, `Reraise.obj`, `ExcObj`. Nothing else of the object model changed.
+  - *Ids*: the built-ins keep 1 to 17 (the runtime constants and `tpa_exc_name` are unchanged); a user class gets the ids from
+    18 in a pre-order walk of the user forest, its roots ordered by their built-in ancestor's id. So the user classes below
+    one built-in class are one contiguous block and `except ValueError` tests the built-in range plus that block (at most two
+    `TPA_EXC_IN` tests per class; a class with no user subclass is the single test as before). The design text asked for one
+    range per class over a table that includes the user classes; renumbering the built-ins per program would have changed the
+    constants of every runtime header, so it is two ranges instead.
+  - *The args rule, exactly*: `BaseException.__new__` records the arguments of the call, so the flat `__init__` starts with
+    `_tp_setargs(self, "E", <its parameters>)` (positional parameters only: a default, `*args`, a keyword at the call or a
+    keyword to `super().__init__` is `aot/exc-init` or `aot/exc-args`, because a keyword does not reach `args`); every
+    executed `super().__init__(a, ...)` that reaches the built-in base sets them again (CPython's `BaseException.__init__`).
+    None gives `''`, one `str(a)`, more than one the repr of the tuple (`(1, 'x')`); `argk` is 0, 1 (one str), 3 (one int,
+    float or bool), 2 (tuple), so `repr(e)` is `E(3)`, `E('x')`, `E(1, 'x')` as CPython writes it. An argument is a str, int,
+    float or bool (`aot/exc-args` otherwise). A class with no `__init__` in its chain takes no argument or one str (`raise E`
+    and `raise E()` have `argk` 0), as the built-in classes do.
+  - *Uncaught name*: CPython 3.15 prints a class of the entry module without `__main__.`: `E: text`. In a library the class
+    is `module.E` (the file's stem) in `last_error`; `type(e).__name__` and `repr(e)` use the bare name.
+  - *Handlers*: `except E as e` (also a tuple, whose static class is the common base) gives `e.field` and `e.method()` of the
+    static class, `str(e)`, `repr(e)`, `f"{e}"`, `print(e)`, `type(e).__name__`, `isinstance(e, C)` (C built-in or user) and
+    `raise` / `raise e`. In a program with user exception classes a binding handler also takes the object into a hidden local
+    of the static class (the pseudo class `_TpExc` for a built-in static class), so a re-raise keeps the object and an outer
+    handler still reads its fields. A field of a subclass, a field of a built-in static class, `e.args`, `e` stored or passed
+    are `aot/exc-use`.
+  - *Objects*: refcounted heap objects `{rc, destructor, text, argk, fields}` released through the destructor stored in the
+    object (the pointer of the handler's static class may hold a subclass object); the record holds a reference in
+    `tpa_exc.obj`. Never virtual or in a region (`exception object`). An `int` field is TAGGED in every exception class once
+    it is in one (the layout is shared with the base). Methods are copied into each subclass; overriding one is
+    `aot/exc-override`.
+  - *Refusals of S3d*: `aot/exc-override` (`__str__`, `__repr__`, any dunder, a method or field of the chain, `__del__`),
+    `aot/exc-base` (a built-in base outside the allowed list, multiple inheritance), `aot/exc-field` (a field that is not an
+    int, float, bool, str or `str | None`, no declared type, a name of `BaseException`), `aot/exc-init`, `aot/exc-args`,
+    `aot/exc-use`, `aot/class` (a metaclass, another body statement). A user class as the cause of `raise X from C(...)` is
+    built and dropped only after a user-class `raise`; `raise` of a local (`e = E(); raise e`) is `aot/exc-type`
+    (an exception is not a value of the AOT mode yet).
+  - *Not done*: `e.args` (refused), `raise` of a variable, a user class in `from` after a built-in `raise`, a user exception
+    class in an exported signature (`aot/export`, as every class).
+  - *Library*: the generated C of a library now emits its classes (the class declarations and constructors; before, a library
+    with a class in it did not compile) and includes the `__init__` and methods of the exception classes in the emitted set.
+
+**Decisions this step needs (agent proposal; none blocks S3a, which settles only what the owner has answered).**
+
+1. D4(1) scope: does "the traceback lines" cover the chained-exception blocks ("The above exception was the direct
+   cause of ...")? Assumed yes. Recommend (A) final line only, confirm in one line.
+2. Is `except SystemExit` (and `.code`) in 1.0? Proposed refused in v1 (the union type of `.code`); `sys.exit` itself and
+   `finally` around it are in.
+3. Bare `except:` and `except BaseException`: proposed refused because they would catch a `KeyboardInterrupt` that AOT
+   never raises (extends the D4 rule "a program that catches KeyboardInterrupt is a compile error"). `except Exception`
+   is the supported broad catch.
+4. `with` and user context managers: proposed refused in S3, a separate later step (not in the 1.0 list as worded).
+5. `__str__` override on a user exception class: proposed refused in v1 (the final line would call user code in the
+   reporting path); allow later as an ordinary method call.
+6. `e.args`: proposed only as `tuple[str]` when closed-world analysis shows every construction passes at most one `str`;
+   or defer `e.args` and keep `str(e)` / `repr(e)` only.
+7. `sys.exit` exit status on Windows (CPython passes the full int; the current runtime masks `& 0xff`) and for ints
+   outside 32 bits: proposed to follow the differential test on the Windows job rather than decide here.
+8. `RecursionError`: proposed refused as an `except` target (D4(4)); an uncaught deep recursion stays a crash.
+9. Order of the 1.0 work: S3a to S3d before `__del__` and T1 (leader's order), and whether the library boundary needs
+   `SystemExit` support at all (proposed no).
 ### 4.4 Tier T, threads
 
 Section 7.

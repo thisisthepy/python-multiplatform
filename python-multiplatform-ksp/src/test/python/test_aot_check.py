@@ -106,15 +106,19 @@ TABLE = [
     # aot/builtin (pending K: non-constant module-level statement)
     ("aot/builtin", "x = 1\nfor i in range(3):\n    pass\n", (PEND, "K", "For", 2)),
     # aot/class-shape (kept above)
-    # aot/str, aot/container, aot/exception, aot/builtin (pending S)
+    # aot/str, aot/container, aot/builtin (pending S)
     ("aot/str", "def f() -> str:\n    return 'a b'.title()\n", (PEND, "S", "title", 2)),
     ("aot/str", "def f(s: str) -> int:\n    return s.count('a')\n", (PEND, "S", "count", 2)),
     ("aot/str", "def f(s: str) -> str:\n    return s.casefold()\n", (PEND, "S", "casefold", 2)),
     ("aot/container", "def f(e: dict[str, int]) -> int:\n    d = {**e}\n    return 0\n", (PEND, "S", "dict display", 2)),
     ("aot/container", "def f(n: int) -> int:\n    return len([i for i in range(n)])\n", (PEND, "S", "list comprehension", 2)),
-    ("aot/exception", "def f() -> None:\n    raise ValueError('x')\n", (PEND, "S", "raise", 2)),
-    ("aot/exception", "def f() -> None:\n    try:\n        pass\n    finally:\n        pass\n", (PEND, "S", "try", 2)),
-    ("aot/exception", "def f(x: int) -> None:\n    assert x\n", (PEND, "S", "assert", 2)),
+    # (tiers S3c and S3d: `finally` and user exception classes compile, so nothing is reported as aot/exception)
+    # (tier S3a: `raise C(msg)` of a built-in class and `assert` compile; a bare `raise`, a non-exception and a class
+    # outside the table are errors)
+    ("aot/exc-reraise", "def f() -> None:\n    raise\n", (ERR, None, "raise", 2)),
+    ("aot/exc-type", "def f() -> None:\n    raise 5\n", (ERR, None, "raise", 2)),
+    ("aot/exc-base", "def f() -> None:\n    raise KeyboardInterrupt\n", (ERR, None, "KeyboardInterrupt", 2)),
+    ("aot/exc-args", "def f() -> None:\n    raise ValueError('a', 'b')\n", (ERR, None, "ValueError", 2)),
     # (tier S2c: `return sorted(a)` compiles; sorted() anywhere else is pending)
     ("aot/builtin", "def f(a: list[int]) -> int:\n    return len(sorted(a))\n", (PEND, "S", "sorted", 2)),
     ("aot/builtin", "def f(x: int) -> str:\n    return format(x)\n", (PEND, "S", "format", 2)),
@@ -136,9 +140,29 @@ def test_every_rule_of_the_table_has_a_row():
         "aot/dynamic-code", "aot/import", "aot/identity", "aot/introspection", "aot/generator", "aot/async",
         "aot/closure", "aot/global", "aot/decorator", "aot/with", "aot/match", "aot/class-shape",
         "aot/inheritance", "aot/signal", "aot/set-order", "aot/star-args", "aot/numpy",
-        "aot/builtin-unavailable", "aot/builtin", "aot/str", "aot/container", "aot/exception",
-        "aot/threading",
+        "aot/builtin-unavailable", "aot/builtin", "aot/str", "aot/container",
+        "aot/threading", "aot/exc-reraise", "aot/exc-type", "aot/exc-base", "aot/exc-args",
     }
+
+
+def test_raise_and_assert_of_the_s3a_subset_are_not_reported(tmp_path):
+    path = write(tmp_path, """
+        import sys
+
+        def f(x: int, s: str | None) -> int:
+            assert x >= 0, "negative"
+            assert s is not None
+            if x > 9:
+                raise ValueError("big " + str(x))
+            if x > 8:
+                raise KeyError
+            if x > 7:
+                raise SystemExit("bye")
+            return x
+    """)
+    report = aotcheck.check(path, front_end=False)
+    assert [f for f in report.findings if f.rule.startswith("aot/exc")] == [], report.lines()
+    assert not [f for f in report.findings if f.rule == "aot/exception"]
 
 
 def test_things_inside_the_subset_are_not_reported(tmp_path):
