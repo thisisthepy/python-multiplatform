@@ -661,21 +661,6 @@ def test_programs_without_threads_have_no_shared_report(tmp_path: Path):
 
 # --- refusals --------------------------------------------------------------------------------------------------------
 
-def test_shared_dict_and_set_are_t1c(tmp_path: Path):
-    for typ, make in (("dict[str, int]", "{}"), ("set[int]", "{1}")):
-        rules = refused(tmp_path, f"""
-            def f(d: {typ}) -> None:
-                pass
-
-
-            def main() -> None:
-                d: {typ} = {make}
-                t = threading.Thread(target=f, args=(d,))
-                t.start()
-        """)
-        assert "aot/thread-share" in rules, (typ, rules)
-
-
 def test_shared_cyclic_class_is_refused(tmp_path: Path):
     assert "aot/thread-cycle" in refused(tmp_path, """
         class Node:
@@ -742,14 +727,6 @@ def test_start_in_a_module_body_is_refused(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(src)
     assert "aot/thread-start-site" in {f.rule for f in raised.value.findings}
-
-
-def test_event_stays_refused(tmp_path: Path):
-    assert "aot/thread-api" in refused(tmp_path, """
-        def main() -> None:
-            e = threading.Event()
-            e.set()
-    """)
 
 
 # --- the mutant: an analysis that says nothing is shared must be caught -------------------------------------------------

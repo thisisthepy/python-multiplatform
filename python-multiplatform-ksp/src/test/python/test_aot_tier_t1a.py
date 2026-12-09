@@ -768,7 +768,7 @@ def test_lock_only_program_does_not_define_threads(tmp_path: Path):
 THREAD_API = [
     ("rlock", "def main() -> None:\n    lk = threading.RLock()\n"),
     ("current_thread", "def main() -> None:\n    t = threading.current_thread()\n"),
-    ("from_event", "def main() -> None:\n    pass\n", "from threading import Event\n"),
+    ("from_condition", "def main() -> None:\n    pass\n", "from threading import Condition\n"),
     ("enumerate", "def main() -> None:\n    print(threading.enumerate())\n"),
     ("subclass", "class W(threading.Thread):\n    pass\n\n\ndef main() -> None:\n    pass\n"),
     ("daemon_store", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n"
@@ -813,13 +813,12 @@ def test_refused_thread_args(tmp_path: Path, case):
 
 
 THREAD_SHARE = [
-    # (T1b: a named list, a named instance, a call result and an instance holding a list are shared objects now, see
-    # test_aot_tier_t1b.py; what stays refused is what has no lock yet)
-    ("named_dict", "def f(d: dict[str, int]) -> None:\n    pass\n\n\ndef main() -> None:\n    d: dict[str, int] = {}\n"
-                   "    t = threading.Thread(target=f, args=(d,))\n"),
-    ("fresh_list_of_instances", "class C:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n\n"
-                                "def f(cs: list[C]) -> None:\n    pass\n\n\ndef main() -> None:\n"
-                                "    t = threading.Thread(target=f, args=([C(1), C(2)],))\n"),
+    # (T1b: a named list, a named instance, a call result and an instance holding a list are shared objects; T1c: dicts,
+    # sets and lists of instances too, see test_aot_tier_t1c.py; what stays refused is an object whose destructor would run
+    # on whichever thread drops it last)
+    ("del_class", "class R:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n"
+                  "    def __del__(self) -> None:\n        print(1)\n\n\ndef f(r: R) -> None:\n    pass\n\n\n"
+                  "def main() -> None:\n    r = R(1)\n    t = threading.Thread(target=f, args=(r,))\n    t.start()\n"),
 ]
 
 
