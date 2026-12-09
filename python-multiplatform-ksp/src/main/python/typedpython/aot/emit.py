@@ -4291,10 +4291,9 @@ class _Fn:
         if self.types.get(e.array) in ir.LIST_LISTS:              # tier S2c: the row's reference moves out
             ct = ROWS_C[self.types[e.array]][0]
             p = self.tmp("void *", "NULL")
-            if self.g.threaded:
-                # T1c: the row of the last pop moved to the name it is bound to; pop() releases what its out slot holds,
-                # so the slot starts empty (the same double release without threads is S2c's: reported, its C kept)
-                self.emit(f"{p} = NULL;")
+            # the row of the last pop moved to the name it is bound to (or was released); pop() releases what its out
+            # slot holds, so the slot starts empty on every pass (in a loop it would release that row a second time)
+            self.emit(f"{p} = NULL;")
             with self.lguard(e.array):              # tier T1c
                 self.emit(f"if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &{p})) {self.fail()}")
             if self.types[e.array] in (Type.STR_LIST_LIST, Type.STR_OPT_LIST_LIST):         # a list[str] row: held by a slot, retained by a name

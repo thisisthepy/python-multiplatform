@@ -1678,10 +1678,10 @@ same helper if a stress test shows starvation).
     and fails on a call of program code (`tpf_`), a program Lock or Event, a join, a condition wait, a sleep, a counted
     release or `free`; it checks that the two-lock functions order by address, and the same rules on the helpers the
     emitter writes into a program.
-  - *Found on the way (not fixed here, its C kept)*: in an unthreaded program, `r = m.pop()` of a `list[list[int]]` inside
-    a loop releases the previous row twice (the pop's out slot still holds the row moved to `r`; `pop` releases what the
-    slot holds). A threaded program clears the slot before each pop; the unthreaded fix is one line in `ev_ListPop`
-    (`p = NULL;` before the call) and changes those programs' C, so it is left to a separate change.
+  - *Found on the way (fixed)*: in an unthreaded program, `r = m.pop()` of a list of lists inside a loop released the
+    previous row twice (the pop's out slot still held the row moved to `r`, and `pop` releases what the slot holds).
+    `ev_ListPop` now empties the slot before every pop, threaded or not; `test_aot_tier_s2c.py`
+    `test_popping_bound_rows_in_a_loop_releases_each_row_once` runs it under AddressSanitizer.
   - *The threads subset after T1c*: `threading.Thread(target=f, args=(...), name=..., daemon=...)` with `start()` and
     `join()`; `Lock` with `acquire()` / `acquire(blocking)`, `release()`, `locked()` and `with lock:`; `Event` with `set()`,
     `clear()`, `is_set()` and `wait()`; every container kind of the AOT mode shared between threads except a list of
