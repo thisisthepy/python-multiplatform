@@ -802,3 +802,61 @@ if __name__ == "__main__":
     cp, aot_res = _run_both(tmp_path, p)
     assert aot_res.returncode == cp.returncode == 0
     assert aot_res.stdout == cp.stdout
+
+
+GC_OWNER_HARNESS = r"""
+#define TPA_THREADS 1
+#include "tp_aot.h"
+#include "tp_aot_gc.h"
+#include <pthread.h>
+
+static void traverse(tpa_gc_head *self, tpa_gc_visit visit, void *arg) { (void)self; (void)visit; (void)arg; }
+static void clear(tpa_gc_head *self) { (void)self; }
+static const tpa_gc_type T = {traverse, clear};
+static tpa_gc_object obj;
+
+static void *other(void *p)
+{
+    (void)p;
+    tpa_gc_untrack(&obj.gc);
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    pthread_t th;
+    (void)argv;
+    tpa_gc_track(&obj.gc, &T);
+    if (argc > 1) {                     /* released on another thread */
+        pthread_create(&th, NULL, other, NULL);
+        pthread_join(th, NULL);
+    }
+    else {
+        tpa_gc_untrack(&obj.gc);
+    }
+    puts("ok");
+    return 0;
+}
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the harness uses pthreads")
+def test_a_tracked_object_freed_on_another_thread_is_caught_under_check_proven(tmp_path: Path):
+    """Review of #503, note 5: the collector's state is per thread under TPA_THREADS, so a tracked object released on a
+    thread other than its creator's would unlink it from that thread's list without its lock. Tier T refuses every way to
+    get there (aot/thread-cycle); under TP_CHECK_PROVEN (the sanitizer job) the header records the owning state and
+    `tpa_gc_untrack` checks it, so the assumption is a check. The same-thread release stays silent."""
+    if cbuild._is_msvc():
+        pytest.skip("the harness is built with a GCC or Clang command line")
+    c_file = tmp_path / "owner.c"
+    c_file.write_text(GC_OWNER_HARNESS, encoding="utf-8")
+    exe = tmp_path / "owner"
+    cmd = list(cbuild.compiler()) + ["-std=c11", "-O1", "-DTP_CHECK_PROVEN", f"-I{cc_mod.RUNTIME_DIR}", str(c_file),
+                                     "-o", str(exe), "-lpthread", "-lm"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    same = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+    assert same.returncode == 0 and same.stdout == "ok\n", (same.returncode, same.stderr)
+    cross = subprocess.run([str(exe), "x"], capture_output=True, text=True, timeout=30)
+    assert cross.returncode != 0 and "ok" not in cross.stdout, (cross.returncode, cross.stdout, cross.stderr)
+    assert "released on a thread other than the one that created it" in cross.stderr, cross.stderr
