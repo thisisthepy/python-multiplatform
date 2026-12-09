@@ -1,5 +1,6 @@
-/* tp_aot_thread.h: `threading.Thread` and `threading.Lock` of the TypedPython AOT mode (SPEC N-17, tier T, PR-T1a;
- * docs/design/typedpython-aot.md 4.4.1 "T1a as built"; agent proposal, not owner-confirmed).
+/* tp_aot_thread.h: `threading.Thread`, `threading.Lock` and `threading.Event` of the TypedPython AOT mode (SPEC N-17,
+ * tier T, PR-T1a and T1c; docs/design/typedpython-aot.md 4.4.1 "T1a as built", "T1c as built"; agent proposal, not
+ * owner-confirmed).
  *
  * Included by a generated program only when it uses `Thread` or `Lock`; every other program generates the C it
  * generated before. T1a has no shared mutable data: a thread receives its arguments (ints, floats, bools, strs,
@@ -9,6 +10,7 @@
  * Contents:
  *   - tpa_lock: a flag guarded by a mutex and a condition (CPython's Lock may be released by a thread other than the
  *     acquirer, and unlocking a mutex from another thread is undefined, so the lock itself is not a mutex);
+ *   - tpa_event (T1c): a flag, a mutex and a condition (`set`, `clear`, `is_set`, `wait()`);
  *   - tpa_thread: the control block of one Thread (counted: the handle object, the running thread and the registry
  *     each hold a reference), start, join, the registry of the threads the exit waits for, and the 8 MiB stack;
  *   - the exception report of a thread (`Exception in thread <name>:` and the `Class: message` line, written together
@@ -147,6 +149,71 @@ static TPA_UNUSED int tpa_lock_locked(tpa_lock *l)
     v = l->held;
     tpa_mtx_unlock(&l->m);
     return v;
+}
+
+/* ---- Event (tier T1c) ---------------------------------------------------------------------------------------------
+ * `threading.Event`: a flag, a mutex and a condition, as CPython's (a Condition around a bool). `set` raises the flag and
+ * wakes every waiter, `clear` lowers it, `is_set` reads it, `wait()` (no timeout: `wait(timeout)` is refused by the front
+ * end) blocks until the flag is up and returns True, as CPython's `wait` with no timeout does. A waiter holds no container
+ * lock (design L1: a container lock is never held across program code, and `wait` is called only by program code). */
+typedef struct tpa_event {
+    tpa_mtx_t m;
+    tpa_cnd_t c;
+    int flag;
+} tpa_event;
+
+static TPA_UNUSED tpa_event *tpa_event_new(void)
+{
+    tpa_event *e = (tpa_event *)calloc(1, sizeof *e);
+    if (e != NULL) {
+        tpa_mtx_init(&e->m);
+        tpa_cnd_init(&e->c);
+    }
+    return e;
+}
+
+static TPA_UNUSED void tpa_event_free(void *p)
+{
+    tpa_event *e = (tpa_event *)p;
+    if (e != NULL) {
+        tpa_cnd_destroy(&e->c);
+        tpa_mtx_destroy(&e->m);
+        free(e);
+    }
+}
+
+static TPA_UNUSED void tpa_event_set(tpa_event *e)
+{
+    tpa_mtx_lock(&e->m);
+    e->flag = 1;
+    tpa_cnd_broadcast(&e->c);
+    tpa_mtx_unlock(&e->m);
+}
+
+static TPA_UNUSED void tpa_event_clear(tpa_event *e)
+{
+    tpa_mtx_lock(&e->m);
+    e->flag = 0;
+    tpa_mtx_unlock(&e->m);
+}
+
+static TPA_UNUSED int tpa_event_is_set(tpa_event *e)
+{
+    int v;
+    tpa_mtx_lock(&e->m);
+    v = e->flag;
+    tpa_mtx_unlock(&e->m);
+    return v;
+}
+
+static TPA_UNUSED int tpa_event_wait(tpa_event *e)
+{
+    tpa_mtx_lock(&e->m);
+    while (!e->flag) {
+        tpa_cnd_wait(&e->c, &e->m);
+    }
+    tpa_mtx_unlock(&e->m);
+    return 1;
 }
 
 /* ---- Thread ------------------------------------------------------------------------------------------------------- */

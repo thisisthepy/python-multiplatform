@@ -183,6 +183,104 @@ static inline void tpa_unlock_obj(const void *p)
     TPA__STRIPE_CLEAR(tpa__stripe_of(p));
 }
 
+static inline void tpa__spin(tpa_stripe_t *f)
+{
+    unsigned spins = 0;
+    while (!TPA__STRIPE_TRY(f)) {
+        TPA__STRIPE_RELAX();
+        if (++spins >= 64u) {
+            TPA__STRIPE_YIELD();
+            spins = 0;
+        }
+    }
+}
+
+/* Tier T1c: the stripes of two objects (a comparison, `extend` / `update` / a set operation from another shared
+ * container), the lower stripe first, one stripe when both objects are on it (L1: a second container lock only in
+ * order). */
+static inline void tpa_lock_obj2(const void *a, const void *b)
+{
+    tpa_stripe_t *fa = tpa__stripe_of(a), *fb = tpa__stripe_of(b);
+    if (fa == fb) {
+        tpa__spin(fa);
+    }
+    else if ((uintptr_t)fa < (uintptr_t)fb) {
+        tpa__spin(fa);
+        tpa__spin(fb);
+    }
+    else {
+        tpa__spin(fb);
+        tpa__spin(fa);
+    }
+}
+
+static inline void tpa_unlock_obj2(const void *a, const void *b)
+{
+    tpa_stripe_t *fa = tpa__stripe_of(a), *fb = tpa__stripe_of(b);
+    TPA__STRIPE_CLEAR(fa);
+    if (fb != fa) {
+        TPA__STRIPE_CLEAR(fb);
+    }
+}
+
+/* Tier T1c: the in-object lock of a container that carries one (a big-capable list of int and a list of str: their flag
+ * of tp_aot_int.h and tp_aot_str.h; a dict or a set: the flag below, present only under TPA_SHARED), HELD by the
+ * generated code around one whole operation. The runtime's own functions lock the same flag for their single operations
+ * (a pin, a store); while the generated code holds it, they see it in `tpa__io_held` (thread-local) and do not lock it
+ * again, so the whole operation (an insert, a sort with its pin and write-back, a loop step) runs under one critical
+ * section that every other access of that container also takes. Order (L1): the stripes are taken before any in-object
+ * lock, never after; two in-object locks of the generated code in address order; the runtime nests an in-object lock only
+ * into a container held by another (a dict value of a dict, a row of a list), which is lower in the type's nesting, so
+ * no cycle of waits exists. */
+static TPA_THREAD_LOCAL const void *tpa__io_held[2];
+
+static inline int tpa__io_is_held(const void *p)
+{
+    return tpa__io_held[0] == p || tpa__io_held[1] == p;
+}
+
+#define TPA_IO(p) ((tpa_stripe_t *)(void *)&(p)->lock)
+
+static inline void tpa_hold_io(tpa_stripe_t *f, const void *p)
+{
+    tpa__spin(f);
+    tpa__io_held[tpa__io_held[0] == NULL ? 0 : 1] = p;
+}
+
+static inline void tpa_unhold_io(tpa_stripe_t *f, const void *p)
+{
+    if (tpa__io_held[0] == p) {
+        tpa__io_held[0] = NULL;
+    }
+    else {
+        tpa__io_held[1] = NULL;
+    }
+    TPA__STRIPE_CLEAR(f);
+}
+
+static inline void tpa_hold_io2(tpa_stripe_t *fa, const void *a, tpa_stripe_t *fb, const void *b)
+{
+    if (a == b) {
+        tpa_hold_io(fa, a);
+    }
+    else if ((uintptr_t)a < (uintptr_t)b) {
+        tpa_hold_io(fa, a);
+        tpa_hold_io(fb, b);
+    }
+    else {
+        tpa_hold_io(fb, b);
+        tpa_hold_io(fa, a);
+    }
+}
+
+static inline void tpa_unhold_io2(tpa_stripe_t *fa, const void *a, tpa_stripe_t *fb, const void *b)
+{
+    tpa_unhold_io(fa, a);
+    if (a != b) {
+        tpa_unhold_io(fb, b);
+    }
+}
+
 /* Scalar fields of a shared instance and the length of a shared list: relaxed atomic loads and stores (a racing reader sees
  * the old or the new value, never a torn one, and the C program has no data race the compiler may exploit). */
 #if defined(_MSC_VER) && !defined(__clang__)      /* x86-64 and ARM64 loads and stores of one aligned word are single instructions */

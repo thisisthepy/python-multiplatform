@@ -23,13 +23,15 @@ from dataclasses import dataclass, field
 
 LOCK = "_tp_Lock"
 THREAD = "_tp_Thread"
+EVENT = "_tp_Event"                    # tier T1c: threading.Event
+_CLASS = {"Lock": LOCK, "Thread": THREAD, "Event": EVENT}
 ARGS = "_tp_Args_"
 BIND = "_tp_bind_"
 SPAWN = "_tp_spawn_"
 
 Finding = tuple[int, str, str, str]            # (line, rule, name, message)
 
-_SCALARS = frozenset({"int", "float", "bool", "str", "str | None", "Optional[str]", LOCK})
+_SCALARS = frozenset({"int", "float", "bool", "str", "str | None", "Optional[str]", LOCK, EVENT})
 # attributes of a Thread the first step does not provide; refused unless a class of the program defines the name itself
 _THREAD_ONLY = frozenset({"is_alive", "ident", "native_id", "daemon", "name", "isDaemon", "setDaemon", "getName", "setName",
                           "run"})
@@ -57,6 +59,24 @@ class {THREAD}:
 
     def join(self) -> None:
         pass
+'''
+# tier T1c: added only to a program that names `Event` (every other program keeps the C it had)
+_PRELUDE_EVENT = f'''
+class {EVENT}:
+    def __init__(self) -> None:
+        pass
+
+    def set(self) -> None:
+        pass
+
+    def clear(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return True
+
+    def wait(self) -> bool:
+        return True
 '''
 
 
@@ -114,10 +134,11 @@ class _Names(ast.NodeTransformer):
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         d = self.d
         if isinstance(node.value, ast.Name) and node.value.id in d.mods:
-            if node.attr in ("Lock", "Thread"):
-                return ast.copy_location(ast.Name(id=LOCK if node.attr == "Lock" else THREAD, ctx=ast.Load()), node)
+            if node.attr in _CLASS:
+                d.event_used |= node.attr == "Event"
+                return ast.copy_location(ast.Name(id=_CLASS[node.attr], ctx=ast.Load()), node)
             d.refuse(node, "aot/thread-api", f"threading.{node.attr}",
-                     f"`threading.{node.attr}` is outside the first threads step (`Thread` and `Lock` only; "
+                     f"`threading.{node.attr}` is outside the threads tier (`Thread`, `Lock` and `Event` only; "
                      "`RLock`, `Condition`, `Semaphore`, `Timer`, `local`, `current_thread`, `get_ident`, `excepthook`, "
                      "`enumerate` and the rest are not provided)")
             return node
@@ -131,7 +152,8 @@ class _Names(ast.NodeTransformer):
     def visit_Name(self, node: ast.Name) -> ast.AST:
         which = self.d.names.get(node.id)
         if which is not None and isinstance(node.ctx, ast.Load):
-            return ast.copy_location(ast.Name(id=LOCK if which == "Lock" else THREAD, ctx=ast.Load()), node)
+            self.d.event_used |= which == "Event"
+            return ast.copy_location(ast.Name(id=_CLASS[which], ctx=ast.Load()), node)
         return node
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -225,7 +247,7 @@ class _Sites(ast.NodeTransformer):
         if kind is not None and isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Call) \
                 and isinstance(node.value.func, ast.Name) and node.value.func.id.startswith("_tp_"):
-            ann = ast.Name(id=LOCK if kind == "Lock" else THREAD, ctx=ast.Load())
+            ann = ast.Name(id=_CLASS[kind], ctx=ast.Load())
             return ast.copy_location(ast.AnnAssign(target=node.targets[0], annotation=_at_loc(ann, node), value=node.value,
                                                    simple=1), node)
         return node
@@ -233,11 +255,12 @@ class _Sites(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         d = self.d
         kind = d.callee(node.func)
-        if kind == "Lock":
+        if kind in ("Lock", "Event"):
+            d.event_used |= kind == "Event"
             node = self.generic_visit(node)             # type: ignore[assignment]
             if node.args or node.keywords:              # type: ignore[attr-defined]
-                d.refuse(node, "aot/thread-api", "Lock", "`Lock()` takes no argument")
-            return ast.copy_location(ast.Call(func=ast.Name(id=LOCK, ctx=ast.Load()), args=[], keywords=[]), node)
+                d.refuse(node, "aot/thread-api", kind, f"`{kind}()` takes no argument")
+            return ast.copy_location(ast.Call(func=ast.Name(id=_CLASS[kind], ctx=ast.Load()), args=[], keywords=[]), node)
         if kind == "Thread":
             node = self.generic_visit(node)             # type: ignore[assignment]
             d.pre = self.pre
@@ -266,6 +289,9 @@ class _Sites(ast.NodeTransformer):
                 node.args, node.keywords = [], []       # type: ignore[attr-defined]
                 if not flag:
                     f.attr = "try_acquire"
+            elif f.attr == "wait" and (args or kws) and "wait" not in d.user_members:
+                d.refuse(node, "aot/thread-api", "wait", "`Event.wait(timeout)` is outside the threads tier (`wait()` "
+                         "waits until the event is set)")
             elif f.attr == "join" and "join" not in d.user_members and (
                     any(k.arg == "timeout" for k in kws)
                     or any(isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (int, float)))
@@ -299,6 +325,7 @@ class _Desugar:
         self.defs: list[ast.stmt] = []
         self.pre: list[ast.stmt] = []
         self.with_count = 0
+        self.event_used = False                          # T1c: the program names threading.Event
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
 
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
@@ -307,7 +334,7 @@ class _Desugar:
 
     def callee(self, f: ast.expr) -> str | None:
         if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in self.mods \
-                and f.attr in ("Lock", "Thread"):
+                and f.attr in _CLASS:
             return f.attr
         if isinstance(f, ast.Name) and f.id in self.names:
             return self.names[f.id]
@@ -332,11 +359,11 @@ class _Desugar:
             elif isinstance(s, ast.ImportFrom) and s.level == 0 and s.module == "threading":
                 first = first or s.lineno
                 for a in s.names:
-                    if a.name in ("Thread", "Lock"):
+                    if a.name in _CLASS:
                         self.names[a.asname or a.name] = a.name
                     else:
                         self.refuse(s, "aot/thread-api", f"threading.{a.name}",
-                                    f"`threading.{a.name}` is outside the first threads step (`Thread` and `Lock` only)")
+                                    f"`threading.{a.name}` is outside the threads tier (`Thread`, `Lock` and `Event` only)")
             else:
                 body.append(s)
         self.tree.body = body
@@ -351,8 +378,8 @@ class _Desugar:
                 return None
             return s.target.id, s.annotation
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) \
-                and isinstance(s.value, ast.Call) and self.callee(s.value.func) == "Lock":
-            return s.targets[0].id, ast.Name(id=LOCK, ctx=ast.Load())
+                and isinstance(s.value, ast.Call) and self.callee(s.value.func) in ("Lock", "Event"):
+            return s.targets[0].id, ast.Name(id=_CLASS[self.callee(s.value.func)], ctx=ast.Load())      # type: ignore[index]
         return None
 
     def slots(self) -> None:
@@ -609,9 +636,11 @@ def desugar(tree: ast.Module, *, library: bool = False, target: str | None = Non
         return Result([], [])
     if library or (target is not None and target.startswith("wasm")):
         return Result(d.found, [], True)
-    prelude = _parse(_PRELUDE, first)
+    prelude = _parse(_PRELUDE + (_PRELUDE_EVENT if d.event_used else ""), first)
     prelude[0].tp_native = "lock"                          # type: ignore[attr-defined]
     prelude[1].tp_native = "thread"                        # type: ignore[attr-defined]
+    if d.event_used:
+        prelude[2].tp_native = "event"                     # type: ignore[attr-defined]  (tier T1c)
     at = len(tree.body)
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.If) and isinstance(s.test, ast.Compare) and isinstance(s.test.left, ast.Name) \

@@ -15,7 +15,7 @@ element cell of a container). A site is *shared* when one of these roots holds, 
       whose contents hold no other object (its only reference is the thread's);
   R2  it is a module slot a thread target reads (the slot travels to the thread as an extra argument, so this is R1 by
       another path; it is reported as R2: the slot is accessed by the main program and by a thread);
-  R3  it is a `Lock` or a Thread handle (their state is always atomic);
+  R3  it is a `Lock`, an `Event` (T1c) or a Thread handle (their state is always atomic);
   R4  it is stored into (or reachable from) a shared site.
 
 Differences from the design text, named in "T1b as built": there are no thread contexts `M` / `T_k` / MANY (a slot reaches a
@@ -29,7 +29,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
-from typedpython.aotthreads import ARGS, LOCK, THREAD
+from typedpython.aotthreads import ARGS, EVENT, LOCK, THREAD
 
 MUTANT_NOTHING_SHARED = False           # test hook: the analysis answers "nothing is shared" (a mutant the tests must catch)
 MAIN_FN = "__tp_main"                   # frontend.AOT_ENTRY: the `if __name__ == "__main__":` block
@@ -45,7 +45,7 @@ ELEM = "[]"
 @dataclass
 class Site:
     id: int
-    kind: str                           # list, dict, set, inst, Lock, Thread
+    kind: str                           # list, dict, set, inst, Lock, Thread, Event
     cls: str | None
     fn: str
     line: int
@@ -53,7 +53,7 @@ class Site:
     node: ast.AST | None = None
 
     def desc(self) -> str:
-        what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread"}.get(self.kind, self.kind)
+        what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event"}.get(self.kind, self.kind)
         return f"{self.target} = {what}" if self.target else what
 
 
@@ -186,7 +186,7 @@ class _Analysis:
             if n in self.fns and n != MAIN_FN:
                 return self.bind_call(n, self.fns[n], list(e.args))
             if n in self.classes:
-                kind = "Lock" if n == LOCK else "Thread" if n == THREAD else "inst"
+                kind = "Lock" if n == LOCK else "Thread" if n == THREAD else "Event" if n == EVENT else "inst"
                 s = self.new_site(e, kind, n)
                 site = {s}
                 init = f"{n}.__init__"
@@ -220,7 +220,7 @@ class _Analysis:
             name = f.attr
             args = list(e.args)
             for cn, m in self.methods.get(name, []):
-                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread") and self.sites[s].cls == cn}
+                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread", "Event") and self.sites[s].cls == cn}
                 if mine:
                     out |= self.bind_call(f"{cn}.{name}", m, args, mine)
             vals = [self.ev(a) for a in args]
@@ -445,7 +445,7 @@ class _Analysis:
         res = Result(sites=self.sites, threads=bool(self.info))
         shared = res.shared
         for s in self.sites:
-            if s.kind in ("Lock", "Thread"):
+            if s.kind in ("Lock", "Thread", "Event"):
                 shared[s.id] = f"R3: a {s.kind} is shared by every thread that holds it ({_where(s)})"
         for site, call, fn in self.carriers:
             info = self.info.get(site.cls or "")

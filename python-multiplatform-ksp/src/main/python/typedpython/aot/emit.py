@@ -48,6 +48,7 @@ Every node the emitter cannot give CPython's exact result for is a finding, neve
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import functools
 import re
@@ -69,7 +70,7 @@ CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread")      # tier T1a: the native classes whose objects hold the runtime's block (`nat`)
+_NAT = ("lock", "thread", "event")      # tier T1a (T1c: event): the native classes whose objects hold the runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
@@ -305,6 +306,17 @@ class _Gen:
                     "return 0;"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
+        elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
+            body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    "return 0;"]
+        elif n == "_tp_Event.set":
+            body = ["tpa_event_set((tpa_event *)v_self->nat);", "return 0;"]
+        elif n == "_tp_Event.clear":
+            body = ["tpa_event_clear((tpa_event *)v_self->nat);", "return 0;"]
+        elif n == "_tp_Event.is_set":
+            body = ["*out = tpa_event_is_set((tpa_event *)v_self->nat);", "return 0;"]
+        elif n == "_tp_Event.wait":
+            body = ["*out = tpa_event_wait((tpa_event *)v_self->nat);", "return 0;"]
         elif n == "_tp_Thread.start":
             body = ["int r = tpa_thread_start((tpa_thread *)v_self->nat);",
                     'if (r == -1) { return tpa_raise(TPA_RuntimeError, "threads can only be started once"); }',
@@ -330,10 +342,10 @@ class _Gen:
         return dict(getattr(self.program, "threads", {}) or {})
 
     def thread_carrier_findings(self) -> list[Finding]:
-        """What may be shared between threads (tier T1b, design 4.4.1): a shared dict or set is T1c, an instance of a
-        cyclic-capable class is `aot/thread-cycle` (the collector belongs to one thread), an instance of a class with a
-        `__del__` would run it on whichever thread drops the last reference, and a variable that may hold a shared container
-        of a kind without a lock (a list of instances, dicts, lists of lists) is `aot/thread-share`."""
+        """What may be shared between threads (tier T1b and T1c, design 4.4.1): every container kind has its lock (T1c), so
+        what stays refused is an instance of a cyclic-capable class (`aot/thread-cycle`: the collector belongs to one
+        thread) and an instance of a class with a `__del__`, which would run on whichever thread drops the last reference
+        (`aot/thread-share`)."""
         out: list[Finding] = []
         esc = self.escape
         if not esc.threads:
@@ -347,9 +359,7 @@ class _Gen:
                                                   and self.cls_analysis.is_cyclic(site.cls)):
                 continue
             if site.kind in ("dict", "set"):
-                out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.target or site.kind,
-                                   f"a {site.kind} shared between threads ({why}): shared dicts and sets are tier T1c, not "
-                                   "provided yet (keep one in a single thread, or share a list or an instance)", None))
+                continue                            # tier T1c: a dict or a set has its container lock
             elif site.kind == "inst" and site.cls in classes:
                 if self.cls_analysis.is_cyclic(site.cls):
                     out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-cycle", site.cls,
@@ -361,25 +371,25 @@ class _Gen:
                                        f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
                                        f"({why}): the destructor would run on whichever thread drops the last reference",
                                        None))
-        unlocked = (Type.OBJ_LIST, Type.DICT_LIST, Type.DICT, *ir.LIST_LISTS)
+        # a list of tuples is held as one list per element position (tuples.py): a tuple-level operation (an append, a
+        # read of `ps[i]`, a pop, a loop step) is one operation per element list, which another thread could see half done
+        # (a torn tuple, or an IndexError CPython never raises); so such a list stays in one thread
+        seen: set[tuple[str, str]] = set()
         for f in self.fns.values():
             types = {p.name: p.type for p in f.params if isinstance(p, (ir.Param, ir.ArrayParam))}
             types.update(f.locals)
             for name, t in types.items():
-                if t in unlocked and esc.shared_var(f.name, name) and not name.startswith("_tp_"):
-                    line = getattr(f, "source_line", 1)
-                    out.append(Finding(self.program.rel, line, "error", None, "aot/thread-share", name,
-                                       f"`{name}` ({t.value}) may be shared between threads, and a container of that kind has "
-                                       "no lock yet (shared lists of int, float, bool, str and instances' fields are provided; "
-                                       "lists of lists, of instances and dicts are tier T1c)", None))
-        for c in self.module.classes:
-            if c.name not in self.shared_classes:
-                continue
-            for fd in c.field_decls:
-                if fd.type in unlocked:
-                    out.append(Finding(self.program.rel, {k.name: k.lineno for k in self.program.classes}.get(c.name, 1), "error", None, "aot/thread-share", fd.name,
-                                       f"the field `{c.name}.{fd.name}` ({fd.type.value}) is reachable from another thread, "
-                                       "and a container of that kind has no lock yet (tier T1c)", None))
+                m = re.fullmatch(r"(.+)__0", name)
+                if m is None or (t not in LIST and t not in STR_LISTS) or f"{m.group(1)}__1" not in types:
+                    continue
+                base = m.group(1)
+                fn = escape_mod.MAIN_FN if f.name.endswith("__tp_main") else f.name
+                if (fn, base) in esc.var_pts and esc.shared_var(f.name, base) and (f.name, base) not in seen:
+                    seen.add((f.name, base))
+                    out.append(Finding(self.program.rel, getattr(f, "source_line", 1), "error", None, "aot/thread-share",
+                                       base, f"`{base}`, a list of tuples, may be shared between threads: it is held as one "
+                                       "list per element position, so another thread could see a tuple half appended or "
+                                       "half removed (keep it in one thread, or share one list per element)", None))
         return out
 
     def thread_trampolines(self) -> list[str]:
@@ -426,6 +436,11 @@ class _Gen:
             if ("int", "copy") in used:
                 out += ["static int tpa_s_int_copy(tpa_int_list *l, tpa_int_list **out)", "{",
                         "    return tpa_int_list_copy(l, out);", "}"]          # (it locks the source itself)
+            if ("int", "next") in used:                  # tier T1c: a `for` step (no IndexError: the end of the loop)
+                out += ["static int tpa_s_int_next(tpa_int_list *l, int64_t i, tpa_int *out)", "{", "    int ok;",
+                        "    tpa_int w = TPA_INT_ZERO;", "    tpa_int_list__lock(l);", "    ok = i >= 0 && i < l->len;",
+                        "    if (ok) { w = l->d[i]; tpa_int_retain(w); }", "    tpa_int_list__unlock(l);",
+                        "    if (ok) { tpa_int_release(*out); *out = w; }", "    return ok;", "}"]
             if ("int", "len") in used:
                 out += ["static int64_t tpa_s_int_len(tpa_int_list *l)", "{", "    int64_t n;", "    tpa_int_list__lock(l);",
                         "    n = l->len;", "    tpa_int_list__unlock(l);", "    return n;", "}"]
@@ -453,6 +468,11 @@ class _Gen:
                 out += ["static int tpa_s_str_pop(tpa_str_list *l, int has, int64_t idx, tpa_str **out)", "{", "    int r;",
                         "    tpa_str_list__lock(l);", "    r = tpa_str_list_pop(l, has, idx, out);",
                         "    tpa_str_list__unlock(l);", "    return r;", "}"]
+            if ("str", "next") in used:                  # tier T1c: a `for` step
+                out += ["static int tpa_s_str_next(tpa_str_list *l, int64_t i, tpa_str **out)", "{", "    int ok;",
+                        "    tpa_str *w = NULL;", "    tpa_str_list__lock(l);", "    ok = i >= 0 && i < l->len;",
+                        "    if (ok) { w = l->d[i]; tpa_str_retain(w); }", "    tpa_str_list__unlock(l);",
+                        "    if (ok) { tpa_str_release(*out); *out = w; }", "    return ok;", "}"]
             if ("str", "len") in used:
                 out += ["static int64_t tpa_s_str_len(tpa_str_list *l)", "{", "    int64_t n;", "    tpa_str_list__lock(l);",
                         "    n = l->len;", "    tpa_str_list__unlock(l);", "    return n;", "}"]
@@ -480,6 +500,9 @@ class _Gen:
             add("copy", f"static int tpa_s_{k}_copy({lt} *l, {lt} **out)",
                 "{", "    int r;", "    tpa_lock_obj(l);", f"    r = tpa_{k}_copy(l, out);", "    tpa_unlock_obj(l);",
                 "    return r;", "}")
+            add("next", f"static int tpa_s_{k}_next({lt} *l, int64_t i, {et} *out)",       # tier T1c: a `for` step
+                "{", "    int ok;", "    tpa_lock_obj(l);", "    ok = i >= 0 && i < l->len;", "    if (ok) { *out = l->d[i]; }",
+                "    tpa_unlock_obj(l);", "    return ok;", "}")
             add("len", f"static int64_t tpa_s_{k}_len({lt} *l)",
                 "{", "    int64_t n;", "    tpa_lock_obj(l);", "    n = l->len;", "    tpa_unlock_obj(l);", "    return n;", "}")
         return out
@@ -536,7 +559,7 @@ class _Gen:
         if fd.type is Type.DICT:
             self.uses_str = self.uses_dict = True
             return "tpa_dict *"                            # tier S2b
-        if fd.type is Type.DICT_LIST:
+        if fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             self.uses_str = self.uses_dict = True
             return "tpa_obj_list *"                        # tier S2b: a list of dicts
         assert fd.cls is not None
@@ -660,6 +683,8 @@ class _Gen:
                 out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;")
                 if decl.native == "lock":
                     out.append("    tpa_lock_free(p->nat);")
+                elif decl.native == "event":
+                    out.append("    tpa_event_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:
@@ -788,7 +813,7 @@ class _Gen:
             ptr, rel = "tpa_obj_list *", "tpa_obj_list_release"
         elif fd.type is Type.DICT:
             ptr, rel = "tpa_dict *", "tpa_dict_release"
-        elif fd.type is Type.DICT_LIST:
+        elif fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             ptr, rel = "tpa_obj_list *", "tpa_obj_list_release"
         elif fd.type is Type.I64_ARRAY:
             big = self.reps.field_list_big(cls, fd.name)
@@ -821,7 +846,7 @@ class _Gen:
             out.append(f"{ind}tpa_obj_list_release(p->f_{mf});")
         elif fd.type is Type.DICT:
             out.append(f"{ind}tpa_dict_release(p->f_{mf});")
-        elif fd.type is Type.DICT_LIST:
+        elif fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             out.append(f"{ind}tpa_obj_list_release(p->f_{mf});")
         elif fd.type is Type.I64_ARRAY:
             fn = "tpa_int_list_release" if self.reps.field_list_big(cls, fd.name) else "tpa_i64_release"
@@ -853,8 +878,8 @@ class _Gen:
                         c_params.append(f"tpa_obj_list *a_{mangle(p.name)}")      # tier S2a, borrowed
                     elif isinstance(p, ir.Param) and p.type is Type.DICT:
                         c_params.append(f"tpa_dict *a_{mangle(p.name)}")          # tier S2b, borrowed
-                    elif isinstance(p, ir.Param) and p.type is Type.DICT_LIST:
-                        c_params.append(f"tpa_obj_list *a_{mangle(p.name)}")      # tier S2b, borrowed
+                    elif isinstance(p, ir.Param) and p.type in (Type.DICT_LIST, *ir.LIST_LISTS):
+                        c_params.append(f"tpa_obj_list *a_{mangle(p.name)}")      # tier S2b (T1c: rows), borrowed
                     elif isinstance(p, ir.Param) and p.type in CTYPE:
                         ct = "tpa_int" if self.tagged_param(init_fn, p) else CTYPE[p.type]
                         c_params.append(f"{ct} a_{mangle(p.name)}")
@@ -1095,6 +1120,8 @@ class _Fn:
         # ("fin", _Fin) while the covered part of a `try ... finally` is emitted, ("finbody", _Fin) in its `finally` block
         self.scopes: list[tuple[str, "_Fin | None"]] = []
         self.bind_kind: str | None = None       # the kind of the list a creation on the right of an assignment or a return becomes
+        self.held: list[str] = []               # tier T1c: the unlock statements of the container locks held (innermost last)
+        self.loop_next: tuple[str, str] | None = None   # tier T1c: (list, index) of the `for` step being emitted under the lock
         body = g.bodies.get(f.name)
         self.orig: list[ast.stmt] = resume.statements(body) if body is not None else []   # type: ignore[arg-type]
         self.found: list[Finding] = []
@@ -1177,6 +1204,82 @@ class _Fn:
         self.g.shared_raw.add(kind)
         self.g.uses_shared = True
         return kind
+
+    # -- tier T1c: container locks around one whole operation
+
+    def lk_list(self, name: str) -> tuple[str, str] | None:
+        """The lock of the list `name` when another thread may reach it: ("v_name", "io") for a list that carries its
+        own flag (a big-capable list of int, a list of str), ("v_name", "obj") for one guarded by its address's stripe
+        (a raw list of int, float or bool, a list of instances, of dicts, of lists); None for a list no thread shares."""
+        if not self.shared_name(name):
+            return None
+        t = self.types.get(name)
+        ptr = f"v_{mangle(name)}"
+        if t in STR_LISTS:
+            return ptr, "io"
+        if t in LIST:
+            return ptr, ("io" if self.kind(name) == "int" else "obj")
+        if t in (Type.OBJ_LIST, Type.DICT_LIST) or t in ir.LIST_LISTS:
+            return ptr, "obj"
+        return None
+
+    def lk_dict(self, e: ir.Expr, c: str) -> tuple[str, str] | None:
+        """The in-object lock of the dict or set `e` (C expression `c`) when another thread may reach it."""
+        return (c, "io") if self.shared_expr(e) else None
+
+    def lk_objlist(self, e: ir.Expr, c: str) -> tuple[str, str] | None:
+        """The stripe lock of the list of instances, dicts or lists `e` (C expression `c`) when another thread may reach it."""
+        return (c, "obj") if self.shared_expr(e) else None
+
+    @contextlib.contextmanager
+    def guard(self, *items: tuple[str, str] | None):
+        """Emit the statements of the block under the container locks of `items` (design 4.4.1, tier T1c): the stripes
+        first (two in stripe order), then the in-object locks (two in address order, held so the runtime's own locking of
+        the same flag is skipped); a failure inside gives them back (`fail`). Nothing for a container no thread shares."""
+        objs: list[str] = []
+        ios: list[str] = []
+        for it in items:
+            if it is None:
+                continue
+            bucket = objs if it[1] == "obj" else ios
+            if it[0] not in bucket:
+                bucket.append(it[0])
+        if not objs and not ios:
+            yield
+            return
+        if len(objs) > 2 or len(ios) > 2:
+            self.bad("aot/thread-share", objs[0] if objs else ios[0], "an operation on more than two containers another "
+                     "thread may reach at once has no lock order here")
+            yield
+            return
+        self.g.uses_shared = True
+        locks: list[str] = []
+        unlocks: list[str] = []
+        if len(objs) == 1:
+            locks.append(f"tpa_lock_obj({objs[0]});")
+            unlocks.append(f"tpa_unlock_obj({objs[0]});")
+        elif objs:
+            locks.append(f"tpa_lock_obj2({objs[0]}, {objs[1]});")
+            unlocks.append(f"tpa_unlock_obj2({objs[0]}, {objs[1]});")
+        if len(ios) == 1:
+            locks.append(f"tpa_hold_io(TPA_IO({ios[0]}), {ios[0]});")
+            unlocks.insert(0, f"tpa_unhold_io(TPA_IO({ios[0]}), {ios[0]});")
+        elif ios:
+            a, b = ios[0], ios[1]
+            locks.append(f"tpa_hold_io2(TPA_IO({a}), {a}, TPA_IO({b}), {b});")
+            unlocks.insert(0, f"tpa_unhold_io2(TPA_IO({a}), {a}, TPA_IO({b}), {b});")
+        for x in locks:
+            self.emit(x)
+        self.held.append(" ".join(unlocks))
+        try:
+            yield
+        finally:
+            self.held.pop()
+            self.emit(" ".join(unlocks))
+
+    def lguard(self, *names: str):
+        """`guard` of the lists `names` (each when shared)."""
+        return self.guard(*(self.lk_list(n) for n in names))
 
     # -- PR-O2b scope regions
 
@@ -1300,20 +1403,22 @@ class _Fn:
     def ev_ObjListLen(self, e: ir.ObjListLen) -> str:
         v = self.ev(e.value)
         t = self.tmp("int64_t")
-        self.emit(f"{t} = ({v})->len;")                     # read in evaluation order (the list can change length)
+        with self.guard(self.lk_objlist(e.value, v)):     # tier T1c
+            self.emit(f"{t} = ({v})->len;")                 # read in evaluation order (the list can change length)
         return t
 
     def ev_ObjListIndex(self, e: ir.ObjListIndex) -> str:
         lst = self.ev(e.value)
         idx = self.index_c(e.index, "tpa_int_to_ssize") if self.rep(e.index) != TAGGED else None
-        if idx is None:                                     # an index outside int64: IndexError, as a list read's
-            v, n = self.ev(e.index), self.tmp("int64_t")
-            self.emit(f"if (tpa_slot_int(({lst})->len, {v}, 0, &{n})) {self.fail()}")
-            idx = n
+        big = self.ev(e.index) if idx is None else None
         t = self.oslot(e.cls)
         self.emit("{")
         self.emit("    void *tpa_v_ = NULL;")
-        self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
+        with self.guard(self.lk_objlist(e.value, lst)):   # tier T1c: the bounds and the retain under the list's lock
+            if idx is None:                                 # an index outside int64: IndexError, as a list read's
+                idx = self.tmp("int64_t")
+                self.emit(f"if (tpa_slot_int(({lst})->len, {big}, 0, &{idx})) {self.fail()}")
+            self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
         self.emit(f"    tpa_cls_{mangle(e.cls)}_release({t}); {t} = ({self.g.cls_ptr(e.cls).strip()})tpa_v_;")
         self.emit("}")
         return t
@@ -1321,11 +1426,12 @@ class _Fn:
     def st_ObjListStore(self, s: ir.ObjListStore) -> None:
         v = self.ev(s.value)
         idx = self.ev(s.index)
-        if self.rep(s.index) == TAGGED:
-            n = self.tmp("int64_t")
-            self.emit(f"if (tpa_slot_int(v_{mangle(s.array)}->len, {idx}, 1, &{n})) {self.fail()}")
-            idx = n
-        self.emit(f"if (tpa_obj_list_store(v_{mangle(s.array)}, {idx}, {v})) {self.fail()}")
+        with self.lguard(s.array):                          # tier T1c
+            if self.rep(s.index) == TAGGED:
+                n = self.tmp("int64_t")
+                self.emit(f"if (tpa_slot_int(v_{mangle(s.array)}->len, {idx}, 1, &{n})) {self.fail()}")
+                idx = n
+            self.emit(f"if (tpa_obj_list_store(v_{mangle(s.array)}, {idx}, {v})) {self.fail()}")
 
     def st_StrListStore(self, s: ir.StrListStore) -> None:
         v = self.ev(s.value)
@@ -1352,11 +1458,25 @@ class _Fn:
             self.bad("aot/type", s.var, f"the class of the loop variable `{s.var}` is not known")
             return
         k = self.tmp("int64_t")
-        self.emit(f"for ({k} = 0; {k} < {held}->len; {k}++) {{")
-        self.depth += 1
-        self.emit(f"tpa_cls_{mangle(cls)}_retain(({self.g.cls_ptr(cls).strip()}){held}->d[{k}]);")
-        self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(s.var)});")
-        self.emit(f"v_{mangle(s.var)} = ({self.g.cls_ptr(cls).strip()}){held}->d[{k}];")
+        if self.lk_objlist(s.value, held) is not None:
+            # tier T1c: the step reads the length and the item under the list's lock (CPython's list iterator), the old
+            # value of the variable is released after it
+            p = self.tmp("void *", "NULL")
+            self.g.uses_shared = True
+            self.emit(f"for ({k} = 0;; {k}++) {{")
+            self.depth += 1
+            self.emit(f"tpa_lock_obj({held}); {p} = {k} < {held}->len ? {held}->d[{k}] : NULL; "
+                      f"if ({p} != NULL) {{ tpa_cls_{mangle(cls)}_retain(({self.g.cls_ptr(cls).strip()}){p}); }} "
+                      f"tpa_unlock_obj({held});")
+            self.emit(f"if ({p} == NULL) break;")
+            self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(s.var)});")
+            self.emit(f"v_{mangle(s.var)} = ({self.g.cls_ptr(cls).strip()}){p};")
+        else:
+            self.emit(f"for ({k} = 0; {k} < {held}->len; {k}++) {{")
+            self.depth += 1
+            self.emit(f"tpa_cls_{mangle(cls)}_retain(({self.g.cls_ptr(cls).strip()}){held}->d[{k}]);")
+            self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(s.var)});")
+            self.emit(f"v_{mangle(s.var)} = ({self.g.cls_ptr(cls).strip()}){held}->d[{k}];")
         self.loop_prologue(s)
         self.stmts(s.body)
         self.depth -= 1
@@ -1459,6 +1579,14 @@ class _Fn:
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict value')})")
         return self.word(f"(tpa_dw)(uintptr_t)({self.opt_str_value(e, 'a dict value')})")
 
+    def dict_out_g(self, e: ir.Expr, d: str, t: Type, call: str, fallible: bool = True) -> str:
+        """`dict_out` under the lock of the dict `e` (C `d`) when another thread may reach it (tier T1c)."""
+        lk = self.lk_dict(e, d)
+        if lk is None:
+            return self.dict_out(t, call, fallible)
+        with self.guard(lk):
+            return self.dict_out(t, call, fallible)
+
     def dict_out(self, t: Type, call: str, fallible: bool = True) -> str:
         """The value a dict call writes as a new reference to the word `@`, held by a slot of type `t`."""
         if t is Type.I64:
@@ -1514,7 +1642,8 @@ class _Fn:
         if found is None:
             return "0"
         t = self.tmp("int")
-        self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_has_value({found[0]}, {vw});")
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c
+            self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_has_value({found[0]}, {vw});")
         return t
 
     def ev_DictHasItem(self, e: ir.DictHasItem) -> str:
@@ -1527,7 +1656,8 @@ class _Fn:
         if found is None:
             return "0"
         t = self.tmp("int")
-        self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_has_item({found[0]}, {kw}, {vw});")
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c
+            self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_has_item({found[0]}, {kw}, {vw});")
         return t
 
     def ev_DictView(self, e: ir.DictView) -> str:
@@ -1540,7 +1670,8 @@ class _Fn:
         if found is None:
             return "NULL"
         which = {"keys": 0, "values": 1, "items": 2}[e.view]
-        return self.pstr(f"tpa_dict_view_repr({found[0]}, {which}, @)")
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c
+            return self.pstr(f"tpa_dict_view_repr({found[0]}, {which}, @)")
 
     def ev_SetFromList(self, e: ir.SetFromList) -> str:
         found = self.grow_list(e.array, "set()")
@@ -1550,7 +1681,8 @@ class _Fn:
         t = self.dslot()
         call = {"str": f"tpa_set_from_strs({lst}, &{t})", "int": f"tpa_set_from_ints({lst}, &{t})"}.get(
             kind, f"tpa_set_from_i64s({lst}->d, {lst}->len, &{t})")
-        self.emit(f"if ({call}) {self.fail()}")
+        with self.lguard(e.array):                          # tier T1c
+            self.emit(f"if ({call}) {self.fail()}")
         return t
 
     def ev_DictKeys(self, e: ir.DictKeys) -> str:
@@ -1558,7 +1690,8 @@ class _Fn:
         if found is None:
             return "NULL"
         t = self.dslot()
-        self.emit(f"if (tpa_set_from_keys({found[0]}, &{t})) {self.fail()}")
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c
+            self.emit(f"if (tpa_set_from_keys({found[0]}, &{t})) {self.fail()}")
         return t
 
     def ev_DictItems(self, e: ir.DictItems) -> str:
@@ -1567,7 +1700,8 @@ class _Fn:
             return "NULL"
         t = self.dslot()
         kv = _tup_kinds(e.kinds[0])
-        self.emit(f'if (tpa_set_from_items({found[0]}, "{kv}", &{t})) {self.fail()}')
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c
+            self.emit(f'if (tpa_set_from_items({found[0]}, "{kv}", &{t})) {self.fail()}')
         return t
 
     def ev_SetDisplay(self, e: ir.SetDisplay) -> str:
@@ -1587,7 +1721,8 @@ class _Fn:
         t = self.dslot()
         call = {"|": f"tpa_set_or({a[0]}, {b[0]}, &{t})", "&": f"tpa_set_and({a[0]}, {b[0]}, &{t})",
                 "-": f"tpa_set_sub({a[0]}, {b[0]}, 0, &{t})", "^": f"tpa_set_sub({a[0]}, {b[0]}, 1, &{t})"}[e.op]
-        self.emit(f"if ({call}) {self.fail()}")
+        with self.guard(self.lk_dict(e.left, a[0]), self.lk_dict(e.right, b[0])):    # tier T1c: both, in address order
+            self.emit(f"if ({call}) {self.fail()}")
         return t
 
     def ev_SetCompare(self, e: ir.SetCompare) -> str:
@@ -1602,7 +1737,8 @@ class _Fn:
                 "disjoint": f"tpa_set_disjoint({x}, {y})",
                 "==": f"({x}->used == {y}->used && tpa_set_within({x}, {y}))",
                 "!=": f"({x}->used != {y}->used || !tpa_set_within({x}, {y}))"}[e.op]
-        self.emit(f"{t} = {test};")
+        with self.guard(self.lk_dict(e.left, x), self.lk_dict(e.right, y)):     # tier T1c
+            self.emit(f"{t} = {test};")
         return t
 
     def st_SetAdd(self, s: ir.SetAdd) -> None:
@@ -1610,7 +1746,8 @@ class _Fn:
         if found is None:
             return
         kw, kb = self.key_word(s.key, found[1][0])
-        self.emit(f"if (tpa_set_add({found[0]}, {kw}, {kb})) {self.fail()}")
+        with self.guard(self.lk_dict(s.set, found[0])):      # tier T1c
+            self.emit(f"if (tpa_set_add({found[0]}, {kw}, {kb})) {self.fail()}")
 
     def st_SetRemove(self, s: ir.SetRemove) -> None:
         found = self.dict_of(s.set, "the set removed from")
@@ -1618,7 +1755,8 @@ class _Fn:
             return
         kw, kb = self.key_word(s.key, found[1][0])
         fn = "tpa_set_discard" if s.discard else "tpa_dict_delitem"       # (remove: KeyError(repr(x)), as del d[x])
-        self.emit(f"if ({fn}({found[0]}, {kw}, {kb})) {self.fail()}")
+        with self.guard(self.lk_dict(s.set, found[0])):      # tier T1c
+            self.emit(f"if ({fn}({found[0]}, {kw}, {kb})) {self.fail()}")
 
     def ev_DictDisplay(self, e: ir.DictDisplay) -> str:
         kt, vt = e.kinds
@@ -1637,9 +1775,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if not e.get:
-            return self.dict_out(e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)")
         dflt = "0" if e.default is None else self.value_word(e.default, vt)      # (no default: None, a NULL str)
-        return self.dict_out(e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False)
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False)
 
     def ev_DictContains(self, e: ir.DictContains) -> str:
         kinds = self.dict_kinds(e.dict)
@@ -1651,7 +1789,8 @@ class _Fn:
             return "0"
         d = found[0]
         t = self.tmp("int")
-        self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_contains({d}, {kw});")
+        with self.guard(self.lk_dict(e.dict, d)):            # tier T1c
+            self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_contains({d}, {kw});")
         return t
 
     def ev_DictLen(self, e: ir.DictLen) -> str:
@@ -1659,7 +1798,8 @@ class _Fn:
         if found is None:
             return "0"
         t = self.tmp("int64_t")
-        self.emit(f"{t} = tpa_dict_len({found[0]});")       # read in evaluation order (the dict can change)
+        with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c: under the lock (a plain read would race)
+            self.emit(f"{t} = tpa_dict_len({found[0]});")   # read in evaluation order (the dict can change)
         return t
 
     def ev_DictPop(self, e: ir.DictPop) -> str:
@@ -1669,8 +1809,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if e.default is None:
-            return self.dict_out(e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)")
-        return self.dict_out(e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {self.value_word(e.default, vt)}, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)")
+        dv = self.value_word(e.default, vt)
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {dv}, @)")
 
     def ev_DictSetDefault(self, e: ir.DictSetDefault) -> str:
         found = self.dict_of(e.dict, "the dict of setdefault()")
@@ -1678,14 +1819,16 @@ class _Fn:
             return "0"
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
-        return self.dict_out(e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {self.value_word(e.default, vt)}, @)")
+        dv = self.value_word(e.default, vt)
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {dv}, @)")
 
     def ev_DictCopy(self, e: ir.DictCopy) -> str:
         found = self.dict_of(e.value, "the dict copied")
         if found is None:
             return "NULL"
         t = self.dslot()
-        self.emit(f"if (tpa_dict_copy({found[0]}, &{t})) {self.fail()}")
+        with self.guard(self.lk_dict(e.value, found[0])):    # tier T1c
+            self.emit(f"if (tpa_dict_copy({found[0]}, &{t})) {self.fail()}")
         return t
 
     def ev_DictCompare(self, e: ir.DictCompare) -> str:
@@ -1700,7 +1843,9 @@ class _Fn:
     def ev_DictStr(self, e: ir.DictStr) -> str:
         if e.value.type is Type.DICT_LIST:                  # a list of dicts: its list_repr
             self.g.uses_str = self.g.uses_dict = True
-            return self.pstr(f"tpa_dict_list_repr({self.ev(e.value)}, @)")
+            lst = self.ev(e.value)
+            with self.guard(self.lk_objlist(e.value, lst)):  # tier T1c (each dict's repr takes its own lock)
+                return self.pstr(f"tpa_dict_list_repr({lst}, @)")
         found = self.dict_of(e.value, "the dict printed")
         if found is None:
             return "NULL"
@@ -1716,25 +1861,29 @@ class _Fn:
         if found is None:
             return
         kw, kb = self.key_word(s.key, kinds[0])
-        self.emit(f"if (tpa_dict_setitem({found[0]}, {kw}, {kb}, {vw})) {self.fail()}")
+        with self.guard(self.lk_dict(s.dict, found[0])):     # tier T1c
+            self.emit(f"if (tpa_dict_setitem({found[0]}, {kw}, {kb}, {vw})) {self.fail()}")
 
     def st_DictDelete(self, s: ir.DictDelete) -> None:
         found = self.dict_of(s.dict, "the dict deleted from")
         if found is None:
             return
         kw, kb = self.key_word(s.key, found[1][0])
-        self.emit(f"if (tpa_dict_delitem({found[0]}, {kw}, {kb})) {self.fail()}")
+        with self.guard(self.lk_dict(s.dict, found[0])):     # tier T1c
+            self.emit(f"if (tpa_dict_delitem({found[0]}, {kw}, {kb})) {self.fail()}")
 
     def st_DictUpdate(self, s: ir.DictUpdate) -> None:
         a = self.dict_of(s.dict, "the dict updated")
         b = self.dict_of(s.other, "the argument of update()")
         if a is not None and b is not None:
-            self.emit(f"if (tpa_dict_update({a[0]}, {b[0]})) {self.fail()}")
+            with self.guard(self.lk_dict(s.dict, a[0]), self.lk_dict(s.other, b[0])):    # tier T1c: both, in order
+                self.emit(f"if (tpa_dict_update({a[0]}, {b[0]})) {self.fail()}")
 
     def st_DictClear(self, s: ir.DictClear) -> None:
         found = self.dict_of(s.dict, "the dict cleared")
         if found is not None:
-            self.emit(f"tpa_dict_clear({found[0]});")
+            with self.guard(self.lk_dict(s.dict, found[0])):     # tier T1c
+                self.emit(f"tpa_dict_clear({found[0]});")
 
     def st_DictPopItem(self, s: ir.DictPopItem) -> None:
         """`k, v = d.popitem()` / `d.popitem()`: the last entry's key and value come out as new references, each bound
@@ -1744,7 +1893,8 @@ class _Fn:
             return
         d, (kt, vt) = found
         kw, kb, vw = self.tmp("tpa_dw"), self.tmp("int"), self.tmp("tpa_dw")
-        self.emit(f"if (tpa_dict_popitem({d}, &{kw}, &{kb}, &{vw})) {self.fail()}")
+        with self.guard(self.lk_dict(s.dict, d)):            # tier T1c
+            self.emit(f"if (tpa_dict_popitem({d}, &{kw}, &{kb}, &{vw})) {self.fail()}")
         if s.key_var is None:
             self.drop_word(kt, kw, True)
             self.drop_word(vt, vw, False)
@@ -1812,13 +1962,27 @@ class _Fn:
         it = self.tmp("tpa_dict_iter", "{NULL, 0, 0, 0}")
         self.dictiter_slots.append(it)
         self.emit(f"tpa_dict_iter_end(&{it});")
-        self.emit(f"tpa_dict_iter_start(&{it}, {d});")
+        with self.guard(self.lk_dict(s.value, d)):      # tier T1c: the size it starts from is read under the lock
+            self.emit(f"tpa_dict_iter_start(&{it}, {d});")
         kw, kb, vw, st = self.tmp("tpa_dw"), self.tmp("int"), self.tmp("tpa_dw"), self.tmp("int")
         outs = (f"&{kw}" if s.key_var is not None else "NULL", f"&{kb}",
                 f"&{vw}" if s.value_var is not None else "NULL")
+        lk = self.lk_dict(s.value, d)
+        held = None
+        if lk is not None:
+            # tier T1c: each step under the dict's lock (the size check is re-read there: another thread's change is
+            # CPython's RuntimeError). The lock word is in the dict, so the
+            # loop holds its own reference (the iterator drops its one at the end, inside the step).
+            held = self.dslot()
+            self.emit(f"{held} = {it}.d; tpa_dict_retain({held});")
         self.emit("for (;;) {")
         self.depth += 1
-        self.emit(f"{st} = tpa_dict_iter_next(&{it}, {', '.join(outs)});")
+        if held is not None:
+            nxt = f"tpa_dict_iter_next(&{it}, {', '.join(outs)})"     # (a loop over a set is aot/set-order)
+            self.g.uses_shared = True
+            self.emit(f"tpa_hold_io(TPA_IO({held}), {held}); {st} = {nxt}; tpa_unhold_io(TPA_IO({held}), {held});")
+        else:
+            self.emit(f"{st} = tpa_dict_iter_next(&{it}, {', '.join(outs)});")
         self.emit(f"if ({st} < 0) {self.fail()}")
         self.emit(f"if ({st} == 0) break;")
         if s.key_var is not None and not self.bind_key(s.key_var, kt, kw):
@@ -1847,20 +2011,22 @@ class _Fn:
     def ev_DictListLen(self, e: ir.DictListLen) -> str:
         v = self.ev(e.value)
         t = self.tmp("int64_t")
-        self.emit(f"{t} = ({v})->len;")                     # read in evaluation order (the list can change length)
+        with self.guard(self.lk_objlist(e.value, v)):     # tier T1c
+            self.emit(f"{t} = ({v})->len;")                 # read in evaluation order (the list can change length)
         return t
 
     def ev_DictListIndex(self, e: ir.DictListIndex) -> str:
         lst = self.ev(e.value)
         idx = self.index_c(e.index, "tpa_int_to_ssize") if self.rep(e.index) != TAGGED else None
-        if idx is None:                                     # an index outside int64: IndexError, as a list read's
-            v, n = self.ev(e.index), self.tmp("int64_t")
-            self.emit(f"if (tpa_slot_int(({lst})->len, {v}, 0, &{n})) {self.fail()}")
-            idx = n
+        big = self.ev(e.index) if idx is None else None
         t = self.dslot()
         self.emit("{")
         self.emit("    void *tpa_v_ = NULL;")
-        self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
+        with self.guard(self.lk_objlist(e.value, lst)):   # tier T1c
+            if idx is None:                                 # an index outside int64: IndexError, as a list read's
+                idx = self.tmp("int64_t")
+                self.emit(f"if (tpa_slot_int(({lst})->len, {big}, 0, &{idx})) {self.fail()}")
+            self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
         self.emit(f"    {t} = (tpa_dict *)tpa_v_;")
         self.emit("}")
         return t
@@ -1870,11 +2036,12 @@ class _Fn:
         if found is None:
             return
         idx = self.ev(s.index)
-        if self.rep(s.index) == TAGGED:
-            n = self.tmp("int64_t")
-            self.emit(f"if (tpa_slot_int(v_{mangle(s.array)}->len, {idx}, 1, &{n})) {self.fail()}")
-            idx = n
-        self.emit(f"if (tpa_obj_list_store(v_{mangle(s.array)}, {idx}, {found[0]})) {self.fail()}")
+        with self.lguard(s.array):                          # tier T1c
+            if self.rep(s.index) == TAGGED:
+                n = self.tmp("int64_t")
+                self.emit(f"if (tpa_slot_int(v_{mangle(s.array)}->len, {idx}, 1, &{n})) {self.fail()}")
+                idx = n
+            self.emit(f"if (tpa_obj_list_store(v_{mangle(s.array)}, {idx}, {found[0]})) {self.fail()}")
 
     def st_ForDictList(self, s: ir.ForDictList) -> None:
         """`for d in ds` over a list of dicts: the list is held for the loop, its length read at every step, `d` takes
@@ -1884,10 +2051,20 @@ class _Fn:
         self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
         k = self.tmp("int64_t")
         v = f"v_{mangle(s.var)}"
-        self.emit(f"for ({k} = 0; {k} < {held}->len; {k}++) {{")
-        self.depth += 1
-        self.emit(f"tpa_dict_retain((tpa_dict *){held}->d[{k}]);")
-        self.emit(f"tpa_dict_release({v}); {v} = (tpa_dict *){held}->d[{k}];")
+        if self.lk_objlist(s.value, held) is not None:     # tier T1c: the step under the list's lock
+            p = self.tmp("void *", "NULL")
+            self.g.uses_shared = True
+            self.emit(f"for ({k} = 0;; {k}++) {{")
+            self.depth += 1
+            self.emit(f"tpa_lock_obj({held}); {p} = {k} < {held}->len ? {held}->d[{k}] : NULL; "
+                      f"if ({p} != NULL) {{ tpa_dict_retain((tpa_dict *){p}); }} tpa_unlock_obj({held});")
+            self.emit(f"if ({p} == NULL) break;")
+            self.emit(f"tpa_dict_release({v}); {v} = (tpa_dict *){p};")
+        else:
+            self.emit(f"for ({k} = 0; {k} < {held}->len; {k}++) {{")
+            self.depth += 1
+            self.emit(f"tpa_dict_retain((tpa_dict *){held}->d[{k}]);")
+            self.emit(f"tpa_dict_release({v}); {v} = (tpa_dict *){held}->d[{k}];")
         self.loop_prologue(s)
         self.stmts(s.body)
         self.depth -= 1
@@ -1929,6 +2106,11 @@ class _Fn:
         return f"(({v})->len)"
 
     def ev_StrListIndex(self, e: ir.StrListIndex) -> str:
+        if self.loop_next is not None and isinstance(e.value, ir.Local) and self.loop_next[0] == e.value.name \
+                and isinstance(e.index, ir.Local) and e.index.name == self.loop_next[1]:   # tier T1c: a `for` step
+            out = self.pslot()
+            self.loop_step(e.value.name, e.index.name, out)
+            return out
         lst = self.ev(e.value)
         i = self.raw_index(e.index)
         if "str" in self.g.grown and self.shared_str_list(e.value):       # tier T1b: bounds and read under the list's lock
@@ -2313,9 +2495,13 @@ class _Fn:
     def fail(self) -> str:
         if self.catches:                        # tier S3b: inside a `try` body a failure goes to its handlers
             self.catch_used.add(self.catches[-1])
-            return f"{{ goto {self.catches[-1]}; }}"
-        self.cleanup_used = True
-        return FAIL
+            out = f"{{ goto {self.catches[-1]}; }}"
+        else:
+            self.cleanup_used = True
+            out = FAIL
+        if self.held:                           # tier T1c: a failure under a container lock gives the lock back first
+            return "{ " + " ".join(reversed(self.held)) + " " + out + " }"
+        return out
 
     def leave(self) -> None:
         """Leave the function with status 0 through the one cleanup point (tier S3c: through the `finally` blocks around)."""
@@ -2379,44 +2565,10 @@ class _Fn:
 
     # -- expressions
 
-    # tier T1b: the list operations that take no lock yet. On a raw list that may be shared they are refused (an element read
-    # and store, `len`, `append`, `pop` and `print` of the list are provided).
-    _UNLOCKED = ("ListInsert", "ListExtend", "ListClear", "ListSort", "ListSortKeyed", "ListReverse", "ListSearch",
-                 "ListRemove", "ListConcat", "ListRepeat", "ListSlice", "ListDelete", "ListSetSlice", "ListCompare")
-
-    def refuse_shared_op(self, n: object) -> bool:
-        """True (and a finding) when `n` is a list operation without a lock applied to a raw list that may be shared."""
-        if not self.g.threaded or type(n).__name__ not in self._UNLOCKED:
-            return False
-        names: list[str] = []
-        for attr in ("array", "other", "left", "right", "src"):
-            v = getattr(n, attr, None)
-            if isinstance(v, str):
-                names.append(v)
-        for attr in ("arrays", "keys"):
-            v = getattr(n, attr, None)
-            if isinstance(v, tuple):
-                names += [x for x in v if isinstance(x, str)]
-        for nm in names:
-            grows = type(n).__name__ in ("ListInsert", "ListExtend", "ListClear", "ListRemove", "ListDelete", "ListSetSlice")
-            risky = self.types.get(nm) in LIST or (grows and self.types.get(nm) in STR_LISTS and "str" in self.g.grown)
-            if risky and self.shared_name(nm):
-                what = {"ListInsert": "insert", "ListExtend": "extend / +=", "ListClear": "clear", "ListSort": "sort",
-                        "ListSortKeyed": "sort(key=)", "ListReverse": "reverse", "ListSearch": "index / count / in",
-                        "ListRemove": "remove", "ListConcat": "+", "ListRepeat": "*", "ListSlice": "a slice",
-                        "ListDelete": "del", "ListSetSlice": "a slice store", "ListCompare": "== / <"}[type(n).__name__]
-                self.bad("aot/thread-share", nm, f"`{what}` on `{nm}`, a list that may be shared between threads, is not provided "
-                         "yet (a shared list takes an element read and store, `len`, `append`, `pop` and `print`; the rest is "
-                         "tier T1c): copy it into a list of the thread first, or guard the work with a Lock and a local copy")
-                return True
-        return False
-
     def ev(self, e: ir.Expr) -> str:
         m = getattr(self, "ev_" + type(e).__name__, None)
         if m is None:
             return self.node_error(e)
-        if self.refuse_shared_op(e):
-            return "0"
         return m(e)
 
     def node_error(self, e: object) -> str:
@@ -2534,7 +2686,7 @@ class _Fn:
             t = self.dslot()                               # tier S2b: held as a list field is, for the same reason
             self.emit(f"{lk}tpa_dict_set(&{t}, {obj}->f_{mf});{ul}")
             return t
-        if fd.type is Type.DICT_LIST:
+        if fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
             self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
@@ -2918,6 +3070,11 @@ class _Fn:
         return f"v_{mangle(name)}", t
 
     def ev_Len(self, e: ir.Len) -> str:
+        if self.types.get(e.array) in ir.LIST_LISTS and self.lk_list(e.array) is not None:
+            t = self.tmp("int64_t")                           # tier T1c: a shared list of lists, under its lock
+            with self.lguard(e.array):
+                self.emit(f"{t} = v_{mangle(e.array)}->len;")
+            return t
         found = self.list_of(e.array, "len()")
         if not found:
             return "0"
@@ -2942,6 +3099,11 @@ class _Fn:
         if found is None:
             return "0"
         arr, t = found
+        if self.loop_next is not None and self.loop_next[0] == e.array and isinstance(e.index, ir.Local) \
+                and e.index.name == self.loop_next[1]:        # tier T1c: a `for` step over a shared list
+            out = self.tslot() if self.kind(e.array) == "int" else self.tmp(LIST[t][1])
+            self.loop_step(e.array, e.index.name, out)
+            return out
         shared = self.shared_raw_list(e.array)
         if shared:                                            # tier T1b: bounds and read under the list's lock
             at = idx
@@ -3042,7 +3204,8 @@ class _Fn:
             return self.bad("aot/type", e.src, f"a list of kind {src} is copied into one of kind {dst} (the list "
                             "classification did not converge)")
         out = self.list_tmp(dst)
-        self.emit(f"if ({fn}({arr}, &{out})) {self.fail()}")
+        with self.lguard(e.src):                    # tier T1c
+            self.emit(f"if ({fn}({arr}, &{out})) {self.fail()}")
         return out
 
     def ev_ListDisplay(self, e: ir.ListDisplay) -> str:
@@ -3445,8 +3608,6 @@ class _Fn:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
             return
-        if self.refuse_shared_op(s):
-            return
         if isinstance(s, _LOOPS):
             self.scopes.append(("loop", None))
             try:
@@ -3483,8 +3644,38 @@ class _Fn:
             idx = n
         # (read the slot, not tpa_obj_list_get: that gives a new reference, and the row is borrowed here)
         n = self.tmp("int64_t")
+        ct = ROWS_C[self.types[e.array]][0]
+        if self.loop_next is not None and self.loop_next[0] == e.array and isinstance(e.index, ir.Local) \
+                and e.index.name == self.loop_next[1]:
+            # tier T1c: a `for row in m` step over a shared list of lists: the length and the row (retained) under the
+            # list's lock, so a list another thread shortens ends the loop as CPython's iterator does
+            self.loop_next = None
+            t = self.lslot() if ct == "tpa_str_list" else self.list_tmp("f64" if ct == "tpa_f64_list" else "int")
+            if ct != "tpa_str_list":
+                self.list_slots.append(("f64" if ct == "tpa_f64_list" else "int", t))
+            p = self.tmp("void *", "NULL")
+            self.g.uses_shared = True
+            self.emit(f"tpa_lock_obj({lst}); {p} = {idx} >= 0 && {idx} < ({lst})->len ? ({lst})->d[{idx}] : NULL; "
+                      f"if ({p} != NULL) {{ ({lst})->ret({p}); }} tpa_unlock_obj({lst});")
+            self.emit(f"if ({p} == NULL) break;")
+            rel = "tpa_str_list_release" if ct == "tpa_str_list" else lfn("f64" if ct == "tpa_f64_list" else "int", "release")
+            self.emit(f"{rel}({t}); {t} = ({ct} *){p};")
+            return t
+        if self.lk_list(e.array) is not None:
+            # tier T1c: another thread may pop the row and drop it: it is retained under the list's lock into a slot of
+            # this function (released at the cleanup point), so the borrowed row stays alive
+            t = self.lslot() if ct == "tpa_str_list" else self.list_tmp("f64" if ct == "tpa_f64_list" else "int")
+            if ct != "tpa_str_list":
+                self.list_slots.append(("f64" if ct == "tpa_f64_list" else "int", t))
+            p = self.tmp("void *", "NULL")
+            with self.lguard(e.array):
+                self.emit(f"if (tpa_slot(({lst})->len, {idx}, 0, &{n})) {self.fail()}")
+                self.emit(f"{p} = ({lst})->d[{n}]; ({lst})->ret({p});")
+            rel = "tpa_str_list_release" if ct == "tpa_str_list" else lfn("f64" if ct == "tpa_f64_list" else "int", "release")
+            self.emit(f"{rel}({t}); {t} = ({ct} *){p};")
+            return t
         self.emit(f"if (tpa_slot(({lst})->len, {idx}, 0, &{n})) {self.fail()}")
-        return f"(({ROWS_C[self.types[e.array]][0]} *)({lst})->d[{n}])"
+        return f"(({ct} *)({lst})->d[{n}])"
 
     def ev_ListListSlice(self, e: ir.ListListSlice) -> str:
         vals, has = [], []
@@ -3496,8 +3687,9 @@ class _Fn:
                 has.append(flag)
         self.g.uses_str = self.g.uses_dict = True
         t = self.olslot()
-        self.emit(f"if (tpa_obj_list_slice(v_{mangle(e.src)}, {', '.join(vals)}, {' | '.join(has) or '0'}, &{t})) "
-                  f"{self.fail()}")
+        with self.lguard(e.src):                            # tier T1c
+            self.emit(f"if (tpa_obj_list_slice(v_{mangle(e.src)}, {', '.join(vals)}, {' | '.join(has) or '0'}, &{t})) "
+                      f"{self.fail()}")
         return t
 
     def ev_ListListDisplay(self, e: ir.ListListDisplay) -> str:
@@ -3771,7 +3963,7 @@ class _Fn:
         elif fd.type is Type.DICT:
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_dict_set(&{lval}, {val});{ul}")        # tier S2b (the new reference first)
-        elif fd.type is Type.DICT_LIST:
+        elif fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_obj_list_set(&{lval}, {val});{ul}")    # tier S2b (the new reference first)
         elif fd.type is Type.STR_LIST:
@@ -3902,14 +4094,16 @@ class _Fn:
                 self.g.shared_ops.add((found[1], "append"))
                 self.emit(f"if (tpa_s_{found[1]}_append({found[0]}, {v})) {self.fail()}")
                 return
-            self.emit(f"if ({self.lop(found[1], 'append')}({found[0]}, {v})) {self.fail()}")
+            with self.lguard(s.array):              # tier T1c: a list of instances, dicts or lists
+                self.emit(f"if ({self.lop(found[1], 'append')}({found[0]}, {v})) {self.fail()}")
 
     def st_ListInsert(self, s: ir.ListInsert) -> None:
         idx = self.index_c(s.index)                         # CPython evaluates the index, then the item
         v = self.list_item_c(s.value, s.array)
         found = self.grow_list(s.array, "an insert")
         if found is not None:
-            self.emit(f"if ({self.lop(found[1], 'insert')}({found[0]}, {idx}, {v})) {self.fail()}")
+            with self.lguard(s.array):              # tier T1c
+                self.emit(f"if ({self.lop(found[1], 'insert')}({found[0]}, {idx}, {v})) {self.fail()}")
 
     def st_ListExtend(self, s: ir.ListExtend) -> None:
         found = self.grow_list(s.array, "an extend")
@@ -3919,7 +4113,8 @@ class _Fn:
                 self.bad("aot/type", s.array, f"`{s.array}.extend({s.other})` joins lists of two kinds (the list "
                          "classification did not merge them)")
                 return
-            self.emit(f"if ({self.lop(found[1], 'extend')}({found[0]}, {other[0]})) {self.fail()}")
+            with self.lguard(s.array, s.other):     # tier T1c: both lists, in order
+                self.emit(f"if ({self.lop(found[1], 'extend')}({found[0]}, {other[0]})) {self.fail()}")
 
     def slice_args(self, s) -> str:
         vals, has = [], []
@@ -3936,17 +4131,19 @@ class _Fn:
             args = self.slice_args(s)
             found = self.grow_list(s.array, "a del")
             if found is not None:
-                self.emit(f"if ({self.lop(found[1], 'delslice')}({found[0]}, {args})) {self.fail()}")
+                with self.lguard(s.array):          # tier T1c
+                    self.emit(f"if ({self.lop(found[1], 'delslice')}({found[0]}, {args})) {self.fail()}")
             return
         v = self.ev(s.index)
         found = self.grow_list(s.array, "a del")
         if found is None:
             return
-        if self.rep(s.index) == TAGGED:            # an index outside int64: IndexError, as an element store's
-            slot = self.tmp("int64_t")
-            self.emit(f"if (tpa_slot_int({found[0]}->len, {v}, 1, &{slot})) {self.fail()}")
-            v = slot
-        self.emit(f"if ({self.lop(found[1], 'delitem')}({found[0]}, {v})) {self.fail()}")
+        with self.lguard(s.array):                  # tier T1c: the length read and the delete under one lock
+            if self.rep(s.index) == TAGGED:            # an index outside int64: IndexError, as an element store's
+                slot = self.tmp("int64_t")
+                self.emit(f"if (tpa_slot_int({found[0]}->len, {v}, 1, &{slot})) {self.fail()}")
+                v = slot
+            self.emit(f"if ({self.lop(found[1], 'delitem')}({found[0]}, {v})) {self.fail()}")
 
     def st_ListSetSlice(self, s: ir.ListSetSlice) -> None:
         args = self.slice_args(s)
@@ -3958,12 +4155,14 @@ class _Fn:
             self.bad("aot/type", s.array, f"`{s.array}[...] = {s.other}` joins lists of two kinds (the list "
                      "classification did not merge them)")
             return
-        self.emit(f"if ({self.lop(found[1], 'setslice')}({found[0]}, {args}, {other[0]})) {self.fail()}")
+        with self.lguard(s.array, s.other):         # tier T1c
+            self.emit(f"if ({self.lop(found[1], 'setslice')}({found[0]}, {args}, {other[0]})) {self.fail()}")
 
     def st_ListClear(self, s: ir.ListClear) -> None:
         found = self.grow_list(s.array, "a clear")
         if found is not None:
-            self.emit(f"{self.lop(found[1], 'clear')}({found[0]});")
+            with self.lguard(s.array):              # tier T1c
+                self.emit(f"{self.lop(found[1], 'clear')}({found[0]});")
 
     def st_ListSort(self, s: ir.ListSort) -> None:
         rev = self.ev(s.reverse)
@@ -3973,7 +4172,9 @@ class _Fn:
         if found[1] in ("obj", "dict") or self.types.get(s.array) is Type.STR_OPT_LIST:
             self.bad("aot/ir-node", "ListSort", f"the sort of `{s.array}`: only a list of int, float or str is sorted")
             return
-        self.emit(f"if ({self.lop(found[1], 'sort')}({found[0]}, {rev})) {self.fail()}")
+        with self.lguard(s.array):                  # tier T1c: the whole sort under the list's lock (a str list's pin
+            #                                         and write-back run inside it, so no store is lost)
+            self.emit(f"if ({self.lop(found[1], 'sort')}({found[0]}, {rev})) {self.fail()}")
 
     def st_ListSortKeyed(self, s: ir.ListSortKeyed) -> None:
         """The keyed sort (tp_aot.h `TPA__DEF_KEYSORT`, `tpa_tuple_keysort` for a tuple key's columns): every list as
@@ -3992,6 +4193,10 @@ class _Fn:
                          "int and str, are sorted by")
                 return
         first = lists[0][0]                                                 # type: ignore[index]
+        with self.lguard(*s.arrays):            # tier T1c: the keys were computed before; the sort runs under the lock
+            self.keysort_body(s, rev, keys, lists, tuple_key, fn, col, first)
+
+    def keysort_body(self, s, rev, keys, lists, tuple_key, fn, col, first) -> None:
         self.emit("{")
         self.emit("    tpa_perm tpa_pm;")
         self.emit(f"    size_t tpa_esz = sizeof {first}->d[0];")
@@ -4028,7 +4233,8 @@ class _Fn:
     def st_ListReverse(self, s: ir.ListReverse) -> None:
         found = self.grow_list(s.array, "a reverse")
         if found is not None:
-            self.emit(f"{self.lop(found[1], 'reverse')}({found[0]});")
+            with self.lguard(s.array):              # tier T1c
+                self.emit(f"{self.lop(found[1], 'reverse')}({found[0]});")
 
     def search_value(self, value: ir.Expr, kind: str, name: str) -> str | None:
         """The searched value in the form the list's kind compares: TAGGED for a big-capable list, a RAW int64 for a
@@ -4051,8 +4257,9 @@ class _Fn:
     def st_ListRemove(self, s: ir.ListRemove) -> None:
         if self.types.get(s.array) in ir.LIST_LISTS:              # tier S2c: the first row equal by value
             cmp = ROWS_C[self.types[s.array]][2]
-            self.emit(f"if (tpa_rows_remove(v_{mangle(s.array)}, {self.list_item_c(s.value, s.array)}, "
-                      f"tpa__row_cmp_{cmp})) {self.fail()}")
+            row = self.list_item_c(s.value, s.array)
+            with self.lguard(s.array):              # tier T1c (the rows compare under their own locks)
+                self.emit(f"if (tpa_rows_remove(v_{mangle(s.array)}, {row}, tpa__row_cmp_{cmp})) {self.fail()}")
             return
         found = self.grow_list(s.array, "a remove")
         if found is None:
@@ -4061,7 +4268,8 @@ class _Fn:
         if v is not None:
             fn = "tpa_str_opt_list_remove" if self.types.get(s.array) is Type.STR_OPT_LIST else (
                 "tpa_dict_list_remove" if found[1] == "dict" else self.lop(found[1], "remove"))
-            self.emit(f"if ({fn}({found[0]}, {v})) {self.fail()}")
+            with self.lguard(s.array):              # tier T1c
+                self.emit(f"if ({fn}({found[0]}, {v})) {self.fail()}")
 
     def index_c(self, e: ir.Expr, convert: str = "tpa_int_to_ssize") -> str:
         """An int argument of insert / pop (a Py_ssize_t parameter: OverflowError outside it) or a repeat count
@@ -4083,7 +4291,12 @@ class _Fn:
         if self.types.get(e.array) in ir.LIST_LISTS:              # tier S2c: the row's reference moves out
             ct = ROWS_C[self.types[e.array]][0]
             p = self.tmp("void *", "NULL")
-            self.emit(f"if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &{p})) {self.fail()}")
+            if self.g.threaded:
+                # T1c: the row of the last pop moved to the name it is bound to; pop() releases what its out slot holds,
+                # so the slot starts empty (the same double release without threads is S2c's: reported, its C kept)
+                self.emit(f"{p} = NULL;")
+            with self.lguard(e.array):              # tier T1c
+                self.emit(f"if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &{p})) {self.fail()}")
             if self.types[e.array] in (Type.STR_LIST_LIST, Type.STR_OPT_LIST_LIST):         # a list[str] row: held by a slot, retained by a name
                 t = self.lslot()
                 self.emit(f"{t} = ({ct} *){p};")
@@ -4101,7 +4314,8 @@ class _Fn:
             t = self.dslot()
             self.emit("{")
             self.emit("    void *tpa_v_ = NULL;")
-            self.emit(f"    if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &tpa_v_)) {self.fail()}")
+            with self.lguard(e.array):              # tier T1c
+                self.emit(f"    if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &tpa_v_)) {self.fail()}")
             self.emit(f"    {t} = (tpa_dict *)tpa_v_;")
             self.emit("}")
             return t
@@ -4111,7 +4325,8 @@ class _Fn:
             t = self.oslot(cls)
             self.emit("{")
             self.emit("    void *tpa_v_ = NULL;")
-            self.emit(f"    if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &tpa_v_)) {self.fail()}")
+            with self.lguard(e.array):              # tier T1c
+                self.emit(f"    if (tpa_obj_list_pop({found[0]}, {has}, {idx}, &tpa_v_)) {self.fail()}")
             self.emit(f"    tpa_cls_{mangle(cls)}_release({t}); {t} = ({self.g.cls_ptr(cls).strip()})tpa_v_;")
             self.emit("}")
             return t
@@ -4121,7 +4336,8 @@ class _Fn:
             self.g.shared_ops.add((kind, "pop"))
             self.emit(f"if (tpa_s_{kind}_pop({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
             return t
-        self.emit(f"if ({self.lop(kind, 'pop')}({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
+        with self.lguard(e.array):                  # tier T1c
+            self.emit(f"if ({self.lop(kind, 'pop')}({found[0]}, {has}, {idx}, &{t})) {self.fail()}")
         return t
 
     def list_make_into(self, e: ir.Expr, names: tuple[str, ...], call: str) -> str:
@@ -4132,7 +4348,8 @@ class _Fn:
             return "NULL"
         kinds = {x[1] for x in found}                                   # type: ignore[index]
         if e.type in STR_LISTS:
-            return self.lpstr(call.format(*[x[0] for x in found], fn=self.lop("str", "")) )   # type: ignore[index]
+            with self.lguard(*names):               # tier T1c
+                return self.lpstr(call.format(*[x[0] for x in found], fn=self.lop("str", "")) )   # type: ignore[index]
         dst = self.bind_kind
         if dst is None:
             return self.bad("aot/type", "list", "a list is made where no list name receives it")
@@ -4141,7 +4358,8 @@ class _Fn:
                             "list classification did not merge them)")
         out = self.list_tmp(dst)
         text = call.format(*[x[0] for x in found], fn=self.lop(dst, "")).replace("@", "&" + out)  # type: ignore[index]
-        self.emit(f"if ({text}) {self.fail()}")
+        with self.lguard(*names):                   # tier T1c: the source lists, in order
+            self.emit(f"if ({text}) {self.fail()}")
         return out
 
     def ev_ListConcat(self, e: ir.ListConcat) -> str:
@@ -4166,12 +4384,22 @@ class _Fn:
         if self.types.get(e.left) in ir.LIST_LISTS:               # tier S2c: rows compared by value, in turn
             op = ["EQ", "NE", "LT", "LE", "GT", "GE"].index(e.op.name)
             cmp = ROWS_C[self.types[e.left]][2]
+            if self.g.threaded and (self.shared_name(e.left) or self.shared_name(e.right)):
+                t = self.tmp("int")                 # tier T1c: both lists under their locks, in order
+                with self.lguard(e.left, e.right):
+                    self.emit(f"{t} = tpa_rows_cmp(v_{mangle(e.left)}, v_{mangle(e.right)}, {op}, tpa__row_cmp_{cmp});")
+                return t
             return f"tpa_rows_cmp(v_{mangle(e.left)}, v_{mangle(e.right)}, {op}, tpa__row_cmp_{cmp})"
         a = self.grow_list(e.left, "a comparison")
         b = self.grow_list(e.right, "a comparison")
         if a is None or b is None:
             return "0"
         if a[1] == b[1] == "dict" and e.op.name in ("EQ", "NE"):   # #443 S2: the dicts by value, identity first
+            if self.g.threaded and (self.shared_name(e.left) or self.shared_name(e.right)):
+                t = self.tmp("int")                 # tier T1c
+                with self.lguard(e.left, e.right):
+                    self.emit(f"{t} = tpa_dict_list_cmp({a[0]}, {b[0]}, {0 if e.op.name == 'EQ' else 1});")
+                return t
             return f"tpa_dict_list_cmp({a[0]}, {b[0]}, {0 if e.op.name == 'EQ' else 1})"
         if a[1] != b[1] or a[1] not in ("i64", "int", "str"):
             self.bad("aot/type", e.left, f"`{e.left}` and `{e.right}` are lists of two kinds (the list classification "
@@ -4180,14 +4408,16 @@ class _Fn:
         op = ["EQ", "NE", "LT", "LE", "GT", "GE"].index(e.op.name)
         t = self.tmp("int")
         fn = "tpa_str_opt_list_cmp" if self.types.get(e.left) is Type.STR_OPT_LIST else self.lop(a[1], "cmp")
-        self.emit(f"if (({t} = {fn}({a[0]}, {b[0]}, {op})) < 0) {self.fail()}")
+        with self.lguard(e.left, e.right):          # tier T1c: both lists, in order
+            self.emit(f"if (({t} = {fn}({a[0]}, {b[0]}, {op})) < 0) {self.fail()}")
         return t
 
     def ev_ListStr(self, e: ir.ListStr) -> str:
         """repr of a list[float] / list[int], a new str held by a slot (borrowed by the expression that reads it)."""
         if self.types.get(e.array) in ir.LIST_LISTS:                    # tier S2c: `[[1, 2], [3]]`
             self.g.uses_str = self.g.uses_dict = True
-            return self.pstr(f"tpa_rows_repr(v_{mangle(e.array)}, tpa__row_repr_{ROWS_C[self.types[e.array]][2]}, @)")
+            with self.lguard(e.array):              # tier T1c
+                return self.pstr(f"tpa_rows_repr(v_{mangle(e.array)}, tpa__row_repr_{ROWS_C[self.types[e.array]][2]}, @)")
         found = self.list_of(e.array, "str()")
         if found is None:
             return "NULL"
@@ -4201,22 +4431,26 @@ class _Fn:
             self.emit(f"if (tpa_s_{shared}_copy({found[0]}, &{c})) {self.fail()}")
             found = (c, found[1])
         if self.types.get(e.array) is Type.BOOL_ARRAY:
-            return self.pstr(f"tpa_bool_list_repr({found[0]}, @)")     # tier S2c: True / False
-        if self.types.get(e.array) is Type.BYTES_LIST:
-            return self.pstr(f"tpa_bytes_list_repr({found[0]}, @)")    # #443 S2: b'...' items
-        return self.pstr(f"{lfn(self.kind(e.array), 'list_repr') if self.kind(e.array) != 'int' else 'tpa_int_list_repr'}"
-                         f"({found[0]}, @)")
+            fn = "tpa_bool_list_repr"                                   # tier S2c: True / False
+        elif self.types.get(e.array) is Type.BYTES_LIST:
+            fn = "tpa_bytes_list_repr"                                  # #443 S2: b'...' items
+        else:
+            fn = lfn(self.kind(e.array), 'list_repr') if self.kind(e.array) != 'int' else 'tpa_int_list_repr'
+        with self.guard(None if shared else self.lk_list(e.array)):    # tier T1c: a fixed-length big-capable or str list
+            return self.pstr(f"{fn}({found[0]}, @)")
 
     def ev_ListSearch(self, e: ir.ListSearch) -> str:
         if self.types.get(e.array) in ir.LIST_LISTS:              # tier S2c: rows compared by value
             lst, row = f"v_{mangle(e.array)}", self.list_item_c(e.value, e.array)
             cmp = f"tpa__row_cmp_{ROWS_C[self.types[e.array]][2]}"
-            if e.op == "count":
-                return f"tpa_rows_count({lst}, {row}, {cmp})"
-            if e.op == "in":
-                return f"tpa_rows_contains({lst}, {row}, {cmp})"
+            if e.op in ("count", "in"):
+                t = self.tmp("int64_t")
+                with self.lguard(e.array):          # tier T1c
+                    self.emit(f"{t} = tpa_rows_{'count' if e.op == 'count' else 'contains'}({lst}, {row}, {cmp});")
+                return t
             t = self.tmp("int64_t")
-            self.emit(f"if (tpa_rows_index({lst}, {row}, {cmp}, &{t})) {self.fail()}")
+            with self.lguard(e.array):
+                self.emit(f"if (tpa_rows_index({lst}, {row}, {cmp}, &{t})) {self.fail()}")
             return t
         found = self.grow_list(e.array, f"list.{e.op}")
         if found is None:
@@ -4228,12 +4462,18 @@ class _Fn:
         op = (lambda m: f"tpa_str_opt_list_{m}") if self.types.get(e.array) is Type.STR_OPT_LIST else (
             (lambda m: f"tpa_dict_list_{m}") if kind == "dict" else     # #443 S2: dicts by value, identity first
             lambda m: self.lop(kind, m))                         # tier S2a: None items compare as None
+        if e.op in ("count", "in") and self.lk_list(e.array) is not None:
+            t = self.tmp("int64_t")                 # tier T1c: under the list's lock
+            with self.lguard(e.array):
+                self.emit(f"{t} = {op('count' if e.op == 'count' else 'contains')}({found[0]}, {v});")
+            return t
         if e.op == "count":
             return f"{op('count')}({found[0]}, {v})"
         if e.op == "in":
             return f"{op('contains')}({found[0]}, {v})"
         t = self.tmp("int64_t")
-        self.emit(f"if ({op('index')}({found[0]}, {v}, &{t})) {self.fail()}")
+        with self.lguard(e.array):                  # tier T1c
+            self.emit(f"if ({op('index')}({found[0]}, {v}, &{t})) {self.fail()}")
         return t
 
     def st_ExprStmt(self, s: ir.ExprStmt) -> None:
@@ -4417,7 +4657,58 @@ class _Fn:
             self.block(s.orelse)
         self.emit("}")
 
+    def list_loop(self, s: ir.While) -> tuple[str, str] | None:
+        """Tier T1c: (list, index) when `s` is the lowering of `for v in xs` (`i = 0; while i < len(xs): v = xs[i]; ...`,
+        frontend `for_list`) over a list another thread may reach: its step reads the length and the item under the
+        list's lock in one call, as CPython's list iterator (a list shortened by another thread ends the loop, never an
+        IndexError)."""
+        c = s.cond
+        if not self.g.threaded or not isinstance(c, ir.Compare) or c.op is not ir.CompareKind.LT \
+                or not isinstance(c.left, ir.Local) or not s.body or not isinstance(s.body[0], ir.Assign):
+            return None
+        idx = c.left.name
+        if isinstance(c.right, ir.Len):
+            arr = c.right.array
+        elif isinstance(c.right, ir.StrListLen) and isinstance(c.right.value, ir.Local):
+            arr = c.right.value.name
+        else:
+            return None
+        v = s.body[0].value
+        if isinstance(v, (ir.Index, ir.ListRow)):
+            same = v.array == arr and isinstance(v.index, ir.Local) and v.index.name == idx
+        elif isinstance(v, ir.StrListIndex):
+            same = isinstance(v.value, ir.Local) and v.value.name == arr and isinstance(v.index, ir.Local) \
+                and v.index.name == idx
+        else:
+            same = False
+        if not same or not self.shared_name(arr):
+            return None
+        t = self.types.get(arr)
+        if t not in LIST and t not in STR_LISTS and t not in ir.LIST_LISTS:
+            return None
+        return arr, idx
+
+    def loop_step(self, arr: str, idx: str, out: str) -> None:
+        """The fused step of `list_loop`: `out` takes the item at `idx`, or the loop ends."""
+        kind = "str" if self.types.get(arr) in STR_LISTS else self.kind(arr)
+        self.g.shared_raw.add(kind)
+        self.g.shared_ops.add((kind, "next"))
+        self.g.uses_shared = True
+        self.loop_next = None
+        self.emit(f"if (!tpa_s_{kind}_next(v_{mangle(arr)}, v_{mangle(idx)}, &{out})) break;")
+
     def st_While(self, s: ir.While) -> None:
+        fused = self.list_loop(s)
+        if fused is not None:
+            self.emit("for (;;) {")
+            self.depth += 1
+            self.loop_prologue(s)
+            self.loop_next = fused
+            self.stmts(s.body)
+            self.loop_next = None
+            self.depth -= 1
+            self.emit("}")
+            return
         c, pre = self.capture(lambda: self.ev(s.cond))
         if not pre:
             self.emit(f"while ({_unwrap(c)}) {{")

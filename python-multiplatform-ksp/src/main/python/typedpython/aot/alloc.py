@@ -513,7 +513,8 @@ def _has_list_field(ca: ClassAnalysis, cls: str) -> bool:
     """Tier S2a: `cls` has a list[C] field, or (tier S2b) a dict field: such an object is always a heap object, not
     virtual, not region (the container changes without a field store)."""
     decl = ca.classes.get(cls)
-    return decl is not None and any(fd.type in (ir.Type.OBJ_LIST, ir.Type.DICT) for fd in decl.field_decls)
+    return decl is not None and any(fd.type in (ir.Type.OBJ_LIST, ir.Type.DICT, *ir.LIST_LISTS)     # (#443 T1c: rows)
+                                    for fd in decl.field_decls)
 
 
 def _stmt_exprs(s: ir.Stmt) -> list[ir.Expr]:
