@@ -290,7 +290,8 @@ def test_dict_of_dicts(tmp_path: Path):
 
 
 def test_dict_iteration_against_a_mutating_thread(tmp_path: Path):
-    """A loop over a dict that another thread grows ends normally or with CPython's RuntimeError, never anything else."""
+    """A loop over a dict that another thread grows ends normally or with one of CPython's RuntimeErrors (3.15t gives "keys
+    changed" too when the size it sees matches), never anything else."""
     outcome_lines(tmp_path, """
         def grow(d: dict[int, int], go: threading.Event) -> None:
             go.wait()
@@ -322,7 +323,8 @@ def test_dict_iteration_against_a_mutating_thread(tmp_path: Path):
             a.join()
             b.join()
             print("len", len(d))
-    """, lambda line: line in ("done", "err dictionary changed size during iteration", "len 2050"))
+    """, lambda line: line in ("done", "err dictionary changed size during iteration",
+                               "err dictionary keys changed during iteration", "len 2050"))
 
 
 def test_dict_racy_read_modify_write_is_bounded(tmp_path: Path):
