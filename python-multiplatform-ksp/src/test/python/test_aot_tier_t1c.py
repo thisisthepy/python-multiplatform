@@ -99,7 +99,8 @@ def test_event_from_import_field_and_slot(tmp_path: Path):
 
         def opener(g: Gate) -> None:
             g.n = 7
-            g.ev.set()
+            ev = g.ev                   # (a method of a field is called through a name in the AOT mode)
+            ev.set()
             ready.set()
 
 
@@ -107,12 +108,13 @@ def test_event_from_import_field_and_slot(tmp_path: Path):
             g = Gate()
             t = threading.Thread(target=opener, args=(g,))
             t.start()
-            g.ev.wait()
+            ev = g.ev
+            ev.wait()
             ready.wait()
-            print(g.n, g.ev.is_set(), ready.is_set())
+            print(g.n, ev.is_set(), ready.is_set())
             t.join()
-            g.ev.clear()
-            print(g.ev.is_set())
+            ev.clear()
+            print(ev.is_set())
     """, status=0)
 
 
@@ -278,11 +280,11 @@ def test_dict_of_dicts(tmp_path: Path):
             for t in ts:
                 t.join()
             keys: list[str] = []
-            for k in d:
-                keys.append(k)
+            for name in d:
+                keys.append(name)
             keys.sort()
-            for k in keys:
-                print(k, d[k])
+            for name in keys:
+                print(name, d[name])
             print(len(d))
     """, status=0)
 
@@ -365,8 +367,9 @@ def test_set_add_discard_from_threads(tmp_path: Path):
             for t in ts:
                 t.join()
             total = 0
-            for v in s:
-                total += v
+            for v in range(4000):           # (a loop over a set is aot/set-order in every AOT program)
+                if v in s:
+                    total += v
             print(len(s), total, 1001 in s, 1002 in s)
     """, status=0)
 
@@ -402,24 +405,27 @@ def test_set_operations_in_a_worker(tmp_path: Path):
     """, status=0)
 
 
-def test_set_iteration_against_a_mutating_thread(tmp_path: Path):
+def test_set_operation_against_a_mutating_thread_sees_one_state(tmp_path: Path):
+    """`s | e` while another thread adds to `s` reads `s` under its lock: the result is one state of `s` (the first m adds,
+    for some m), never a torn one. (A loop over a set is aot/set-order in every AOT program, so a set has no iterator
+    whose "Set changed size during iteration" could show here.)"""
     outcome_lines(tmp_path, """
         def grow(s: set[int], go: threading.Event) -> None:
             go.wait()
-            for j in range(2000):
+            for j in range(3000):
                 s.add(100 + j)
 
 
-        def walk(s: set[int], go: threading.Event) -> None:
-            n = 0
+        def snap(s: set[int], go: threading.Event) -> None:
+            e: set[int] = set()
+            bad = 0
             go.set()
-            try:
-                for _ in range(50):
-                    for k in s:
-                        n += 1
-                print("done")
-            except RuntimeError as e:
-                print("err", e)
+            for _ in range(40):
+                u = s | e
+                m = len(u) - 50
+                if m < 0 or (100 + m) in u or (m > 0 and (99 + m) not in u) or 49 not in u:
+                    bad += 1
+            print("bad", bad)
 
 
         def main() -> None:
@@ -428,13 +434,13 @@ def test_set_iteration_against_a_mutating_thread(tmp_path: Path):
                 s.add(i)
             go = threading.Event()
             a = threading.Thread(target=grow, args=(s, go))
-            b = threading.Thread(target=walk, args=(s, go))
+            b = threading.Thread(target=snap, args=(s, go))
             a.start()
             b.start()
             a.join()
             b.join()
             print("len", len(s))
-    """, lambda line: line in ("done", "err Set changed size during iteration", "len 2050"))
+    """, lambda line: line in ("bad 0", "len 3050"))
 
 
 # --- the long tail of a shared list ------------------------------------------------------------------------------------
@@ -749,30 +755,6 @@ def test_shared_list_of_dicts(tmp_path: Path):
 
 # --- what stays refused -----------------------------------------------------------------------------------------------
 
-def test_shared_del_class_is_still_refused(tmp_path: Path):
-    assert "aot/thread-share" in refused(tmp_path, """
-        class R:
-            v: int
-
-            def __init__(self, v: int) -> None:
-                self.v = v
-
-            def __del__(self) -> None:
-                print("bye")
-
-
-        def f(rs: list[R]) -> None:
-            pass
-
-
-        def main() -> None:
-            rs: list[R] = [R(1)]
-            t = threading.Thread(target=f, args=(rs,))
-            t.start()
-            t.join()
-    """)
-
-
 # --- the lint of the deadlock rules L1 to L3 ---------------------------------------------------------------------------
 
 _RUNTIME = Path(aot.__file__).resolve().parent.parent / "runtime"
@@ -853,7 +835,7 @@ def test_lint_the_generated_helpers(tmp_path: Path):
             t = threading.Thread(target=work, args=(xs, d, s, names))
             t.start()
             t.join()
-            print(xs, d, s, names)
+            print(xs, d, len(s), names)
     """) + MAIN)
     text = aot.generate(src)
     regions = _lock_regions(text)

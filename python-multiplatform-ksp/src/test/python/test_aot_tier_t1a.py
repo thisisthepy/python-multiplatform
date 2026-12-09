@@ -816,9 +816,11 @@ THREAD_SHARE = [
     # (T1b: a named list, a named instance, a call result and an instance holding a list are shared objects; T1c: dicts,
     # sets and lists of instances too, see test_aot_tier_t1c.py; what stays refused is an object whose destructor would run
     # on whichever thread drops it last)
-    ("del_class", "class R:\n    v: int\n\n    def __init__(self, v: int) -> None:\n        self.v = v\n\n"
-                  "    def __del__(self) -> None:\n        print(1)\n\n\ndef f(r: R) -> None:\n    pass\n\n\n"
-                  "def main() -> None:\n    r = R(1)\n    t = threading.Thread(target=f, args=(r,))\n    t.start()\n"),
+    # (T1c: every container kind has its lock; a list of tuples, held as one list per element position, stays in one
+    # thread; a class with `__del__` is not compiled at all, aot/front-end)
+    ("list_of_tuples", "def f(ps: list[tuple[int, str]]) -> None:\n    pass\n\n\ndef main() -> None:\n"
+                       "    ps: list[tuple[int, str]] = [(1, 'a')]\n    t = threading.Thread(target=f, args=(ps,))\n"
+                       "    t.start()\n"),
 ]
 
 
