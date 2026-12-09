@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import resource
 import subprocess
 import sys
 from pathlib import Path
@@ -1035,10 +1034,12 @@ def test_chain_of_a_million_runs_in_constant_c_stack(tmp_path: Path):
     exe = aot.build(src, tmp_path / "chain_bin")
 
     def small_stack() -> None:
+        import resource                               # (POSIX only)
         resource.setrlimit(resource.RLIMIT_STACK, (256 * 1024, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
-    if os.environ.get("TP_SANITIZE") == "1":
-        small_stack = None                            # (ASan needs its own stack room)
+    if os.environ.get("TP_SANITIZE") == "1" or sys.platform == "win32":
+        small_stack = None                            # (ASan needs its own stack room; Windows has no rlimit and no
+                                                      # preexec_fn, and its main thread keeps the 1 MB default stack)
     nat = subprocess.run([str(exe)], capture_output=True, env=_env(), preexec_fn=small_stack)
     py = subprocess.run([sys.executable, str(src)], capture_output=True)
     assert_same(nat, py, "chain_1m")

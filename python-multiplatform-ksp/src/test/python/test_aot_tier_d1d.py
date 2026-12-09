@@ -427,7 +427,7 @@ LIB_CALLS = {
 CHILD_LIB = '''
 import ctypes, os, sys
 lib = ctypes.CDLL(sys.argv[1])
-libc = ctypes.CDLL(None)
+libc = ctypes.CDLL(None) if sys.platform != "win32" else None
 lib.kit_init.restype = ctypes.c_int
 assert lib.kit_init() == 0
 last = lib.kit_last_error
@@ -439,7 +439,8 @@ f.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)]
 for n in map(int, sys.argv[2:]):
     out = ctypes.c_int64()
     rc = f(n, ctypes.byref(out))
-    libc.fflush(None)
+    if libc is not None:
+        libc.fflush(None)   # (Windows: `cl /LD` links the C runtime statically, so the DLL's stdout is its own; see same_output)
     if rc == 0:
         msg = f"ret {out.value}"
         c, m = ctypes.c_char_p(), ctypes.c_char_p()
@@ -478,11 +479,27 @@ def lib_run(tmp_path: Path, name: str, defines: tuple[str, ...] = ()):
     return nat, py, tmp_path / "kit.c"
 
 
+def same_output(nat: bytes, py: bytes) -> bool:
+    """The library child's standard output against CPython's. On Windows the DLL (`cl /LD`) carries its own static C
+    runtime, whose stdout buffer the host cannot flush, so its lines reach the pipe when it unloads: there the library's
+    lines and the host's `ret` / `err` lines are each compared in order, not their interleaving (Linux and macOS compare
+    the whole stream, where the host flushes the shared libc after every call)."""
+    if sys.platform != "win32":
+        return nat == py
+
+    def split(raw: bytes) -> tuple[list[bytes], list[bytes]]:
+        lines = raw.replace(b"\r\n", b"\n").split(b"\n")
+        host = [x for x in lines if x.startswith((b"ret ", b"err "))]
+        return host, [x for x in lines if x and not x.startswith((b"ret ", b"err "))]
+
+    return split(nat) == split(py)
+
+
 @pytest.mark.parametrize("name", list(LIB_SOURCES))
 def test_library_instances_die_inside_the_exported_call(tmp_path: Path, name: str):
     nat, py, _ = lib_run(tmp_path, name)
     assert nat.returncode == 0, nat.stderr[-800:]
-    assert nat.stdout == py.stdout, (name, nat.stdout, py.stdout)
+    assert same_output(nat.stdout, py.stdout), (name, nat.stdout, py.stdout)
     assert _last(nat.stderr) == _last(py.stderr), (name, nat.stderr[-400:], py.stderr[-400:])
 
 
