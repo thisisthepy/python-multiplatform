@@ -13,7 +13,13 @@ class NoFollowDeleteTest {
         Files.createTempDirectory(File("build").apply { mkdirs() }.absoluteFile.toPath(), "nofollow").toFile()
 
     @Test
-    fun aLinkToAnOutsideDirectoryIsRemovedButItsTargetSurvives() {
+    fun aLinkToAnOutsideDirectoryIsRemovedButItsTargetSurvives() = linkScenario(::deleteWithoutFollowingLinks)
+
+    /** #606: the java.io.File walk that Android API 24 and 25 use, where java.nio.file is missing. */
+    @Test
+    fun theLegacyWalkAlsoLeavesALinkTargetAlone() = linkScenario(::deleteWithoutFollowingLinksLegacy)
+
+    private fun linkScenario(delete: (File) -> Unit) {
         val work = scratch()
         try {
             val outside = File(work, "outside").apply { mkdirs() }
@@ -23,7 +29,7 @@ class NoFollowDeleteTest {
             Files.createSymbolicLink(File(victim, "escape").toPath(), outside.toPath())
             Files.createSymbolicLink(File(victim, "dangling").toPath(), File(work, "nowhere").toPath())
 
-            deleteWithoutFollowingLinks(victim)
+            delete(victim)
 
             assertFalse(victim.exists(), "the directory itself should be gone")
             assertTrue(keep.isFile, "the link was followed: its target's content was deleted")
@@ -35,5 +41,6 @@ class NoFollowDeleteTest {
     @Test
     fun aMissingPathIsNotAnError() {
         deleteWithoutFollowingLinks(File(scratch(), "absent"))
+        deleteWithoutFollowingLinksLegacy(File(scratch(), "absent"))
     }
 }
