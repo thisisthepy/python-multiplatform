@@ -181,18 +181,21 @@ class _Sites(ast.NodeTransformer):
         self.d = d
         self.hidden = 0
         self.pre: list[ast.stmt] = []                   # statements to run before the one being visited
+        self.post: list[ast.stmt] = []                  # ... and after it
 
     def visit(self, node: ast.AST):
         if not isinstance(node, ast.stmt):
             return super().visit(node)
         saved, self.pre = self.pre, []
+        saved_post, self.post = self.post, []
         try:
             got = super().visit(node)
-            if self.pre:
-                got = [*self.pre, *(got if isinstance(got, list) else [got])]
+            if self.pre or self.post:
+                got = [*self.pre, *(got if isinstance(got, list) else [got]), *self.post]
             return got
         finally:
             self.pre = saved
+            self.post = saved_post
 
     def visit_With(self, node: ast.With):
         """T1b: `with lock:` is `_l = lock; _l.acquire(); try: body finally: _l.release()` (4.4.1; CPython's `Lock.__enter__`
@@ -264,6 +267,7 @@ class _Sites(ast.NodeTransformer):
         if kind == "Thread":
             node = self.generic_visit(node)             # type: ignore[assignment]
             d.pre = self.pre
+            d.post = self.post
             return d.thread_site(node)                  # type: ignore[arg-type]
         node = self.generic_visit(node)                 # type: ignore[assignment]
         f = node.func                                   # type: ignore[attr-defined]
@@ -324,6 +328,10 @@ class _Desugar:
                             self.user_members.add(n.attr)
         self.defs: list[ast.stmt] = []
         self.pre: list[ast.stmt] = []
+        self.post: list[ast.stmt] = []
+        # PR-D1 with T1: the classes whose instances hold, or may hold, an object with a finalizer
+        from typedpython.aotcheck import finalizer_classes          # (aotcheck imports frontend, which imports this module)
+        self.finalizers = finalizer_classes(tree.body)
         self.with_count = 0
         self.event_used = False                          # T1c: the program names threading.Event
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
@@ -583,6 +591,12 @@ class _Desugar:
                 self.pre.append(_at_loc(ast.AnnAssign(target=ast.Name(id=h, ctx=ast.Store()), annotation=copy.deepcopy(a),
                                                       value=e, simple=1), node))
                 held.append(ast.Name(id=h, ctx=ast.Load()))
+                from typedpython.aotcheck import annotation_names
+                if annotation_names(a) & self.finalizers:
+                    # CPython holds the argument only in the Thread's `_args`, which `run` deletes when the target returns,
+                    # so the finalizer runs on the thread then; the hidden name must not keep it alive until it goes out of
+                    # scope (only for such a class, so the C of every other program is unchanged)
+                    self.post.append(_at_loc(ast.Delete(targets=[ast.Name(id=h, ctx=ast.Del())]), node))
             elts = held
         fields = "".join(f"    a{i}: {ast.unparse(a)}\n" for i, a in enumerate(anns))
         params = "".join(f", a{i}: {ast.unparse(a)}" for i, a in enumerate(anns))

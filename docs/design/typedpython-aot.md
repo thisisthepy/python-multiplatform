@@ -1672,8 +1672,14 @@ same helper if a stress test shows starvation).
   - *Releases under a lock (L2 deviation, as T1b's fields)*: an old element overwritten by a store, the items dropped by
     `clear` / `del` / a slice store and an old field value are released inside the critical section. The release runs
     only runtime code that takes no lock (a str, a list or dict of scalars and strs, an acyclic instance without
-    `__del__`); a class with `__del__` is not compiled at all in the AOT mode (aot/front-end), so no destructor can run
-    there.
+    `__del__`). With PR-D1 (acyclic `__del__`) a class with a finalizer compiles, so the batch that lands D1 with T1 keeps
+    this safe by refusing to share one: an instance of a class with `__del__`, or of a class whose fields may hold one, that
+    may be shared between threads (an argument, an element of a shared list, a field of a shared object) is
+    `aot/thread-share` naming the root, so no shared container or field ever drops such an object under its lock
+    (`test_aot_del_threads.py`). Inside one thread, and as a fresh Thread argument (a transfer), such an instance is
+    accepted: the hidden name T1a hoists the argument into is deleted right after the `Thread(...)` statement (only for such
+    a class, so every other program's C is unchanged), so the carrier holds the only reference, as CPython's `_args`, and
+    the finalizer runs on the thread when the target returns, before `join` returns.
   - *Lint (L1 to L3)*: `test_aot_tier_t1c.py` scans the runtime headers for every span from a container lock to its unlock
     and fails on a call of program code (`tpf_`), a program Lock or Event, a join, a condition wait, a sleep, a counted
     release or `free`; it checks that the two-lock functions order by address, and the same rules on the helpers the
