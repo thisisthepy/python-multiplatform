@@ -216,6 +216,49 @@ def _is_main_guard(node: ast.stmt) -> bool:
             and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value == "__main__")
 
 
+def annotation_names(node: ast.AST | None) -> set[str]:
+    """The names an annotation mentions, a string annotation (`"D | None"`) parsed."""
+    out: set[str] = set()
+    if node is None:
+        return out
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            try:
+                out |= annotation_names(ast.parse(n.value, mode="eval"))
+            except (SyntaxError, ValueError):
+                pass
+    return out
+
+
+def finalizer_classes(body: list[ast.stmt]) -> set[str]:
+    """PR-D1d: the classes of a module that define `__del__`, and the classes whose field annotations name one of them (the
+    share of DelSet a check can see before the analysis: an instance of one holds, or may hold, an object with a finalizer)."""
+    classes = [s for s in body if isinstance(s, ast.ClassDef)]
+    out = {c.name for c in classes if any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)}
+    grew = True
+    while grew:
+        grew = False
+        for c in classes:
+            if c.name in out:
+                continue
+            anns = set()
+            for x in c.body:
+                if isinstance(x, ast.AnnAssign):
+                    anns |= annotation_names(x.annotation)
+            if anns & out:
+                out.add(c.name)
+                grew = True
+    return out
+
+
+def makes_finalizable(expr: ast.AST | None, classes: set[str]) -> bool:
+    """PR-D1d: whether `expr` constructs an instance of one of `classes` (`finalizer_classes`)."""
+    return expr is not None and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in classes
+                                    for n in ast.walk(expr))
+
+
 def _targets_names(node: ast.expr) -> list[str]:
     if isinstance(node, ast.Name):
         return [node.id]
@@ -293,6 +336,7 @@ class _Pass(ast.NodeVisitor):
         # tier S3d: user exception classes become plain classes (`aotexc.desugar`); the refusals are reported by `run`
         self.exc_refusals = aotexc.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
         self.bound = _module_bound(module.tree)
+        self.finalizers = finalizer_classes(module.tree.body) if isinstance(module.tree, ast.Module) else set()
         self.func: str | None = None
         self.depth = 0                      # enclosing defs
         self.locals: set[str] = set()
@@ -350,7 +394,19 @@ class _Pass(ast.NodeVisitor):
             self.module_statement(s)
         return self.findings
 
+    def del_global(self, name: str, node: ast.AST, what: str) -> None:
+        """PR-D1d: CPython releases a module global, a default value or a class attribute at interpreter shutdown, in no
+        defined order, so one that holds an instance of a class with a finalizer has no defined `__del__` point."""
+        self.error("aot/del-global", name, node, f"{what} holds an instance of a class with `__del__`: CPython finalises "
+                   "it at interpreter shutdown in no defined order")
+
     def module_statement(self, s: ast.stmt) -> None:
+        if (isinstance(s, (ast.Assign, ast.AnnAssign)) and makes_finalizable(s.value, self.finalizers)
+                and all(isinstance(t, ast.Name) for t in (s.targets if isinstance(s, ast.Assign) else [s.target]))):
+            for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                assert isinstance(t, ast.Name)
+                self.del_global(t.id, s, f"the module global `{t.id}`")
+            return
         if isinstance(s, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self.visit(s)
         elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
@@ -438,6 +494,8 @@ class _Pass(ast.NodeVisitor):
         self.locals = self.locals | _scope_names(node)
         self.depth += 1
         for d in a.defaults + [d for d in a.kw_defaults if d is not None]:
+            if makes_finalizable(d, self.finalizers):
+                self.del_global(node.name, d, f"a default value of `{node.name}`")
             self.visit(d)
         for s in node.body:
             self.visit(s)
@@ -465,6 +523,8 @@ class _Pass(ast.NodeVisitor):
             self.func = node.name
             self.kinds = {}
         for s in node.body:
+            if isinstance(s, (ast.Assign, ast.AnnAssign)) and makes_finalizable(s.value, self.finalizers):
+                self.del_global(node.name, s, f"a class attribute of `{node.name}`")
             self.visit(s)
         self.func, self.locals, self.kinds = saved
 

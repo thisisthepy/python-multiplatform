@@ -994,6 +994,10 @@ class _Fn:
         self.catch_hdepth: list[int] = []
         self.scope_hdepth: list[int] = []
         self.fgv: str | None = None              # the frame group a catching frame shares with the exception it caught
+        # PR-D1d: the entry's top-level statements, each with whether it can fail (the shutdown check of its globals)
+        self.top: list[tuple[ir.Stmt, int | None, bool]] = []
+        self.fails = 0
+        self.nest = 0                            # the statements being emitted around the current one
         self.assigned: set[str] = assigned_names(f)
         self.regions = g.alloc_plan.fn_regions(f.name)      # PR-O2b: class -> its region in this function
         self.borrowed_locals: set[str] = self._find_borrowed_locals(f)
@@ -2340,6 +2344,7 @@ class _Fn:
         return True
 
     def fail(self) -> str:
+        self.fails += 1
         pre = ""
         if self.g.del_set:
             # PR-D1b: the temporaries on the value stack are released first (before any handler runs), newest first;
@@ -3563,14 +3568,22 @@ class _Fn:
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
             return
         mark = len(self.dslots)
-        if isinstance(s, _LOOPS):
-            self.push_scope("loop", None)
-            try:
+        fails = self.fails
+        top, cur = self.nest == 0, self.cur
+        self.nest += 1
+        try:
+            if isinstance(s, _LOOPS):
+                self.push_scope("loop", None)
+                try:
+                    m(s)
+                finally:
+                    self.pop_scope()
+            else:
                 m(s)
-            finally:
-                self.pop_scope()
-        else:
-            m(s)
+        finally:
+            self.nest -= 1
+        if top and self.f.name == MAIN and self.g.del_set:
+            self.top.append((s, cur, self.fails > fails))
         if len(self.dslots) > mark:
             if isinstance(s, (ir.If, ir.Try, *_LOOPS)):
                 self.bad("aot/del-shape", "instance", "a temporary instance of a class with a finalizer is held by a "
@@ -5115,6 +5128,49 @@ class _Fn:
         tail = ["tp_cleanup:"] if self.cleanup_used else []
         return [self.g.signature(f), "{", "    int rc = 0;", *decls, *self.lines, *tail, *del_rel, *releases, "    return rc;", "}"]
 
+    def main_globals_unbound(self, names: list[str]) -> bool:
+        """PR-D1d: the shutdown rule (design 6.3.4, rule 9). A name of the entry's main guard is a module global, and CPython
+        releases the globals still bound at the end at interpreter shutdown, in no defined order. So each global that holds
+        an instance of a class in DelSet (or a list of them) must be unbound, by a top-level `del NAME` or `NAME = None`,
+        after the last statement that binds it; and where the entry can fail (an uncaught exception or `sys.exit` releases
+        the frames it kept first, then the globals) at most one may be bound. True when the rule holds (else the findings
+        are `aot/del-global`)."""
+        want = set(names)
+        bound: dict[str, int | None] = {}            # bound global -> the statement that last bound it
+        ok = True
+
+        def unbinds(n: ir.Stmt) -> bool:
+            return n.unbind or (isinstance(n.value, ir.Const) and n.value.value is None)    # type: ignore[attr-defined]
+        for s, cur, can_fail in self.top:
+            inside: dict[str, int | None] = {}
+            if isinstance(s, ir.Assign):
+                pass
+            else:
+                for n in rep_mod.walk(s):
+                    if isinstance(n, ir.Assign) and n.target in want and not unbinds(n):
+                        inside[n.target] = cur
+            alive = set(bound) | set(inside)
+            if can_fail and len(alive) > 1 and ok:
+                self.cur = cur
+                shown = ", ".join(f"`{x}`" for x in sorted(alive))
+                self.bad("aot/del-global", sorted(alive)[0], f"the module globals {shown} hold instances of a class with a "
+                         "finalizer while this statement can fail: an uncaught exception or `sys.exit` would leave both to "
+                         "interpreter shutdown, which finalises them in no defined order (unbind one first)")
+                ok = False
+            if isinstance(s, ir.Assign) and s.target in want:
+                if unbinds(s):
+                    bound.pop(s.target, None)
+                else:
+                    bound[s.target] = cur
+            bound.update(inside)
+        for name, cur in bound.items():
+            self.cur = cur
+            self.bad("aot/del-global", name, f"the module global `{name}` holds an instance of a class with a finalizer "
+                     "at the end of the main guard, where CPython finalises it at interpreter shutdown in no defined "
+                     f"order: unbind it with a top-level `del {name}` (or `{name} = None`) after its last binding")
+            ok = False
+        return ok
+
     def del_releases(self) -> list[str]:
         """PR-D1a: the release of the names that hold a DelSet instance at function exit: the last name first and the
         parameters last, the reverse of CPython's `co_varnames` (read from CPython itself, `delplan`)."""
@@ -5125,11 +5181,11 @@ class _Fn:
         if not names:
             return []
         if f.name == MAIN:
-            self.bad("aot/del-global", names[0][0], f"`{names[0][0]}` holds an instance of a class with a finalizer in the "
-                     "main guard, where it is a module global: CPython finalises globals at shutdown in no defined order "
-                     "(wrap the code in a `main()` function)")
-            return []
-        order = self.g.del_slots(f)
+            if not self.main_globals_unbound([n for n, _ in names]):
+                return []
+            order = [n for n, _ in names]        # (at most one is bound where the entry can fail: the order is moot)
+        else:
+            order = self.g.del_slots(f)
         missing = [n for n, _ in names if order is None or n not in order]
         if missing:
             node = self.g.bodies.get(f.name)
@@ -5147,6 +5203,8 @@ class _Fn:
             return []
         names.sort(key=lambda x: -order.index(x[0]))                       # type: ignore[union-attr]
         normal = [f"        {self.drel(c)}(v_{mangle(n)});" for n, c in names]
+        if f.name == MAIN:
+            normal = []           # PR-D1d: `main_globals_unbound` proved every global unbound at the end; nothing is left
         if self.fgv is not None:
             normal.append(f"        tpa_fgroup_release({self.fgv}); {self.fgv} = NULL;")
         if not self.cleanup_used:
@@ -5328,10 +5386,6 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
     reachable = dataclasses.replace(module, functions=tuple(f for f in module.functions if f.name in names))
     g = _Gen(reachable, program, strict_int)
     g.library = True                    # ABI version 5: a list of str's keyed sort goes through its pin
-    if g.del_set:                       # PR-D1d is not built: a class with a finalizer in a library
-        g.findings.append(Finding(program.rel, 1, "error", None, "aot/del-library", sorted(g.del_set)[0],
-                                  f"class `{sorted(g.del_set)[0]}` has a finalizer, which `aot-lib` does not support yet (D1d)",
-                                  None))
     if any(c.is_exc for c in module.classes):
         g.uses_str = True               # tier S3d: the hidden `text` field of an exception object is a str
     bodies: list[list[str]] = []

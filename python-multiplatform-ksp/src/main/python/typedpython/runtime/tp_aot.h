@@ -4207,6 +4207,20 @@ static void tpa_keep_free_uncaught(void)
     }
 }
 
+#if defined(TPA_LIBRARY)
+/* PR-D1d (#443, design 6.3.4): an exported call that fails hands the exception to a caller that holds no traceback, so the
+ * frames the exception kept die before the call returns (in CPython the caller's handler ends with them; their `__del__`
+ * runs on the calling thread, inside the downcall). The record's class and message stay for `last_error`: a `__del__` that
+ * runs here saves and restores them, and an error that leaves it goes to standard error (rule (A)). */
+static void tpa_lib_drop_keep(void) TPA_UNUSED;
+static void tpa_lib_drop_keep(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    tpa_exc.keep = NULL;
+    tpa_keep_free(k);
+}
+#endif
+
 /* The objects of a region of one type: `TPA_REGION_FOREACH(T, obj, region) { ... }` runs the statement for every
  * object the region holds, in allocation order inside a chunk (the chunks newest first). The generated
  * `tpa_reg_<F>__<C>_drop` uses it to release the owned heap references of every object before a free or a reset. */

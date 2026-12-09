@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from typedpython import aotexc, frontend
-from typedpython.aotcheck import Finding
+from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
 MATH_FUNCTIONS = {
@@ -1391,6 +1391,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     has_time = False
     main_guards: list[ast.If] = []
     seen_names: dict[str, int] = {}
+    finalizers = finalizer_classes(tree.body)          # PR-D1d: what a default, a class attribute or a global may not hold
+
+    def del_defaults(fn: ast.FunctionDef, owner: str) -> None:
+        for d in fn.args.defaults + [d for d in fn.args.kw_defaults if d is not None]:
+            if makes_finalizable(d, finalizers):
+                rep.error(d, "aot/del-global", owner, f"a default value of `{owner}` holds an instance of a class with "
+                          "`__del__`: CPython finalises it at interpreter shutdown in no defined order")
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str) and i == 0:
             continue
@@ -1413,11 +1420,18 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                       "`from collections.abc import KeysView, ValuesView, ItemsView` are supported in the AOT mode")
         elif isinstance(s, ast.FunctionDef):
             program.functions.append(s)
+            del_defaults(s, s.name)
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
         elif isinstance(s, ast.ClassDef):
             program.classes.append(s)
+            for x in s.body:
+                if isinstance(x, ast.FunctionDef):
+                    del_defaults(x, f"{s.name}.{x.name}")
+                elif isinstance(x, (ast.Assign, ast.AnnAssign)) and makes_finalizable(x.value, finalizers):
+                    rep.error(x, "aot/del-global", s.name, f"a class attribute of `{s.name}` holds an instance of a class "
+                              "with `__del__`: CPython finalises it at interpreter shutdown in no defined order")
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
@@ -1443,10 +1457,7 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
             try:
                 _, v = frontend.aot_constant(s, program.consts)
             except ValueError as e:
-                v_node = s.value
-                if isinstance(v_node, ast.Call) and isinstance(v_node.func, ast.Name) and any(
-                        c.name == v_node.func.id and any(isinstance(x, ast.FunctionDef) and x.name == "__del__"
-                                                         for x in c.body) for c in program.classes):
+                if makes_finalizable(s.value, finalizers):
                     rep.error(s, "aot/del-global", name, f"the module global `{name}` holds an instance of a class with "
                               "`__del__`: CPython finalises globals at shutdown in no defined order")
                 else:

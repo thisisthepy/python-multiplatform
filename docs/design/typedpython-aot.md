@@ -1854,8 +1854,8 @@ where it differs from the design above. Every choice marked "recommended" there 
   region, `heap-rc (del)`), elision off, owned parameters, release at the points of rules 1 to 5, the explicit work stack
   (`tpa_del_drop`, `tp_aot.h`), `rc` 1 around the call with the pending record saved and restored, rule (A) for an exception that
   leaves `__del__`, frame groups, the keep record with the context chain, handler and `finally` scopes, `sys.exit` as a
-  SystemExit that unwinds, `del x`. D1c (containers) and D1d (library, shutdown) are refused: `aot/del-container`,
-  `aot/del-library`, `aot/del-global`.
+  SystemExit that unwinds, `del x`. D1c (containers) and D1d (library, shutdown) were refused in D1a and D1b:
+  `aot/del-container`, `aot/del-library`, `aot/del-global` (D1d replaced the last two, below).
 - *Slot order* comes from `compile()` of the function in CPython itself (`aot/delplan.py`); a name that is not one of its
   `co_varnames` is `aot/del-slot-order`.
 - *Release points.* A temporary holding an instance is moved into its consumer (call argument, constructor argument, binding,
@@ -1869,7 +1869,7 @@ where it differs from the design above. Every choice marked "recommended" there 
 - *`del x`* (open decision 3 asked only for module globals): a front end addition for a local or parameter that holds an
   instance (`ir.Assign.unbind`). Accepted only outside loops and `try`, and only if the name is not read again later in the
   function (`aot/del-statement`); CPython would raise UnboundLocalError. A global is still `aot/del-global` (a module global
-  holding an instance, or an instance in the main guard), with no top-level `del NAME` escape yet (D1d).
+  holding an instance, or an instance in the main guard), with no top-level `del NAME` escape yet (D1d added it, below).
 - *Frame groups.* A failing function moves its DelSet slots, in release order (last slot first, parameters last), into a group on
   the pending exception's keep record (`tpa_exc.keep`). A handler (with or without `as`) takes the record, so the frames live to
   the end of the handler; a function that catches shares one group with the exception it caught (`fgv`), so a frame that fails
@@ -1886,6 +1886,31 @@ where it differs from the design above. Every choice marked "recommended" there 
   `raise e` of an outer binding is not distinguished from a bare `raise` (the innermost handler's record is put back).
 - *Test switches.* `-DTPA_DEL_STATS` (constructions and finalizers of a class with `__del__`, printed at exit), `-DTPA_DEL_DEFER=n`
   (the deferral mutant), `-DTPA_FAIL_AT` as before.
+
+**D1d as built (agent proposal, not owner-confirmed; `test_aot_tier_d1d.py`).** Open decisions 3 and 9 were taken as
+recommended: top-level `del NAME` and `NAME = None` are the way out of `aot/del-global`, and the ignored-exception line of a
+library goes to standard error.
+
+- *Shutdown.* A name of the main guard that holds an instance of a class in DelSet (or a list of them) is a module global. The
+  entry (`_Fn.main_globals_unbound`, `aot/emit.py`) walks the guard's top-level statements in order: a top-level `del NAME`
+  or `NAME = None` unbinds the global, any other assignment binds it, and an assignment inside a nested block (`if`, loop,
+  `try`) binds it while a `del` there does not unbind it. A global still bound after the last statement is `aot/del-global`;
+  so is a statement that can fail (one that emits a failure path) while two or more globals are bound, since an uncaught
+  exception or `sys.exit` would leave both to shutdown, whose order is unspecified. With at most one bound, a failure keeps
+  the global in the entry's frame group, which is released after the deeper frames (CPython: the kept frames first, then the
+  globals). A normal end of the guard releases nothing (every global is proved unbound).
+- *Defaults, class attributes, module globals.* A default value of a function or method, a class attribute and a module-level
+  assignment whose expression constructs a class with a finalizer, or a class whose field annotations name one (the AST share
+  of DelSet, `aotcheck.finalizer_classes`), are `aot/del-global`, in the AOT front end and in `aot-check`.
+- *Library.* `aot/del-library` is gone. An exported signature (a parameter or the result, a list of them included) that
+  names such a class is `aot/library-type`. The library compiles the methods of every class with a finalizer and of every
+  class the reached code names (`library.reachable`; before D1d no user class could be used inside a library). A failed
+  exported call releases the frames its exception kept before it returns (`tpa_lib_drop_keep`, in `tp_aot.h`, under
+  `TPA_LIBRARY`); the class and message stay for `last_error`. An error that leaves `__del__` is written by rule (A) and
+  does not set `last_error`.
+- *Default mode.* N-12 still keeps a class with `__del__` out of a region (checked by a test, not assumed).
+- *Benchmarks.* The compiled functions of every benchmark are the ones `origin/develop`'s emitter produces, and
+  `binary_trees.py` generates the same C (its hash is pinned).
 
 **Open decisions.**
 

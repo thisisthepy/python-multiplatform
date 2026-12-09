@@ -1079,11 +1079,11 @@ def test_refusals_name_the_rule_and_the_line(tmp_path: Path, name: str):
     assert hit.line >= 1 and hit.path.endswith("refused.py")
 
 
-def test_library_build_refuses_a_class_with_a_finalizer(tmp_path: Path):
+def test_library_build_accepts_a_class_with_a_finalizer(tmp_path: Path):
+    """D1a refused it (`aot/del-library`); PR-D1d builds it (`test_aot_tier_d1d.py` runs such libraries)."""
     mod = _write(tmp_path, PRE + "\n\ndef run(n: int) -> int:\n    d = mk(str(n))\n    return len(d.name)\n", "lib1.py")
-    with pytest.raises(aot.AotError) as err:
-        aot.build_library(mod, tmp_path / "out", exports=["run"], prefix="l1")
-    assert "aot/del-library" in {f.rule for f in err.value.findings}
+    c_text, _, _ = aot.generate_library(mod, exports=["run"], prefix="l1")
+    assert "tpa_lib_drop_keep();" in c_text and "aot/del-library" not in c_text
 
 
 # --- allocation, counts, slot order -----------------------------------------------------------------------------------
