@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -466,6 +466,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
@@ -1185,6 +1186,8 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.DICT, kinds=dk)         # tier S2b: a dict or a set (acyclic)
     if (dk := _dict_list_kinds(kind)) is not None:
         return ir.FieldDecl(fname, Type.DICT_LIST, kinds=dk)    # tier S2b: a list of dicts (acyclic)
+    if (ll := LIST_LIST_KINDS.get(kind.strip("'\"").replace(" ", "").replace("|None", " | None"))) is not None:
+        return ir.FieldDecl(fname, ll)                  # #443 T1c: a list of lists (acyclic: its rows hold no object)
     if kind in SCALAR_KIND:
         return ir.FieldDecl(fname, SCALAR_KIND[kind])
     if kind.strip("'\"") == "str":
@@ -1304,7 +1307,7 @@ def _class_decl(
         field_decls = tuple(decls_list)
     exc_id = getattr(node, "tp_exc_id", None)             # tier S3d: set by aotexc.desugar
     return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls,
-                        exc_id is not None, exc_id or 0)
+                        exc_id is not None, exc_id or 0, getattr(node, "tp_native", ""))
 
 
 def _assigned_attributes(n: ast.AST) -> list[ast.Attribute]:
@@ -1366,6 +1369,11 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
     return "|".join(parts) if changed else kind
 
 
+_THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
+                   "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
+                   "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
+
+
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:
     """`C`, `C | None`, `None | C`, `Optional[C]`, `"C | None"` (an annotation spelled by
     `_annotation_kind`) -> (C, optional) for a compiled class C, else None."""
@@ -1376,6 +1384,8 @@ def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] |
             kind, optional = kind[len(prefix):-1], True
     parts = [p.strip("'\"") for p in kind.split("|")]
     named = [p for p in parts if p != "None"]
+    if len(named) == 1 and named[0] not in classes and _THREAD_SPELLED.get(named[0]) in classes:
+        named = [_THREAD_SPELLED[named[0]]]         # tier T1a: how the type checker spells `threading.Thread` / `Lock`
     if len(named) != 1 or named[0] not in classes:
         return None
     return named[0], optional or len(named) != len(parts)
@@ -3915,7 +3925,7 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST):
+        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST, *ir.LIST_LISTS):
             return None
         held = self.temp(fg)
         if fg.type is Type.OBJ_LIST:
@@ -4540,6 +4550,10 @@ class _Lowerer:
             elif fd is not None and fd.type is Type.DICT_LIST:             # tier S2b: a list of dicts
                 assert fd.kinds is not None
                 value = self.dict_list_value(value_node, fd.kinds, f"field `{cls}.{target.attr}`")
+            elif fd is not None and fd.type in STR_LISTS and isinstance(value_node, ast.List) and not value_node.elts:
+                value = ir.StrListDisplay(fd.type, ())                      # #443 T1c: `self.names = []`
+            elif fd is not None and fd.type in ir.LIST_LISTS:              # #443 T1c: a list of lists
+                value = self.list_list_value(value_node, fd.type, f"field `{cls}.{target.attr}`")
             elif fd is not None and fd.type is Type.DICT:                  # tier S2b: dicts are invariant
                 assert fd.kinds is not None
                 value = self.dict_coerce(self.dict_operand(value_node, fd.kinds), fd.kinds, value_node,

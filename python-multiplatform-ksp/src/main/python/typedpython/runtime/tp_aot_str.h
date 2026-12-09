@@ -1157,6 +1157,11 @@ static inline void tpa_str_list__lock(const tpa_str_list *l)
 {
     tpa_int_list_lock_t *f = &((tpa_str_list *)l)->lock;      /* the lock is not part of the list's value */
     unsigned spins = 0;
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {                 /* T1c: the generated code holds it around the whole operation */
+        return;
+    }
+#endif
     while (!TPA_INT_LIST__LOCK_TRY(f)) {
         TPA_INT_LIST__RELAX();
         if (++spins >= 64u) {
@@ -1168,6 +1173,11 @@ static inline void tpa_str_list__lock(const tpa_str_list *l)
 
 static inline void tpa_str_list__unlock(const tpa_str_list *l)
 {
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {
+        return;
+    }
+#endif
     TPA_INT_LIST__LOCK_CLEAR(&((tpa_str_list *)l)->lock);
 }
 

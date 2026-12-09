@@ -2139,6 +2139,10 @@ class ClassDecl:
     # destructor stored in the object, and `exc_id` is its class id (0 for the pseudo class of a handler's object slot).
     is_exc: bool = False
     exc_id: int = 0
+    # Tier T1a (AOT): a class the emitter writes natively (typedpython/aotthreads.py): "lock" (`threading.Lock`), "thread"
+    # (a Thread handle) or "args" (the carrier of a thread's arguments). Such an object is a counted heap object released
+    # through the destructor stored in it (as an exception object), with the hidden pointer `nat` the runtime owns.
+    native: str = ""
 
 
 @dataclass(frozen=True)
