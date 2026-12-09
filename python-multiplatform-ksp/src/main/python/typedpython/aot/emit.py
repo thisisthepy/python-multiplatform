@@ -340,9 +340,12 @@ class _Gen:
             return out
         classes = {c.name: c for c in self.module.classes}
         for site in esc.sites:
-            if site.id not in esc.shared or (site.cls or "").startswith("_tp_"):
+            if (site.id not in esc.shared and site.id not in esc.transfers) or (site.cls or "").startswith("_tp_"):
                 continue
-            why = esc.shared[site.id]
+            why = esc.shared.get(site.id) or esc.transfers[site.id]       # (a transfer crosses to another thread too)
+            if site.id not in esc.shared and not (site.kind == "inst" and site.cls in classes
+                                                  and self.cls_analysis.is_cyclic(site.cls)):
+                continue
             if site.kind in ("dict", "set"):
                 out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.target or site.kind,
                                    f"a {site.kind} shared between threads ({why}): shared dicts and sets are tier T1c, not "
@@ -2453,6 +2456,14 @@ class _Fn:
         right = self.ev(e.right)
         return f"({left} != {right})" if e.negate else f"({left} == {right})"
 
+    def emit_guarded(self, lk: str, ul: str, *stmts: str) -> None:
+        """`stmts` as separate lines (the code of a program without threads), or on one line inside the lock."""
+        if lk:
+            self.emit(lk + " ".join(stmts) + ul)
+        else:
+            for st in stmts:
+                self.emit(st)
+
     def fld_guard(self, obj_e: ir.Expr, cls: str, obj: str, fd: ir.FieldDecl) -> tuple[str, str]:
         """Tier T1b: the lock and unlock statements (empty text when none is needed) around the read or the write of a field
         whose object may be shared between threads: a mutable reference field (a load that retains, a store that exchanges
@@ -3776,7 +3787,7 @@ class _Fn:
                 self.bind_kind = None
             if not owned:
                 self.emit(f"{lfn(kind, 'retain')}({val});")
-            self.emit(f"{lk}{lfn(kind, 'release')}({lval}); {lval} = {val};{ul}")
+            self.emit_guarded(lk, ul, f"{lfn(kind, 'release')}({lval});", f"{lval} = {val};")
         else:
             assert fd.cls is not None
             mc = mangle(fd.cls)
@@ -3791,7 +3802,7 @@ class _Fn:
             tmp = self.tmp(self.g.cls_ptr(fd.cls), "NULL")
             self.emit(f"{tmp} = {val};")
             self.emit(f"tpa_cls_{mc}_retain({tmp});")
-            self.emit(f"{lk}tpa_cls_{mc}_release({lval}); {lval} = {tmp};{ul}")
+            self.emit_guarded(lk, ul, f"tpa_cls_{mc}_release({lval});", f"{lval} = {tmp};")
 
     def st_StoreIndex(self, s: ir.StoreIndex) -> None:
         """`a[i] = v`: CPython evaluates the value, then the list, then the index; an out-of-range index
