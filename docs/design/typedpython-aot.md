@@ -1300,7 +1300,8 @@ parameter is "owned", never elided under O1 rule 1).
 - *Deadlock freedom of container locks* (rules the code reviewer checks; a lint in the T1c test greps the runtime for
   them): (L1) a container lock is a leaf: while it is held the thread runs only runtime C code that takes no program
   `Lock`, no second container lock except in address order (the two-list comparison and `extend`/`update` from another
-  shared container; dict and set binary operations pin the other operand instead), blocks on nothing and runs no program
+  shared container; dict and set binary operations pin the other operand instead; as built they lock both in address
+  order, see "T1c as built"), blocks on nothing and runs no program
   code; (L2) every release of a reference that can reach zero (an old element, an overwritten field) happens after the
   unlock, because freeing runs a `__del__`, a destructor cascade and `free`, none of which may run under the lock; (L3)
   user callbacks do not exist under a lock (keys are computed first, hashes are those of the provided key types, and an
@@ -1615,6 +1616,87 @@ same helper if a stress test shows starvation).
     nothing is shared) and `test_aot_threads_stress_t1b.py` (invariants of appends, pops, reference fields and scalar
     fields under many threads, run with `TP_SANITIZE=1`; `TP_SANITIZE=thread` is a new opt-in mode of `aot/cc.py` that builds
     with `-fsanitize=thread`, used on macOS clang).
+- **T1c as built (agent proposal, not owner-confirmed; `test_aot_tier_t1c.py`, `test_aot_threads_stress_t1c.py`).** What
+  landed on top of T1b, and where it differs from the design above. A program without a `Thread` still generates the C it
+  generated before (the T1a hash pins and the benchmarks' generated C are unchanged).
+  - *`Event`*: `threading.Event` and `from threading import Event` become `_tp_Event`, a native class like `_tp_Lock`
+    (`tpa_event` in `tp_aot_thread.h`: a mutex, a condition and a flag; `set` broadcasts, `wait()` loops on the condition
+    and returns True, `clear`, `is_set`). The prelude class is added only to a program that names `Event`, so no other
+    program's C changes. An Event site is an R3 root in `aot/escape.py` (always shared, as a Lock); an Event may be a local,
+    a field, a module slot (`ready = Event()`) or a Thread argument. `wait(timeout)` and `wait(timeout=...)` are
+    `aot/thread-api`; `Event()` with an argument is `aot/thread-api`.
+  - *Locks*: the two mechanisms of T1b are kept and extended. A raw `list[int]` / `list[float]` / `list[bool]`, a list of
+    instances, of dicts or of lists, and an instance's reference fields use the address stripe (`tpa_lock_obj`); a
+    big-capable `list[int]`, a `list[str]` and (new) a dict or a set use a flag in the object (`tpa_dict.lock`, present only
+    under `TPA_SHARED` and `TPA_THREADS`, so the layout of an unthreaded program and of a library does not change). The
+    emitter holds an in-object flag with `tpa_hold_io`, which records the object in a thread-local pair; the runtime's own
+    lock of that object (`tpa_int_list__lock`, `tpa_str_list__lock`, `tpa_dict__lock`) is then a no-op, so a whole
+    operation runs under one critical section and the runtime functions need no second, locking copy. Order (L1): stripes
+    before in-object flags; two stripes in stripe order (`tpa_lock_obj2`, one lock when both fall on one stripe); two flags
+    in address order (`tpa_hold_io2`); an inner flag is taken only by the runtime inside an operation on the object that
+    holds it (a dict inside a list of dicts, a row inside a list of lists), so a nesting goes down the type and cannot
+    cycle. An operation that would need more than two container locks at once is refused (`aot/thread-share`); none of
+    the provided operations does.
+  - *Shared dict and set*: every operation runs under the object's flag: `d[k]`, `d[k] = v`, `del`, `get`, `pop`,
+    `setdefault`, `popitem`, `update` (both dicts, in address order), `clear`, `copy`, `in`, `len`, the views' repr,
+    `==`, `set.add` / `discard` / `remove`, `|` / `&` / `-` / `^` and the comparisons (both sets), `set(list)` and
+    `set(d)`. A loop over a dict reads each step under the flag; the iterator's size check is re-read there, so another
+    thread's insertion or deletion gives CPython's `RuntimeError: dictionary changed size during iteration` (and a same-size
+    change "dictionary keys changed during iteration"), never a crash. The loop holds its own reference to the dict.
+    *Deviations*: `len` of a dict or set takes the flag instead of a relaxed atomic load (one code path, clean under
+    ThreadSanitizer). The binary dict and set operations lock both operands in address order instead of pinning the other
+    one. A loop over a set, its repr and `pop()` are `aot/set-order` in every AOT program (S2b), so the set iterator's
+    "Set changed size during iteration" has no AOT form to show; the set tests use a set operation against a mutating
+    thread instead (the result is one state of the set).
+  - *The long tail of a shared list*: `insert`, `extend` / `+=`, `clear`, `sort` (the whole sort under the lock; for
+    `sort(key=f)` the keys are computed first, without the lock (L3: `f` is program code), and a list whose length
+    changed meanwhile gives CPython's `ValueError: list modified during sort`; a same-length store in between is
+    sorted by the key of the old item, where CPython's other thread would see the list empty during the sort),
+    `sorted()`, `reverse`, `remove`, `del a[i]` / `del a[i:j]`, a slice read and a slice store, `index` / `count` /
+    `in`, `+`, `*`, `==` / `<` (two lists: both locks in order), `list(a)` / `a[:]`, `str(a)` and `print(a)` run under
+    the list's lock. The str list's copy-sort-write-back pin is not used for a shared list. A `for x in xs` over a
+    shared list (the S2a index loop) reads the length and the item in one locked step (`tpa_s_<kind>_next`), so a list
+    another thread shortens ends the loop as CPython's list iterator does and never raises IndexError; the same holds
+    for a loop over a shared list of instances, of dicts and of lists.
+  - *Containers in containers*: a shared list of instances, of dicts and of lists is accepted. An item read retains the
+    item under the list's lock (a row of a list of lists is retained into a slot of the function, where unthreaded code
+    borrows it). A shared instance may have str, list, dict and list-of-lists fields; the field load retains under the
+    stripe and the container's own operations take the container's lock. To make a list of lists a Thread argument, a
+    class field of type `list[list[int]]` / `list[list[float]]` / `list[list[str]]` is now accepted (the carrier holds its
+    arguments in fields), with `self.rows = []` and `self.names = []` for a `list[str]` field, and a loop over a local
+    annotated `list[list[T]]` is lowered as one over a parameter is (S2c only saw parameters and Pyrefly-typed locals).
+  - *Not provided: a shared list of tuples.* A `list[tuple[...]]` is held as one list per element position (tuples.py), so
+    a tuple-level operation is one operation per column list; another thread could see a tuple half appended. A list of
+    tuples that may be shared is `aot/thread-share` naming it (a list of tuples local to one thread is accepted). Sharing
+    one list per element, or a list of instances, is the supported form.
+  - *Releases under a lock (L2 deviation, as T1b's fields)*: an old element overwritten by a store, the items dropped by
+    `clear` / `del` / a slice store and an old field value are released inside the critical section. The release runs
+    only runtime code that takes no lock (a str, a list or dict of scalars and strs, an acyclic instance without
+    `__del__`); a class with `__del__` is not compiled at all in the AOT mode (aot/front-end), so no destructor can run
+    there.
+  - *Lint (L1 to L3)*: `test_aot_tier_t1c.py` scans the runtime headers for every span from a container lock to its unlock
+    and fails on a call of program code (`tpf_`), a program Lock or Event, a join, a condition wait, a sleep, a counted
+    release or `free`; it checks that the two-lock functions order by address, and the same rules on the helpers the
+    emitter writes into a program.
+  - *Found on the way (not fixed here, its C kept)*: in an unthreaded program, `r = m.pop()` of a `list[list[int]]` inside
+    a loop releases the previous row twice (the pop's out slot still holds the row moved to `r`; `pop` releases what the
+    slot holds). A threaded program clears the slot before each pop; the unthreaded fix is one line in `ev_ListPop`
+    (`p = NULL;` before the call) and changes those programs' C, so it is left to a separate change.
+  - *The threads subset after T1c*: `threading.Thread(target=f, args=(...), name=..., daemon=...)` with `start()` and
+    `join()`; `Lock` with `acquire()` / `acquire(blocking)`, `release()`, `locked()` and `with lock:`; `Event` with `set()`,
+    `clear()`, `is_set()` and `wait()`; every container kind of the AOT mode shared between threads except a list of
+    tuples; module slots of those types. *Every refusal*: `aot/thread-api` (any other `threading` or `_thread` name, a
+    Thread subclass, `kwargs=` / `group=`, `daemon` / `name` / `ident` / `native_id` / `is_alive` / `run` of a handle,
+    `join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`, an argument to `Lock()` or `Event()`), `aot/thread-args`
+    (target not a module function, an argument count mismatch, `args=` not a tuple display, positional Thread arguments, a
+    non-constant `name=` or `daemon=`, a target parameter without an annotation), `aot/thread-share` (a shared list of
+    tuples; an operation needing more than two container locks), `aot/thread-cycle` (an instance of a cyclic-capable class
+    crossing threads), `aot/thread-start-site` (`start()` outside a function or the entry block), `aot/global` (the module
+    slot forms of T1b), `aot/library-thread` (`aot-lib`), `aot/thread-platform` (wasm).
+  - *Tests*: `test_aot_tier_t1c.py` (differential with `threaded_diff`; racy programs with `outcome_lines`, each predicate
+    checked against CPython 3.15t first; refusals; the lint) and `test_aot_threads_stress_t1c.py` (dict, set and list
+    churn, a str sort against appends, a list of lists and dict fields churn, an Event ping-pong; run plain, with
+    `TP_SANITIZE=1` and with `TP_SANITIZE=thread`).
 
 ### 4.5 Provided standard library
 
