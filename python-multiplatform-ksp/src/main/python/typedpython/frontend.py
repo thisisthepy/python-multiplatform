@@ -457,9 +457,11 @@ class _Signature:
 AOT_ENTRY = "__tp_main"      # the IR name of the `if __name__ == "__main__":` block in AOT mode
 
 
-def lower(path: Path, *, aot: bool = False) -> ir.Module:
+def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
     """The IR of the module at `path`. `aot=True` is the AOT mode (module docstring, `verify.verify(m,
-    aot=True)` is its verifier); it is off by default and nothing differs from the default mode then."""
+    aot=True)` is its verifier); it is off by default and nothing differs from the default mode then.
+    `tuple_shared` (AOT tier T1c): `(function, name) -> bool`, may a list of tuples be shared between threads (None
+    in a program without threads); the tuple pass writes one lock around every operation on such a list."""
     path = Path(path).resolve()
     source = path.read_text()
     if aot:
@@ -488,6 +490,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     skipped: dict[str, str] = {}
     early_kinds: dict[str, dict[str, list[tuple[int, str]]]] | None = None
     tuple_problems: dict[str, str] = {}
+    tuple_groups: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = {}
     if aot:
         # tier S2a: every function's locals typed on the source as written, then each fixed-shape tuple split into
         # one local per element on the AST the lowering reads (typedpython/tuples.py, design 4.3.2 "Tuples")
@@ -527,7 +530,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         loop_problems.update(loops.row_loops(every, rewritten.kinds))   # ... and `for row in m` of a list of lists
         # ... and a range object held in a name is its bounds (typedpython/ranges.py), after the loops that read it
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
-        split = tuples.split(tree, rewritten.kinds)
+        split = tuples.split(tree, rewritten.kinds, shared=tuple_shared)
+        tuple_groups = split.groups
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
                                                     **rewritten.problems, **vartuple_problems}
     class_decls, class_skips = _classes(tree, source, info, aot)
@@ -606,7 +610,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         if (f.name in marked or f.name in fastmath_marked) else f
         for f in functions
     ]
-    return ir.Module(path.stem, tuple(functions), skipped, tuple(class_decls.values()))
+    return ir.Module(path.stem, tuple(functions), skipped, tuple(class_decls.values()),
+                     tuple_groups={q: g for q, g in tuple_groups.items() if g})
 
 
 # --- AOT mode: the entry block and the module constants ---------------------------------------------
@@ -2288,6 +2293,9 @@ class _Lowerer:
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == aotexc.SETARGS:
                 return self.aot_setargs(node.value)                     # tier S3d: BaseException.__init__(self, *args)
+            if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id in tuples.LOCK_MARKERS:
+                return self.tuple_lock_stmt(node.value)                 # tier T1c: the marker tuples.py wrote
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == comprehensions.KEYSORT:
                 return self.keyed_sort_stmt(node.value)                 # tier S2c: the marker comprehensions.py wrote
@@ -4205,6 +4213,15 @@ class _Lowerer:
         self.hoist_ok = False
         self.list_effect(array)
         return self.take() + [ir.ListSort(array, reverse)]
+
+    def tuple_lock_stmt(self, node: ast.Call) -> list[ir.Stmt]:
+        """`TLOCK(a0, a1, ...)` / `TUNLOCK(...)` around an operation on lists of tuples another thread may reach, or
+        `OLOCK(o)` / `OUNLOCK(o)` around the element fields of a list of tuples field (tier T1c, tuples.py)."""
+        name = node.func.id                                                 # type: ignore[attr-defined]
+        assert node.args and all(isinstance(a, ast.Name) for a in node.args)
+        names = tuple(a.id for a in node.args)                              # type: ignore[attr-defined]
+        return [ir.TupleLock(names, obj=name in (tuples.OLOCK, tuples.OUNLOCK),
+                             acquire=name in (tuples.TLOCK, tuples.OLOCK), other_path=name == tuples.TUNLOCK_ELSE)]
 
     def keyed_sort_stmt(self, node: ast.Call) -> list[ir.Stmt]:
         """`KEYSORT(keys, reverse, a0, a1, ...)` (tier S2c, comprehensions.py): the keys computed, the lists `a0`, ...

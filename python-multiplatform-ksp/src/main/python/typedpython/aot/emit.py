@@ -394,25 +394,6 @@ class _Gen:
                                        f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
                                        f"({why}): the destructor would run on whichever thread drops the last reference",
                                        None))
-        # a list of tuples is held as one list per element position (tuples.py): a tuple-level operation (an append, a
-        # read of `ps[i]`, a pop, a loop step) is one operation per element list, which another thread could see half done
-        # (a torn tuple, or an IndexError CPython never raises); so such a list stays in one thread
-        seen: set[tuple[str, str]] = set()
-        for f in self.fns.values():
-            types = {p.name: p.type for p in f.params if isinstance(p, (ir.Param, ir.ArrayParam))}
-            types.update(f.locals)
-            for name, t in types.items():
-                m = re.fullmatch(r"(.+)__0", name)
-                if m is None or (t not in LIST and t not in STR_LISTS) or f"{m.group(1)}__1" not in types:
-                    continue
-                base = m.group(1)
-                fn = escape_mod.MAIN_FN if f.name.endswith("__tp_main") else f.name
-                if (fn, base) in esc.var_pts and esc.shared_var(f.name, base) and (f.name, base) not in seen:
-                    seen.add((f.name, base))
-                    out.append(Finding(self.program.rel, getattr(f, "source_line", 1), "error", None, "aot/thread-share",
-                                       base, f"`{base}`, a list of tuples, may be shared between threads: it is held as one "
-                                       "list per element position, so another thread could see a tuple half appended or "
-                                       "half removed (keep it in one thread, or share one list per element)", None))
         return out
 
     def thread_trampolines(self) -> list[str]:
@@ -1158,6 +1139,12 @@ class _Gen:
         return self.signature(f) + " TPA_UNUSED;"
 
 
+_TP_TEMP = re.compile(r"_tp[tfr]\d+(?:__\d+)*")        # tier T1c: the tuple pass's hidden lists (fresh, never shared)
+_COL_READS = frozenset({"Len", "Index", "StrListLen", "StrListIndex", "ObjListLen", "ObjListIndex"})
+# what a critical section of a list of tuples never runs (L1 to L3): program code, a print, a program Lock or Event, a wait,
+# a second container lock
+_REGION_FORBIDDEN = re.compile(r"\btpf_\w+|\btpa_print\w*|\bfwrite\(|\bputs\(|\btpa_lock_acquire\(|\btpa_event_wait\(|"
+                               r"\btpa_thread_join\(|\btpa_lock_obj2?\(|\btpa_hold_io2?\(|\btpa_s_\w+\(")
 _LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
 
 # tier S3c: what a `try ... finally` was asked to do after its `finally` block, held in the statement's `pend` local
@@ -1215,6 +1202,16 @@ class _Fn:
         self.bind_kind: str | None = None       # the kind of the list a creation on the right of an assignment or a return becomes
         self.held: list[str] = []               # tier T1c: the unlock statements of the container locks held (innermost last)
         self.loop_next: tuple[str, str] | None = None   # tier T1c: (list, index) of the `for` step being emitted under the lock
+        # tier T1c: the element lists of the lists of tuples of this function (tuples.py) -> (their group, may it be
+        # shared); a shared group is guarded by ONE lock, the stripe of its first element list, held by the critical
+        # sections the tuple pass wrote (ir.TupleLock) or by a single element read (`col_hold`)
+        groups = getattr(g.module, "tuple_groups", {}).get(f.name, {})
+        self.tcols_all: dict[str, tuple[str, ...]] = {c: grp for c, (grp, _) in groups.items()}
+        self.tgroups: dict[str, tuple[str, ...]] = {c: grp for c, (grp, sh) in groups.items() if sh}
+        self.held_cols: set[str] = set()
+        self.held_objs: set[str] = set()
+        self.tregions: list[tuple[str, list[str], list[str], int] | None] = []
+        self.tregion_ended: dict[tuple[str, ...], tuple[str, list[str], list[str], int] | None] = {}
         body = g.bodies.get(f.name)
         self.orig: list[ast.stmt] = resume.statements(body) if body is not None else []   # type: ignore[arg-type]
         self.found: list[Finding] = []
@@ -1274,8 +1271,23 @@ class _Fn:
     # -- tier T1b: shared operands
 
     def shared_name(self, name: str) -> bool:
-        """May the variable `name` hold an object shared between threads? (False in a program without threads.)"""
-        return self.g.threaded and self.g.escape.shared_var(self.f.name, name)
+        """May the variable `name` hold an object shared between threads? (False in a program without threads.)
+        Tier T1c: an element list of a shared list of tuples answers False: its lock is the list of tuples' one lock,
+        which the tuple pass's critical sections (or `col_hold`) take, never the element list's own; the pass's own
+        hidden lists (fresh copies and displays, `_tpt` / `_tpf` / `_tpr`) are never shared."""
+        if not self.g.threaded:
+            return False
+        if name in self.tgroups:
+            return False
+        if _TP_TEMP.fullmatch(name) and (self.types.get(name) in LIST or self.types.get(name) in STR_LISTS
+                                          or self.types.get(name) in (Type.OBJ_LIST, Type.DICT_LIST)):
+            return False
+        shared = self.g.escape.shared_var(self.f.name, name)
+        if shared and name in self.tcols_all:
+            self.bad("aot/thread-share", name, f"`{name}` is an element list of a list of tuples the thread-escape "
+                     "analysis says another thread may reach, but the tuple pass wrote no lock for it (an internal "
+                     "disagreement; please report it)")
+        return shared
 
     def shared_expr(self, e: ir.Expr) -> bool:
         """The same for an expression: a local by its name, anything else (a field read, a call) conservatively when its
@@ -1334,6 +1346,8 @@ class _Fn:
 
     def lk_objlist(self, e: ir.Expr, c: str) -> tuple[str, str] | None:
         """The stripe lock of the list of instances, dicts or lists `e` (C expression `c`) when another thread may reach it."""
+        if isinstance(e, ir.Local) and e.name in self.tgroups:     # tier T1c: an element list of a list of tuples
+            return None if e.name in self.held_cols else (f"v_{mangle(self.tgroups[e.name][0])}", "obj")
         return (c, "obj") if self.shared_expr(e) else None
 
     @contextlib.contextmanager
@@ -1350,6 +1364,11 @@ class _Fn:
             if it[0] not in bucket:
                 bucket.append(it[0])
         if not objs and not ios:
+            yield
+            return
+        if self.held_cols or self.held_objs:
+            self.bad("aot/thread-share", objs[0] if objs else ios[0], "a container lock taken inside the critical "
+                     "section of a list of tuples has no lock order here")
             yield
             return
         if len(objs) > 2 or len(ios) > 2:
@@ -1385,6 +1404,127 @@ class _Fn:
     def lguard(self, *names: str):
         """`guard` of the lists `names` (each when shared)."""
         return self.guard(*(self.lk_list(n) for n in names))
+
+    # -- tier T1c: a shared list of tuples, one lock for all its element lists
+
+    def obj_shared(self, name: str) -> bool:
+        return self.g.threaded and self.g.escape.shared_var(self.f.name, name)
+
+    def st_TupleLock(self, s: ir.TupleLock) -> None:
+        """The critical section the tuple pass wrote around one operation on lists of tuples (or one list of tuples
+        field): the stripe of each shared list of tuples' first element list (two in stripe order), or the instance's
+        stripe. Nothing for a list or an instance no other thread reaches. Inside, the element list operations take no
+        lock of their own; a failure gives the lock back first (`fail`), as every container lock does (L2)."""
+        if not s.acquire and s.other_path:
+            r = self.tregion_ended.get(s.names)
+            if r is not None:
+                self.emit(r[0])
+            return
+        if not s.acquire:
+            r = self.tregions.pop() if self.tregions else None
+            self.tregion_ended[s.names] = r
+            if r is None:
+                return
+            unlock, cols, objs, start = r
+            self.held.pop()
+            self.held_cols.difference_update(cols)
+            self.held_objs.difference_update(objs)
+            self.emit(unlock)
+            # (L1 to L3 for the section just written: no program code, no print, no other container lock, no wait)
+            body = "\n".join(self.lines[start:-1])
+            m = _REGION_FORBIDDEN.search(body)
+            if m is not None:
+                self.bad("aot/thread-share", s.names[0], f"the operation on `{s.names[0]}` (a list of tuples another "
+                         f"thread may reach) would run `{m.group(0)}` under its lock (program code, a print, a wait or a "
+                         "second container lock); bind the value to a name first")
+            return
+        if self.held_cols or self.held_objs or self.held:
+            self.tregions.append(None)
+            self.bad("aot/thread-share", s.names[0], "a list of tuples operation inside another critical section has no "
+                     "lock order here")
+            return
+        if s.obj:
+            o = s.names[0]
+            if not self.obj_shared(o):
+                self.tregions.append(None)
+                return
+            ptr = f"v_{mangle(o)}"
+            lock, unlock, cols, objs = f"tpa_lock_obj({ptr});", f"tpa_unlock_obj({ptr});", [], [ptr]
+        else:
+            grps: list[tuple[str, ...]] = []
+            for n in s.names:
+                g = self.tgroups.get(n)
+                if g is not None and g not in grps:
+                    grps.append(g)
+            if not grps:
+                self.tregions.append(None)
+                return
+            if len(grps) > 2:
+                self.tregions.append(None)
+                self.bad("aot/thread-share", s.names[0], "an operation on more than two lists of tuples another thread "
+                         "may reach at once has no lock order here")
+                return
+            ptrs = [f"v_{mangle(g[0])}" for g in grps]
+            if len(ptrs) == 1:
+                lock, unlock = f"tpa_lock_obj({ptrs[0]});", f"tpa_unlock_obj({ptrs[0]});"
+            else:
+                lock, unlock = f"tpa_lock_obj2({ptrs[0]}, {ptrs[1]});", f"tpa_unlock_obj2({ptrs[0]}, {ptrs[1]});"
+            cols, objs = [c for g in grps for c in g], []
+        self.g.uses_shared = True
+        self.emit(lock)
+        self.held.append(unlock)
+        self.held_cols.update(cols)
+        self.held_objs.update(objs)
+        self.tregions.append((unlock, cols, objs, len(self.lines)))
+
+    def col_free(self, name: str) -> tuple[str, ...] | None:
+        """The group of `name` when it is an element list of a shared list of tuples whose lock is not held here."""
+        g = self.tgroups.get(name)
+        if g is None or name in self.held_cols:
+            return None
+        return g
+
+    def col_free_e(self, e: ir.Expr) -> tuple[str, ...] | None:
+        return self.col_free(e.name) if isinstance(e, ir.Local) else None
+
+    @contextlib.contextmanager
+    def col_hold(self, group: tuple[str, ...]):
+        """One element read (or a length) of a shared list of tuples outside the pass's sections: under the list of
+        tuples' lock, the value taken (retained) into a temporary before the unlock."""
+        if self.held:
+            self.bad("aot/thread-share", group[0], "an element of a list of tuples another thread may reach is read "
+                     "under another container lock, which has no lock order here")
+        ptr = f"v_{mangle(group[0])}"
+        self.g.uses_shared = True
+        self.emit(f"tpa_lock_obj({ptr});")
+        self.held.append(f"tpa_unlock_obj({ptr});")
+        self.held_cols.update(group)
+        try:
+            yield
+        finally:
+            self.held.pop()
+            self.held_cols.difference_update(group)
+            self.emit(f"tpa_unlock_obj({ptr});")
+
+    def col_op_check(self, node: object) -> None:
+        """A guard of the emitter itself: an operation on an element list of a shared list of tuples other than a read
+        happens only inside one of the tuple pass's critical sections (else a tuple could be seen half changed)."""
+        kind = type(node).__name__
+        if kind in _COL_READS:
+            return
+        for fl in dataclasses.fields(node):                                 # type: ignore[arg-type]
+            v = getattr(node, fl.name)
+            names: tuple = ()
+            if fl.name in ("array", "src", "other", "left", "right") and isinstance(v, str):
+                names = (v,)
+            elif fl.name == "arrays" and isinstance(v, tuple):
+                names = tuple(x for x in v if isinstance(x, str))
+            elif fl.name == "value" and isinstance(v, ir.Local) and kind.startswith(("StrList", "ObjList", "ForObjList")):
+                names = (v.name,)
+            for n in names:
+                if n in self.tgroups and n not in self.held_cols:
+                    self.bad("aot/thread-share", n, f"`{n}`, an element list of a list of tuples another thread may "
+                             f"reach, is changed ({kind}) outside the list's lock (an internal error; please report it)")
 
     # -- PR-O2b scope regions
 
@@ -2399,6 +2539,12 @@ class _Fn:
 
     def ev_StrListLen(self, e: ir.StrListLen) -> str:
         v = self.ev(e.value)
+        grp = self.col_free_e(e.value)
+        if grp is not None:                                   # tier T1c: under the list of tuples' one lock
+            t = self.tmp("int64_t")
+            with self.col_hold(grp):
+                self.emit(f"{t} = ({v})->len;")
+            return t
         if "str" in self.g.grown and self.shared_str_list(e.value):       # tier T1b: under the list's lock
             t = self.tmp("int64_t")
             self.g.shared_ops.add(("str", "len"))
@@ -2418,6 +2564,10 @@ class _Fn:
             return out
         lst = self.ev(e.value)
         i = self.raw_index(e.index)
+        grp = self.col_free_e(e.value)
+        if grp is not None:                                   # tier T1c: under the list of tuples' one lock
+            with self.col_hold(grp):
+                return self.pstr(f"tpa_str_list_get({lst}, {i}, @)")
         if "str" in self.g.grown and self.shared_str_list(e.value):       # tier T1b: bounds and read under the list's lock
             self.g.shared_ops.add(("str", "get"))
             return self.pstr(f"tpa_s_str_get({lst}, {i}, @)")
@@ -2907,6 +3057,8 @@ class _Fn:
                 e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop)):
             return self.bad("aot/del-shape", type(e).__name__, "an instance expression of this shape is outside what the exact "
                             "release rules of a class with a finalizer cover")
+        if self.tgroups:
+            self.col_op_check(e)
         return m(e)
 
     def node_error(self, e: object) -> str:
@@ -2969,6 +3121,8 @@ class _Fn:
         and releases) is guarded by the object's stripe lock, a scalar field by relaxed atomic accesses (the empty text
         here, the caller picks the atomic form). A field no thread can reach is not touched."""
         if cls not in self.g.shared_classes or not self.shared_expr(obj_e):
+            return "", ""
+        if obj in self.held_objs:                   # tier T1c: a list of tuples field, under the instance's lock already
             return "", ""
         self.g.uses_shared = True
         return f"tpa_lock_obj({obj}); ", f" tpa_unlock_obj({obj});"
@@ -3452,6 +3606,12 @@ class _Fn:
         found = self.list_of(e.array, "len()")
         if not found:
             return "0"
+        grp = self.col_free(e.array)
+        if grp is not None:                                   # tier T1c: under the list of tuples' one lock
+            t = self.tmp("int64_t")
+            with self.col_hold(grp):
+                self.emit(f"{t} = {found[0]}->len;")
+            return t
         if self.kind(e.array) in self.g.grown and self.shared_raw_list(e.array):
             t = self.tmp("int64_t")                           # tier T1b: the length of a shared list, read under its lock
             self.g.shared_ops.add((self.kind(e.array), "len"))
@@ -3478,6 +3638,10 @@ class _Fn:
             out = self.tslot() if self.kind(e.array) == "int" else self.tmp(LIST[t][1])
             self.loop_step(e.array, e.index.name, out)
             return out
+        grp = self.col_free(e.array)
+        if grp is not None:                                   # tier T1c: under the list of tuples' one lock
+            with self.col_hold(grp):
+                return self.index_plain(e, arr, t, idx)
         shared = self.shared_raw_list(e.array)
         if shared:                                            # tier T1b: bounds and read under the list's lock
             at = idx
@@ -3488,6 +3652,10 @@ class _Fn:
             self.g.shared_ops.add((shared, "get"))
             self.emit(f"if (tpa_s_{shared}_get({arr}, {at}, &{out})) {self.fail()}")
             return out
+        return self.index_plain(e, arr, t, idx)
+
+    def index_plain(self, e: ir.Index, arr: str, t: Type, idx: str) -> str:
+        """The element read of `ev_Index` with no lock of its own, into a temporary or a slot."""
         if self.kind(e.array) == "int":
             return self.index_big(e, arr, idx)
         elem = LIST[t][1]
@@ -4075,6 +4243,8 @@ class _Fn:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
             return
+        if self.tgroups:
+            self.col_op_check(s)
         mark = len(self.dslots)
         fails = self.fails
         top, cur = self.nest == 0, self.cur

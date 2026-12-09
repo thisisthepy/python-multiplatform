@@ -10,7 +10,8 @@ container locks (L1 to L3) are checked by a lint of the runtime headers.
 
 Red before T1c: a dict or a set reachable from a thread, a list of instances, of dicts or of lists, and every list
 operation but an element read and store, `len`, `append`, `pop` and `print` on a shared list were `aot/thread-share`;
-`threading.Event` was `aot/thread-api`.
+`threading.Event` was `aot/thread-api`. A shared list of tuples (one list per element position, all guarded by one
+lock) was `aot/thread-share` until the last T1c step.
 """
 from __future__ import annotations
 
@@ -694,10 +695,228 @@ def test_shared_list_of_lists(tmp_path: Path):
     """, status=0)
 
 
-def test_shared_list_of_tuples_is_refused(tmp_path: Path):
-    """A list of tuples is held as one list per element position: a tuple appended or removed is one operation per list,
-    which another thread could see half done, so a list of tuples that may be shared is `aot/thread-share` (T1c as built)."""
-    assert "aot/thread-share" in refused(tmp_path, """
+def _whole_tuples(line: str) -> bool:
+    """A printed list of tuples (k, 2k, 'k'): every item whole (no element of one tuple beside an element of another)."""
+    import ast as _ast
+    try:
+        items = _ast.literal_eval(line)
+    except (ValueError, SyntaxError):
+        return False
+    return isinstance(items, list) and all(isinstance(t, tuple) and len(t) == 3 and t[1] == 2 * t[0] and t[2] == str(t[0])
+                                           for t in items)
+
+
+def test_shared_list_of_tuples_appended_from_many_threads(tmp_path: Path):
+    """A list of tuples is held as one list per element position; every operation on a shared one takes one lock that
+    guards all its element lists, so a tuple is appended whole (T1c, a shared list of tuples)."""
+    threaded_diff(tmp_path, """
+        def work(ps: list[tuple[int, int, str]], k: int) -> None:
+            for j in range(60):
+                v = k * 1000 + j
+                ps.append((v, v * 2, str(v)))
+
+
+        def main() -> None:
+            ps: list[tuple[int, int, str]] = []
+            ts: list[threading.Thread] = []
+            for k in range(4):
+                t = threading.Thread(target=work, args=(ps, k))
+                ts.append(t)
+                t.start()
+            for t in ts:
+                t.join()
+            ps.sort()
+            total = 0
+            good = True
+            for a, b, c in ps:
+                total += a
+                if b != a * 2 or c != str(a):
+                    good = False
+            print(len(ps), total, good, ps[0], ps[-1])
+    """, status=0)
+
+
+def test_shared_list_of_tuples_operations_in_a_worker(tmp_path: Path):
+    """Every list-of-tuples operation on a list another thread holds: append, insert, pop, store, read, unpack, `in`,
+    count, index, remove, sort, reverse, del, slices, extend, `+=`, `+`, `==`, `<`, len, print, str, a loop, an element of
+    an item, clear (the main thread waits, so the result is fixed)."""
+    threaded_diff(tmp_path, """
+        def work(ps: list[tuple[int, str]], qs: list[tuple[int, str]], out: list[str]) -> None:
+            ps.append((5, "e"))
+            ps.insert(0, (9, "i"))
+            x = ps.pop()
+            y = ps.pop(0)
+            ps[1] = (x[0] + y[0], y[1] + x[1])
+            a, b = ps[0]
+            t = ps[2]
+            out.append(str(a) + b + str(t[0]) + t[1])
+            found = (1, "a") in ps
+            c = ps.count((2, "b"))
+            at = ps.index((3, "c"))
+            out.append(str(found) + " " + str(c) + " " + str(at))
+            ps.remove((3, "c"))
+            ps.sort()
+            text = str(ps)
+            out.append(text)
+            ps.sort(reverse=True)
+            ps.reverse()
+            del ps[0]
+            q = ps[1:3]
+            ps.extend(q)
+            ps += [(7, "g")]
+            r = ps + qs
+            same = r == ps
+            less = qs < ps
+            out.append(str(len(r)) + " " + str(same) + " " + str(less) + " " + ps[1][1])
+            print(ps, len(ps))
+            print(f"{ps[0]} and {ps}")
+            n = 0
+            for k, s in ps:
+                n += k + len(s)
+            out.append(str(n))
+            del ps[1:3]
+            qs.clear()
+
+
+        def main() -> None:
+            ps: list[tuple[int, str]] = [(1, "a"), (2, "b"), (3, "c"), (4, "d")]
+            qs: list[tuple[int, str]] = [(0, "z")]
+            out: list[str] = []
+            t = threading.Thread(target=work, args=(ps, qs, out))
+            t.start()
+            t.join()
+            print(out)
+            print(ps, qs)
+    """, status=0)
+
+
+def test_shared_list_of_tuples_read_while_appended_is_whole(tmp_path: Path):
+    """A reader iterating, indexing and printing a list of tuples another thread appends to sees only whole tuples: the
+    `for` step reads the length and every element under the one lock, a read of `ps[i]` reads all its elements at once,
+    and the repr is built under the lock."""
+    outcome_lines(tmp_path, """
+        def adder(ps: list[tuple[int, int, str]]) -> None:
+            for j in range(3000):
+                ps.append((j, j * 2, str(j)))
+
+
+        def reader(ps: list[tuple[int, int, str]]) -> None:
+            bad = 0
+            for i in range(40):
+                for a, b, c in ps:
+                    if b != a * 2 or c != str(a):
+                        bad += 1
+                n = len(ps)
+                if n > 0:
+                    t = ps[n - 1]
+                    if t[1] != t[0] * 2 or t[2] != str(t[0]):
+                        bad += 1
+                    k = n // 2
+                    want = (k, k * 2, str(k))
+                    if ps[k] != want:
+                        bad += 1
+                if i == 20:
+                    print(ps)
+            print("bad", bad)
+
+
+        def main() -> None:
+            ps: list[tuple[int, int, str]] = []
+            a = threading.Thread(target=adder, args=(ps,))
+            b = threading.Thread(target=reader, args=(ps,))
+            a.start()
+            b.start()
+            a.join()
+            b.join()
+            print("len", len(ps))
+    """, lambda line: line in ("bad 0", "len 3000") or _whole_tuples(line))
+
+
+def test_shared_list_of_tuples_loop_against_pops(tmp_path: Path):
+    """A `for` over a list of tuples another thread pops from ends as CPython's list iterator does, never with an
+    IndexError, and every item it sees is whole."""
+    outcome_lines(tmp_path, """
+        def popper(ps: list[tuple[int, str]]) -> None:
+            for _ in range(1500):
+                try:
+                    ps.pop()
+                except IndexError:
+                    pass
+
+
+        def walker(ps: list[tuple[int, str]]) -> None:
+            bad = 0
+            for _ in range(20):
+                for v, s in ps:
+                    if str(v) != s:
+                        bad += 1
+            print("walked", bad)
+
+
+        def main() -> None:
+            ps: list[tuple[int, str]] = []
+            for i in range(2000):
+                ps.append((i, str(i)))
+            a = threading.Thread(target=popper, args=(ps,))
+            b = threading.Thread(target=walker, args=(ps,))
+            a.start()
+            b.start()
+            a.join()
+            b.join()
+            print(len(ps) == 500, ps[-1])
+    """, lambda line: line in ("walked 0", "True (499, '499')"))
+
+
+def test_shared_instance_with_a_list_of_tuples_field(tmp_path: Path):
+    """A list of tuples field of a shared instance is one field per element position: binding it (`xs = s.ps`) and
+    storing it (`s.ps = ys`) take the instance's lock for all of them, so a reader never pairs the elements of one list
+    with those of another."""
+    outcome_lines(tmp_path, """
+        class Store:
+            ps: list[tuple[int, str]]
+
+            def __init__(self) -> None:
+                start: list[tuple[int, str]] = []
+                self.ps = start
+
+
+        def swapper(s: Store) -> None:
+            ones: list[tuple[int, str]] = [(1, "1"), (1, "1")]
+            twos: list[tuple[int, str]] = [(2, "2"), (2, "2"), (2, "2")]
+            for j in range(3000):
+                if j % 2 == 0:
+                    s.ps = ones
+                else:
+                    s.ps = twos
+
+
+        def reader(s: Store) -> None:
+            bad = 0
+            for _ in range(3000):
+                xs = s.ps
+                for v, w in xs:
+                    if str(v) != w:
+                        bad += 1
+            print("bad", bad)
+
+
+        def main() -> None:
+            s = Store()
+            a = threading.Thread(target=swapper, args=(s,))
+            b = threading.Thread(target=reader, args=(s,))
+            a.start()
+            b.start()
+            a.join()
+            b.join()
+            xs = s.ps
+            print("len", len(xs))
+    """, lambda line: line in ("bad 0", "len 3"))
+
+
+def test_shared_list_of_tuples_is_one_shared_site(tmp_path: Path):
+    """The escape analysis answers for the list of tuples as one site: its element lists are shared when the list is,
+    so a list of tuples that stays in one thread of a threaded program takes no lock."""
+    report = shared_report(tmp_path, """
         def work(ps: list[tuple[int, str]], k: int) -> None:
             ps.append((k, "w"))
 
@@ -709,6 +928,24 @@ def test_shared_list_of_tuples_is_refused(tmp_path: Path):
             t.join()
             print(len(ps))
     """)
+    assert re.search(r"main:\d+ ps = list -> heap-rc \(shared\)", report), report
+    src = _write(tmp_path, HEAD + textwrap.dedent('''
+        def work(k: int) -> None:
+            ps: list[tuple[int, str]] = []
+            ps.append((k, "w"))
+            ps.insert(0, (k + 1, "v"))
+            print(ps, len(ps))
+
+
+        def main() -> None:
+            t = threading.Thread(target=work, args=(5,))
+            t.start()
+            t.join()
+    ''').lstrip() + MAIN, "local.py")
+    text = aot.generate(src)
+    assert "v_ps__0" in text
+    assert not re.search(r"tpa_(lock_obj2?|hold_io2?|s_\w+)\([^)]*v_ps__", text), "a local list of tuples took a lock"
+
 
 
 def test_local_list_of_tuples_in_a_threaded_program(tmp_path: Path):
@@ -844,6 +1081,39 @@ def test_lint_the_generated_helpers(tmp_path: Path):
     assert len(regions) >= 5, len(regions)
     for line, body in regions:
         assert not re.search(r"\btpf_|tpa_lock_acquire\(|tpa_event_wait\(|tpa_thread_join\(", body), (line, body)
+
+
+def test_lint_list_of_tuples_regions(tmp_path: Path):
+    """The one lock of a shared list of tuples obeys L1 to L3: between it and its unlock the program runs no program code,
+    prints nothing and takes no other container lock."""
+    src = _write(tmp_path, HEAD + textwrap.dedent("""
+        def work(ps: list[tuple[int, str]], qs: list[tuple[int, str]]) -> None:
+            ps.append((1, "a"))
+            ps.insert(0, (2, "b"))
+            x = ps.pop()
+            ps[0] = x
+            a, b = ps[0]
+            ps.sort()
+            ps.extend(qs)
+            found = (1, "a") in ps
+            for k, s in ps:
+                print(k, s, a, b, found)
+            print(ps, qs == ps)
+
+
+        def main() -> None:
+            ps: list[tuple[int, str]] = [(3, "c")]
+            qs: list[tuple[int, str]] = [(4, "d")]
+            t = threading.Thread(target=work, args=(ps, qs))
+            t.start()
+            t.join()
+    """) + MAIN)
+    text = aot.generate(src)
+    regions = [(line, body) for line, body in _lock_regions(text) if "v_ps__0" in text.splitlines()[line - 1]]
+    assert len(regions) >= 8, len(regions)
+    for line, body in regions:
+        assert not re.search(r"\btpf_|tpa_lock_acquire\(|tpa_event_wait\(|tpa_thread_join\(|tpa_print|fwrite\(|"
+                             r"tpa_lock_obj2?\(|tpa_hold_io", body), (line, body)
 
 
 # --- programs without threads ----------------------------------------------------------------------------------------

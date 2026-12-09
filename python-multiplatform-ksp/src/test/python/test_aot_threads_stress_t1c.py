@@ -302,3 +302,76 @@ def test_event_ping_pong_many_rounds(tmp_path: Path):
             t2.join()
             print(c)
     """, b"[300, 300]\n")
+
+
+def test_list_of_tuples_appends_pops_against_readers(tmp_path: Path):
+    """A shared list of tuples is one list per element position under one lock: appends, inserts, pops and a sort race
+    readers that iterate, index and print it, and every tuple any of them sees is whole (k, 2k, str(k)); nothing is lost
+    (the length plus the pops is every append)."""
+    run_ok(tmp_path, """
+        def adder(ps: list[tuple[int, int, str]], k: int) -> None:
+            for j in range(2000):
+                v = k * 10000 + j
+                ps.append((v, v * 2, str(v)))
+                if j % 7 == 0:
+                    ps.insert(0, (v, v * 2, str(v)))
+
+
+        def popper(ps: list[tuple[int, int, str]], k: int, popped: list[int], bad: list[int]) -> None:
+            n = 0
+            for j in range(1500):
+                try:
+                    a, b, c = ps.pop()
+                    n += 1
+                    if b != a * 2 or c != str(a):
+                        bad[k] = bad[k] + 1
+                except IndexError:
+                    pass
+                if j % 500 == 0:
+                    ps.sort()
+            popped[k] = n
+
+
+        def reader(ps: list[tuple[int, int, str]], k: int, bad: list[int]) -> None:
+            for i in range(60):
+                for a, b, c in ps:
+                    if b != a * 2 or c != str(a):
+                        bad[k] = bad[k] + 1
+                n = len(ps)
+                if n > 0:
+                    try:
+                        t = ps[n // 2]
+                        if t[1] != t[0] * 2 or t[2] != str(t[0]):
+                            bad[k] = bad[k] + 1
+                    except IndexError:
+                        pass
+                s = str(ps)
+                if s[0] != "[" or s[len(s) - 1] != "]":
+                    bad[k] = bad[k] + 1
+
+
+        def main() -> None:
+            ps: list[tuple[int, int, str]] = []
+            popped: list[int] = [0, 0]
+            bad: list[int] = [0, 0, 0, 0]
+            ts: list[threading.Thread] = []
+            for k in range(3):
+                t = threading.Thread(target=adder, args=(ps, k))
+                ts.append(t)
+                t.start()
+            for k in range(2):
+                t = threading.Thread(target=popper, args=(ps, k, popped, bad))
+                ts.append(t)
+                t.start()
+            for k in range(2, 4):
+                t = threading.Thread(target=reader, args=(ps, k, bad))
+                ts.append(t)
+                t.start()
+            for t in ts:
+                t.join()
+            whole = 0
+            for a, b, c in ps:
+                if b == a * 2 and c == str(a):
+                    whole += 1
+            print(len(ps) + popped[0] + popped[1], whole == len(ps), bad[0] + bad[1] + bad[2] + bad[3])
+    """, b"6858 True 0\n")

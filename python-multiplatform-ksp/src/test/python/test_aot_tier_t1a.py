@@ -812,21 +812,16 @@ def test_refused_thread_args(tmp_path: Path, case):
     assert "aot/thread-args" in refused(tmp_path, case[1])
 
 
-THREAD_SHARE = [
-    # (T1b: a named list, a named instance, a call result and an instance holding a list are shared objects; T1c: dicts,
-    # sets and lists of instances too, see test_aot_tier_t1c.py; what stays refused is an object whose destructor would run
-    # on whichever thread drops it last)
-    # (T1c: every container kind has its lock; a list of tuples, held as one list per element position, stays in one
-    # thread; a class with `__del__` is not compiled at all, aot/front-end)
-    ("list_of_tuples", "def f(ps: list[tuple[int, str]]) -> None:\n    pass\n\n\ndef main() -> None:\n"
-                       "    ps: list[tuple[int, str]] = [(1, 'a')]\n    t = threading.Thread(target=f, args=(ps,))\n"
-                       "    t.start()\n"),
-]
-
-
-@pytest.mark.parametrize("case", THREAD_SHARE, ids=[c[0] for c in THREAD_SHARE])
-def test_refused_thread_share(tmp_path: Path, case):
-    assert "aot/thread-share" in refused(tmp_path, case[1])
+def test_list_of_tuples_crosses_threads(tmp_path: Path):
+    """(T1b: a named list, a named instance, a call result and an instance holding a list are shared objects; T1c: dicts,
+    sets, lists of instances and lists of tuples too, see test_aot_tier_t1c.py; a class with `__del__` is not compiled at
+    all, aot/front-end.) A list of tuples, held as one list per element position, crosses threads under one lock for all
+    its element lists (it was `aot/thread-share` before the last T1c step)."""
+    src = _write(tmp_path, HEAD + "def f(ps: list[tuple[int, str]]) -> None:\n    ps.append((2, 'b'))\n\n\n"
+                 "def main() -> None:\n    ps: list[tuple[int, str]] = [(1, 'a')]\n"
+                 "    t = threading.Thread(target=f, args=(ps,))\n    t.start()\n    t.join()\n    print(ps)\n" + MAIN)
+    text = aot.generate(src)
+    assert "tpa_lock_obj(v_ps__0);" in text
 
 
 def test_refused_cyclic_class_crossing(tmp_path: Path):
