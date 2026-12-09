@@ -1873,6 +1873,21 @@ def aot_tuple_kinds(f: "Function") -> tuple[Type, ...] | None:
 
 
 @dataclass(frozen=True)
+class TupleLock(Stmt):
+    """AOT tier T1c: the start (`acquire`) or the end of a critical section the tuple pass (typedpython/tuples.py) wrote
+    around one operation on a list of tuples another thread may reach. `names` are the element lists of the lists of
+    tuples the operation touches (each list of tuples is guarded by ONE lock, the stripe of its first element list), or,
+    with `obj`, the one instance local whose list of tuples field is bound or stored (its element fields under the
+    instance's lock). The emitter takes the lock only when the list or the instance is shared; otherwise it writes
+    nothing. Every other pass ignores it."""
+
+    names: tuple[str, ...]
+    obj: bool = False
+    acquire: bool = True
+    other_path: bool = False        # an unlock of the section already ended on the other path of an `if`
+
+
+@dataclass(frozen=True)
 class If(Stmt):
     cond: Expr                 # BOOL
     then: tuple[Stmt, ...]
@@ -2155,6 +2170,9 @@ class Module:
     # SPEC N-12b: the producers and consumers that get a second, internal entry taking a region.
     # Set only by `verify`, which recomputes it (a declared set that differs is `verify/region-escape`).
     region_variants: tuple[str, ...] = ()
+    # AOT tier T1c: function -> element list -> (the element lists of its list of tuples, whether that list may be shared
+    # between threads), as typedpython/tuples.py split them (empty in a program without threads)
+    tuple_groups: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = field(default_factory=dict)
 
 
 # --- region field kinds (SPEC N-12b), shared by `verify` (proof) and `cgen` (layout) ---------------------

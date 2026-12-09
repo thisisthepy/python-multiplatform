@@ -27,6 +27,7 @@ Imprecision costs speed, never correctness.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field
 
 from typedpython.aotthreads import ARGS, EVENT, LOCK, THREAD
@@ -40,6 +41,9 @@ _STORE_METHODS = frozenset({"append", "insert", "add", "appendleft"})
 _BULK_METHODS = frozenset({"extend", "update"})
 _LOAD_METHODS = frozenset({"pop", "get", "setdefault", "popitem", "popleft", "copy", "keys", "values", "items"})
 ELEM = "[]"
+# tier T1c: an element local of a tuple or an element list of a list of tuples (typedpython/tuples.py, which runs after
+# this analysis's tree was taken): `ps__1` of `ps`, `t__0__1` of `t`
+_ELEMENT = re.compile(r"(.+?)(?:__\d+)+")
 
 
 @dataclass
@@ -72,7 +76,15 @@ class Result:
         """May the variable `name` of function `fn` hold a shared object? Unknown names say yes (a compiler temporary)."""
         if not self.threads:
             return False
-        pts = self.var_pts.get((MAIN_FN if fn.endswith("__tp_main") else fn, name))
+        key = MAIN_FN if fn.endswith("__tp_main") else fn
+        pts = self.var_pts.get((key, name))
+        if pts is None:
+            # tier T1c: a list of tuples is one site (the list display or the parameter the analysis saw); its element
+            # lists, which the tuple pass names `ps__0`, `ps__1`, ..., are shared exactly when it is (and the elements
+            # of a tuple when the tuple's own points-to set says so)
+            m = _ELEMENT.fullmatch(name)
+            if m is not None:
+                pts = self.var_pts.get((key, m.group(1)))
         if pts is None:
             return True
         return any(i in self.shared for i in pts)

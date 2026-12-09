@@ -39,6 +39,18 @@ def format_finding(f: Finding) -> str:
 _LINE = re.compile(r"\bline (\d+)")
 
 
+def _tuple_shared(program):
+    """Tier T1c: the question the tuple pass asks of a list of tuples, "may another thread reach it?" (the thread-escape
+    analysis of `aot/escape.py`, the same the emitter runs), or None in a program without threads (nothing changes)."""
+    threads = getattr(program, "threads", None)
+    if not threads:
+        return None
+    from typedpython.aot import escape as escape_mod
+
+    res = escape_mod.analyze(program.tree, threads)
+    return lambda fn, name: res.shared_var(fn, name)
+
+
 def _lower(program, library=None, strict_int: bool = False, explain: list | None = None,
            explain_alloc_out: list | None = None
            ) -> tuple[str | None, list[Finding]]:
@@ -60,7 +72,7 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         copy = Path(work) / program.path.name
         copy.write_text(program.source, encoding="utf-8")
         try:
-            lowered = frontend.lower(copy, aot=True)
+            lowered = frontend.lower(copy, aot=True, tuple_shared=_tuple_shared(program))
             proved, diagnostics = verify.verify(lowered, aot=True)
         except Exception as e:      # noqa: BLE001 - reported as a finding, not a crash
             first = (str(e).strip().splitlines() or [""])[0]
