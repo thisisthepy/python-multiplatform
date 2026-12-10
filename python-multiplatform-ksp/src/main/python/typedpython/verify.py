@@ -353,7 +353,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import ir, resume
+from . import aotexc, ir, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -364,6 +364,7 @@ from .ir import (
     ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
+from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
@@ -437,10 +438,10 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
-RAISE_KINDS = frozenset({"ValueError"})
+RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
-_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr,
+_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         *ir.DICT_STMTS})                                                      # tier S2b
@@ -454,6 +455,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
                         StrMethod, StrListDisplay, StrListLen, StrListIndex,
                         StrNarrow, ListPop, ListSearch, ListStr, ListCompare, ListConcat, ListRepeat, ListSlice,
                         ObjListDisplay, ObjListLen, ObjListIndex, TupleIndex,  # tier S2a
+                        ExcObj,                                                # tier S3d
                         *ir.DICT_EXPRS})                                       # tier S2b
 # Nodes whose OBJ result is a new reference (ir.py "ownership": Box, Global, GetAttr, CallObject,
 # OBJ BinOp, Tuple), plus reads of an OBJ local (the local owns its reference; the back end increfs or
@@ -462,7 +464,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString,
-                            ObjListIndex, ListPop})      # (tier S2a: a new reference to an item of a list[C])
+                            ObjListIndex, ListPop, ExcObj})      # (tier S2a: a new reference to an item of a list[C])
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
@@ -2833,16 +2835,103 @@ class _Checker:
         self.slot(secs, Type.F64, "argument of time.sleep")
         return dataclasses.replace(s, seconds=secs), state
 
+    def s_Try(self, s: Try, state: _State):
+        """Tier S3b: the body may stop anywhere, so a handler starts from the state at the head of the `try` (what the
+        body assigned is not known to be assigned) with the guard facts of the names nothing in the statement assigns;
+        the state after is the meet of the end of the body and its `else` and the ends of the handlers."""
+        handlers = s.handlers
+        final = s.final
+        if not (isinstance(handlers, tuple) and (handlers or final) and all(type(h) is Handler for h in handlers)
+                and isinstance(final, tuple)):
+            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler or a finally block")
+            return s, state
+        killed = _assigned_names(s.body) | _assigned_names(s.orelse) | _assigned_names(final)
+        for h in handlers:
+            killed |= _assigned_names(h.body)
+        base_facts, base_refine = self.facts, self.refine
+        body, st = self.block(s.body, state)
+        orelse, st_else = self.block(s.orelse, st)
+        ends: _State = st_else
+        out = []
+        for h in handlers:
+            ranges = h.ranges
+            if not (isinstance(ranges, tuple) and ranges and all(
+                    isinstance(r, tuple) and len(r) == 2 and all(type(x) is int for x in r) and r[0] >= 1 and r[1] >= 1
+                    and r[0] + r[1] - 1 <= aotexc.max_id() for r in ranges)):
+                self.error(STRUCTURE, f"Handler ranges {ranges!r} are not (class id, size) pairs of the class table")
+            self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+            self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+            hb, sh = self.block(h.body, state)
+            ends = _meet(ends, sh)
+            out.append(dataclasses.replace(h, body=hb))
+        self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+        self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+        if final:
+            # tier S3c: the `finally` block runs after the body stopped anywhere, so it starts from the state at the head of
+            # the `try`; what it assigns is assigned afterwards, and a block that cannot end ends the statement
+            fb, sf = self.block(final, state)
+            if sf is None:
+                ends = None
+            elif ends is not None and state is not None:
+                ends = ends | (sf - state)
+            return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse, final=fb), ends
+        return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse), ends
+
+    def s_ExcBind(self, s: ExcBind, state: _State):
+        names = []
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR),
+                           (s.repr, Type.STR), (s.name, Type.STR)):
+            if name is None:
+                continue
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"ExcBind target '{name}' must be a declared {want.value} local")
+            self.refine.pop(name, None)
+            self.facts.pop(name, None)
+            names.append(name)
+        if s.text is None or s.cls is None or s.argk is None or s.rtext is None:
+            self.error(STRUCTURE, "ExcBind needs the text, class and argument kind locals")
+        return s, (None if state is None else state | set(names))
+
+    def s_Reraise(self, s: Reraise, state: _State):
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR)):
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"Reraise of '{name}', which is not a declared {want.value} local")
+            elif state is not None and name not in state:
+                self.error(STRUCTURE, f"Reraise reads '{name}' before it is assigned")
+        if s.obj is not None and state is not None and s.obj not in state:
+            self.error(STRUCTURE, f"Reraise reads '{s.obj}' before it is assigned")
+        return s, None
+
+    def e_ExcObj(self, e: ExcObj, state: _State) -> ir.Expr:
+        if not self.known_class(e.cls, "ExcObj") or not self.classes[e.cls].is_exc:
+            self.error(CLASS, f"ExcObj of '{e.cls}', which is not an exception class")
+        self.result(e, Type.OBJ)
+        return e
+
     def s_Raise(self, s: Raise, state: _State):
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            obj = self.expr(s.obj, state)
+            if self.known_class(s.kind, "Raise") and not self.classes[s.kind].is_exc:
+                self.error(CLASS, f"Raise of '{s.kind}', which is not an exception class")
+            if getattr(obj, "type", None) is not Type.OBJ:
+                self.error(TYPE, f"the object of raise {s.kind} is a {getattr(obj, 'type', None)}")
+            return dataclasses.replace(s, obj=obj), None
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
+        if s.value is not None:             # tier S3a: the program's `raise C(arg)`
+            value = self.expr(s.value, state)
+            want = (Type.STR, Type.I64, Type.F64, Type.BOOL) if s.kind == "KeyError" else (Type.STR,)
+            if getattr(value, "type", None) not in want:
+                self.error(TYPE, f"the argument of raise {s.kind} is a {getattr(value, 'type', None)}")
+            s = dataclasses.replace(s, value=value)
         return s, None                      # the path ends here (a function may end in a raise)
 
     def s_SysExit(self, s: SysExit, state: _State):
         if s.code is None:
             return s, state
         code = self.expr(s.code, state)
-        self.slot(code, Type.I64, "argument of sys.exit")
+        self.slot(code, Type.STR if getattr(code, "type", None) is Type.STR and self.aot else Type.I64,
+                  "argument of sys.exit")
         return dataclasses.replace(s, code=code), state
 
     def stray(self, e: NewArray | CopyArray, state: _State) -> ir.Expr:
@@ -3810,6 +3899,7 @@ class _Checker:
                     if isinstance(v.targets, tuple)}
         unpacked |= {t for vs in assigned.values() for v in vs if type(v) is DictPopItem
                      for t, _ in ir.dict_bound(v) if isinstance(t, str)}
+        unpacked |= {t for t, vs in assigned.items() if any(type(v) is ExcBind for v in vs)}      # tier S3b
         self.eligible = frozenset(
             n for n in assigned
             if self.scalars.get(n) is Type.I64 and n not in params and n not in loop_vars
@@ -4348,6 +4438,12 @@ def _assigned(body: object, counts: dict[str, int] | None = None) -> dict[str, i
                 _assigned(st.orelse, counts)
             elif cls in (While, ForRange, ForObj, ForStr, ForObjList, ForDict, ForDictList):
                 _assigned(st.body, counts)
+            elif cls is Try:                                # tier S3b
+                _assigned(st.body, counts)
+                _assigned(st.orelse, counts)
+                for h in st.handlers:
+                    _assigned(h.body, counts)
+                _assigned(st.final, counts)
     return counts
 
 
@@ -4364,6 +4460,16 @@ def _assigned_values(body: object, out: dict[str, list[object]]) -> None:
             elif cls is If:
                 _assigned_values(st.then, out)
                 _assigned_values(st.orelse, out)
+            elif cls is Try:                                # tier S3b
+                _assigned_values(st.body, out)
+                _assigned_values(st.orelse, out)
+                for h in st.handlers:
+                    _assigned_values(h.body, out)
+                _assigned_values(st.final, out)
+            elif cls is ExcBind:
+                for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name):
+                    if t is not None:
+                        out.setdefault(t, []).append(st)    # filled by the runtime: no interval of its own
             elif cls in (While, ForRange, ForStr, ForObjList, ForDictList):
                 _assigned_values(st.body, out)
             elif cls is ForDict:
@@ -4388,6 +4494,11 @@ def _loop_vars(body: object) -> set[str]:
             cls = type(st)
             if cls is If:
                 out |= _loop_vars(st.then) | _loop_vars(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _loop_vars(st.body) | _loop_vars(st.orelse)
+                for h in st.handlers:
+                    out |= _loop_vars(h.body)
+                out |= _loop_vars(st.final)
             elif cls in (While, ForObj, ForObjList):
                 out |= _loop_vars(st.body)
             elif cls is ForDictList:
@@ -4418,6 +4529,13 @@ def _assigned_names(body: object) -> set[str]:
                 out |= {v for v, _ in ir.dict_bound(st) if isinstance(v, str)}
             elif cls is If:
                 out |= _assigned_names(st.then) | _assigned_names(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _assigned_names(st.body) | _assigned_names(st.orelse)
+                for h in st.handlers:
+                    out |= _assigned_names(h.body)
+                out |= _assigned_names(st.final)
+            elif cls is ExcBind:
+                out |= {t for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name) if t is not None}
             elif cls is While:
                 out |= _assigned_names(st.body)
             elif cls is ForObj:

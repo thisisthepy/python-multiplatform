@@ -124,7 +124,8 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         why = lowered.skipped.get(name) or proved.skipped.get(name) or "the front end did not lower it"
         m = _LINE.search(why)
         line = int(m.group(1)) if m else program.bodies()[name].lineno if name in program.bodies() else 1
-        rule = "aot/optional" if "(aot/optional)" in why else "aot/front-end"         # tier S2a (design 4.3.2)
+        tagged = re.search(r"\((aot/exc-[a-z]+|aot/exception)\)", why)                 # tier S3a (design 4.3.3)
+        rule = "aot/optional" if "(aot/optional)" in why else tagged.group(1) if tagged else "aot/front-end"  # tier S2a (design 4.3.2)
         found.append(finding(line, rule, shown, f"the front end left `{shown}` uncompiled: {why}", shown))
     if found:
         # The functions that did pass are still emitted, to report what the back end finds in them too: a

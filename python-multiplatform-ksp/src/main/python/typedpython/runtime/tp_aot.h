@@ -129,39 +129,150 @@ typedef int64_t tpa_rc_t;
 /* ------------------------------------------------------------------------------------------
  * The current exception: a class of the built-ins this runtime raises and a message.
  * ------------------------------------------------------------------------------------------ */
-#define TPA_ZeroDivisionError 1
-#define TPA_ValueError 2
-#define TPA_OverflowError 3
-#define TPA_IndexError 4
-#define TPA_MemoryError 5
-#define TPA_TypeError 6          /* library build: a NULL list handle; tier S1: ord() of a string that is not one character (an ABI-level check, no counterpart in the source language) */
-#define TPA_UnicodeEncodeError 7 /* tier S1: a lone surrogate written to standard output (tp_aot_str.h) */
+/* Class ids: a pre-order walk of the class tree (typedpython/aotexc.py keeps this table and a test checks the two
+ * agree), so a class and its subclasses are the contiguous range [id, id + size). 0 is "no exception". */
+#define TPA_BaseException 1
+#define TPA_Exception 2
+#define TPA_ArithmeticError 3
+#define TPA_ZeroDivisionError 4
+#define TPA_OverflowError 5      /* tier K: an int that does not fit */
+#define TPA_LookupError 6
+#define TPA_IndexError 7
 #define TPA_KeyError 8           /* tier S2b: a missing dict key (the message is the key's repr), an empty popitem */
-#define TPA_RuntimeError 9       /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
-#define TPA_UnicodeDecodeError 10 /* tier S2c: bytes.decode() of bytes that are not UTF-8 (tp_aot_str.h) */
+#define TPA_ValueError 9
+#define TPA_UnicodeError 10
+#define TPA_UnicodeEncodeError 11 /* tier S1: a lone surrogate written to standard output (tp_aot_str.h) */
+#define TPA_UnicodeDecodeError 12 /* tier S2c: bytes.decode() of bytes that are not UTF-8 (tp_aot_str.h) */
+#define TPA_TypeError 13         /* library build: a NULL list handle; tier S1: ord() of a string that is not one character (an ABI-level check, no counterpart in the source language) */
+#define TPA_RuntimeError 14      /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
+#define TPA_AssertionError 15
+#define TPA_MemoryError 16
+#define TPA_SystemExit 17
+
+struct tpa_str;
+/* Tier S3d: the head every user exception object starts with (the generated struct of an exception class is
+ * `{ rc; xdtor; <str text>; <int64 argk>; fields... }`, a base class's fields first): the reference count, the destructor
+ * of the object's own class (a pointer of a base class may hold a subclass object), the `str(e)` text and how CPython built
+ * the arguments (`tpa_exc_t.argk`). */
+typedef struct {
+    tpa_rc_t rc;
+    void (*xdtor)(void *);
+    struct tpa_str *text;
+    int64_t argk;
+} tpa_exc_hdr;
+
+static inline void tpa_exc_obj_release(void *o)
+{
+    tpa_exc_hdr *h = (tpa_exc_hdr *)o;
+    if (h != NULL && TPA_RC_DEC_IS_ZERO(h)) {
+        h->xdtor(h);
+    }
+}
+
+#if defined(TPA_EXC_USER_NAMES)
+/* the user exception classes of the program, by class id 18 and up: bare names and CPython's qualified names */
+static const char *const tpa_exc_user_names[] = { TPA_EXC_USER_NAMES };
+static const char *const tpa_exc_user_quals[] = { TPA_EXC_USER_QUALS };
+#define TPA_EXC_USER_N ((int)(sizeof tpa_exc_user_names / sizeof tpa_exc_user_names[0]))
+#endif
 
 typedef struct {
     int kind;
     char msg[1024];          /* 1024: the invalid-literal message of int() keeps up to 200 characters of a repr, 4 bytes each */
+    /* A message a program `raise` built (a tpa_str, owned; NULL for every runtime error). `msg` then holds its
+     * UTF-8, cut at 1023 bytes, for the library's last_error; the uncaught report writes the whole text. */
+    struct tpa_str *text;
+    /* Tier S3b: how CPython built the instance, so `repr(e)` is exact: 0 no arguments `C()`, 1 one str argument
+     * `C('text')`, 2 `text` is the argument tuple as `(a, b)` (`C` + text), 3 one argument that is not a str, whose
+     * str is `text` (`KeyError(5)`: `C(` + text + `)`), 4 `rtext` is the finished repr (a UnicodeEncodeError or
+     * UnicodeDecodeError, five constructor arguments). */
+    int argk;
+    struct tpa_str *rtext;   /* owned; only with argk 4 */
+    /* Tier S3d: the object of a program `raise` of a user exception class (an owned reference, NULL for every runtime
+     * error and every built-in class). `text` and `argk` are then also its own fields. */
+    void *obj;
 } tpa_exc_t;
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
 
+/* Set by tpa_raise_str (tp_aot_str.h), the only code that stores a text: gives the text up / writes it to stderr. */
+static void (*tpa_exc_text_drop)(struct tpa_str *);
+static void (*tpa_exc_text_write)(struct tpa_str *);
+
 static inline const char *tpa_exc_name(int kind)
 {
     switch (kind) {
+    case TPA_BaseException: return "BaseException";
+    case TPA_Exception: return "Exception";
+    case TPA_ArithmeticError: return "ArithmeticError";
     case TPA_ZeroDivisionError: return "ZeroDivisionError";
-    case TPA_ValueError: return "ValueError";
     case TPA_OverflowError: return "OverflowError";
+    case TPA_LookupError: return "LookupError";
     case TPA_IndexError: return "IndexError";
-    case TPA_MemoryError: return "MemoryError";
-    case TPA_TypeError: return "TypeError";
-    case TPA_UnicodeEncodeError: return "UnicodeEncodeError";
     case TPA_KeyError: return "KeyError";
-    case TPA_RuntimeError: return "RuntimeError";
+    case TPA_ValueError: return "ValueError";
+    case TPA_UnicodeError: return "UnicodeError";
+    case TPA_UnicodeEncodeError: return "UnicodeEncodeError";
     case TPA_UnicodeDecodeError: return "UnicodeDecodeError";
+    case TPA_TypeError: return "TypeError";
+    case TPA_RuntimeError: return "RuntimeError";
+    case TPA_AssertionError: return "AssertionError";
+    case TPA_MemoryError: return "MemoryError";
+    case TPA_SystemExit: return "SystemExit";
     }
+#if defined(TPA_EXC_USER_NAMES)
+    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
+        return tpa_exc_user_quals[kind - 18];
+    }
+#endif
     return "SystemError";
+}
+
+/* `type(e).__name__` and the name `repr(e)` shows: the bare class name (the qualified one is the uncaught line's). */
+static inline const char *tpa_exc_short_name(int kind)
+{
+#if defined(TPA_EXC_USER_NAMES)
+    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
+        return tpa_exc_user_names[kind - 18];
+    }
+#endif
+    return tpa_exc_name(kind);
+}
+
+/* Gives up the text of a program raise (the next raise or the library's next call replaces the record). */
+static inline void tpa_exc_clear_text(void)
+{
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_drop(tpa_exc.text);
+        tpa_exc.text = NULL;
+    }
+    if (tpa_exc.rtext != NULL) {
+        tpa_exc_text_drop(tpa_exc.rtext);
+        tpa_exc.rtext = NULL;
+    }
+    if (tpa_exc.obj != NULL) {                   /* tier S3d: the record's reference to an exception object */
+        void *o = tpa_exc.obj;
+        tpa_exc.obj = NULL;
+        tpa_exc_obj_release(o);
+    }
+}
+
+/* Tier S3d: a handler that binds takes the object out of the record (it owns the reference then). */
+static inline void *tpa_exc_take_obj(void)
+{
+    void *o = tpa_exc.obj;
+    tpa_exc.obj = NULL;
+    return o;
+}
+
+/* Tier S3d: a re-raise puts the handler's object (a new reference of its own) back into the record. */
+static inline void tpa_exc_set_obj(void *o)
+{
+    if (o != NULL) {
+        tpa_exc_hdr *h = (tpa_exc_hdr *)o;
+        TPA_RC_INC(h);
+        tpa_exc.obj = o;
+    }
 }
 
 /* Records the exception and returns -1, so `return tpa_raise(...)` and `if (...) return -1;` read alike. */
@@ -171,10 +282,31 @@ static inline int tpa_raise(int kind, const char *msg)
     if (n >= sizeof tpa_exc.msg) {
         n = sizeof tpa_exc.msg - 1;
     }
+    tpa_exc_clear_text();
     tpa_exc.kind = kind;
+    tpa_exc.argk = n == 0 ? 0 : (kind == TPA_KeyError ? 3 : 1);      /* (a runtime message is one argument) */
     memcpy(tpa_exc.msg, msg, n);
     tpa_exc.msg[n] = '\0';
     return -1;
+}
+
+/* As tpa_raise for an exception CPython builds from several arguments: `msg` is their tuple's text, `(34, 'x')`. */
+static inline int tpa_raise_raw(int kind, const char *msg)
+{
+    tpa_raise(kind, msg);
+    tpa_exc.argk = 2;
+    return -1;
+}
+
+/* Tier S3b: is the current exception of the class `id` or one of its `size - 1` subclasses (a contiguous range). */
+#define TPA_EXC_IN(id, size) ((unsigned)(tpa_exc.kind - (id)) < (unsigned)(size))
+
+/* Tier S3b: a handler that matched and binds nothing: the exception is dealt with. */
+static inline void tpa_exc_clear(void)
+{
+    tpa_exc_clear_text();
+    tpa_exc.kind = 0;
+    tpa_exc.msg[0] = '\0';
 }
 
 /* An uncaught exception at the entry (owner decision D4: no traceback): flush standard output, write
@@ -182,7 +314,10 @@ static inline int tpa_raise(int kind, const char *msg)
 static inline int tpa_report_uncaught(void)
 {
     fflush(stdout);
-    if (tpa_exc.msg[0] != '\0') {
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_write(tpa_exc.text);        /* `Class: text` or `Class` when the text is empty, then a newline */
+    }
+    else if (tpa_exc.msg[0] != '\0') {
         fprintf(stderr, "%s: %s\n", tpa_exc_name(tpa_exc.kind), tpa_exc.msg);
     }
     else {
@@ -199,6 +334,7 @@ static inline int tpa_report_uncaught(void)
  * is a literal), valid until that thread's next call that records or clears. */
 static inline void tpa_lib_clear_error(void)
 {
+    tpa_exc_clear_text();
     tpa_exc.kind = 0;
     tpa_exc.msg[0] = '\0';
 }
@@ -3220,11 +3356,11 @@ static inline int tpa_pow_f64(double iv, double iw, double *out)
     errno = 0;
     r = pow(iv, iw);
     if (errno == ERANGE && isinf(r)) {
-        tpa_raise(TPA_OverflowError, "(34, 'Numerical result out of range')");
+        tpa_raise_raw(TPA_OverflowError, "(34, 'Numerical result out of range')");
         return -1;
     }
     if (isinf(r)) {
-        tpa_raise(TPA_OverflowError, "(34, 'Numerical result out of range')");
+        tpa_raise_raw(TPA_OverflowError, "(34, 'Numerical result out of range')");
         return -1;
     }
     *out = negate_result ? -r : r;
@@ -3665,7 +3801,8 @@ static inline void tpa_exit_status(int status)
 
 static inline void tpa_exit_i64(int64_t code)
 {
-    tpa_exit_status((int)(code & 0xff));
+    /* CPython passes the low 32 bits of the int to exit(): POSIX keeps the low 8 bits, Windows all 32 (gh-125842) */
+    tpa_exit_status((int)(uint32_t)(uint64_t)code);
 }
 #endif
 

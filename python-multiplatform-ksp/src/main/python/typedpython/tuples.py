@@ -860,6 +860,13 @@ class _Function:
             s.body = self.block(s.body)
             s.orelse = self.block(s.orelse)
             return [s]
+        if isinstance(s, ast.Try):                      # tier S3b: the blocks of a try statement
+            s.body = self.block(s.body)
+            for h in s.handlers:
+                h.body = self.block(h.body)
+            s.orelse = self.block(s.orelse)
+            s.finalbody = self.block(s.finalbody)
+            return [s]
         if isinstance(s, ast.While):
             before = len(self.pre)
             s.test = self.expr(s.test)
