@@ -1421,7 +1421,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   plugin (#70): `$pythonVersion-$libraryVersionSuffix`, or `$pythonVersion` alone when the suffix is
   empty. The version names the CPython the library embeds. Owner decision (2026-11-21, asked through
   the leader, answer "3.15.0 (추천)"): the stable release is plain `3.15.0`; the path is `3.15.0-alpha03`
-  (first Maven Central upload, #377), then `3.15.0-rc1`, then `3.15.0`; a library-only follow-up on the
+  (first Maven Central upload, #377), then `3.15.0`; the planned `3.15.0-rc1` step was skipped
+  (leader, 2026-12-11); a library-only follow-up on the
   same CPython is `3.15.0-1`, `3.15.0-2` (Maven orders them after `3.15.0`); a CPython patch release
   is `3.15.1`. The release tag is `v` plus that version. `Status: implemented` for the derivation
   (root `build.gradle.kts`, the plugin build, `python-multiplatform/build.gradle.kts`, and the sed

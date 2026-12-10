@@ -32,10 +32,10 @@ on:
         required: false
         default: ''
       publishing_type:
-        description: 'USER_MANAGED waits in the Central Portal for someone to press Publish; AUTOMATIC publishes once validated'
+        description: 'AUTOMATIC publishes once validated (the default, owner 2026-12-11); USER_MANAGED waits in the Central Portal for someone to press Publish'
         type: choice
-        options: [USER_MANAGED, AUTOMATIC]
-        default: USER_MANAGED
+        options: [AUTOMATIC, USER_MANAGED]
+        default: AUTOMATIC
 
 permissions:
   contents: read
@@ -195,7 +195,7 @@ jobs:
         env:
           CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
           CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
-          TYPE: ${{ inputs.publishing_type || 'USER_MANAGED' }}
+          TYPE: ${{ inputs.publishing_type || 'AUTOMATIC' }}
         run: |
           set -euo pipefail
           version="$(sed -nE 's/^pythonVersion=(.*)$/\1/p' gradle.properties)$(sed -nE 's/^libraryVersionSuffix=(.+)$/-\1/p' gradle.properties)"
