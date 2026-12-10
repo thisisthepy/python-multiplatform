@@ -159,8 +159,9 @@ def test_event_report_is_r3(tmp_path: Path):
     assert any("Event" in x and "R3" in x for x in text.splitlines()), text
 
 
-@pytest.mark.parametrize("call", ["e.wait(1.0)", "e.wait(timeout=0.5)"])
-def test_event_wait_with_a_timeout_is_refused(tmp_path: Path, call: str):
+@pytest.mark.parametrize("call", ["e.wait(1.0, 2.0)", "e.wait(time=0.5)"])
+def test_event_wait_with_other_arguments_is_refused(tmp_path: Path, call: str):
+    """(`wait(timeout)` is accepted since tier T1d, test_aot_tier_t1d.py.)"""
     assert "aot/thread-api" in refused(tmp_path, f"""
         def main() -> None:
             e = threading.Event()

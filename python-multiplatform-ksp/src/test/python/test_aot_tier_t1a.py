@@ -783,9 +783,10 @@ THREAD_API = [
     ("is_alive", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n    t.start()\n"
                  "    print(t.is_alive())\n"),
     ("kwargs", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f, kwargs={})\n"),
-    ("acquire_timeout", "def main() -> None:\n    lk = threading.Lock()\n    lk.acquire(timeout=1.0)\n"),
-    ("join_timeout", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n    t.start()\n"
-                     "    t.join(1.0)\n"),
+    # (tier T1d accepts `acquire(timeout=t)` and `join(t)`; what stays refused: test_aot_tier_t1d.py)
+    ("acquire_timeout_none", "def main() -> None:\n    lk = threading.Lock()\n    lk.acquire(timeout=None)\n"),
+    ("join_two", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n    t.start()\n"
+                 "    t.join(1.0, 2.0)\n"),
 ]
 
 
