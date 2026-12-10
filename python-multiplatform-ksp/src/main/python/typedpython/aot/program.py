@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotexc, aotthreads, frontend
+from typedpython import aotexc, aotthreads, aotwith, frontend
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -493,6 +493,12 @@ class _Checker:
         elif isinstance(s, ast.FunctionDef):
             self.rep.error(s, "aot/statement", "nested def", "a function defined inside a function is a closure, "
                            "outside the first AOT step")
+        elif isinstance(s, ast.With):
+            self.rep.error(s, "aot/with", "with", "`with` takes an instance of a context manager class of the program (a "
+                           "class with `__enter__` and `__exit__`) whose class is known from the program text: `C(...)`, a "
+                           "name or field annotated `C`, or a call annotated `-> C` (tier S3e)")
+            for b in s.body:
+                self.stmt(b)
         else:
             kind = _STATEMENT_NAMES.get(type(s).__name__, type(s).__name__)
             self.rep.error(s, "aot/statement", kind, f"a `{kind}` statement is outside the first AOT step")
@@ -888,6 +894,10 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
+            for a in c.args:
+                self.expr(a)
+            return
         if isinstance(f, ast.Name) and f.id in (aotexc.SETARGS, aotexc.EXC_TAKE):     # tier S3d: written by aotexc.desugar
             for a in c.args[2:] if f.id == aotexc.SETARGS else ():
                 self.expr(a)
@@ -1383,11 +1393,14 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
+        rep.error(line, rule, name, message)
     th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
     for line, rule, name, message in th.findings:
         rep.error(line, rule, name, message)
     for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
         rep.error(line, rule, name, message)
+    aotwith.finish(tree)                                       # tier S3e: the class tests of `__exit__`
     program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
                       uses_threading=th.used)
 

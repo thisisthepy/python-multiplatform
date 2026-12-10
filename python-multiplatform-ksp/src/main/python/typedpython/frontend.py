@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -468,10 +468,12 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
+        aotwith.finish(tree)                    # tier S3e: the class tests of `__exit__`
         aot_exceptions(tree)
         for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
             if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):

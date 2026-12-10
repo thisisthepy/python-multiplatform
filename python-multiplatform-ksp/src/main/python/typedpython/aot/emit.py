@@ -65,6 +65,7 @@ from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.aotthreads import QUEUE_EXC_NAMES
+from typedpython.aotwith import HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
@@ -5878,6 +5879,12 @@ class _Fn:
                      "bool, None, list[float], list[int], compiled class and a tuple of ints, floats and bools)")
         for p in f.entry_globals:
             self.bad("aot/global", p.name, f"the module global `{p.name}` is read at entry, which has no AOT form")
+        if self.g.del_set:              # tier S3e: a manager held by a `with` lives in a hidden local, not on CPython's stack
+            for name, (c, _) in f.local_classes.items():
+                if name.startswith(HIDDEN_WITH) and c in self.g.del_set:
+                    self.bad("aot/with-del", c, f"the context manager or `as` value of class `{c}` (which has or holds an "
+                             "object with `__del__`) would be released at the end of the function, not right after "
+                             "`__exit__` as in CPython")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
