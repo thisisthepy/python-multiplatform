@@ -269,10 +269,11 @@ _view_match = ir.view_match
 
 
 def _dict_list_kinds(kind: str) -> "ir.DictKinds | None":
-    """AOT mode, tier S2b: the kinds of the dicts of a `list[dict[K, V]]` annotation or inferred type, else None."""
+    """AOT mode, tier S2b: the kinds of the dicts of a `list[dict[K, V]]` annotation or inferred type, else None
+    (#443 T1d: also of a `list[set[T]]`, a list of sets, whose kinds are a set's, `ir.is_set`)."""
     k = _aot_kind(kind).strip()
     m = re.fullmatch(r"(?:typing\.)?(?:list|List)\[(.+)\]", k)
-    return _dict_kinds(m.group(1)) if m is not None else None
+    return _dict_or_set_kinds(m.group(1)) if m is not None else None
 
 
 def _dict_name(kinds: "ir.DictKinds") -> str:
@@ -3532,6 +3533,9 @@ class _Lowerer:
         """The repr of a dict or a list of dicts (`ir.DictStr`); a set's is refused (its order is its table's)."""
         if e.type is Type.DICT:
             self.not_set(self.kinds_of(e, node), node, f"the repr of a set lists it in its table's order {SET_ORDER}")
+        if e.type is Type.DICT_LIST:                        # #443 T1d: and so does a list of sets
+            self.not_set(self.list_kinds_of(e, node), node,
+                         f"the repr of a set lists it in its table's order {SET_ORDER}")
         return ir.DictStr(Type.STR, e)
 
     def set_display(self, node: ast.Set) -> ir.Expr:
@@ -5550,6 +5554,9 @@ class _Lowerer:
                     raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts of float tests each pair of "
                                             "values by identity first in CPython (a NaN equals itself there), which an "
                                             "AOT program does not have (aot/identity)")
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)) and ir.is_set(self.name_kinds(a)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of sets (by their first unequal pair, as "
+                                            "subsets), which an AOT program does not do")      # (#443 T1d)
                 if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                     raise Skip(node.lineno, f"`{_src(node)}` orders lists of dicts, which CPython refuses with a "
                                             "TypeError (dicts have no order)")

@@ -1273,9 +1273,9 @@ def _is_list_list_annotation(ann: ast.expr) -> bool:
 
 
 def _is_dict_list_annotation(ann: ast.expr) -> bool:
-    """`list[dict[K, V]]` (tier S2b)."""
+    """`list[dict[K, V]]` (tier S2b) and `list[set[T]]` (#443 T1d: a list of sets, held as a list of dicts is)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("list", "List")
-            and _is_dict_annotation(ann.slice))
+            and (_is_dict_annotation(ann.slice) or _is_set_annotation(ann.slice)))
 
 
 def _is_str_list_annotation(ann: ast.expr) -> bool:
