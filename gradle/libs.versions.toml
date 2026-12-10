@@ -9,11 +9,11 @@ androidx-constraintlayout = "2.1.4"
 androidx-core-ktx = "1.13.1"
 androidx-espresso-core = "3.6.1"
 androidx-material = "1.12.0"
-# androidx Lifecycle as the fork's 1.13.0-rc01-ext.1 modules depend on it (#349).
+# androidx Lifecycle as the fork's 1.13.0-rc01-ext.2 modules depend on it (#349).
 androidx-lifecycle = "2.11.0"
 androidx-test-junit = "1.2.1"
 compose-plugin = "1.13.0-rc01-ext.1"
-compose-libraries = "1.13.0-rc01-ext.1"
+compose-libraries = "1.13.0-rc01-ext.2"
 # JetBrains stopped publishing material-icons with Compose after 1.7.3 (Maven Central: newest is 1.7.3);
 # it is the version Compose Multiplatform 1.11.x points to, resolved against 1.11.1's ui/ui-graphics.
 compose-material-icons = "1.7.3"
