@@ -1034,3 +1034,56 @@ def test_an_exception_class_in_an_exported_signature_is_refused(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.build_library(src, tmp_path / "out", exports=["f"], prefix="bad")
     assert any(f.rule == "aot/export" or f.rule.startswith("aot/library") for f in raised.value.findings), raised.value.findings
+
+
+def test_a_user_exception_keeps_its_object_through_a_finally(tmp_path: Path):
+    """A user exception that passes a `finally` block (S3c) is raised again with its object (S3d): an outer handler reads its
+    fields. Red before the fix: the `finally` path re-raised the class and text only, and `e.code` read a NULL object."""
+    _compare(tmp_path, """
+        import sys
+
+
+        class E(Exception):
+            code: int
+
+            def __init__(self, code: int) -> None:
+                super().__init__("e" + str(code))
+                self.code = code
+
+
+        def f(n: int) -> int:
+            try:
+                if n > 0:
+                    raise E(n)
+            finally:
+                print("fin", n)
+            return n
+
+
+        def g(n: int) -> int:
+            for i in range(3):
+                try:
+                    try:
+                        return f(n + i)
+                    finally:
+                        print("g fin", i)
+                except E as e:
+                    print("g caught", e.code)
+                    if i == 1:
+                        return -1
+            return 0
+
+
+        def main() -> None:
+            n = int(sys.argv[1])
+            print(g(n))
+            try:
+                f(n)
+            except E as e:
+                print("code", e.code, e)
+            f(n + 5)
+
+
+        if __name__ == "__main__":
+            main()
+    """, [["0"], ["1"]])
