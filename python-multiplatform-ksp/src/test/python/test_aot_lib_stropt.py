@@ -217,7 +217,7 @@ def solib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_optional_str_kinds(solib):
     d, h = solib.description, solib.header
-    assert d["abi_version"] == 6
+    assert d["abi_version"] == 7
     assert "str_opt" in library.VOCABULARY and "str_opt_list" in library.VOCABULARY
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
     assert types["label"] == (["str_opt"], ["str"])

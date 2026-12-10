@@ -925,10 +925,7 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     ("    d: dict[str, dict[str, float]] = {'a': {}}\n    print(d == {'a': {}})\n", "aot/identity"),
     ("    d: dict[str, dict[str, int]] = {'a': {}}\n    d['a'] += 1\n    print(d)\n", "held by a dict"),
     # a list of dicts: searched by value (identity first) is not in yet; lists are invariant
-    ("    ds = [{'a': 1}]\n    print(ds.index({'a': 1}))\n", "searching a list of dicts"),
-    ("    ds = [{'a': 1}]\n    print({'a': 1} in ds)\n", "searching a list of dicts"),
     ("    ds = [{'a': 1}]\n    es: list[dict[str, float]] = ds\n    print(es)\n", "invariant"),
-    ("    ds = [{'a': 1}]\n    es = [{'b': 2}]\n    print(ds == es)\n", "comparing lists of dicts"),
     # a tuple key: exactly its elements' types (a tuple keeps a bool as it came), given as a tuple; no float element
     ("    d: dict[tuple[int, int], str] = {}\n    d[True, 1] = 'x'\n    print(d)\n", "exactly its elements' types"),
     ("    d: dict[tuple[int, int], str] = {(1, 2): 'x'}\n    print(d[3])\n", "gives a tuple key as a display"),
@@ -944,9 +941,9 @@ MAIN = '\n\ndef main() -> None:\n    f()\n\n\nif __name__ == "__main__":\n    ma
     # values tests identity first in CPython
     ("    d = {1: 2}\n    k = d.keys()\n    print(k[1])\n", "is a view"),
     ("    d = {1: 2}\n    k = d.keys()\n    print(k.get(1, 0))\n", "is a view"),
-    ("    d = {1: 2}\n    k = d.keys()\n    print(k == {1})\n", "is a view"),
-    ("    d = {1: 2}\n    k = d.keys()\n    print(k & {1})\n", "is a view"),
-    ("    d = {1: 2}\n    k = d.items()\n    e = dict(k)\n    print(e)\n", "is a view"),
+    ("    d = {1: 2}\n    k = d.values()\n    print(k == {1})\n", "is a view"),       # (a keys() view: #443 S2)
+    ("    d = {1: 2}\n    k = d.values()\n    print(k & {2})\n", "is a view"),       # (items(): #443 S2)
+    ("    d = {1: 2}\n    k = d.keys()\n    e = dict(k)\n    print(e)\n", "outside the AOT mode"),
     ("    d = {1: 2}\n    k = d.keys()\n    print(list(k))\n", "is a view"),
     ("    d = {1: 2}\n    k = d.keys()\n    xs = [k]\n    print(len(xs))\n", "dict_keys"),
     ("    d = {1: 2}\n    k = d.values()\n    e = {0: k}\n    print(len(e))\n", "dict_values"),
@@ -977,11 +974,11 @@ ABC = "from collections.abc import ItemsView, KeysView, ValuesView\n\n\n"
            "    print(f(d))\n", "a view"),
     (ABC + "def f(d: dict[str, int]) -> KeysView[str]:\n    return d.values()\n", "a view"),
     # a view parameter is used as a view
-    (ABC + "def f(k: KeysView[str]) -> bool:\n    return k == {'a'}\n", "is a view"),
-    (ABC + "def f(k: ItemsView[str, int]) -> None:\n    print(dict(k))\n", "is a view"),
+    (ABC + "def f(k: ValuesView[str]) -> bool:\n    return k == {'a'}\n", "is a view"),
+    (ABC + "def f(k: KeysView[str]) -> None:\n    print(dict(k))\n", "dict()"),
     (ABC + "def f(k: KeysView[float]) -> int:\n    return len(k)\n", "outside the AOT mode"),
     # a method's view is used as a view too
-    (ABC + "class C:\n    d: dict[str, int]\n\n    def __init__(self) -> None:\n        self.d = {}\n\n    def ks(self) -> KeysView[str]:\n        return self.d.keys()\n\n\ndef g() -> None:\n    c = C()\n    print(c.ks() == {'a'})\n", "`c.ks()` is a view"),
+    (ABC + "class C:\n    d: dict[str, int]\n\n    def __init__(self) -> None:\n        self.d = {}\n\n    def ks(self) -> ValuesView[int]:\n        return self.d.values()\n\n\ndef g() -> None:\n    c = C()\n    print(c.ks() == {1})\n", "`c.ks()` is a view"),
     (ABC + "class C:\n    d: dict[str, int]\n\n    def __init__(self) -> None:\n        self.d = {}\n\n    def ks(self) -> KeysView[str]:\n        return self.d.keys()\n\n\ndef h(d: dict[str, int]) -> int:\n    return len(d)\n\n\ndef g() -> None:\n    c = C()\n    print(h(c.ks()))\n", "`c.ks()` is a view"),
     (ABC + "class C:\n    d: dict[str, int]\n\n    def __init__(self) -> None:\n        self.d = {}\n\n"
            "    def ks(self) -> KeysView[str]:\n        return self.d.values()\n", "but the return value is a view"),

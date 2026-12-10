@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import frontend
+from typedpython import aotexc, frontend
 from typedpython.aotcheck import Finding
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -40,6 +41,7 @@ LIST_ELEMENTS = ("int", "float", "bool")     # `list[int]`, `list[float]` and (t
 # builtin names a program must not rebind: the AOT mode compiles a call of each of these as the builtin
 BUILTINS_USED = frozenset({"print", "float", "range", "len", "abs", "min", "max", "int", "bool", "list",
                            "str", "repr", "ord", "chr",        # (str ... chr: tier S1)
+                           "tuple",                             # (#443 S2 step C: tuple(xs), typedpython/vartuples.py)
                            "enumerate", "zip", "reversed",      # (tier S2c: the iterable of a loop)
                            "sum", "any", "all", "sorted"})      # (tier S2c: the loop over an iterable)
 RESERVED_PREFIX = "__tp_"
@@ -59,6 +61,12 @@ _CONTAINER_NAMES = {
     "ListComp": "list comprehension", "SetComp": "set comprehension", "DictComp": "dict comprehension",
     "GeneratorExp": "generator expression", "Subscript": "subscript", "Slice": "slice",
 }
+
+
+def _is_view_call(a: ast.expr | None) -> bool:
+    """`x.keys()`, `x.values()` or `x.items()` with no argument (#443 S2: a dict view's use as list() / dict() takes)."""
+    return isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in ("keys", "values", "items") \
+        and not a.args and not a.keywords
 
 
 @dataclass
@@ -150,14 +158,21 @@ class _Checker:
         self.consts = program.consts
         self.shadow: set[str] = set()
         self.var_classes: dict[str, str] = {}
+        # #443 S2 step B: the class of each element of a tuple name / of a list of tuples name (None: not a class)
+        self.tuple_classes: dict[str, tuple[str | None, ...]] = {}
+        self.list_tuple_classes: dict[str, tuple[str | None, ...]] = {}
+        self.func_return_tuple: dict[str, tuple[str | None, ...]] = {}
+        self.exc_names: list[str | None] = []          # tier S3b: the name each enclosing `except` handler binds (or None)
 
     # -- one function (a def, or the entry block)
 
     def function(self, name: str, node: ast.FunctionDef | None, body: list[ast.stmt],
                  is_method: bool = False, owner_class: str | None = None) -> None:
         self.rep.function = name
+        self.exc_names = []
         self.var_classes = {}
         self.list_classes = {}
+        self.tuple_classes, self.list_tuple_classes = {}, {}
         if node is not None:
             self.signature(node, is_method=is_method)
             self.shadow = _bound_names(node)
@@ -171,14 +186,33 @@ class _Checker:
                     lcls = _list_class_name(arg.annotation, self.class_names)
                     if lcls is not None:
                         self.list_classes[arg.arg] = lcls       # tier S2a
+                    self.note_tuple(arg.arg, arg.annotation)
         else:
             self.shadow = set()
             for s in body:
                 self.shadow |= _bound_names(s)
+        if any(isinstance(n, ast.Try) for s in body for n in ast.walk(s)):
+            body = self.exception_names(node, body)
         for s in body:
             self.stmt(s)
         self.var_classes = {}
         self.rep.function = None
+
+    def exception_names(self, node: ast.FunctionDef | None, body: list[ast.stmt]) -> list[ast.stmt]:
+        """Tier S3b: the body with the uses of the names `except ... as e` binds rewritten as the front end reads them
+        (`aotexc.rewrite_function`), and the first use that is not compiled reported at its line."""
+        args = node.args if node is not None else ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[],
+                                                                 defaults=[])
+        holder = ast.FunctionDef(name="holder", args=args, body=copy.deepcopy(body), decorator_list=[], lineno=1,
+                                 col_offset=0)
+        aotexc.rewrite_function(holder, self.is_builtin)
+        refusal = getattr(holder, "tp_refusal", None)
+        if refusal is not None:
+            line, message = refusal
+            m = re.search(r"\((aot/exc-[a-z]+)\)$", message)
+            at = ast.Pass(lineno=line, col_offset=0, end_lineno=line, end_col_offset=0)
+            self.rep.error(at, m.group(1) if m else "aot/exc-use", "except", message)
+        return holder.body
 
     def _infer_list_class(self, e: ast.expr) -> str | None:
         """Tier S2a: the element class C of a list[C] expression (a name, a call of a function returning one, a
@@ -199,7 +233,42 @@ class _Checker:
                 return next(iter(found))
         return None
 
+    def note_tuple(self, name: str, ann: ast.expr | None) -> None:
+        """#443 S2 step B: remember the element classes of a tuple or list of tuples annotation."""
+        self.tuple_classes.pop(name, None)
+        self.list_tuple_classes.pop(name, None)
+        got = _tuple_classes(ann, self.class_names)
+        if got is not None:
+            self.tuple_classes[name] = got
+        elif isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list":
+            got = _tuple_classes(ann.slice, self.class_names)
+            if got is not None:
+                self.list_tuple_classes[name] = got
+
+    def _tuple_of(self, e: ast.expr) -> tuple[str | None, ...] | None:
+        """The element classes of a tuple value: a tuple name, a call of a function returning a tuple, a display."""
+        if isinstance(e, ast.Name):
+            return self.tuple_classes.get(e.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
+            return self.func_return_tuple.get(e.func.id)
+        if isinstance(e, ast.Tuple):
+            got = tuple(self._infer_expr_class(x) for x in e.elts)
+            return got if any(got) else None
+        return None
+
+    def unpack_classes(self, target: ast.Tuple, classes: tuple[str | None, ...] | None) -> None:
+        for i, t in enumerate(target.elts):
+            if isinstance(t, ast.Name):
+                if classes is not None and i < len(classes) and classes[i] is not None:
+                    self.var_classes[t.id] = classes[i]             # type: ignore[assignment]
+                else:
+                    self.var_classes.pop(t.id, None)
+
     def _infer_expr_class(self, e: ast.expr) -> str | None:
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id in self.tuple_classes \
+                and isinstance(e.slice, ast.Constant) and isinstance(e.slice.value, int):
+            got = self.tuple_classes[e.value.id]                     # #443 S2 step B: `t[k]` of a tuple
+            return got[e.slice.value] if -len(got) <= e.slice.value < len(got) else None
         if isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
             return self._infer_list_class(e.value)            # tier S2a: an element of a list[C]
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "pop":
@@ -247,7 +316,9 @@ class _Checker:
             return                          # tier S2a: list[C] of a compiled class
         elif _is_class_annotation(ann, self.class_names):
             return
-        elif allow_tuple and _is_tuple_annotation(ann):
+        elif allow_tuple and _is_var_tuple_annotation(ann):
+            return                          # #443 S2 step C: tuple[T, ...] (typedpython/vartuples.py)
+        elif allow_tuple and _is_tuple_annotation(ann, self.class_names):
             return
         elif _is_dict_annotation(ann):
             return                          # tier S2b: dict[K, V]
@@ -257,7 +328,7 @@ class _Checker:
             return                          # tier S2b: list[dict[K, V]]
         elif _is_view_annotation(ann):
             return                          # tier S2b: KeysView[K], ValuesView[V], ItemsView[K, V]
-        elif allow_tuple and _is_tuple_list_annotation(ann):
+        elif allow_tuple and _is_tuple_list_annotation(ann, self.class_names):
             return                          # tier S2a: one list per element (typedpython/tuples.py)
         else:
             more = (", a fixed tuple of int, float, bool and str, a list of such tuples"
@@ -329,7 +400,14 @@ class _Checker:
                     self.expr(a)
             else:
                 self.expr(s.value)
+            if len(s.targets) == 1 and isinstance(s.targets[0], ast.Tuple):
+                self.unpack_classes(s.targets[0], self._tuple_of(s.value))
             if len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+                got = self._tuple_of(s.value)
+                if got is not None:
+                    self.tuple_classes[s.targets[0].id] = got
+                else:
+                    self.tuple_classes.pop(s.targets[0].id, None)
                 lcls = self._infer_list_class(s.value)
                 if lcls is not None:
                     self.list_classes[s.targets[0].id] = lcls       # tier S2a
@@ -348,12 +426,13 @@ class _Checker:
                     self.var_classes[s.target.id] = cls
                 else:
                     self.var_classes.pop(s.target.id, None)
+                self.note_tuple(s.target.id, s.annotation)
                 lcls = _list_class_name(s.annotation, self.class_names)
                 if lcls is not None:
                     self.list_classes[s.target.id] = lcls        # tier S2a
             if s.value is not None and not (isinstance(s.value, ast.List) and not s.value.elts
                                             and (_is_str_list_annotation(s.annotation)
-                                                 or _is_tuple_list_annotation(s.annotation)
+                                                 or _is_tuple_list_annotation(s.annotation, self.class_names)
                                                  or _is_list_annotation(s.annotation)
                                                  or _is_dict_list_annotation(s.annotation)
                                                  or _is_list_list_annotation(s.annotation)
@@ -399,12 +478,64 @@ class _Checker:
                                    "`del a[i]` and `del a[i:j]` of a list)")
         elif isinstance(s, ast.Expr):
             self.expr_stmt(s)
+        elif isinstance(s, ast.Raise):
+            self.raise_stmt(s)
+        elif isinstance(s, ast.Try):
+            self.try_stmt(s)
+        elif isinstance(s, ast.Assert):
+            self.expr(s.test)                   # tier S3a: `if not test: raise AssertionError(str(msg))` (frontend.aot_asserts)
+            if s.msg is not None:
+                self.expr(s.msg)
         elif isinstance(s, ast.FunctionDef):
             self.rep.error(s, "aot/statement", "nested def", "a function defined inside a function is a closure, "
                            "outside the first AOT step")
         else:
             kind = _STATEMENT_NAMES.get(type(s).__name__, type(s).__name__)
             self.rep.error(s, "aot/statement", kind, f"a `{kind}` statement is outside the first AOT step")
+
+    def is_builtin(self, n: str) -> bool:
+        return (n not in self.shadow and n not in self.arity and n not in self.class_names
+                and n not in self.consts and hasattr(builtins, n))
+
+    def try_stmt(self, s: ast.Try) -> None:
+        """Tier S3b (design 4.3.3): `try` / `except` / `else` / `finally` (S3c). The clauses and what the front end
+        cannot see (the uses of the bound name) are checked here and there."""
+        for b in s.body:
+            self.stmt(b)
+        for h in s.handlers:
+            form = aotexc.classify_except(h, self.is_builtin)
+            if isinstance(form, aotexc.Refusal):
+                self.rep.error(h, form.rule, form.name, form.message)
+            self.exc_names.append(h.name)
+            for b in h.body:
+                self.stmt(b)
+            self.exc_names.pop()
+        for b in s.orelse:
+            self.stmt(b)
+        for b in s.finalbody:               # tier S3c
+            self.stmt(b)
+
+    def raise_stmt(self, s: ast.Raise) -> None:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class;
+        `raise SystemExit(...)` is `sys.exit(...)`; tier S3b: a bare `raise` and `raise e` in a handler, `raise X from Y`.
+        The front end checks the argument's type."""
+        is_builtin = self.is_builtin
+        form = aotexc.classify_raise(s, is_builtin, frozenset(n for n in self.exc_names if n) if self.exc_names else None)
+        if isinstance(form, aotexc.Refusal):
+            self.rep.error(s, form.rule, form.name, form.message)
+            return
+        if form.cls == "":
+            return
+        if form.cls == "SystemExit" and self.library:
+            self.rep.error(s, "aot/library-exit", "SystemExit", "`raise SystemExit` is not allowed in a library build "
+                           "(`aot-lib`)")
+        for a in form.args:
+            self.expr(a)
+        cause = form.cause
+        while isinstance(cause, aotexc.RaiseForm):
+            for a in cause.args:
+                self.expr(a)
+            cause = cause.cause
 
     def subscript_target(self, t: ast.expr) -> bool:
         """`name[index]` (not a slice): a store into a list."""
@@ -450,7 +581,9 @@ class _Checker:
     def target_ok(self, t: ast.expr) -> bool:
         if isinstance(t, ast.Name) or self.subscript_target(t) or self.slice_target(t) or self.attribute_target(t):
             return True
-        return isinstance(t, (ast.Tuple, ast.List)) and bool(t.elts) and all(isinstance(e, ast.Name) for e in t.elts)
+        # (#443 S2 step A: `a, (b, c) = t` unpacks a nested tuple, typedpython/tuples.py)
+        return isinstance(t, (ast.Tuple, ast.List)) and bool(t.elts) and all(
+            isinstance(e, ast.Name) or (isinstance(e, ast.Tuple) and self.target_ok(e)) for e in t.elts)
 
     def for_stmt(self, s: ast.For) -> None:
         it = s.iter
@@ -468,11 +601,19 @@ class _Checker:
             lcls = self._infer_list_class(it)
             if lcls is not None and isinstance(s.target, ast.Name):
                 self.var_classes[s.target.id] = lcls        # tier S2a: the variable of a loop over a list[C]
+            if isinstance(it, ast.Name) and it.id in self.list_tuple_classes:
+                if isinstance(s.target, ast.Tuple):         # #443 S2 step B: `for x, m in ps`
+                    self.unpack_classes(s.target, self.list_tuple_classes[it.id])
+                elif isinstance(s.target, ast.Name):
+                    self.tuple_classes[s.target.id] = self.list_tuple_classes[it.id]
+        def names(t: ast.expr) -> bool:
+            return isinstance(t, ast.Name) or isinstance(t, ast.Tuple) and bool(t.elts) and all(names(y) for y in t.elts)
+
         if not isinstance(s.target, ast.Name) and not (
                 isinstance(s.target, ast.Tuple) and s.target.elts and all(
-                    isinstance(x, ast.Name) or (isinstance(x, ast.Tuple) and x.elts and i == 0
-                                                and all(isinstance(y, ast.Name) for y in x.elts))
-                    for i, x in enumerate(s.target.elts))):
+                    isinstance(x, ast.Name) or (isinstance(x, ast.Tuple) and names(x))
+                    for x in s.target.elts)):
+            # (#443 S2: `for a, (b, w) in L` of a list of nested tuples, at any position; tuples.py checks the shape)
             # (tier S2b: `for (a, b), v in d.items()`, a tuple key bound element by element)
             # (tier S2a: names for the elements of a list of tuples, which typedpython/tuples.py checks)
             self.rep.error(s, "aot/statement", "for", "the loop target must be one name, or names for the elements of "
@@ -743,6 +884,10 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if isinstance(f, ast.Name) and f.id in (aotexc.SETARGS, aotexc.EXC_TAKE):     # tier S3d: written by aotexc.desugar
+            for a in c.args[2:] if f.id == aotexc.SETARGS else ():
+                self.expr(a)
+            return
         if isinstance(f, ast.Attribute) and f.attr == "join" and len(c.args) == 1 and not c.keywords \
                 and isinstance(c.args[0], ast.GeneratorExp):
             self.reduced_generators.add(id(c.args[0]))  # tier S2c: `sep.join(gen)`, the list it joins
@@ -840,6 +985,11 @@ class _Checker:
                 a = c.args[0] if len(c.args) == 1 else None
                 if isinstance(a, ast.Name) and not c.keywords:
                     return                  # tier S2a: `list(xs)`, a copy (the front end checks xs is a list)
+                if _is_view_call(a) and not c.keywords:
+                    # #443 S2: `list(d.keys())` is the loop it means (typedpython/comprehensions.py checks the place)
+                    self.for_stmt(ast.copy_location(ast.For(target=ast.Name(id="_", ctx=ast.Store()), iter=a,
+                                                            body=[], orelse=[]), c))
+                    return
                 if not (isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range"
                         and 1 <= len(a.args) <= 3 and not a.keywords and "range" not in self.shadow):
                     self.rep.error(c, "aot/builtin", n, "`list()` is only supported as `list(range(...))`, `list(r)` "
@@ -866,10 +1016,20 @@ class _Checker:
                         self.expr(a)
                 return
             elif n == "dict":
+                if len(c.args) == 1 and not c.keywords and _is_view_call(c.args[0]) \
+                        and c.args[0].func.attr == "items":                       # type: ignore[attr-defined]
+                    self.expr(c.args[0].func.value)         # type: ignore[attr-defined]
+                    return                  # #443 S2: `dict(d.items())`, a copy (the front end checks d is a dict)
                 if not (len(c.args) == 1 and isinstance(c.args[0], ast.Name) and not c.keywords):
                     self.rep.error(c, "aot/builtin", n, "`dict()` is only supported as `dict(d)` of a dict in the AOT "
                                    "mode")
                 return                      # tier S2b: `dict(d)`, a copy (the front end checks d is a dict)
+            elif n == "tuple":
+                if not (len(c.args) == 1 and not c.keywords):
+                    self.rep.error(c, "aot/builtin", n, "`tuple()` is only supported as `tuple(xs)` in the AOT mode")
+                for x in c.args:
+                    self.expr(x)
+                return                      # #443 S2 step C: a copy (typedpython/vartuples.py checks the rest)
             elif n == "print":
                 self.rep.error(c, "aot/print-use", "print", "print is only supported as a statement of its own")
             elif n == "range":
@@ -1067,8 +1227,10 @@ def _is_dict_annotation(ann: ast.expr) -> bool:
         items = k.slice.elts if isinstance(k.slice, ast.Tuple) else [k.slice]
         if items and all(isinstance(x, ast.Name) and x.id in ("int", "str", "bool") for x in items):
             k = ast.Name(id="int")                  # (tier S2b: a tuple key of ints, strs and bools)
-    return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool")
-            and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str")) or _is_optional_str_annotation(v)
+    # (#443 S2: a bytes key or value, held as a str and printed as bytes)
+    return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool", "bytes")
+            and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str", "bytes"))
+                 or _is_optional_str_annotation(v)
                  or _is_dict_annotation(v)))         # (a dict as a value: tier S2b)
 
 
@@ -1115,23 +1277,45 @@ def _is_dict_list_annotation(ann: ast.expr) -> bool:
 def _is_str_list_annotation(ann: ast.expr) -> bool:
     """`list[str]` (tier S1b) and `list[str | None]` (tier S2a)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
-            and ((isinstance(ann.slice, ast.Name) and ann.slice.id == "str") or _is_optional_str_annotation(ann.slice)))
+            and ((isinstance(ann.slice, ast.Name) and ann.slice.id in ("str", "bytes"))      # (#443 S2: list[bytes])
+                 or _is_optional_str_annotation(ann.slice)))
 
 
-def _is_tuple_annotation(ann: ast.expr) -> bool:
+def _is_tuple_annotation(ann: ast.expr, classes: set[str] | frozenset[str] = frozenset()) -> bool:
     """`tuple[int, str, ...]` of at least one int, float, bool or str (no `...`; tier S2a adds str and the tuple as a
     parameter or local type, design 4.3.2)."""
     if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"):
         return False
     items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
-    return bool(items) and all(isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str") for i in items)
+    # (#443 S2 step A: an element may itself be such a tuple, split recursively by typedpython/tuples.py)
+    # (#443 S2 step B: or an instance of a compiled class, a reference to the same object)
+    return bool(items) and all((isinstance(i, ast.Name) and (i.id in SCALAR_NAMES or i.id == "str" or i.id in classes))
+                               or _is_tuple_annotation(i, classes) for i in items)
 
 
-def _is_tuple_list_annotation(ann: ast.expr) -> bool:
+def _tuple_classes(ann: ast.expr | None, classes: set[str]) -> tuple[str | None, ...] | None:
+    """`tuple[Box, int]` -> ("Box", None); None when no element is a compiled class (#443 S2 step B)."""
+    if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"):
+        return None
+    items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    got = tuple(i.id if isinstance(i, ast.Name) and i.id in classes else None for i in items)
+    return got if any(got) else None
+
+
+def _is_var_tuple_annotation(ann: ast.expr) -> bool:
+    """`tuple[T, ...]` of int, float, bool or str (#443 S2 step C)."""
+    return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "tuple"
+            and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
+            and isinstance(ann.slice.elts[1], ast.Constant) and ann.slice.elts[1].value is Ellipsis
+            and isinstance(ann.slice.elts[0], ast.Name) and (ann.slice.elts[0].id in SCALAR_NAMES
+                                                             or ann.slice.elts[0].id == "str"))
+
+
+def _is_tuple_list_annotation(ann: ast.expr, classes: set[str] | frozenset[str] = frozenset()) -> bool:
     """`list[tuple[int, str, ...]]` (tier S2a; typedpython/tuples.py refuses a bool element, there is no list of bool
     yet)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list"
-            and _is_tuple_annotation(ann.slice))
+            and _is_tuple_annotation(ann.slice, classes))
 
 
 def _op_symbol(op: ast.operator) -> str:
@@ -1195,6 +1379,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
+        rep.error(line, rule, name, message)
     program = Program(entry, entry.name, source, tree, realtime=marked)
 
     # -- module level
@@ -1359,6 +1545,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
         lcls = _list_class_name(f.returns, class_names)
         if lcls is not None:
             func_return_list_class[f.name] = lcls          # tier S2a: a function returning list[C]
+    func_return_tuple = {f.name: t for f in program.functions
+                         if (t := _tuple_classes(f.returns, class_names)) is not None}
     arity = {f.name: len(f.args.args) for f in program.functions}
     checker = _Checker(program, rep, arity, has_math, has_sys, has_time, library,
                        class_names=class_names, class_arity=class_arity,
@@ -1367,6 +1555,7 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                        method_return_class=method_return_class,
                        field_class=field_class)
     checker.func_return_list_class = func_return_list_class      # tier S2a
+    checker.func_return_tuple = func_return_tuple                # #443 S2 step B
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
@@ -1378,8 +1567,8 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:
-                if _is_tuple_annotation(st.annotation):
-                    continue                # tier S2a: one field per element (typedpython/tuples.py)
+                if _is_tuple_annotation(st.annotation, class_names) or _is_tuple_list_annotation(st.annotation, class_names):
+                    continue                # tier S2a / #443 S2: one field per element (typedpython/tuples.py)
                 checker.annotation(st.annotation, f"field `{c.name}.{st.target.id}`", st)
             elif isinstance(st, ast.FunctionDef):
                 checker.function(f"{c.name}.{st.name}", st, st.body, is_method=True, owner_class=c.name)

@@ -109,14 +109,20 @@ def _one_letter_aliases(files: list[str], work: Path) -> dict[str, str]:
     if not _WINDOWS:
         return {}
     aliases: dict[str, str] = {}
+    d = work / "alias"
     for f in files:
         p = Path(f)
         if len(p.stem) == 1 and not (p.parent / "__init__.py").exists():
-            d = work / "alias"
             d.mkdir(exist_ok=True)
             copy = d / f"{p.stem}{_ALIAS}{p.suffix}"
             shutil.copyfile(p, copy)
             aliases[str(copy.resolve())] = f
+        elif p.stem == "__init__" and len(p.parent.name) == 1 and not (p.parent.parent / "__init__.py").exists():
+            # A one-letter top-level package is module `m` as well; copied whole so its relative imports resolve.
+            package = d / f"{p.parent.name}{_ALIAS}"
+            if not package.exists():
+                shutil.copytree(p.parent, package, ignore=shutil.ignore_patterns("__pycache__"))
+            aliases[str((package / p.name).resolve())] = f
     return aliases
 
 
@@ -127,7 +133,7 @@ _WINDOWS = os.name == "nt"
 def _unalias(text: str, aliases: dict[str, str]) -> str:
     for copy, original in aliases.items():
         text = text.replace(copy, original)
-        stem = Path(original).stem
+        stem = Path(original).parent.name if Path(original).stem == "__init__" else Path(original).stem
         text = re.sub(rf"\b{re.escape(stem + _ALIAS)}\b", stem, text)
     return text
 

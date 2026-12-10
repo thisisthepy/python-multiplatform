@@ -176,6 +176,24 @@ def _check_key(key: ast.expr, line: int) -> None:
                                  "or `:=` in an AOT program")
 
 
+def _view_list(value: ast.expr, taken: set[str]) -> ast.ListComp | None:
+    """`list(d.keys())` (`values()`, `items()`) as the list comprehension it means, `[v for v in d.keys()]`: list() of
+    any iterable is the list its loop builds (tier S2c, #443). None: the value is not that."""
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list" \
+            and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Call) \
+            and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr in ("keys", "values", "items") \
+            and not value.args[0].args and not value.args[0].keywords:
+        k = 0
+        while f"item__v{k}" in taken:
+            k += 1
+        v = f"item__v{k}"
+        taken.add(v)
+        comp = ast.ListComp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
+            target=ast.Name(id=v, ctx=ast.Store()), iter=value.args[0], ifs=[], is_async=0)])
+        return ast.copy_location(comp, value)
+    return None
+
+
 def _comp_of(s: ast.stmt) -> ast.ListComp | ast.SetComp | ast.DictComp | None:
     value = _value_of(s)
     if value is None:
@@ -193,6 +211,8 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[Site]:
         taken = _names(fn)
         k = 0
         for s in _own_statements(fn):
+            if (view := _view_list(_value_of(s), taken)) is not None:
+                s.value = view                                  # type: ignore[attr-defined]
             if (c := _comp_of(s)) is not None:
                 out.append(Site(q, s, c))
             elif (call := _reducer_of(s)) is not None and isinstance(call.args[0], ast.GeneratorExp):
@@ -984,28 +1004,28 @@ def _zero_tuple(spelled: str) -> ast.expr | None:
 
 
 def _key_type(spelled: str | None, call: ast.Call, line: int) -> str:
-    """The type of a key's value (int, float or str; of min() / max() bool too; of a sort a tuple of int and str), from
-    its probe."""
+    """The type of a key's value (int, float, str or bool; of a sort a tuple of int, str and bool), from its probe.
+    (#443 S2: a bool key is a list[bool] of 0 and 1, ordered as CPython orders False and True.)"""
     import re
     name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id      # type: ignore[attr-defined]
     if spelled is None:
         raise _Problem(line, f"`{ast.unparse(call)}`: no type is known for the value of its key")
     parts = {"int" if re.fullmatch(r"(typing\.)?Literal\[-?\d+\]", p.strip()) else rebinding._base(p.strip())
              for p in spelled.split("|")}
-    allowed = (*_KEY_TYPES, "bool") if name in ("min", "max") else _KEY_TYPES
+    allowed = (*_KEY_TYPES, "bool")
     tup = re.fullmatch(r"(?:builtins\.)?tuple\[(.*)\]", spelled.strip())
     if tup is not None and "|" not in spelled:
         elts = [rebinding._base(e.strip()) for e in tup.group(1).split(",")]
         if name in ("min", "max"):
             raise _Problem(line, f"`{ast.unparse(call)}`: min() / max() with a tuple key is not in the AOT mode yet")
-        if not elts or "..." in elts or any(e not in ("int", "str") for e in elts):
+        if not elts or "..." in elts or any(e not in ("int", "str", "bool") for e in elts):
             raise _Problem(line, f"`{ast.unparse(call)}`: its key gives a {spelled}; a tuple key of an AOT sort holds "
-                                 "int and str (a float element is refused: NaN breaks tuple comparison's equality step)")
+                                 "int, str and bool (a float element is refused: NaN breaks tuple comparison's equality step)")
         return f"tuple[{', '.join(elts)}]"
     if len(parts) != 1 or next(iter(parts)) not in allowed:
         raise _Problem(line, f"`{ast.unparse(call)}`: its key gives a {spelled}; an AOT program compares by an int, "
-                             f"float or str key{' or a bool one' if name in ('min', 'max') else ''} (a tuple key of "
-                             "int and str is taken by sorted() and list.sort())")
+                             "float, str or bool key (a tuple key of int, str and bool is taken by sorted() and "
+                             "list.sort())")
     return next(iter(parts))
 
 

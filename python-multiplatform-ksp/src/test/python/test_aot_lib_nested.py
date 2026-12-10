@@ -211,7 +211,7 @@ def nlib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_nested_kinds_the_signatures_use(nlib):
     d, h = nlib.description, nlib.header
-    assert d["abi_version"] == 6
+    assert d["abi_version"] == 7
     assert {"int_list_list", "f64_list_list"} <= set(library.VOCABULARY)
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
     assert types["total"] == (["int_list_list"], ["i64"]) and types["grid"] == (["i64"], ["int_list_list"])
@@ -235,7 +235,7 @@ def f(x: int) -> int:
     return x + 1
 ''')
     _, h, d = aot.generate_library(src, exports=["f"], prefix="nn")
-    assert d["abi_version"] == 6 and "nested_lists" not in d and "_list_list" not in h
+    assert d["abi_version"] == 7 and "nested_lists" not in d and "_list_list" not in h
 
 
 @pytest.mark.parametrize("rows", [[], [[]], [[1, 2, 3], [4], []], [[-5, 2 ** 61], [7]]])

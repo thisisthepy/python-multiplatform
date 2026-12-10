@@ -1730,7 +1730,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     compiled function and `Return`, no unknown code);
   - a **host** is a pure function (only pure functions host a region) in which a producer `Call` result is used only as the region argument
     of consumer `Call`s in the same statement (`check(make(d))`; the local form
-    `t = make(d); ... check(t)` is a later step), and the statement's value is a scalar. The region is
+    `t = make(d); ... check(t)` is N-12c step 1), and the statement's value is a scalar. The region is
     opened at the producer call and freed when the statement ends, on every exit (return, exception, deopt).
   A producer and a consumer get a second, internal entry that takes the region (producer) or a region
   pointer (consumer); their Python-visible entry is unchanged, so an interpreted caller always gets real
@@ -1757,7 +1757,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     reference is stored in a region node, so no refcount changes. `tracemalloc`: current memory returns to
     the start; the peak is the known difference above. `MemoryError` during construction: injected
     allocation failure equals the interpreter. Results equal the interpreter for every depth.
-  **N-12c (#440): compile-time placement inside proven regions.** `Status: planned, not implemented`
+  **N-12c (#440): compile-time placement inside proven regions.** `Status: step 1 implemented: scope-bump
+  regions (agent proposal, not owner-confirmed; design: docs/design/typedpython-regions.md section 11;
+  tests: test_regions_scope.py); destination-passing returns and compact layout planned, not implemented`
   (maintainer, 2026-11-16: "스펙으로만 넣어놔줘", after reviewing the Goose language, which has no heap
   and places dynamic data on compiler-managed stacks). Goose's restrictions (no closures, no dynamic
   dispatch, no shared memory between threads, nested lifetimes only) cannot be imposed on Python, so these
@@ -1765,12 +1767,31 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   object stays a CPython object and nothing in this item changes what CPython would compute:
   - **Scope-bump regions.** A region is owned by a scope of the host (a statement, a block, the host body)
     rather than only one statement; allocation bumps a pointer and the whole region is reset when that
-    scope ends, on every exit. This widens N-12b's host form (for example `t = make(d); ... check(t)`).
+    scope ends, on every exit. This widens N-12b's host form (for example `t = make(d); ... check(t)`). Step 1 (implemented): a host's OBJ
+    local is a region local when every assignment to it is a producer call (one class), every read is the
+    region argument of a consumer call after a definite assignment, and the host holds no snapshot,
+    continuation or virtual object; the region is owned by the host body, reset at each assignment of the
+    local and freed by the common exit on every edge (return, break/continue, exception, deopt). Anything
+    else keeps real objects. A deopt redoes the whole host call interpreted, as in N-12b.
   - **Destination-passing returns.** A producer called by a host writes its result directly where the
     host will hold it, so a returned region value is neither copied nor separately allocated.
+    Status: step 2 implemented: destination-passing returns (agent proposal, not owner-confirmed). A
+    producer's `tp_out` is the destination; a returned New is allocated before its arguments are
+    evaluated (still left to right) and each child New or producer call is built straight into
+    `&parent[i].p`. Design: docs/design/typedpython-regions.md section 11; tests:
+    `test_regions_dest.py`.
   - **Compact layout.** Region nodes carry no PyObject header; fields are laid out contiguously, and
     links between nodes of one region may be 1-, 2- or 4-byte offsets checked against the region's extent
     instead of 8-byte pointers.
+    Status: step 3 implemented: compact layout (agent proposal, not owner-confirmed). Fields are packed
+    widest first with natural alignment (i64 / f64 8 bytes, a link 4 bytes, a bool 1 byte), so the
+    binary-trees node is 8 bytes instead of 16. A link is a self-relative int32 in 4-byte units (0 is
+    None); every store is checked against the extent and a link that does not fit is a deopt, like an
+    allocation failure. On 64-bit POSIX and Windows a region is one contiguous reserved arena (every
+    distance fits); elsewhere it stays a chunk list. Since step 3 a child is built into a pointer
+    temporary and linked right after (step 2's in-place child destination became a checked link store);
+    `tp_out` destinations are unchanged. 1- and 2-byte links are not implemented (documented
+    extension). Design: docs/design/typedpython-regions.md section 12; tests: `test_regions_compact.py`.
   Measurement target when implemented: binary-trees and an object-heavy benchmark against the best safe
   Rust, beside the interpreter, with the N-12b differential tests unchanged.
 - **N-13** TypedPython native ints in impure functions (#232; INTENT §1.4: compiled code computes what

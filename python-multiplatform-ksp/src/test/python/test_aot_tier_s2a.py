@@ -1584,7 +1584,7 @@ TUPLE_MAIN = '\n\ndef main() -> None:\n    print(f(1))\n\n\nif __name__ == "__ma
     ("def f(i: int) -> bool:\n    t = (i * 0.5, 1)\n    return 1.0 in t\n", "(aot/identity)"),
     ("def f(i: int) -> int:\n    t = (i, 'a')\n    for v in t:\n        pass\n    return 0\n", "different types"),
     ("def f(i: int) -> bool:\n    t = (1, 2)\n    return i + 1 in t\n", "bind the value to a name first"),
-    ("def f(i: int) -> int:\n    ps = [(i, 'a')]\n    return ps\n", "returning one are not in this step"),
+    ("def f(i: int) -> int:\n    ps = [(i, 'a')]\n    return ps\n", "returned from a module function declared"),
     ("def f(i: int) -> bool:\n    ps = [(i * 0.5, 1)]\n    return (1.0, 1) in ps\n", "(aot/identity)"),
     ("def f(i: int) -> bool:\n    ps = [(i * 0.5, 1)]\n    return ps == ps\n", "(aot/identity)"),
     ("def f(i: int) -> int:\n    ps = [(i, 1)]\n    while (i, 1) in ps:\n        ps.pop()\n    return 0\n",
@@ -1592,9 +1592,7 @@ TUPLE_MAIN = '\n\ndef main() -> None:\n    print(f(1))\n\n\nif __name__ == "__ma
     ("def f(i: int) -> int:\n    ps = [(i, 1)]\n    return ps.count((i, i + 1))\n", "bind the values to names first"),
     ("def f(i: int) -> int:\n    ps = [(i, 1)]\n    return ps.count((i, 1)) + f(i - 1)\n", "bind the call's value"),
     ("def f(i: int) -> bool:\n    ps = [(i, 1)]\n    qs = [(i, 'a')]\n    return ps == qs\n", "of its shape"),
-    # (tier S2c sorts a list of int, float or str; a list of tuples is not sorted yet)
-    ("def f(i: int) -> int:\n    ps = [(i, 'a')]\n    ps.sort()\n    return 0\n", "sorting one and returning one"),
-    ("def f(i: int) -> int:\n    ps: list[tuple[int, bool]] = []\n    return 0\n", "no list of bool yet"),
+    ("def f(i: int) -> int:\n    ps = [(i, 0.5)]\n    ps.sort()\n    return 0\n", "a float element"),
     ("def f(i: int) -> int:\n    ps = [(i, 'a')]\n    print(ps, f(i - 1))\n    return 0\n", "bind the call's value"),
 ])
 def test_a_tuple_use_with_no_aot_form_is_named(tmp_path: Path, body: str, words: str):
@@ -1605,17 +1603,17 @@ def test_a_tuple_use_with_no_aot_form_is_named(tmp_path: Path, body: str, words:
     assert words in str(raised.value)
 
 
-def test_a_library_does_not_export_a_tuple_parameter(tmp_path: Path):
-    """Inside the program a tuple parameter is one parameter per element; the library boundary keeps the signature as
-    written, so exporting one is the named `aot/export` finding (an internal function may take one); a returned tuple
-    with a str element is exported since ABI version 5."""
+def test_a_library_does_not_export_a_nested_tuple_parameter(tmp_path: Path):
+    """A flat tuple parameter crosses the library boundary one C parameter per element (ABI version 7); a nested one
+    is the named `aot/export` finding (an internal function may take one); a returned tuple with a str element is
+    exported since ABI version 5."""
     from typedpython.aot import library
     p = _write(tmp_path, """
 def inner(p: tuple[int, int]) -> int:
     return p[0] + p[1]
 
 
-def take(p: tuple[int, int]) -> int:
+def take(p: tuple[int, tuple[int, int]]) -> int:
     return p[0]
 
 

@@ -225,11 +225,11 @@ bodies, which is how the commented logic became code.
 |---|---|
 | Kotlin/Native (iOS, androidNative) | `kotlin.native.ref.createCleaner` (`close()` 도 가능, 한 번만 실행) |
 | Android API 33+ | `java.lang.ref.Cleaner` |
-| Android API 26-32 (minSdk 26) | `PhantomReference` + `ReferenceQueue` + daemon thread |
+| Android API 24-32 (minSdk 24) | `PhantomReference` + `ReferenceQueue` + daemon thread |
 | Desktop | `java.lang.ref.Cleaner` |
 | wasmJs | JS 쪽 약한 참조 기반 레지스트리 (`PyAutoCloseable.wasmJs.kt`) |
 
-(minSdk 가 24 였던 시절의 서술이다. 현재 minSdk 는 26 이고 API 26-32 가 `PhantomReference` 경로를 쓴다.)
+(minSdk 는 24 다(owner 결정). API 24-32 가 `PhantomReference` 경로를 쓴다.)
 
 The split is sound and stays. What was lost was incidental: `PyObject.android.kt` had been the
 only place an `actual external fun` could go, and that was the hook for routing an operation

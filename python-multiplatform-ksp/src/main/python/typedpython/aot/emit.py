@@ -59,7 +59,7 @@ from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
-from typedpython.aot.rep import RAW, TAGGED
+from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
@@ -68,11 +68,13 @@ CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
+STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
+TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
 # dict holds the words 0 and 1, every key marked a bool.
-DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64"}
-DICT_VK = {Type.I64: "TPA_DV_INT", Type.F64: "TPA_DV_F64", Type.BOOL: "TPA_DV_BOOL", Type.STR: "TPA_DV_STR",
+DICT_KK = {Type.I64: "TPA_DK_INT", Type.STR: "TPA_DK_STR", Type.BOOL: "TPA_DK_I64",
+           Type.BYTES: "(TPA_DK_STR | TPA_D_BYTES)"}           # (#443 S2: held as a str, printed as bytes)
+DICT_VK = {Type.BYTES: "(TPA_DV_STR | TPA_D_BYTES)", Type.I64: "TPA_DV_INT", Type.F64: "TPA_DV_F64", Type.BOOL: "TPA_DV_BOOL", Type.STR: "TPA_DV_STR",
            Type.STR_OPT: "TPA_DV_STR", Type.DICT: "TPA_DV_DICT", Type.NONE: "TPA_DV_BOOL"}   # (NONE: a set, every
 #                                                                                           value 1, never read)
 
@@ -220,6 +222,8 @@ def assigned_names(f: ir.Function) -> set[str]:
                 out.update(v for v, _ in ir.dict_bound(n))
             elif isinstance(n, ir.Unpack):
                 out.update(n.targets)
+            elif isinstance(n, ir.ExcBind):         # tier S3b
+                out.update(t for t in (n.text, n.cls, n.argk, n.rtext, n.repr, n.name) if t is not None)
     return out
 
 
@@ -251,6 +255,10 @@ class _Gen:
         self.chunks: list[str] = []
         self.argv_int = False           # some function reads `int(sys.argv[i])`: the entry point must keep the arguments whole
         self.uses_str = False           # tier S1: some function has a str value (links tp_aot_str.h)
+        # tier S3c: a program with a `finally` lowers `sys.exit` as a SystemExit that unwinds through the `finally` blocks;
+        # a program without one keeps the direct exit (the C is as it was)
+        self.unwind_exit = any(isinstance(n, ir.Try) and n.final for f in module.functions
+                               for s in f.body for n in rep_mod.walk(s))
         self.uses_dict = False          # tier S2b: some function has a dict (links tp_aot_dict.h, which needs the str runtime)
         self.str_lits: dict[str, str] = {}      # tier S1: literal text -> the name of its static object
         self.ucd: set[str] = set()              # tier S1b: the Unicode tables the program's str methods read (aot/unicode.py)
@@ -302,9 +310,14 @@ class _Gen:
             return "tpa_f64_list *"
         if fd.type is Type.I64_ARRAY:
             return "tpa_int_list *" if self.reps.field_list_big(cls, fd.name) else "tpa_i64_list *"
+        if fd.type is Type.BOOL_ARRAY:
+            return "tpa_i64_list *"                        # #443 S2: a list[bool] field, 0 and 1
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.uses_str = True
             return "tpa_str *"
+        if fd.type is Type.STR_LIST:
+            self.uses_str = True
+            return "tpa_str_list *"                        # #443 S2: a list[str] field
         if fd.type is Type.OBJ_LIST:
             return "tpa_obj_list *"                        # tier S2a: a list of instances (fd.cls their class)
         if fd.type is Type.DICT:
@@ -406,6 +419,8 @@ class _Gen:
             if self.gc_class(decl.name):
                 out.append("    tpa_gc_head gc;")
             out.append("    tpa_rc_t rc;")
+            if decl.is_exc:                          # tier S3d: released through its own destructor (tp_aot.h `tpa_exc_hdr`)
+                out.append("    void (*xdtor)(void *);")
             for fd in decl.field_decls:
                 ft = self.field_ctype(decl.name, fd)
                 sep = "" if ft.endswith("*") else " "
@@ -420,6 +435,24 @@ class _Gen:
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
+            if decl.is_exc:
+                # tier S3d: an exception object is counted and acyclic; its release runs the destructor stored in the object
+                # (a pointer of a base class may hold a subclass object), which releases every field of the object's class
+                out.append(f"static void tpa_cls_{mc}_dtor(void *v) TPA_UNUSED;")
+                out.append(f"static void tpa_cls_{mc}_dtor(void *v)")
+                out.append("{")
+                out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)v;")
+                for fd in decl.field_decls:
+                    self._emit_field_release(out, "    ", decl.name, fd)
+                out.append("    free(p);")
+                out.append("}")
+                out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p)")
+                out.append("{")
+                out.append("    if (p == NULL) return;")
+                out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
+                out.append("    p->xdtor(p);")
+                out.append("}")
+                continue
             tf = self.cls_analysis.tail_field.get(decl.name)
             # review of #508, F1: a class with a field of a class type releases it by a call, which nests; its
             # release counts the depth and parks the object past TPA_TRASH_LIMIT (`tpa_trash_*`, tp_aot.h), the
@@ -527,6 +560,10 @@ class _Gen:
             ptr, rel = "tpa_f64_list *", "tpa_f64_release"
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             ptr, rel = "tpa_str *", "tpa_str_release"
+        elif fd.type is Type.STR_LIST:
+            ptr, rel = "tpa_str_list *", "tpa_str_list_release"
+        elif fd.type is Type.BOOL_ARRAY:
+            ptr, rel = "tpa_i64_list *", "tpa_i64_release"
         elif fd.type is Type.OBJ_LIST:
             ptr, rel = "tpa_obj_list *", "tpa_obj_list_release"
         elif fd.type is Type.DICT:
@@ -556,6 +593,10 @@ class _Gen:
             out.append(f"{ind}tpa_f64_release(p->f_{mf});")
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             out.append(f"{ind}tpa_str_release(p->f_{mf});")
+        elif fd.type is Type.STR_LIST:
+            out.append(f"{ind}tpa_str_list_release(p->f_{mf});")
+        elif fd.type is Type.BOOL_ARRAY:
+            out.append(f"{ind}tpa_i64_release(p->f_{mf});")
         elif fd.type is Type.OBJ_LIST:
             out.append(f"{ind}tpa_obj_list_release(p->f_{mf});")
         elif fd.type is Type.DICT:
@@ -616,6 +657,8 @@ class _Gen:
             out.append("        return -1;")
             out.append("    }")
             out.append("    obj->rc = 1;")
+            if decl.is_exc:
+                out.append(f"    obj->xdtor = tpa_cls_{mc}_dtor;")
             if self.gc_class(decl.name):
                 out.append(f"    tpa_gc_track(&obj->gc, &tpa_cls_{mc}_gc_type);")
             for fd in decl.field_decls:
@@ -637,7 +680,19 @@ class _Gen:
         if f.returns is not Type.OBJ:
             return None
         kinds = ir.aot_tuple_kinds(f)
-        return kinds if kinds is not None and all(k in CTYPE or k is Type.STR for k in kinds) else None     # (str: S2a)
+        # (str: S2a; #443 S2: the element lists of a returned list of tuples)
+        return kinds if kinds is not None and all(
+            k in CTYPE or k in TUPLE_LISTS or k is Type.STR
+            or (k is Type.OBJ and i < len(f.tuple_cls) and f.tuple_cls[i] is not None)     # #443 S2 step B
+            for i, k in enumerate(kinds)) else None
+
+    def tuple_list_kind(self, f: ir.Function, i: int, k: Type) -> str:
+        """#443 S2: the kind of the list element `i` (of type `k`) of the tuple `f` returns."""
+        if k is Type.STR_LIST:
+            return "str"
+        if k is Type.I64_ARRAY:
+            return "int" if self.reps.list_big(f.name, RETURNED(i)) else "i64"
+        return LIST[k][0]
 
     def obj_list_wrappers(self) -> list[str]:
         """Tier S2a: the `void *` retain / release a list of each element class carries."""
@@ -656,7 +711,8 @@ class _Gen:
         """Tier S2a: the list kinds ("f64", "i64", "int") some function changes the length of, sorted."""
         kinds = set()
         for f in self.fns.values():
-            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)}
+            types = {p.name: p.type for p in f.params if isinstance(p, ir.ArrayParam)
+                     or (isinstance(p, ir.Param) and p.type in STR_LISTS)}     # (a list[str] parameter grows too)
             types.update(f.locals)
             for s in f.body:
                 for n in rep_mod.walk(s):
@@ -698,7 +754,14 @@ class _Gen:
         """The C name of a parameter (`pv_` for the borrowed original of an owned one)."""
         return ("pv_" if self.owned_param(f, p) else "v_") + mangle(p.name)       # type: ignore[attr-defined]
 
-    def out_ctype(self, f: ir.Function, kind: Type, rep: str) -> str:
+    def out_ctype(self, f: ir.Function, kind: Type, rep: str, i: int = 0) -> str:
+        if kind is Type.OBJ and i < len(f.tuple_cls) and f.tuple_cls[i] is not None:
+            return self.cls_ptr(f.tuple_cls[i])     # #443 S2 step B: an instance element, a new reference
+        if kind is Type.STR_LIST:
+            self.uses_str = True
+            return "tpa_str_list *"                 # #443 S2: an element list, a new reference
+        if kind in LIST:
+            return list_ptr(self.tuple_list_kind(f, i, kind))
         if kind is Type.STR:
             self.uses_str = True
             return "tpa_str *"                      # tier S2a: a str element of a returned tuple, a new reference
@@ -750,13 +813,50 @@ class _Gen:
             self.uses_str = self.uses_dict = True
             params.append("tpa_obj_list **out")                               # tier S2b, a new reference
         elif kinds is not None:
-            params += [f"{self.out_ctype(f, k, self.reps.element(f.name, i))} *out{i}" for i, k in enumerate(kinds)]
+            params += [f"{self.out_ctype(f, k, self.reps.element(f.name, i), i)} *out{i}" for i, k in enumerate(kinds)]
         elif f.returns in CTYPE:
             params.append(f"{self.out_ctype(f, f.returns, self.reps.returns(f.name))} *out")
         return f"static int tpf_{mangle(f.name)}({', '.join(params) or 'void'})"
 
     def prototype(self, f: ir.Function) -> str:
         return self.signature(f) + " TPA_UNUSED;"
+
+
+_LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
+
+# tier S3c: what a `try ... finally` was asked to do after its `finally` block, held in the statement's `pend` local
+PEND_EXC, PEND_RET, PEND_BREAK, PEND_CONTINUE = 1, 2, 3, 4
+
+
+@dataclasses.dataclass
+class _Fin:
+    """One `try ... finally` being emitted (tier S3c): its pending-action local, the four locals that hold a pending
+    exception while the `finally` block runs (the record is free for the block's own handlers), its labels, and what
+    the covered part asked of it (`needs`: "return", "break", "continue")."""
+
+    n: int
+    pend: str
+    text: str
+    rtext: str
+    cls: str
+    argk: str
+    needs: set[str] = dataclasses.field(default_factory=set)
+
+    @property
+    def catch(self) -> str:
+        return f"tp_fcatch{self.n}"
+
+    @property
+    def fin(self) -> str:
+        return f"tp_fin{self.n}"
+
+    @property
+    def discard(self) -> str:
+        return f"tp_fdisc{self.n}"
+
+    @property
+    def done(self) -> str:
+        return f"tp_fdone{self.n}"
 
 
 class _Fn:
@@ -768,6 +868,12 @@ class _Fn:
         self.temps: list[tuple[str, str, str]] = []        # (C type, name, initialiser)
         self.cur: int | None = None
         self.cleanup_used = False
+        self.catches: list[str] = []            # tier S3b: the labels of the enclosing `try` bodies (innermost last)
+        self.catch_used: set[str] = set()
+        self.tries = 0
+        # tier S3c: the loops and `finally` constructs around the statement being emitted (innermost last): ("loop", None),
+        # ("fin", _Fin) while the covered part of a `try ... finally` is emitted, ("finbody", _Fin) in its `finally` block
+        self.scopes: list[tuple[str, "_Fin | None"]] = []
         self.bind_kind: str | None = None       # the kind of the list a creation on the right of an assignment or a return becomes
         body = g.bodies.get(f.name)
         self.orig: list[ast.stmt] = resume.statements(body) if body is not None else []   # type: ignore[arg-type]
@@ -1005,7 +1111,7 @@ class _Fn:
         return t
 
     def dict_kinds(self, e: ir.Expr) -> ir.DictKinds | None:
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys, ir.DictItems)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.dict_kinds(e.left)
@@ -1064,7 +1170,7 @@ class _Fn:
             self.emit(f'    if (tpa_dtup_new("{_tup_kinds(kt)}", {len(words)}, w_, &{t})) {self.fail()}')
             self.emit("}")
             return f"(tpa_dw)(uintptr_t){t}", "0"
-        if kt is Type.STR:
+        if kt in (Type.STR, Type.BYTES):
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict key')})"), "0"
         if kt is Type.BOOL:
             if e.type is not Type.BOOL:
@@ -1085,7 +1191,7 @@ class _Fn:
             return self.word(f"tpa_dict_f64({self.ev(e)})")
         if vt is Type.BOOL:
             return self.word(f"(tpa_dw)({self.ev(e)})")
-        if vt is Type.STR:
+        if vt in (Type.STR, Type.BYTES):
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict value')})")
         return self.word(f"(tpa_dw)(uintptr_t)({self.opt_str_value(e, 'a dict value')})")
 
@@ -1183,6 +1289,23 @@ class _Fn:
         self.emit(f"if ({call}) {self.fail()}")
         return t
 
+    def ev_DictKeys(self, e: ir.DictKeys) -> str:
+        found = self.dict_of(e.dict, "the dict whose keys are taken")
+        if found is None:
+            return "NULL"
+        t = self.dslot()
+        self.emit(f"if (tpa_set_from_keys({found[0]}, &{t})) {self.fail()}")
+        return t
+
+    def ev_DictItems(self, e: ir.DictItems) -> str:
+        found = self.dict_of(e.dict, "the dict whose items are taken")
+        if found is None:
+            return "NULL"
+        t = self.dslot()
+        kv = _tup_kinds(e.kinds[0])
+        self.emit(f'if (tpa_set_from_items({found[0]}, "{kv}", &{t})) {self.fail()}')
+        return t
+
     def ev_SetDisplay(self, e: ir.SetDisplay) -> str:
         words = [self.key_word(x, e.kinds[0]) for x in e.elements]      # the elements in order
         t = self.dslot()
@@ -1212,7 +1335,9 @@ class _Fn:
         t = self.tmp("int")
         test = {"<=": f"tpa_set_within({x}, {y})", "<": f"({x}->used < {y}->used && tpa_set_within({x}, {y}))",
                 ">=": f"tpa_set_within({y}, {x})", ">": f"({y}->used < {x}->used && tpa_set_within({y}, {x}))",
-                "disjoint": f"tpa_set_disjoint({x}, {y})"}[e.op]
+                "disjoint": f"tpa_set_disjoint({x}, {y})",
+                "==": f"({x}->used == {y}->used && tpa_set_within({x}, {y}))",
+                "!=": f"({x}->used != {y}->used || !tpa_set_within({x}, {y}))"}[e.op]
         self.emit(f"{t} = {test};")
         return t
 
@@ -1629,6 +1754,8 @@ class _Fn:
             return self.pstr(f"tpa_str_list_repr({self.ev(x)}, @)")      # str() of a list is its repr
         if x.type is Type.STR_OPT_LIST:
             return self.pstr(f"tpa_str_opt_list_repr({self.ev(x)}, @)")  # tier S2a: None items print as None
+        if x.type is Type.BYTES_LIST:
+            return self.pstr(f"tpa_bytes_list_repr({self.ev(x)}, @)")    # #443 S2: b'...' items
         if x.type is Type.STR_OPT:
             return self.pstr(f"tpa_str_of_opt({self.ev(x)}, {1 if repr_ else 0}, @)")
         if x.type is Type.STR:
@@ -1912,14 +2039,15 @@ class _Fn:
         return True
 
     def fail(self) -> str:
+        if self.catches:                        # tier S3b: inside a `try` body a failure goes to its handlers
+            self.catch_used.add(self.catches[-1])
+            return f"{{ goto {self.catches[-1]}; }}"
         self.cleanup_used = True
         return FAIL
 
     def leave(self) -> None:
-        """Leave the function with status 0 through the one cleanup point."""
-        self.cleanup_used = True
-        self.emit("rc = 0;")
-        self.emit("goto tp_cleanup;")
+        """Leave the function with status 0 through the one cleanup point (tier S3c: through the `finally` blocks around)."""
+        self.jump("return")
 
     def capture(self, fn):
         """Run `fn()` one level deeper and return (its result, the lines it emitted)."""
@@ -2080,6 +2208,10 @@ class _Fn:
         if fd.type is Type.DICT_LIST:
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
             self.emit(f"tpa_obj_list_set(&{t}, {obj}->f_{mf});")
+            return t
+        if fd.type is Type.STR_LIST:
+            t = self.lslot()                               # #443 S2: a list of str, held as a list field is
+            self.emit(f"tpa_str_list_set(&{t}, {obj}->f_{mf});")
             return t
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             # a field that may be rebound while the value is in use is held by a slot; an immutable field of an
@@ -2717,19 +2849,243 @@ class _Fn:
         self.emit(f"if (tpa_time_sleep({v}) != 0) {{ {self.fail()} }}")
 
     def st_Raise(self, s: ir.Raise) -> None:
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            decl = self.g.cls_analysis.classes.get(s.kind)
+            obj = self.ev(s.obj)
+            self.emit(f"tpa_raise_obj({decl.exc_id if decl is not None else 0}, {obj});")
+            self.emit(self.fail())
+            return
+        if s.value is not None:             # tier S3a: `raise C(arg)`: the text is str(arg), repr(arg) for a KeyError
+            text = self.str_of(s.value, s.repr_value)
+            self.emit(f"tpa_raise_str(TPA_{s.kind}, {text});")
+            if s.raw:
+                self.emit("tpa_exc.argk = 3;")
+            self.emit(self.fail())
+            return
         msg = s.message.replace("\\", "\\\\").replace('"', '\\"')
         self.emit(f'tpa_raise(TPA_{s.kind}, "{msg}");')
         self.emit(self.fail())
 
+    def st_Try(self, s: ir.Try) -> None:
+        if s.final:
+            self.try_final(s)
+        else:
+            self.try_plain(s)
+
+    # -- tier S3c: `finally`
+
+    def out_discard(self) -> list[str]:
+        """The lines that give up the return value already stored in `*out` (a `return` in a `try` body stores it before the
+        `finally` block runs; a `return` or an exception of that block replaces it). Empty for a scalar."""
+        f = self.f
+        r = f.returns
+        if r is Type.OBJ and f.return_cls is not None:
+            return [f"if (*out != NULL) {{ tpa_cls_{mangle(f.return_cls)}_release(*out); *out = NULL; }}"]
+        if r in LIST:
+            return [f"if (*out != NULL) {{ {lfn(self.g.ret_kind(f), 'release')}(*out); *out = NULL; }}"]
+        if r is Type.OBJ_LIST or r in (Type.DICT_LIST, *ir.LIST_LISTS):
+            return ["if (*out != NULL) { tpa_obj_list_release(*out); *out = NULL; }"]
+        if r is Type.DICT:
+            return ["if (*out != NULL) { tpa_dict_release(*out); *out = NULL; }"]
+        if r in STR_LISTS:
+            return ["if (*out != NULL) { tpa_str_list_release(*out); *out = NULL; }"]
+        if r in (Type.STR, Type.STR_OPT, Type.BYTES):
+            return ["if (*out != NULL) { tpa_str_release(*out); *out = NULL; }"]
+        if r is Type.I64 and self.g.reps.returns(f.name) == TAGGED:
+            return ["tpa_int_release(*out); *out = TPA_INT_ZERO;"]
+        return []
+
+    def emit_discard(self, fins: list[_Fin]) -> None:
+        """A jump out of the `finally` block of each of `fins` while it holds a pending `return` drops that return."""
+        lines = self.out_discard()
+        for fin in fins:
+            if "return" in fin.needs and lines:
+                self.emit(f"if ({fin.pend} == {PEND_RET}) {{")
+                for ln in lines:
+                    self.emit("    " + ln)
+                self.emit("}")
+
+    def crossed(self, kind: str) -> list[_Fin]:
+        """The `finally` blocks being emitted that a `kind` jump leaves (`break` and `continue` stop at their loop)."""
+        out: list[_Fin] = []
+        for what, fin in reversed(self.scopes):
+            if what == "loop" and kind != "return":
+                break
+            if what == "fin":
+                break
+            if what == "finbody":
+                out.append(fin)                              # type: ignore[arg-type]
+        return out
+
+    def jump(self, kind: str) -> None:
+        """`return`, `break` or `continue`: the plain jump, unless a `try ... finally` lies between here and its target,
+        which sets its pending action and runs its `finally` block first (that block then repeats the jump)."""
+        for what, fin in reversed(self.scopes):
+            if what == "loop" and kind != "return":
+                break
+            if what == "fin":
+                assert fin is not None
+                fin.needs.add(kind)
+                code = {"return": PEND_RET, "break": PEND_BREAK, "continue": PEND_CONTINUE}[kind]
+                self.emit(f"{fin.pend} = {code};")
+                self.emit(f"goto {fin.fin};")
+                return
+        if kind == "return":
+            self.cleanup_used = True
+            self.emit("rc = 0;")
+            self.emit("goto tp_cleanup;")
+        else:
+            self.emit(f"{kind};")
+
+    def in_fin_scope(self) -> bool:
+        return any(what in ("fin", "finbody") for what, _ in self.scopes)
+
+    def try_final(self, s: ir.Try) -> None:
+        """Tier S3c (design 4.3.3 "S3c as built"): `try / except / else / finally`. The `finally` block is emitted once. Every
+        way out of the covered part (body, handlers, `else`) sets the statement's `pend` local and goes to it: 0 the end,
+        1 an exception (moved into four locals, as a handler that binds does, so the block's own handlers may use the
+        record), 2 a `return` (the value is already in `*out`), 3 `break`, 4 `continue`. After the block `pend` says what
+        to do: an exception is raised again, a return, break or continue goes on (to an enclosing `finally`, or out). A
+        `return`, `break`, `continue` or an exception of the block itself replaces the pending action."""
+        self.g.uses_str = True
+        n = self.tries
+        self.tries += 1
+        t = self.tmp("tpa_str *", "NULL")
+        rt = self.tmp("tpa_str *", "NULL")
+        self.pystr_slots += [t, rt]
+        fin = _Fin(n, self.tmp("int", "0"), t, rt, self.tmp("int64_t"), self.tmp("int64_t"))
+        self.emit(f"{fin.pend} = 0;")
+        self.scopes.append(("fin", fin))
+        self.catches.append(fin.catch)
+        if s.handlers:
+            self.try_plain(ir.Try(s.body, s.handlers, s.orelse))
+        else:
+            self.stmts(s.body)
+        self.catches.pop()
+        self.scopes.pop()
+        self.emit(f"goto {fin.fin};")
+        if fin.catch in self.catch_used:
+            self.emit(f"{fin.catch}:;")
+            self.emit(f"{fin.pend} = {PEND_EXC};")
+            self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
+        self.emit(f"{fin.fin}:;")
+        discard = bool(self.out_discard()) and "return" in fin.needs
+        self.scopes.append(("finbody", fin))
+        if discard:
+            self.catches.append(fin.discard)
+        self.stmts(s.final)
+        if discard:
+            self.catches.pop()
+        self.scopes.pop()
+        if discard and fin.discard in self.catch_used:
+            self.emit(f"goto {fin.done};")
+            self.emit(f"{fin.discard}:;")
+            self.emit_discard([fin])
+            self.emit(self.fail())
+            self.emit(f"{fin.done}:;")
+        if fin.catch in self.catch_used:
+            self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
+            self.depth += 1
+            self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            self.emit(self.fail())
+            self.depth -= 1
+            self.emit("}")
+        for kind, code in (("return", PEND_RET), ("break", PEND_BREAK), ("continue", PEND_CONTINUE)):
+            if kind in fin.needs:
+                self.emit(f"if ({fin.pend} == {code}) {{")
+                self.depth += 1
+                self.jump(kind)
+                self.depth -= 1
+                self.emit("}")
+
+    def try_plain(self, s: ir.Try) -> None:
+        """Tier S3b (design 4.3.3): a failure in the body is `goto tp_catchN`; the handlers test the class range in order and
+        the first that matches runs, a handler that matches none lets the failure go on (`self.fail()` of the enclosing
+        construct). The `else` part and the handlers are outside the body's coverage. Every owned name and every
+        temporary is released once, at `tp_cleanup`, so a jump out of the middle of the body leaks nothing."""
+        n = self.tries
+        self.tries += 1
+        catch, end = f"tp_catch{n}", f"tp_end{n}"
+        self.catches.append(catch)
+        self.stmts(s.body)
+        self.catches.pop()
+        self.stmts(s.orelse)
+        if catch not in self.catch_used:        # nothing in the body can fail: no handler can run
+            return
+        self.emit(f"goto {end};")
+        self.emit(f"{catch}:;")
+        for i, h in enumerate(s.handlers):
+            test = " || ".join(f"TPA_EXC_IN({c}, {size})" for c, size in h.ranges)
+            self.emit(f"{'if' if i == 0 else '} else if'} ({test}) {{")
+            self.depth += 1
+            if not (h.body and isinstance(h.body[0], ir.ExcBind)):
+                self.emit("tpa_exc_clear();")
+            self.stmts(h.body)
+            self.depth -= 1
+        self.emit("} else {")
+        self.emit("    " + self.fail())
+        self.emit("}")
+        self.emit(f"{end}:;")
+
+    def st_ExcBind(self, s: ir.ExcBind) -> None:
+        self.g.uses_str = True
+        t, k, a, rt = (f"v_{mangle(x)}" for x in (s.text, s.cls, s.argk, s.rtext))
+        self.emit(f"if (tpa_exc_bind(&{t}, &{k}, &{a}, &{rt})) {self.fail()}")
+        if s.repr is not None:
+            r = self.pstr(f"tpa_exc_repr({k}, {a}, {t}, {rt}, @)")
+            self.emit(f"tpa_str_set(&v_{mangle(s.repr)}, {r});")
+        if s.name is not None:
+            r = self.pstr(f"tpa_exc_type_name({k}, @)")
+            self.emit(f"tpa_str_set(&v_{mangle(s.name)}, {r});")
+
+    def ev_ExcObj(self, e: ir.ExcObj) -> str:
+        mc = mangle(e.cls)
+        t = self.oslot(e.cls)
+        self.emit(f"tpa_cls_{mc}_release({t}); {t} = (tpa_cls_{mc} *)tpa_exc_take_obj();")
+        return t
+
+    def st_Reraise(self, s: ir.Reraise) -> None:
+        self.g.uses_str = True
+        self.emit(f"tpa_exc_reraise(v_{mangle(s.cls)}, v_{mangle(s.argk)}, v_{mangle(s.text)}, v_{mangle(s.rtext)});")
+        if s.obj is not None:
+            self.emit(f"tpa_exc_set_obj((void *)v_{mangle(s.obj)});")
+        self.emit(self.fail())
+
     def st_SysExit(self, s: ir.SysExit) -> None:
+        if self.g.unwind_exit:
+            self.unwinding_exit(s)
+            return
         if s.code is None:
             self.emit("tpa_exit_i64(0);")
+        elif s.code.type is Type.STR:        # tier S3a: `sys.exit("message")`
+            v = self.ev(s.code)
+            self.emit(f"tpa_exit_str({v});")
         elif self.rep(s.code) == TAGGED:
             v = self.ev(s.code)
             self.emit(f"tpa_exit_int({v});")
         else:
             v = self.ev(s.code)
             self.emit(f"tpa_exit_i64({v});")
+
+    def unwinding_exit(self, s: ir.SysExit) -> None:
+        """Tier S3c: in a program with a `finally`, `sys.exit` is a SystemExit that unwinds through the `finally` blocks and
+        the cleanup points. The record holds the exit status as decimal text (argk 5) or, for `sys.exit("message")`, the
+        message (argk 6); the entry turns it into the status (`tpa_exit_pending`)."""
+        self.g.uses_str = True
+        if s.code is None:
+            self.emit('tpa_raise(TPA_SystemExit, "0");')
+            self.emit("tpa_exc.argk = 5;")
+        elif s.code.type is Type.STR:
+            v = self.ev(s.code)
+            self.emit(f"tpa_raise_str(TPA_SystemExit, {v});")
+            self.emit("tpa_exc.argk = 6;")
+        else:
+            if self.rep(s.code) == TAGGED:
+                v = f"tpa_exit_int_status({self.ev(s.code)})"
+            else:
+                v = f"(int)(uint32_t)(uint64_t)({self.ev(s.code)})"
+            self.emit(f"tpa_raise_exit({v});")
+        self.emit(self.fail())
 
     # -- statements
 
@@ -2744,6 +3100,13 @@ class _Fn:
         if m is None:
             n = type(s).__name__
             self.bad("aot/ir-node", n, f"the IR statement {n} needs CPython objects and has no AOT form in the first step")
+            return
+        if isinstance(s, _LOOPS):
+            self.scopes.append(("loop", None))
+            try:
+                m(s)
+            finally:
+                self.scopes.pop()
             return
         m(s)
 
@@ -3019,7 +3382,7 @@ class _Fn:
         for fd in decl.field_decls:
             if fd.type is Type.I64 and self.g.reps.field(cls, fd.name) == TAGGED:
                 self.emit(f"{t}->f_{mangle(fd.name)} = TPA_INT_ZERO;")
-            elif fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST):
+            elif fd.type in (Type.STR, Type.STR_OPT, Type.OBJ_LIST, Type.BYTES):   # (#443 S2: a bytes field)
                 self.emit(f"{t}->f_{mangle(fd.name)} = NULL;")      # (region memory is not zeroed)
         self._emit_init_stores(cls, e, init_fn, eval_args, lambda fname: f"{t}->f_{mangle(fname)}", True)
         return t
@@ -3057,6 +3420,9 @@ class _Fn:
         elif fd.type is Type.DICT_LIST:
             val = self.ev(s.value)
             self.emit(f"tpa_obj_list_set(&{lval}, {val});")    # tier S2b (the new reference first)
+        elif fd.type is Type.STR_LIST:
+            val = self.ev(s.value)
+            self.emit(f"tpa_str_list_set(&{lval}, {val});")    # #443 S2 (the new reference first)
         elif fd.type in LIST:
             kind = "f64" if fd.type is Type.F64_ARRAY else (
                 "int" if self.g.reps.field_list_big(s.cls, s.field) else "i64")
@@ -3307,7 +3673,7 @@ class _Fn:
             return self.opt_str_value(value, f"the value searched in `{name}`")
         if kind == "str":
             return self.str_value(value, f"the str searched in `{name}`")
-        if kind == "obj":
+        if kind in ("obj", "dict"):
             return self.ev(value)
         if kind == "i64" and not (value.type is Type.I64 and self.rep(value) == TAGGED):
             return self.ev(value)
@@ -3327,7 +3693,8 @@ class _Fn:
             return
         v = self.search_value(s.value, found[1], s.array)
         if v is not None:
-            fn = "tpa_str_opt_list_remove" if self.types.get(s.array) is Type.STR_OPT_LIST else self.lop(found[1], "remove")
+            fn = "tpa_str_opt_list_remove" if self.types.get(s.array) is Type.STR_OPT_LIST else (
+                "tpa_dict_list_remove" if found[1] == "dict" else self.lop(found[1], "remove"))
             self.emit(f"if ({fn}({found[0]}, {v})) {self.fail()}")
 
     def index_c(self, e: ir.Expr, convert: str = "tpa_int_to_ssize") -> str:
@@ -3434,6 +3801,8 @@ class _Fn:
         b = self.grow_list(e.right, "a comparison")
         if a is None or b is None:
             return "0"
+        if a[1] == b[1] == "dict" and e.op.name in ("EQ", "NE"):   # #443 S2: the dicts by value, identity first
+            return f"tpa_dict_list_cmp({a[0]}, {b[0]}, {0 if e.op.name == 'EQ' else 1})"
         if a[1] != b[1] or a[1] not in ("i64", "int", "str"):
             self.bad("aot/type", e.left, f"`{e.left}` and `{e.right}` are lists of two kinds (the list classification "
                      "did not merge them)")
@@ -3455,6 +3824,8 @@ class _Fn:
         self.g.uses_str = True
         if self.types.get(e.array) is Type.BOOL_ARRAY:
             return self.pstr(f"tpa_bool_list_repr({found[0]}, @)")     # tier S2c: True / False
+        if self.types.get(e.array) is Type.BYTES_LIST:
+            return self.pstr(f"tpa_bytes_list_repr({found[0]}, @)")    # #443 S2: b'...' items
         return self.pstr(f"{lfn(self.kind(e.array), 'list_repr') if self.kind(e.array) != 'int' else 'tpa_int_list_repr'}"
                          f"({found[0]}, @)")
 
@@ -3477,6 +3848,7 @@ class _Fn:
         if v is None:
             return "0"
         op = (lambda m: f"tpa_str_opt_list_{m}") if self.types.get(e.array) is Type.STR_OPT_LIST else (
+            (lambda m: f"tpa_dict_list_{m}") if kind == "dict" else     # #443 S2: dicts by value, identity first
             lambda m: self.lop(kind, m))                         # tier S2a: None items compare as None
         if e.op == "count":
             return f"{op('count')}({found[0]}, {v})"
@@ -3558,7 +3930,8 @@ class _Fn:
             elif a.type is Type.STR:
                 args.append([("pystr", self.ev(a))])
             elif a.type in STR_LISTS:
-                fn = "tpa_str_opt_list_repr" if a.type is Type.STR_OPT_LIST else "tpa_str_list_repr"
+                fn = "tpa_str_opt_list_repr" if a.type is Type.STR_OPT_LIST else (
+                    "tpa_bytes_list_repr" if a.type is Type.BYTES_LIST else "tpa_str_list_repr")    # (#443 S2)
                 args.append([("repr", f"{fn}({self.ev(a)}, @)")])
             elif a.type is Type.STR_OPT:
                 args.append([("pystr", self.str_of(a, False))])
@@ -3743,6 +4116,10 @@ class _Fn:
         self.emit("}")
 
     def st_Return(self, s: ir.Return) -> None:
+        self.emit_discard(self.crossed("return"))       # tier S3c: a `return` in a `finally` block drops a pending one
+        self.ret(s)
+
+    def ret(self, s: ir.Return) -> None:
         returns = self.f.returns
         if s.value is None:
             if returns is not Type.NONE:
@@ -3828,6 +4205,14 @@ class _Fn:
         self.leave()
 
     def st_ReturnTuple(self, s: ir.ReturnTuple) -> None:
+        if self.in_fin_scope() and any(v.type not in (Type.F64, Type.BOOL) and not (
+                v.type is Type.I64 and self.g.reps.element(self.f.name, i) != TAGGED) for i, v in enumerate(s.values)):
+            for v in s.values:
+                self.ev(v)
+            self.bad("aot/finally-return", "return", "a tuple that holds a str, list, instance or big int is returned from a "
+                     "`try` with a `finally` (or from its `finally` block); return a tuple of ints, floats and bools, or "
+                     "move the return after the `try` statement")
+            return
         kinds = self.g.tuple_kinds(self.f)
         if kinds is None or len(kinds) != len(s.values) or any(v.type is not k for v, k in zip(s.values, kinds)):
             for v in s.values:
@@ -3836,10 +4221,31 @@ class _Fn:
             return
         vals = []
         for i, v in enumerate(s.values):
-            if v.type is Type.I64 and self.g.reps.element(self.f.name, i) == TAGGED:
+            if v.type in LIST:
+                # #443 S2: an element list of a returned list of tuples, the list object itself
+                x = self.g.tuple_list_kind(self.f, i, v.type)
+                if isinstance(v, ir.Local) and not self.kinds_agree(v, x, f"element {i} of the returned tuple"):
+                    return
+                val, owned = self.list_value(v, v.type)
+                vals.append(("" if owned else lfn(x, "retain"), val))
+            elif v.type is Type.STR_LIST:
+                if not isinstance(v, ir.Local):
+                    self.bad("aot/type", "return", "a list[str] element of a returned tuple is a name")
+                    return
+                vals.append(("tpa_str_list_retain", self.ev(v)))
+            elif v.type is Type.I64 and self.g.reps.element(self.f.name, i) == TAGGED:
                 vals.append(("int", self.tagged(v)))
             elif v.type is Type.STR:
                 vals.append(("str", self.str_value(v, f"element {i} of the returned tuple")))
+            elif v.type is Type.OBJ:
+                # #443 S2 step B: an instance element; the allocation analysis keeps it off a region (it escapes)
+                cls = self.f.tuple_cls[i]
+                val = self.ev(v)
+                if cls is None or not self.no_region(v, f"element {i} of the returned tuple"):
+                    return
+                tmp = self.tmp(self.g.cls_ptr(cls), "NULL")
+                self.emit(f"{tmp} = {val};")
+                vals.append((f"tpa_cls_{mangle(cls)}_retain", tmp))
             else:
                 vals.append(("", self.ev(v)))
         for i, (held, v) in enumerate(vals):     # (every value evaluated first: nothing is written on a failure)
@@ -3847,6 +4253,8 @@ class _Fn:
                 self.emit(f"tpa_int_retain({v});")
             elif held == "str":
                 self.emit(f"tpa_str_retain({v});")                         # the caller gets its own reference
+            elif held:
+                self.emit(f"{held}({v});")                                 # #443 S2: a list, the caller's reference
             self.emit(f"*out{i} = {v};")
         self.leave()
 
@@ -3863,19 +4271,51 @@ class _Fn:
             return
         outs = []
         for i, k in enumerate(kinds):
-            if k is Type.I64 and self.g.reps.element(callee.name, i) == TAGGED:
+            if k in TUPLE_LISTS:
+                # #443 S2: the callee writes a new reference to an element list; it moves into the target name
+                t = self.tmp(self.g.out_ctype(callee, k, RAW, i).strip(), "NULL")
+                self.emit(f"{t} = NULL;")
+                outs.append((False, t))
+            elif k is Type.I64 and self.g.reps.element(callee.name, i) == TAGGED:
                 outs.append((True, self.tslot()))
             elif k is Type.STR:
                 outs.append((False, self.pslot()))      # tier S2a: owns the element the callee writes (emptied now)
+            elif k is Type.OBJ:
+                # #443 S2 step B: the callee writes a new reference to an instance; it moves into the target name
+                t = self.tmp(self.g.out_ctype(callee, k, RAW, i).strip(), "NULL")
+                self.emit(f"{t} = NULL;")
+                outs.append((False, t))
             else:
                 outs.append((False, self.tmp(CTYPE[k])))
         for is_tagged, t in outs:
             if is_tagged:
                 self.emit(f"tpa_int_clear(&{t});")
         self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
-        for target, k, (is_tagged, t) in zip(s.targets, kinds, outs):
+        for i, (target, k, (is_tagged, t)) in enumerate(zip(s.targets, kinds, outs)):
             if self.types.get(target) is not k:
                 self.bad("aot/type", target, f"`{target}` is not a {k.value}, which `{call.function}` returns there")
+                continue
+            if k is Type.OBJ:
+                cls = callee.tuple_cls[i]
+                if self.f.local_classes.get(target, (None,))[0] != cls or self.is_region_local(target) \
+                        or self.is_virtual(target) or target in self.borrowed_locals:
+                    self.bad("aot/type", target, f"`{target}` is not a heap local of class `{cls}`, which "
+                             f"`{call.function}` returns there")
+                    continue
+                self.emit(f"tpa_cls_{mangle(cls)}_release(v_{mangle(target)});")      # type: ignore[arg-type]
+                self.emit(f"v_{mangle(target)} = {t};")
+                self.emit(f"{t} = NULL;")
+                continue
+            if k in TUPLE_LISTS:
+                x = "str" if k is Type.STR_LIST else self.kind(target)
+                if x != self.g.tuple_list_kind(callee, i, k):
+                    self.bad("aot/type", target, f"the list `{target}` and element {i} of `{call.function}` differ in "
+                             "kind (the representation did not converge)")
+                    continue
+                rel = "tpa_str_list_release" if k is Type.STR_LIST else lfn(x, "release")
+                self.emit(f"{rel}(v_{mangle(target)});")
+                self.emit(f"v_{mangle(target)} = {t};")
+                self.emit(f"{t} = NULL;")
                 continue
             if self.tagged_name(target):
                 if is_tagged:
@@ -3894,10 +4334,12 @@ class _Fn:
                 self.emit(f"v_{mangle(target)} = {t};")
 
     def st_Break(self, s: ir.Break) -> None:
-        self.emit("break;")
+        self.emit_discard(self.crossed("break"))
+        self.jump("break")
 
     def st_Continue(self, s: ir.Continue) -> None:
-        self.emit("continue;")
+        self.emit_discard(self.crossed("continue"))
+        self.jump("continue")
 
     # -- the function
 
@@ -4095,6 +4537,21 @@ FP_CONTRACT_PRAGMA: tuple[str, ...] = (
 )
 
 
+def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
+    """Tier S3d: the names of the user exception classes by class id (`tp_aot.h` reads them): `TPA_EXC_USER_NAMES` the bare
+    names (`type(e).__name__`, `repr(e)`) and `TPA_EXC_USER_QUALS` CPython's qualified names (the uncaught line and a
+    library's `last_error`: a class of the entry module is bare, a class of an imported module is `module.Class`)."""
+    named = {c.exc_id: c.name for c in module.classes if c.is_exc and c.exc_id > 0}
+    if not named:
+        return []
+    q = (qualifier + ".") if qualifier else ""
+    ids = range(min(named), max(named) + 1)
+    first = min(named)
+    assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
+    return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{named.get(i, "SystemError")}"' for i in ids),
+            "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{q}{named.get(i, "SystemError")}"' for i in ids)]
+
+
 def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
          alloc_plan: AllocPlan | None = None) -> tuple[str | None, list[Finding]]:
     """The C text of the module and no findings, or None and the findings (every finding of every
@@ -4120,8 +4577,11 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         "/* Generated by typedpython.aot (SPEC N-17, #448). No interpreter header, no interpreter API. */",
         # tier S2a: a list kind whose length the program changes takes the growable layout (none: the C as before)
         *[f"#define TPA_GROW_{k.upper()} 1" for k in g.grown_kinds()],
+        *exc_names_defs(module, ""),
         '#include "tp_aot.h"',
     ]
+    if any(c.is_exc for c in module.classes):
+        g.uses_str = True                         # tier S3d: the hidden `text` field of an exception object is a str
     if needs_int_runtime(body_text) or g.uses_str:
         out.append('#include "tp_aot_int.h"')
     if g.uses_str:
@@ -4181,8 +4641,13 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     ]
     if gc:
         out.append("    tpa_gc_exit();")          # every frame has released its locals: the cycles that remain are freed
+    out += ["    if (rc != 0) {"]
+    if g.unwind_exit:                            # tier S3c: a SystemExit that left `__main__` is the exit status
+        out += ["        if (tpa_exc.kind == TPA_SystemExit) {",
+                "            tpa_exit_hook = NULL;       /* the collection above is the exit hook's */",
+                "            tpa_exit_pending();",
+                "        }"]
     out += [
-        "    if (rc != 0) {",
         "        return tpa_report_uncaught();",
         "    }",
         "    fflush(stdout);",
@@ -4203,6 +4668,8 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
     reachable = dataclasses.replace(module, functions=tuple(f for f in module.functions if f.name in names))
     g = _Gen(reachable, program, strict_int)
     g.library = True                    # ABI version 5: a list of str's keyed sort goes through its pin
+    if any(c.is_exc for c in module.classes):
+        g.uses_str = True               # tier S3d: the hidden `text` field of an exception object is a str
     bodies: list[list[str]] = []
     for f in g.fns.values():
         fn = _Fn(g, f)

@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples
+from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -132,7 +132,7 @@ Interval = tuple[int, int] | None  # None: no value at all (not yet known to be 
 TYPE_NAME = {
     Type.I64: "int", Type.F64: "float", Type.BOOL: "bool", Type.NONE: "None", Type.OBJ: "object",
     Type.INT: "int", Type.STR: "str", Type.STR_LIST: "list[str]", Type.STR_OPT: "str | None",
-    Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes",
+    Type.STR_OPT_LIST: "list[str | None]", Type.BYTES: "bytes", Type.BYTES_LIST: "list[bytes]",
     Type.OBJ_LIST: "list of a compiled class", Type.DICT: "dict", Type.DICT_LIST: "list of dicts",
     Type.LIST_LIST: "list[list[int]]", Type.F64_LIST_LIST: "list[list[float]]", Type.STR_LIST_LIST: "list[list[str]]",
     Type.STR_OPT_LIST_LIST: "list[list[str | None]]",
@@ -142,6 +142,7 @@ SCALAR_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL}
 # AOT mode (tier S1, PR-S1a): what an annotation names beside the scalars. The default mode never reads it.
 AOT_KIND = {**SCALAR_KIND, "str": Type.STR, "list[str]": Type.STR_LIST, "list[str | None]": Type.STR_OPT_LIST,
             "bytes": Type.BYTES,                                       # tier S2c
+            "list[bytes]": Type.BYTES_LIST,                            # #443 S2
             # tier S2a: the spellings of `str | None`
             "str | None": Type.STR_OPT, "None | str": Type.STR_OPT, "Optional[str]": Type.STR_OPT,
             "typing.Optional[str]": Type.STR_OPT, "str|None": Type.STR_OPT, "None|str": Type.STR_OPT}
@@ -162,8 +163,9 @@ def _aot_kind(kind: str) -> str:
 
 _OPT_STR_SPELLINGS = ("str|None", "None|str", "Optional[str]", "typing.Optional[str]")
 # AOT mode, tier S2b: what a `dict[K, V]` may hold (ir.DICT_KEYS, ir.DICT_VALUES)
-_DICT_KEY_KIND = {"int": Type.I64, "str": Type.STR, "bool": Type.BOOL}
-_DICT_VALUE_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL, "str": Type.STR}
+_DICT_KEY_KIND = {"int": Type.I64, "str": Type.STR, "bool": Type.BOOL, "bytes": Type.BYTES}   # (#443 S2)
+_DICT_VALUE_KIND = {"int": Type.I64, "float": Type.F64, "bool": Type.BOOL, "str": Type.STR,
+                    "bytes": Type.BYTES}                               # (#443 S2: held as a str, printed as bytes)
 DICT_METHOD_NAMES = frozenset({"get", "pop", "popitem", "setdefault", "copy", "keys", "values", "items", "update",
                                "clear"})
 
@@ -199,6 +201,8 @@ def _tuple_key_kinds(key: str) -> tuple[Type, ...] | None:
         return None
     parts = [x.strip() for x in m.group(1).split(",")]
     kinds = tuple(_DICT_KEY_KIND.get(x) for x in parts)
+    if Type.BYTES in kinds:
+        return None                     # (#443 S2: a bytes element of a tuple key is not in the AOT mode yet)
     return kinds if parts and all(k is not None for k in kinds) else None      # type: ignore[return-value]
 
 
@@ -256,8 +260,9 @@ def _view_type(view: str, kinds: "ir.DictKinds") -> str:
 def _view_misuse(what: str, view: str, kinds: "ir.DictKinds") -> str:
     return (f"{what} is a view, a {_view_type(view, kinds)}: an AOT program uses a view by a `for` loop, "
             "len(), `in`, its truth, print / str / repr / an f-string, binds it to another view name, passes it to a "
-            "view parameter or returns it as a view; what a view has beyond that (set operators, comparison, list() or "
-            "dict() of it) is not yet")
+            "view parameter or returns it as a view; what a view has beyond that is not yet: a set operator, `<` or a "
+            "comparison of a values() view, list() of a view except `x = list(d.keys())` "
+            "(an assignment or a return of that call), dict() of keys() or values(), sorted() of items()")
 
 
 _view_match = ir.view_match
@@ -284,7 +289,7 @@ def _kname(k: "Type | tuple[Type, ...]") -> str:
 def _vname(v: "Type | ir.DictKinds") -> str:
     """The name of the value type `v` of a dict (a dict's own kinds for a dict held as a value)."""
     return _dict_name(v) if isinstance(v, tuple) else TYPE_NAME[v]
-STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)      # AOT mode: the two `tpa_str_list` types (tier S1b, S2a)
+STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # AOT mode: the `tpa_str_list` types (S1b, S2a, #443)
 # AOT mode, tier S2a: the list methods called as statements (they return None)
 LIST_STMT_METHODS = frozenset({"append", "insert", "extend", "clear", "reverse", "remove"})
 # AOT mode, tier S2b: the set methods called as statements (they return None), and every set method name
@@ -307,6 +312,10 @@ ARRAY_KIND = {"list[float]": Type.F64_ARRAY, "list[int]": Type.I64_ARRAY}
 # AOT mode, tier S2c: a list[bool] is a native list too (BOOL_ARRAY: 0 and 1 in an int64 list, read as bools); outside
 # the AOT mode BOOL_ARRAY is only a numpy bool buffer parameter
 AOT_ARRAY_KIND = {**ARRAY_KIND, "list[bool]": Type.BOOL_ARRAY}
+# AOT mode, #443 S2: the element lists a function returning a list of tuples returns (typedpython/tuples.py)
+TUPLE_LIST_ELEMENT = {"list[int]": Type.I64_ARRAY, "list[float]": Type.F64_ARRAY, "list[str]": Type.STR_LIST,
+                      "list[bool]": Type.BOOL_ARRAY}
+TUPLE_ELEMENTS = (*ir.SCALARS, Type.STR, Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)
 # AOT mode, tier S2c: the lists of lists (ir.LIST_LISTS)
 LIST_LIST_KINDS = {"list[list[int]]": Type.LIST_LIST, "list[list[float]]": Type.F64_LIST_LIST,
                    "list[list[str]]": Type.STR_LIST_LIST, "list[list[str | None]]": Type.STR_OPT_LIST_LIST}
@@ -437,6 +446,7 @@ class _Signature:
     return_optional: bool = False
     return_kinds: "ir.DictKinds | None" = None     # AOT mode, tier S2b: `-> dict[K, V]`
     return_view: str | None = None                  # ... `-> KeysView[K]` (ValuesView, ItemsView): "keys", ...
+    tuple_cls: tuple[str | None, ...] = ()          # #443 S2 step B: the class of each returned tuple element
 
     @property
     def qname(self) -> str:
@@ -452,9 +462,19 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     aot=True)` is its verifier); it is off by default and nothing differs from the default mode then."""
     path = Path(path).resolve()
     source = path.read_text()
+    if aot:
+        source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
         aot_entry(tree)
+        aot_asserts(tree)
+        aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
+        aot_exceptions(tree)
+        for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and isinstance(n.exc.args[0], ast.Constant):
+                        n.tp_builtin_raise = ("ValueError", n.exc.args[0].value)        # type: ignore[attr-defined]
     info = _module_info(tree)
     if aot:
         info.aot = True
@@ -484,6 +504,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
             + [n for h in if_hoists for n, _ in h.loads.values()]
         early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types,
                                       loops.sites(every) + typed_by_span, loop_types)
+        # #443 S2 step C: a `tuple[T, ...]` is a list nothing changes (typedpython/vartuples.py)
+        vartuple_problems = vartuples.rewrite(every, early_kinds)
         for h in if_hoists:
             whole = h.whole_type(loop_types)
             if whole is not None:
@@ -506,7 +528,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
         split = tuples.split(tree, rewritten.kinds)
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
-                                                    **rewritten.problems}
+                                                    **rewritten.problems, **vartuple_problems}
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
     skipped.update(class_skips)
@@ -540,7 +562,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     if aot:
         info.aot_tuples = {n: s.tuple_returns for n, s in signatures.items()
                            if s.tuple_returns is not None
-                           and all(t in ir.SCALARS or t is Type.STR for t in s.tuple_returns)     # (str: tier S2a)
+                           and all(t in TUPLE_ELEMENTS or (t is Type.OBJ and s.tuple_cls and s.tuple_cls[i])
+                                   for i, t in enumerate(s.tuple_returns))     # (str: S2a; lists, instances: #443 S2)
                            and s.returns == Type.OBJ}
 
     for q, reason in tuple_problems.items():
@@ -556,7 +579,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         name: ir.Function(name=name, params=s.params, returns=s.returns, locals={}, body=(), pure=True,
                     may_deopt=False, source_line=s.node.lineno, owner=s.owner,
                     return_cls=s.return_cls, return_optional=s.return_optional, return_kinds=s.return_kinds,
-                    return_view=s.return_view)
+                    return_view=s.return_view, tuple_cls=s.tuple_cls)
         for name, s in signatures.items()
     }
     results: dict[str, ir.Function | str] = {}
@@ -603,9 +626,12 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     like any function and every statement keeps the line it has in the file. Nothing in the file is
     rewritten: this is a change of the parsed tree. Returns the function, or None when the module does
     not end in such a block."""
-    if not tree.body or not is_main_guard(tree.body[-1]) or tree.body[-1].orelse:     # type: ignore[attr-defined]
+    at = len(tree.body) - 1
+    while at > 0 and isinstance(tree.body[at], ast.FunctionDef) and tree.body[at].name.startswith("_tpeq_"):
+        at -= 1                                         # (the helpers of `aot_eq_helpers` follow the guard)
+    if not tree.body or not is_main_guard(tree.body[at]) or tree.body[at].orelse:     # type: ignore[attr-defined]
         return None
-    block = tree.body[-1]
+    block = tree.body[at]
     assert isinstance(block, ast.If)
     returns = ast.Constant(value=None)
     fn = ast.FunctionDef(
@@ -618,8 +644,173 @@ def aot_entry(tree: ast.Module) -> ast.FunctionDef | None:
     ast.copy_location(returns, block)
     ast.copy_location(fn, block)
     fn.end_lineno, fn.end_col_offset = block.end_lineno, block.end_col_offset
-    tree.body[-1] = fn
+    tree.body[at] = fn
     return fn
+
+
+class _AssertRewrite(ast.NodeTransformer):
+    def visit_Assert(self, node: ast.Assert) -> ast.AST:
+        # `assert c, m` is `if c: pass / else: raise AssertionError(m)`: the message is evaluated only when `c` is false, the
+        # text of the exception is `str(m)` (`AssertionError(5)` has the text '5', `AssertionError(None)` 'None'),
+        # and the branch that raises is what narrows (`assert x is not None`, `assert 0 <= i < n`) like a guard.
+        self.generic_visit(node)
+        args: list[ast.expr] = []
+        if node.msg is not None:
+            msg = node.msg
+            if not (isinstance(msg, ast.JoinedStr) or isinstance(msg, ast.Constant) and isinstance(msg.value, str)):
+                msg = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="str", ctx=ast.Load()), msg),
+                                                 args=[msg], keywords=[]), msg)
+                msg.tp_assert_msg = True                # type: ignore[attr-defined]   (aot_raise: `AssertionError(m)`'s repr)
+            args = [msg]
+        exc = ast.copy_location(ast.Call(func=ast.copy_location(ast.Name(id="AssertionError", ctx=ast.Load()), node),
+                                         args=args, keywords=[]), node)
+        fail = ast.copy_location(ast.Raise(exc=exc, cause=None), node)
+        # (`if c: pass / else: raise`, not `if not c:`: a `not` of an `and` / `or` of non-bool operands is no condition)
+        return ast.copy_location(ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[fail]), node)
+
+
+def aot_asserts(tree: ast.Module) -> None:
+    """AOT mode, tier S3a (design 4.3.3): every `assert` of the module becomes the `if` / `raise` it means."""
+    _AssertRewrite().visit(tree)
+    ast.fix_missing_locations(tree)
+
+
+def aot_exceptions(tree: ast.Module) -> None:
+    """AOT mode, tier S3b (design 4.3.3): the uses of the names `except ... as e` binds become hidden locals
+    (`aotexc.rewrite_function`), in every function and method of the module."""
+    module_names = {n.id for s in tree.body for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                    and not isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    module_names |= {s.name for s in tree.body if isinstance(s, (ast.FunctionDef, ast.ClassDef))}
+    module_names |= {a.asname or a.name.split(".")[0] for s in tree.body if isinstance(s, (ast.Import, ast.ImportFrom))
+                     for a in s.names}
+
+    def builtin(name: str) -> bool:
+        return name not in module_names and hasattr(__import__("builtins"), name)
+
+    for s in tree.body:
+        if isinstance(s, ast.FunctionDef):
+            aotexc.rewrite_function(s, builtin)
+        elif isinstance(s, ast.ClassDef):
+            for m in s.body:
+                if isinstance(m, ast.FunctionDef):
+                    aotexc.rewrite_function(m, builtin)
+
+
+# --- AOT mode: a search of a list of instances of a class with __eq__ (#443 S2) --------------------------------------
+
+EQ_HELPERS = ("contains", "index", "count", "remove", "cmp")
+
+
+def eq_helper(kind: str, cls: str) -> str:
+    """The name of the generated module function that searches (`contains`, `index`, `count`, `remove`) or compares
+    (`cmp`) lists of the class `cls`, whose `__eq__` it calls."""
+    return f"_tpeq_{kind}_{cls}"
+
+
+def eq_shape(cls: str, fn: ast.FunctionDef) -> ast.FunctionDef | None:
+    """`fn` when it is `def __eq__(self, other: C) -> bool` of the class `C` (no decorator, no default), else None: the
+    one `__eq__` an AOT program compiles, whose result is a bool by its annotation (the lowering checks the body
+    returns one) so CPython's reflected-operand and NotImplemented rules cannot come into play."""
+    a = fn.args
+    if fn.name != "__eq__" or fn.decorator_list or a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults \
+            or len(a.args) != 2 or a.args[0].annotation is not None:
+        return None
+    ann = a.args[1].annotation
+    named = isinstance(ann, ast.Name) and ann.id == cls
+    quoted = isinstance(ann, ast.Constant) and ann.value == cls
+    ret = fn.returns
+    if not (named or quoted) or not (isinstance(ret, ast.Name) and ret.id == "bool"):
+        return None
+    return fn
+
+
+_EQ_TEMPLATES = {
+    "contains": """
+def {name}(x: {C}, xs: list[{C}]) -> bool:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            return True
+        if item.__eq__(x):
+            return True
+        i += 1
+    return False
+""",
+    "index": """
+def {name}(xs: list[{C}], x: {C}) -> int:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            return i
+        if item.__eq__(x):
+            return i
+        i += 1
+    raise ValueError("list.index(x): x not in list")
+""",
+    "count": """
+def {name}(xs: list[{C}], x: {C}) -> int:
+    n = 0
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            n += 1
+        elif item.__eq__(x):
+            n += 1
+        i += 1
+    return n
+""",
+    "remove": """
+def {name}(xs: list[{C}], x: {C}) -> None:
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        if item is x:
+            del xs[i]
+            return
+        if item.__eq__(x):
+            if i < len(xs):
+                del xs[i]
+            return
+        i += 1
+    raise ValueError("list.remove(x): x not in list")
+""",
+    "cmp": """
+def {name}(a: list[{C}], b: list[{C}]) -> bool:
+    if len(a) != len(b):
+        return False
+    i = 0
+    while i < len(a) and i < len(b):
+        x = a[i]
+        y = b[i]
+        if x is not y:
+            if not x.__eq__(y):
+                return False
+        i += 1
+    return len(a) == len(b)
+""",
+}
+
+
+def aot_eq_helpers(source: str) -> str:
+    """AOT mode: `source` followed by, for every top-level class with an `__eq__` of `eq_shape`, the module functions
+    `eq_helper(kind, C)` CPython's list.__contains__ / index / count / remove and list.__eq__ mean for a list[C]
+    (Objects/listobject.c: each pair identity first, then `item.__eq__(x)`, the length read at every step), as ordinary
+    code at the end of the file, so every pass (the type probes included) sees them as the program's own. A search of a
+    list[C] calls them (`_Lowerer.eq_call`)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    made: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(isinstance(st, ast.FunctionDef) and eq_shape(node.name, st)
+                                                  for st in node.body):
+            for kind in EQ_HELPERS:
+                made.append(_EQ_TEMPLATES[kind].format(name=eq_helper(kind, node.name), C=node.name))
+    return source if not made else source.rstrip("\n") + "\n\n" + "\n".join(made)
 
 
 def fold_constant(node: ast.expr, known: dict[str, int | float | bool]) -> int | float | bool:
@@ -1000,8 +1191,14 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.STR)            # tier S1b: an owned str (acyclic: a str holds nothing)
     if AOT_KIND.get(_aot_kind(kind)) is Type.STR_OPT:
         return ir.FieldDecl(fname, Type.STR_OPT)        # tier S2a
+    if kind.strip("'\"") == "bytes":
+        return ir.FieldDecl(fname, Type.BYTES)          # #443 S2: an owned bytes (acyclic: a bytes holds nothing)
     if kind in ARRAY_KIND:
         return ir.FieldDecl(fname, ARRAY_KIND[kind])
+    if kind.replace(" ", "") == "list[bool]":
+        return ir.FieldDecl(fname, Type.BOOL_ARRAY)     # #443 S2: a list of bool (0 and 1 in an int64 list, as a local)
+    if kind.replace(" ", "") in ("list[str]", "List[str]", "typing.List[str]"):
+        return ir.FieldDecl(fname, Type.STR_LIST)       # #443 S2: a list of str (acyclic: a str holds nothing)
     # class or class | None (including string forward references)
     stripped = kind.strip("'\"")
     optional = False
@@ -1105,7 +1302,9 @@ def _class_decl(
                 return f"{at}: field `{f}` has unsupported AOT type `{_src(annotated_anns[f])}`"
             decls_list.append(fd)
         field_decls = tuple(decls_list)
-    return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls)
+    exc_id = getattr(node, "tp_exc_id", None)             # tier S3d: set by aotexc.desugar
+    return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls,
+                        exc_id is not None, exc_id or 0)
 
 
 def _assigned_attributes(n: ast.AST) -> list[ast.Attribute]:
@@ -1248,7 +1447,7 @@ def _method_targets(
             if st.decorator_list:
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
-            elif st.name.startswith("__") and not (aot and st.name == "__init__"):
+            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None)):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:
@@ -1347,8 +1546,15 @@ def _signature(fn: ast.FunctionDef, classes: dict[str, ir.ClassDecl] | None = No
             ret_cls, ret_opt = rc
         elif info is not None and info.aot and (lc := _obj_list_class(_annotation_kind(fn.returns), classes)):
             returns, ret_cls = Type.OBJ_LIST, lc                             # tier S2a: list[C]
+    tuple_cls: tuple[str | None, ...] = ()
+    if elements is not None and classes and isinstance(fn.returns, ast.Subscript):
+        items = fn.returns.slice.elts if isinstance(fn.returns.slice, ast.Tuple) else [fn.returns.slice]
+        found = [_class_of(_annotation_kind(i), classes) for i in items]
+        # (an optional instance, `C | None`, is not a tuple element here: refused as an OBJ of no class)
+        tuple_cls = tuple(c[0] if c is not None and not c[1] else None for c in found)
     return _Signature(fn, tuple(params), returns, elements, ellipsis, _src(fn.returns), owner,
-                      return_cls=ret_cls, return_optional=ret_opt, return_kinds=ret_kinds, return_view=ret_view)
+                      return_cls=ret_cls, return_optional=ret_opt, return_kinds=ret_kinds, return_view=ret_view,
+                      tuple_cls=tuple_cls)
 
 
 def _tuple_annotation(annotation: ast.expr, aot: bool = False) -> tuple[tuple[Type, ...] | None, bool]:
@@ -1362,8 +1568,9 @@ def _tuple_annotation(annotation: ast.expr, aot: bool = False) -> tuple[tuple[Ty
     if any(isinstance(i, ast.Constant) and i.value is Ellipsis for i in items):
         return None, True
     if aot:
-        return tuple(Type.STR if _annotation_kind(i) == "str" else SCALAR_KIND.get(_annotation_kind(i), Type.OBJ)
-                     for i in items), False
+        # (#443 S2: a list[int] / list[float] / list[bool] / list[str] element is an element list of a returned list of tuples)
+        return tuple(Type.STR if _annotation_kind(i) == "str" else TUPLE_LIST_ELEMENT.get(_annotation_kind(i))
+                     or SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
     return tuple(SCALAR_KIND.get(_annotation_kind(i), Type.OBJ) for i in items), False
 
 
@@ -1690,6 +1897,9 @@ class _Lowerer:
         self.dict_want: ir.DictKinds | None = None         # ... and what a dict display being lowered must hold
         self.view_call_ok = False   # ... a call of a function returning a view is lowered as the view's dict
         self.temps: dict[str, Type] = {}
+        for hidden, kind in (getattr(self.fn, "tp_hidden", None) or {}).items():    # tier S3b: what `except ... as e` binds
+            self.temps[hidden] = Type.STR if kind == "str" else Type.I64
+        self.handler_vars: list[str | None] = []    # tier S3b: the name each enclosing `except` handler binds
         self.pre: list[ir.Stmt] = []
         self.hoist_ok = True
         self.impure = False      # an effect outside the locals
@@ -1702,6 +1912,9 @@ class _Lowerer:
     # --- entry ---
 
     def run(self) -> ir.Function:
+        refusal = getattr(self.fn, "tp_refusal", None)
+        if refusal is not None:                         # tier S3b: a use of the exception a handler binds that is not compiled
+            raise Skip(*refusal)
         body = self.block(self.fn.body)
         if self.sig.returns != Type.NONE and _falls_through(body):
             last = self.fn.body[-1]
@@ -1766,7 +1979,7 @@ class _Lowerer:
             name=self.sig.qname, params=params, returns=self.sig.returns, locals=locals_, body=body,
             pure=pure, may_deopt=self.deopts, source_line=self.fn.lineno,
             entry_globals=tuple(ir.Param(n, t) for n, t in self.entry_used.items()),
-            owner=self.sig.owner, return_cls=self.sig.return_cls,
+            owner=self.sig.owner, return_cls=self.sig.return_cls, tuple_cls=self.sig.tuple_cls,
             return_optional=self.sig.return_optional, local_classes=local_classes,
             list_classes={n: c for n, c in self.list_cls.items() if n in locals_},
             dict_kinds={**{n: k for n, k in self.dict_locals.items() if n in locals_},
@@ -1872,6 +2085,8 @@ class _Lowerer:
                 continue        # tier S1b: a list of str is a STR_LIST value, not a native array
             if self.info.aot and all(_aot_kind(k) == "list[str | None]" for _, k in kinds):
                 continue        # tier S2a: a list of `str | None` is a STR_OPT_LIST value
+            if self.info.aot and all(_aot_kind(k) == "list[bytes]" for _, k in kinds):
+                continue        # #443 S2: a list of bytes is a BYTES_LIST value
             distinct = sorted({k for _, k in kinds})
             if len(distinct) > 1:
                 where = next(line for line, k in kinds if k != kinds[0][1])
@@ -2042,11 +2257,18 @@ class _Lowerer:
         if self.info.aot and isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
             kind, message = node.tp_builtin_raise                           # type: ignore[attr-defined]
             return [ir.Raise(kind, message)]   # tier S2c: the error a builtin raises, made by a rewrite of the AST
+        if self.info.aot and isinstance(node, ast.Raise):
+            return self.aot_raise(node)                                 # tier S3a: the program's own `raise`
+        if self.info.aot and isinstance(node, ast.Try):
+            return self.aot_try(node)                                   # tier S3b: try / except / else
         if isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Constant):
                 return []  # a docstring or a bare literal: no effect
             if self.info.aot and _is_print_call(node.value) and self.builtin("print"):
                 return self.print_stmt(node.value)
+            if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id == aotexc.SETARGS:
+                return self.aot_setargs(node.value)                     # tier S3d: BaseException.__init__(self, *args)
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == comprehensions.KEYSORT:
                 return self.keyed_sort_stmt(node.value)                 # tier S2c: the marker comprehensions.py wrote
@@ -2497,7 +2719,11 @@ class _Lowerer:
             raise Skip(line, f"the call `{_src(value_node)}` is not a direct call of a program function")
         for n, kind in zip(names, kinds):
             if n in self.arrays:
-                raise Skip(line, f"`{n}` is a list, but `{fname}` returns a {TYPE_NAME[kind]} there")
+                # #443 S2: an element list of a returned list of tuples is bound to a local list of its type
+                if self.local_arrays.get(n) != kind:
+                    raise Skip(line, f"`{n}` is {'a list parameter' if n not in self.local_arrays else 'a list'}, "
+                                     f"but `{fname}` returns {TYPE_NAME[kind]} there")
+                continue
             t = self.local_type(n, line)
             if t != kind:
                 raise Skip(line, f"`{n}` is {TYPE_NAME[t]}, but `{fname}` returns {TYPE_NAME[kind]} there")
@@ -2601,6 +2827,10 @@ class _Lowerer:
                 raise Skip(line, f"the slice `{_src(node)}` of a list of str is tier S2 (lists that change and new "
                                  "lists from old ones)")
             return ir.StrListIndex(Type.STR, value, self.str_int(self.value(node.slice), node.slice, "the index"))
+        if value.type is Type.BYTES_LIST:                                     # #443 S2: a bytes item
+            if isinstance(node.slice, ast.Slice):
+                raise Skip(line, f"the slice `{_src(node)}` of a list is read from a list name in an AOT program")
+            return ir.StrListIndex(Type.BYTES, value, self.str_int(self.value(node.slice), node.slice, "the index"))
         if value.type is Type.STR_OPT_LIST:                                   # tier S2a: an item may be None
             if isinstance(node.slice, ast.Slice):
                 raise Skip(line, f"the slice `{_src(node)}` of a list is read from a list name in an AOT program")
@@ -2908,6 +3138,9 @@ class _Lowerer:
     def dict_arg(self, p: object, a: ast.expr, callee: str) -> ir.Expr:
         """The argument `a` for the parameter `p` of `callee` (a method or `__init__`): a dict takes the parameter's
         kinds (dicts are invariant), anything else is its value."""
+        if self.info.aot and isinstance(p, ir.ArrayParam):
+            # (#443 S2: a list argument of a method, as of a module function: the list itself)
+            return self.array_expr(a, p.type, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.view is not None and p.kinds is not None:
             return self.view_arg(a, p.view, p.kinds, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.type is Type.DICT and p.kinds is not None:
@@ -3087,7 +3320,7 @@ class _Lowerer:
 
     def kinds_of(self, e: ir.Expr, node: ast.AST | None) -> ir.DictKinds:
         """The key and value types of the DICT expression `e`."""
-        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList)):
+        if isinstance(e, (ir.DictDisplay, ir.DictCopy, ir.SetDisplay, ir.SetFromList, ir.DictKeys, ir.DictItems)):
             return e.kinds
         if isinstance(e, ir.SetOp):
             return self.kinds_of(e.left, node)
@@ -3276,9 +3509,109 @@ class _Lowerer:
         elements = [self.dict_key(e, want[0], x, insert=True) for e, x in zip(elements, node.elts)]
         return ir.SetDisplay(Type.DICT, want, tuple(elements))
 
+    def is_keys_view(self, node: ast.expr) -> bool:
+        """`node` is a keys() view of a dict (`d.keys()`, a keys view name, a call returning one), tier S2b."""
+        found = self.view_of(node) if self.info.aot else None
+        return found is not None and found[0] == "keys"
+
+    @staticmethod
+    def plain_operand(node: ast.expr) -> bool:
+        """`node` runs no code that could change a dict: the only calls in it are `x.keys()` / `x.items()` of a name and
+        `set()`."""
+        for x in ast.walk(node):
+            if isinstance(x, ast.NamedExpr):
+                return False
+            if isinstance(x, ast.Call) and not (
+                    (isinstance(x.func, ast.Attribute) and x.func.attr in ("keys", "items") and not x.args and not x.keywords
+                     and isinstance(x.func.value, ast.Name))
+                    or (isinstance(x.func, ast.Name) and x.func.id == "set" and not x.args and not x.keywords)):
+                return False
+        return True
+
+    def items_check(self, node: ast.expr, kinds: ir.DictKinds) -> None:
+        """The items of a dict of `kinds` can be the tuples of a set: int, str and bool keys and values (#443 S2)."""
+        line = node.lineno
+        k, v = kinds
+        if v is Type.F64:
+            raise Skip(line, f"`{_src(node)}`: the items of a dict of float are tuples that CPython compares by identity "
+                             "first (a NaN equals itself there), which an AOT program does not have (aot/identity)")
+        if isinstance(v, tuple):
+            raise Skip(line, f"`{_src(node)}`: the items of a dict of dicts are unhashable (CPython raises TypeError "
+                             "when a set operator makes the set), which an AOT program does not reproduce")
+        if v is Type.STR_OPT or v is Type.BYTES or k is Type.BYTES or isinstance(k, tuple):
+            raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
+                             "program yet (a tuple holds ints, strs and bools)")
+
+    def keys_operands(self, node: ast.expr, left: ast.expr, right: ast.expr, what: str) -> tuple[ir.Expr, ir.Expr]:
+        """The two operands of a set operator or a comparison of which one is a keys() or an items() view (#443 S2):
+        the view is the set of its dict's keys (of its items, `(key, value)` tuples), made where the operand is read
+        (CPython's view reads its dict when the operator runs, so an operand that could change the dict in between is
+        refused). The other operand is a set of those (a set of tuples for items) or another view of the same sort."""
+        line = node.lineno
+        found = [self.view_of(left), self.view_of(right)]
+        sort = next(f for f in found if f is not None)[0]
+        for n, f in zip((left, right), found):
+            if f is not None and f[0] != sort:
+                raise Skip(line, f"`{_src(node)}` mixes a {sort}() view with a {f[0]}() view: an AOT program takes the "
+                                 "set operators and the comparisons of two views of one sort")
+        if sort not in ("keys", "items"):
+            n0 = left if found[0] is not None else right
+            raise Skip(line, _view_misuse(f"`{_src(n0)}`", sort, self.view_kinds(next(f for f in found if f)[1])))
+        if not (self.plain_operand(left) and self.plain_operand(right)):
+            raise Skip(line, f"`{_src(node)}` has a call in an operand of {what} of a {sort}() view: CPython reads the "
+                             "dict when the operator runs, after both operands, which an AOT program does not "
+                             "reproduce for a call that could change it (bind the operand to a name first)")
+        first = next(f for f in found if f is not None)
+        k = self.view_kinds(first[1])
+        if sort == "items":
+            self.items_check(first[1], k)
+            want: ir.DictKinds = ((k[0], k[1]), Type.NONE)           # type: ignore[assignment]
+        else:
+            want = (k[0], Type.NONE)
+        out = []
+        for n, f in zip((left, right), found):
+            if f is not None:
+                kinds = self.view_kinds(f[1])
+                if sort == "items":
+                    self.items_check(f[1], kinds)
+                    e: ir.Expr = ir.DictItems(Type.DICT, ((kinds[0], kinds[1]), Type.NONE),    # type: ignore[arg-type]
+                                              self.view_dict(f[1]))
+                else:
+                    e = ir.DictKeys(Type.DICT, (kinds[0], Type.NONE), self.view_dict(f[1]))
+            else:
+                e = self.dict_operand(n, want)
+            out.append(self.dict_coerce(e, want, n, what))
+        return out[0], out[1]
+
+    def view_compare(self, node: ast.Compare) -> ir.Expr:
+        """`a == b`, `!=`, `<`, `<=`, `>`, `>=` where an operand is a view (#443 S2): a keys() view with a keys() view
+        or a set is a comparison of sets; items() with items() of dicts of the same kinds is `==` / `!=` of the dicts
+        (CPython's items view tests each pair by key and value as a dict does); a values() view compares by identity
+        in CPython, which an AOT program does not have."""
+        line = node.lineno
+        left, right = node.left, node.comparators[0]
+        op = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(node.ops[0])]
+        fl, fr = self.view_of(left), self.view_of(right)
+        if fl is not None and fr is not None and fl[0] == fr[0] == "items" and op in ("==", "!="):
+            ka, kb = self.view_kinds(fl[1]), self.view_kinds(fr[1])
+            if ka != kb:
+                raise Skip(line, f"`{_src(node)}` compares the items of a {_dict_name(ka)} with those of a "
+                                 f"{_dict_name(kb)}, which an AOT program does not do")
+            if ir.dict_has_float(ka):
+                raise Skip(line, f"`{_src(node)}`: comparing the items of dicts of float tests each pair of values by "
+                                 "identity first in CPython (a NaN equals itself there), which an AOT program does "
+                                 "not have (aot/identity)")
+            return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
+        a, b = self.keys_operands(node, left, right, "a comparison")
+        return ir.SetCompare(Type.BOOL, op, a, b)
+
     def set_binop(self, node: ast.BinOp) -> ir.Expr:
-        """`a | b`, `a & b`, `a - b`, `a ^ b` of two sets of the same kinds (left, then right)."""
+        """`a | b`, `a & b`, `a - b`, `a ^ b` of two sets of the same kinds (left, then right); an operand may be a
+        keys() view (#443 S2): the result is a set of the keys."""
         op = {ast.BitOr: "|", ast.BitAnd: "&", ast.Sub: "-", ast.BitXor: "^"}.get(type(node.op))
+        if op is not None and (self.view_of(node.left) is not None or self.view_of(node.right) is not None):
+            a, b = self.keys_operands(node, node.left, node.right, f"`{op}`")
+            return ir.SetOp(Type.DICT, op, a, b)
         a = self.value(node.left)
         ka = self.kinds_of(a, node.left) if a.type is Type.DICT else None
         if op is None or ka is None or not ir.is_set(ka):
@@ -3731,7 +4064,7 @@ class _Lowerer:
 
     def list_elem(self, array: str) -> Type:
         t = self.list_type(array)
-        return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT,
+        return {Type.F64_ARRAY: Type.F64, Type.STR_LIST: Type.STR, Type.STR_OPT_LIST: Type.STR_OPT, Type.BYTES_LIST: Type.BYTES,
                 Type.OBJ_LIST: Type.OBJ, Type.DICT_LIST: Type.DICT, Type.BOOL_ARRAY: Type.BOOL,
                 **ir.ROW_TYPE}.get(t, Type.I64)
 
@@ -3835,7 +4168,8 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: reverse= is a bool in an AOT program, not "
                                  f"{TYPE_NAME.get(reverse.type, reverse.type.value)}")
         t = self.list_type(array)
-        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY):
+        # (#443 S2: a list[bytes] sorts by its code points, which are the bytes: bytes order)
+        if t not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY, Type.BYTES_LIST):
             raise Skip(line, f"`{_src(node)}`: `{array}` is a {TYPE_NAME.get(t, t.value)}; an AOT program sorts a list "
                              "of int, float or str (a None item, or a class instance, has no order in CPython)")
         self.hoist_ok = False
@@ -3849,8 +4183,9 @@ class _Lowerer:
         keys, rev, *lists = node.args
         kn = keys.elts if isinstance(keys, ast.Tuple) else [keys]
         assert kn and all(isinstance(k, ast.Name) for k in kn) and lists and all(isinstance(a, ast.Name) for a in lists)
-        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(kn) > 1 or isinstance(keys, ast.Tuple) \
-            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        # (#443 S2: a list[bool] column holds 0 and 1, ordered as CPython orders False and True)
+        allowed = (Type.I64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) if len(kn) > 1 or isinstance(keys, ast.Tuple) \
+            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)
         for k in kn:
             kt = self.list_type(k.id)                                       # type: ignore[attr-defined]
             if kt not in allowed:
@@ -3895,6 +4230,9 @@ class _Lowerer:
         elif m == "reverse":
             out = ir.ListReverse(array)
         else:
+            eq = self.eq_cls(array)
+            if eq is not None:                                  # #443 S2: a class with __eq__, compared as CPython does
+                return self.take() + [ir.ExprStmt(self.eq_call("remove", eq, [func.value, args[0]], node))]
             out = ir.ListRemove(array, self.list_search_value(array, args[0], node))
         return self.take() + [out]
 
@@ -3904,6 +4242,26 @@ class _Lowerer:
         else:
             self.impure = True              # a list[str] changed through a name: an effect, as a store is
 
+    def eq_cls(self, array: str) -> str | None:
+        """The class C when `array` is a list[C] whose `__eq__` is compiled (`eq_shape`), with its search helpers."""
+        if self.list_type(array) != Type.OBJ_LIST:
+            return None
+        cls = self.obj_list_cls(array)
+        return cls if cls is not None and f"{cls}.__eq__" in self.env else None
+
+    def eq_call(self, kind: str, cls: str, args: list[ast.expr], node: ast.AST) -> ir.Expr:
+        """The search `kind` of a list[cls] as the call of its generated helper (`aot_eq_helpers`): evaluated, effects
+        and all, as a call of the program's own function (so `__eq__`'s own prints, stores and raises run in order)."""
+        name = eq_helper(kind, cls)
+        if name not in self.env:
+            raise Skip(node.lineno, f"`{_src(node)}`: the search helper of `{cls}` did not compile")
+        call = ast.Call(func=ast.Name(id=name, ctx=ast.Load()), args=args, keywords=[])
+        for n in (call, call.func):
+            ast.copy_location(n, node)
+        self.hoist_ok = False
+        self.impure = True
+        return self.sub(call) if kind == "remove" else self.value(call)
+
     def list_search_value(self, array: str, node: ast.expr, call: ast.AST) -> ir.Expr:
         if self.list_type(array) == Type.F64_LIST_LIST:
             raise Skip(call.lineno, f"`{_src(call)}`: searching a list of lists of float compares floats by identity "
@@ -3911,9 +4269,12 @@ class _Lowerer:
         if self.list_type(array) in ir.LIST_LISTS:      # tier S2c: a row, compared by value
             row = ir.ROW_TYPE[self.list_type(array)]
             return ir.Local(row, self.row_name(node, row))
-        if self.list_type(array) == Type.DICT_LIST:
-            raise Skip(call.lineno, f"`{_src(call)}`: searching a list of dicts compares dicts by value (identity first), "
-                                    "which an AOT program does not do yet")
+        if self.list_type(array) == Type.DICT_LIST:     # #443 S2: dicts compared by value, identity first
+            if ir.dict_has_float(self.name_kinds(array)):
+                raise Skip(call.lineno, f"`{_src(call)}`: searching a list of dicts of float tests each pair of values "
+                                        "by identity first in CPython (a NaN equals itself there), which an AOT program "
+                                        "does not have (aot/identity)")
+            return self.list_item(array, node, f"the dict searched in `{array}`")
         if self.list_type(array) == Type.OBJ_LIST:
             cls = self.obj_list_cls(array)
             if f"{cls}.__eq__" in self.env:
@@ -3922,6 +4283,8 @@ class _Lowerer:
             return self.list_item(array, node, f"the instance searched in `{array}`")     # identity, as object.__eq__
         if self.list_type(array) == Type.STR_LIST:
             return self.coerce(self.value(node), Type.STR, node, f"the str searched in `{array}`")
+        if self.list_type(array) == Type.BYTES_LIST:       # #443 S2: bytes by content
+            return self.coerce(self.value(node), Type.BYTES, node, f"the bytes searched in `{array}`")
         if self.list_type(array) == Type.STR_OPT_LIST:     # tier S2a: None equals only None (no identity question)
             return self.coerce(self.value(node), Type.STR_OPT, node, f"the value searched in `{array}`")
         if self.arrays[array] == Type.F64_ARRAY:
@@ -3950,6 +4313,9 @@ class _Lowerer:
             at = self.list_index_arg(args[0], f"the index of `{array}.pop`") if args else None
             return ir.ListPop(self.list_elem(array), array, at)
         if m in ("index", "count") and len(args) == 1:
+            eq = self.eq_cls(array)
+            if eq is not None:
+                return self.eq_call(m, eq, [func.value, args[0]], node)
             return ir.ListSearch(Type.I64, m, array, self.list_search_value(array, args[0], node))
         raise Skip(line, f"`{_src(node)}`: list.{m}() is not supported in an AOT program yet")
 
@@ -4416,6 +4782,21 @@ class _Lowerer:
             return pre + [ir.ForStr(var, it, body)]
         if it.type is Type.BYTES:
             return self.for_bytes(node, var, it)                        # tier S2c: the items are ints
+        if it.type is Type.BYTES_LIST:                                  # #443 S2: the items are bytes
+            if var in self.arrays or var in self.params:
+                raise Skip(line, f"loop variable `{var}` is a list or a parameter")
+            t = self.types.get(var) or self.local_type(var, line)
+            if t not in (Type.BYTES, Type.OBJ):
+                raise Skip(line, f"loop variable `{var}` is {TYPE_NAME.get(t, t.value)}, but a loop over a list of "
+                                 "bytes binds bytes")
+            self.types[var] = Type.BYTES
+            pre = self.take()
+            killed = _stored_names(node.body) | {var}
+            head = {k: v for k, v in self.refined.items() if k not in killed}
+            self.refined = head
+            body = self.block(node.body)
+            self.refined = dict(head)
+            return pre + [ir.ForStr(var, it, body)]
         if it.type not in (Type.STR, Type.STR_LIST):
             raise Skip(line, f"`for {var} in {_src(node.iter)}`: an AOT program iterates `range(...)`, a str and a list "
                              "of str (the other containers arrive with tier S2)")
@@ -4639,13 +5020,25 @@ class _Lowerer:
                                     f"`{sig.return_annotation}` declares {len(kinds)}")
         elements = []
         for kind, e_node in zip(kinds, node.elts):
+            if self.info.aot and kind in (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY):
+                # #443 S2: an element list of a returned list of tuples, the list object itself
+                elements.append(self.array_expr(e_node, kind, "an element of the returned tuple"))
+                continue
             e = self.value(e_node)
             if e.type in ir.SCALARS and kind in ir.SCALARS and e.type != kind:
                 raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the "
                                           f"return type `{sig.return_annotation}` declares "
                                           f"{TYPE_NAME[kind]} there")
+            if self.info.aot and kind is Type.OBJ and sig.tuple_cls and sig.tuple_cls[len(elements)] is not None:
+                want = sig.tuple_cls[len(elements)]       # #443 S2 step B: an instance element, of the declared class
+                got = self.cls_of_expr(e)
+                if e.type is not Type.OBJ or got != want:
+                    raise Skip(e_node.lineno, f"`{_src(e_node)}` is not a `{want}` instance, which the return type "
+                                              f"`{sig.return_annotation}` declares there")
+                elements.append(e)
+                continue
             if self.info.aot:
-                if e.type != kind or (kind not in ir.SCALARS and kind is not Type.STR):
+                if e.type != kind or kind not in TUPLE_ELEMENTS:
                     raise Skip(e_node.lineno, f"`{_src(e_node)}` is {TYPE_NAME[e.type]}, but the return type "
                                               f"`{sig.return_annotation}` declares {TYPE_NAME.get(kind, 'something else')} "
                                               "there (a tuple of ints, floats, bools and strs only)")
@@ -4738,11 +5131,12 @@ class _Lowerer:
         if isinstance(node, ast.Name):
             return self.name(node)
         if self.info.aot and isinstance(node, (ast.BinOp, ast.Subscript, ast.Call)):
-            made = self.list_make(node, Type.STR_LIST) or self.list_make(node, Type.STR_OPT_LIST)  # tier S2a
+            made = (self.list_make(node, Type.STR_LIST) or self.list_make(node, Type.STR_OPT_LIST)  # tier S2a
+                    or self.list_make(node, Type.BYTES_LIST))                                # #443 S2
             if made is not None:
                 return made
-        if isinstance(node, ast.BinOp) and self.info.aot and self.is_dict_node(node.left) \
-                and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+        if isinstance(node, ast.BinOp) and self.info.aot and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) \
+                and (self.is_dict_node(node.left) or self.view_of(node.left) is not None):
             return self.set_binop(node)                                     # tier S2b: a set operator
         if isinstance(node, ast.BinOp):
             op = self.binop_kind(node.op, node)
@@ -4807,6 +5201,8 @@ class _Lowerer:
                 return ir.DictListDisplay(Type.DICT_LIST, next(iter(kinds)), elts)
             if all(e.type is Type.STR for e in elts):
                 return ir.StrListDisplay(Type.STR_LIST, elts)      # tier S1b
+            if all(e.type is Type.BYTES for e in elts):
+                return ir.StrListDisplay(Type.BYTES_LIST, elts)    # #443 S2: a list of bytes
             if all(e.type in (Type.STR, Type.STR_OPT) or (isinstance(e, ir.Const) and e.value is None) for e in elts):
                 return ir.StrListDisplay(Type.STR_OPT_LIST, tuple(    # tier S2a: str and None items
                     ir.Const(Type.STR_OPT, None) if isinstance(e, ir.Const) and e.value is None else e for e in elts))
@@ -5069,9 +5465,24 @@ class _Lowerer:
             a, b = node.left.id, node.comparators[0].id                      # type: ignore[attr-defined]
             if self.list_type(a) != self.list_type(b):
                 raise Skip(node.lineno, f"`{_src(node)}` compares lists of two types, which an AOT program does not do")
-            if self.list_type(a) == Type.DICT_LIST:
-                raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts compares the dicts by value with an "
-                                        "identity test first, which an AOT program does not do yet")
+            eq = self.eq_cls(a)
+            if eq is not None and self.eq_cls(b) == eq:     # #443 S2: `==` / `!=`, identity first, then __eq__
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of `{eq}`, which has no order (CPython raises "
+                                            "TypeError)")
+                same = self.eq_call("cmp", eq, [node.left, node.comparators[0]], node)
+                return ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, same) if isinstance(node.ops[0], ast.NotEq) else same
+            if self.list_type(a) == Type.DICT_LIST:     # #443 S2: `==` / `!=`, the dicts by value, identity first
+                if self.name_kinds(a) != self.name_kinds(b):
+                    raise Skip(node.lineno, f"`{_src(node)}` compares lists of dicts of two kinds, which an AOT program "
+                                            "does not do")
+                if ir.dict_has_float(self.name_kinds(a)):
+                    raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts of float tests each pair of "
+                                            "values by identity first in CPython (a NaN equals itself there), which an "
+                                            "AOT program does not have (aot/identity)")
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of dicts, which CPython refuses with a "
+                                            "TypeError (dicts have no order)")
             if self.list_type(a) in (Type.F64_ARRAY, Type.F64_LIST_LIST):
                 raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of float tests each pair by identity first in "
                                         "CPython (a NaN equals itself there), which an AOT program does not have "
@@ -5081,10 +5492,18 @@ class _Lowerer:
                 and isinstance(node.comparators[0], ast.Name) and self.is_list_name(node.comparators[0].id):
             # tier S2a: `v in a` / `v not in a` of a list[int] / list[str] (a list of float: aot/identity)
             name = node.comparators[0].id
+            eq = self.eq_cls(name)
+            if eq is not None:                                              # #443 S2: a class with __eq__
+                found = self.eq_call("contains", eq, [node.left, node.comparators[0]], node)
+                return ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found) if isinstance(node.ops[0], ast.NotIn) else found
             found: ir.Expr = ir.ListSearch(Type.BOOL, "in", name, self.list_search_value(name, node.left, node))
             if isinstance(node.ops[0], ast.NotIn):
                 found = ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found)
             return found
+        if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt,
+                                                                             ast.GtE)) \
+                and (self.view_of(node.left) is not None or self.view_of(node.comparators[0]) is not None):
+            return self.view_compare(node)                                  # #443 S2: a view compared
         if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
                 and self.view_of(node.comparators[0]) is not None:
             return self.view_contains(node)                                 # tier S2b: a view searched
@@ -5220,6 +5639,10 @@ class _Lowerer:
             if plain and len(node.args) == 1 and name == "len" and self.builtin("len") \
                     and isinstance(node.args[0], ast.Name) and node.args[0].id in self.arrays:
                 return ir.Len(Type.I64, node.args[0].id)
+            if self.info.aot and plain and name == aotexc.EXC_TAKE and len(node.args) == 1:
+                cls = node.args[0].value                                  # type: ignore[attr-defined]
+                self.hoist_ok = False
+                return ir.ExcObj(Type.OBJ, cls)                           # tier S3d: the pending exception's object
             if self.info.aot and plain and name == tuples.TUPLE_INDEX and len(node.args) >= 2:
                 return self.tuple_index(node)
             if self.info.aot and plain and name == ranges.RANGE_INDEX and len(node.args) == 2:
@@ -5259,6 +5682,13 @@ class _Lowerer:
                     init = self.env.get(f"{new_cls}.__init__")
                     init_params = list(init.params[1:]) if init is not None else []
                     for k, a in enumerate(node.args):
+                        if getattr(node, "tp_builtin_init", False):
+                            msg = self.value(a)
+                            if msg.type is not Type.STR:
+                                raise Skip(line, f"`{new_cls}({_src(a)})`: `{new_cls}` has no `__init__` of its own, so it "
+                                                 "takes no argument or one str message (aot/exc-args)")
+                            new_args.append(msg)
+                            continue
                         if isinstance(a, ast.Name) and a.id in self.arrays:
                             new_args.append(ir.Local(self.arrays[a.id], a.id))
                         elif k < len(init_params):
@@ -5404,6 +5834,9 @@ class _Lowerer:
         if name == "dict" and self.builtin("dict"):                       # tier S2b: `dict(d)`, a copy
             if len(args) != 1:
                 raise Skip(line, "dict() takes one dict in an AOT program")
+            found = self.view_of(args[0])
+            if found is not None and found[0] == "items":       # #443 S2: `dict(d.items())` is a copy of d
+                return ir.DictCopy(Type.DICT, self.view_kinds(found[1]), self.view_dict(found[1]))
             d = self.value(args[0])
             if d.type is Type.DICT and ir.is_set(self.kinds_of(d, args[0])):
                 raise Skip(line, f"`{_src(node)}`: dict() of a set raises TypeError in CPython")
@@ -5659,20 +6092,155 @@ class _Lowerer:
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
 
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
-        line = node.lineno
-        if not node.args:
+        return self.aot_exit(node.args, node.lineno)
+
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+        if not args:
             return [ir.SysExit(None)]
-        if len(node.args) != 1:
+        if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
-        arg = node.args[0]
+        arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
             return [ir.SysExit(None)]
         val = self.value(arg)
         if val.type == Type.BOOL:
             val = ir.BoolToInt(Type.I64, val)
-        if val.type != Type.I64:
-            raise Skip(line, f"sys.exit() expects an int or None, not {TYPE_NAME[val.type]}")
-        return self.take() + [ir.SysExit(val)]
+        if val.type not in (Type.I64, Type.STR):
+            raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
+        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+
+    def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
+        `aotexc`; `raise SystemExit(...)` is `sys.exit(...)`. The argument is evaluated, then the exception is
+        raised, as CPython constructs the instance first. Tier S3b: a bare `raise` and `raise e` in a handler raise the
+        exception it holds again; `raise X from Y` evaluates `Y` (its arguments) and drops it."""
+        line = node.lineno
+        handlers = frozenset(v for v in self.handler_vars if v) if self.handler_vars else None
+        form = aotexc.classify_raise(node, self.builtin, handlers)
+        if isinstance(form, aotexc.Refusal):
+            raise Skip(line, f"{form.message} ({form.rule})")
+        if form.cls in aotexc.USER:                                   # tier S3d: `raise _tpN` of a user exception object
+            cause = form.cause
+            while isinstance(cause, aotexc.RaiseForm):
+                if cause.args:
+                    cv = self.value(cause.args[0])
+                    if cv.type is not Type.STR and not (cause.cls == "KeyError" and cv.type in (Type.I64, Type.F64, Type.BOOL)):
+                        raise Skip(line, f"`from {cause.cls}({_src(cause.args[0])})`: the argument is a "
+                                         f"{TYPE_NAME.get(cv.type, cv.type.value)} (aot/exc-args)")
+                    self.temp(cv)
+                cause = cause.cause
+            obj = self.value(node.exc)                                # type: ignore[arg-type]
+            return self.take() + [ir.Raise(form.cls, "", None, False, False, obj)]
+        if form.cls == "":
+            held = getattr(node, "tp_reraise", None)
+            if held is None:
+                raise Skip(line, "`raise` of an exception the handler does not hold (aot/exc-use)")
+            return [ir.Reraise(*held)]
+        if form.cls == "SystemExit":
+            return self.aot_exit(form.args, line)
+        arg = form.args[0] if form.args else None
+        val = None
+        raw = False
+        if arg is not None and getattr(arg, "tp_assert_msg", False):
+            # `assert c, m` of a `m` that is not a str literal: AssertionError(m), whose text is str(m); its repr shows `m`
+            # as it is (`AssertionError(7)`, `AssertionError('a')` for a str)
+            inner = arg.args[0]                                         # type: ignore[attr-defined]
+            iv = self.value(inner)
+            if iv.type is Type.STR:
+                val = iv
+            elif iv.type in (Type.I64, Type.F64, Type.BOOL):
+                val, raw = ir.StrOf(Type.STR, iv, repr=False), True
+            else:
+                raise Skip(line, f"`assert ..., {_src(inner)}`: the message is a {TYPE_NAME.get(iv.type, iv.type.value)}, "
+                                 "the AOT mode takes a str, int, float or bool (aot/exc-args)")
+        elif arg is not None:
+            val = self.value(arg)
+        if arg is not None:
+            keyerror = form.cls == "KeyError"
+            if val.type not in ((Type.STR, Type.I64, Type.F64, Type.BOOL) if keyerror else (Type.STR,)):
+                raise Skip(line, f"`{form.cls}({_src(arg)})`: the argument is a {TYPE_NAME.get(val.type, val.type.value)}, "
+                                 f"the AOT mode takes {'an int, float, bool or str' if keyerror else 'a str'} (aot/exc-args)")
+        cause = form.cause
+        while isinstance(cause, aotexc.RaiseForm):
+            if cause.args:                      # `from C(msg)`: `msg` is evaluated (after the exception's own argument)
+                if val is not None and not isinstance(val, (ir.Const, ir.Local)):
+                    val = self.temp(val)
+                cv = self.value(cause.args[0])
+                if cv.type is not Type.STR and not (cause.cls == "KeyError" and cv.type in (Type.I64, Type.F64, Type.BOOL)):
+                    raise Skip(line, f"`from {cause.cls}({_src(cause.args[0])})`: the argument is a "
+                                     f"{TYPE_NAME.get(cv.type, cv.type.value)} (aot/exc-args)")
+                self.temp(cv)
+            cause = cause.cause
+        if val is None:
+            return [ir.Raise(form.cls, "")]
+        return self.take() + [ir.Raise(form.cls, "", val, form.cls == "KeyError", raw)]
+
+    def aot_setargs(self, node: ast.Call) -> list[ir.Stmt]:
+        """Tier S3d: `BaseException.__init__(self, *args)` of a user exception object: `args` becomes what it is given, so
+        the text of `str(e)` is `''` for none, `str(a)` for one, the repr of the tuple for more, and `argk` records how
+        CPython shows it in `repr(e)` (0 none, 1 one str, 3 one number or bool, 2 a tuple)."""
+        line = node.lineno
+        selfn, cls = node.args[0], node.args[1].value                  # type: ignore[attr-defined]
+        vals: list[ir.Expr] = []
+        for a in node.args[2:]:
+            v = self.value(a)
+            if v.type not in (Type.STR, Type.I64, Type.F64, Type.BOOL):
+                raise Skip(line, f"`{_src(a)}`: an exception's argument is a str, int, float or bool, not a "
+                                 f"{TYPE_NAME.get(v.type, v.type.value)} (aot/exc-args)")
+            if len(node.args) > 3 and not isinstance(v, (ir.Const, ir.Local)):
+                v = self.temp(v)
+            vals.append(v)
+        if not vals:
+            text: ir.Expr = ir.Const(Type.STR, "")
+            argk = 0
+        elif len(vals) == 1:
+            text, argk = (vals[0], 1) if vals[0].type is Type.STR else (ir.StrOf(Type.STR, vals[0], repr=False), 3)
+        else:
+            text, argk = ir.Const(Type.STR, "("), 2
+            for i, v in enumerate(vals):
+                if i:
+                    text = ir.StrConcat(Type.STR, text, ir.Const(Type.STR, ", "))
+                text = ir.StrConcat(Type.STR, text, ir.StrOf(Type.STR, v, repr=True))
+            text = ir.StrConcat(Type.STR, text, ir.Const(Type.STR, ")"))
+        obj = ir.Local(Type.OBJ, selfn.id)                             # type: ignore[attr-defined]
+        self.impure = True
+        return self.take() + [ir.FieldSet(obj, cls, aotexc.TEXT_FIELD, text),
+                              ir.FieldSet(obj, cls, aotexc.ARGK_FIELD, ir.Const(Type.I64, argk))]
+
+    def aot_try(self, node: ast.Try) -> list[ir.Stmt]:
+        """Tier S3b (design 4.3.3): `try` / `except` / `else`. What is known at the head of the `try` (interval guards,
+        `not None` facts) holds at a handler only for the names nothing in the whole statement assigns: the body may
+        have stopped anywhere."""
+        line = node.lineno
+        killed = _stored_names(node.body) | _stored_names(node.orelse) | _stored_names(node.finalbody)
+        for h in node.handlers:
+            killed |= _stored_names(h.body)
+        entry, nn_entry = self.refined, set(self.not_none)
+        body = self.block(node.body)
+        orelse = self.block(node.orelse)
+        out: list[ir.Handler] = []
+        for h in node.handlers:
+            form = aotexc.classify_except(h, self.builtin)
+            if isinstance(form, aotexc.Refusal):
+                raise Skip(h.lineno, f"{form.message} ({form.rule})")
+            self.refined = {k: v for k, v in entry.items() if k not in killed}
+            self.not_none = nn_entry - killed
+            self.handler_vars.append(h.name)
+            hb = self.block(h.body)
+            self.handler_vars.pop()
+            bind = getattr(h, "tp_bind", None)
+            if bind is not None:
+                hb = (ir.ExcBind(*bind), *hb)
+            out.append(ir.Handler(aotexc.handler_ranges(form.classes), hb))
+        final: tuple[ir.Stmt, ...] = ()
+        if node.finalbody:              # tier S3c: it runs after the body stopped anywhere, as a handler starts
+            self.refined = {k: v for k, v in entry.items() if k not in killed}
+            self.not_none = nn_entry - killed
+            final = self.block(node.finalbody)
+        self.refined = {k: v for k, v in entry.items() if k not in killed}
+        self.not_none = nn_entry - killed
+        return [ir.Try(body, tuple(out), orelse, final)]
 
     def aot_time_sleep(self, node: ast.Call) -> list[ir.Stmt]:
         line = node.lineno
@@ -5985,10 +6553,14 @@ def _diverges(body: tuple[ir.Stmt, ...]) -> bool:
     if not body:
         return False
     last = body[-1]
-    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Break, ir.Continue, ir.SysExit, ir.Raise)):  # (AOT: ...)
+    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Break, ir.Continue, ir.SysExit, ir.Raise, ir.Reraise)):  # (AOT: ...)
         return True
     if isinstance(last, ir.If):
         return _diverges(last.then) and _diverges(last.orelse)
+    if isinstance(last, ir.Try):        # tier S3b: the end is reached by the body and the `else`, or by a handler
+        if _diverges(last.final):       # tier S3c: a `finally` that never ends decides
+            return True
+        return (_diverges(last.body) or _diverges(last.orelse)) and all(_diverges(h.body) for h in last.handlers)
     return False
 
 
@@ -6084,10 +6656,14 @@ def _falls_through(body: tuple[ir.Stmt, ...]) -> bool:
     if not body:
         return True
     last = body[-1]
-    if isinstance(last, (ir.Return, ir.ReturnTuple)):
+    if isinstance(last, (ir.Return, ir.ReturnTuple, ir.Raise, ir.Reraise)):       # (a Raise: the error a builtin raises)
         return False
     if isinstance(last, ir.If):
         return _falls_through(last.then) or _falls_through(last.orelse)
+    if isinstance(last, ir.Try):        # tier S3b
+        if not _falls_through(last.final):
+            return False
+        return (_falls_through(last.body) and _falls_through(last.orelse)) or any(_falls_through(h.body) for h in last.handlers)
     if isinstance(last, ir.While):
         forever = isinstance(last.cond, ir.Const) and last.cond.value is True
         return not forever or _breaks(last.body)
@@ -6100,6 +6676,9 @@ def _breaks(body: tuple[ir.Stmt, ...]) -> bool:
         if isinstance(s, ir.Break):
             return True
         if isinstance(s, ir.If) and (_breaks(s.then) or _breaks(s.orelse)):
+            return True
+        if isinstance(s, ir.Try) and (_breaks(s.body) or _breaks(s.orelse) or any(_breaks(h.body) for h in s.handlers)
+                                        or _breaks(s.final)):
             return True
     return False
 

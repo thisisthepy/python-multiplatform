@@ -353,7 +353,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import ir, resume
+from . import aotexc, ir, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -364,6 +364,7 @@ from .ir import (
     ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
+from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
@@ -381,7 +382,7 @@ from .ir import (
     DictClear, DictCompare, DictContains, DictCopy, DictDelete, DictDisplay, DictGet, DictLen, DictPop, DictSetDefault,
     DictPopItem, DictStore, DictStr, DictUpdate, ForDict, DictListDisplay, DictListIndex, DictListLen, DictListStore,
     ForDictList, KeyTuple, SetAdd, SetCompare, SetDisplay, SetOp, SetRemove, DictHasValue, DictHasItem, DictViewStr,
-    DictView, SetFromList,
+    DictView, SetFromList, DictKeys, DictItems,
 )
 
 DA = "verify/definite-assignment"
@@ -437,10 +438,10 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
-RAISE_KINDS = frozenset({"ValueError"})
+RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
-_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr,
+_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         *ir.DICT_STMTS})                                                      # tier S2b
@@ -454,6 +455,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
                         StrMethod, StrListDisplay, StrListLen, StrListIndex,
                         StrNarrow, ListPop, ListSearch, ListStr, ListCompare, ListConcat, ListRepeat, ListSlice,
                         ObjListDisplay, ObjListLen, ObjListIndex, TupleIndex,  # tier S2a
+                        ExcObj,                                                # tier S3d
                         *ir.DICT_EXPRS})                                       # tier S2b
 # Nodes whose OBJ result is a new reference (ir.py "ownership": Box, Global, GetAttr, CallObject,
 # OBJ BinOp, Tuple), plus reads of an OBJ local (the local owns its reference; the back end increfs or
@@ -462,12 +464,12 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString,
-                            ObjListIndex, ListPop})      # (tier S2a: a new reference to an item of a list[C])
+                            ObjListIndex, ListPop, ExcObj})      # (tier S2a: a new reference to an item of a list[C])
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
-_AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST)    # AOT mode, tier S1/S2a: what a local
+_AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
 #                                                                                   may also hold
-_STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST)   # the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
+_STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # (#443 S2: list[bytes]) the two `tpa_str_list` types (list[str] S1b, list[str | None] S2a)
 _AOT_VALUE_TYPES = (*_AOT_STR_TYPES, Type.OBJ_LIST, Type.DICT, Type.DICT_LIST, *ir.LIST_LISTS,     # ... and a list[C] (tier S2a), a
                     Type.BYTES)                                                     # dict and a list of dicts (S2b),
 #                                                                                     a bytes (S2c)
@@ -481,7 +483,7 @@ _INT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLO
 _BITWISE_OPS = frozenset({BinOpKind.AND, BinOpKind.OR, BinOpKind.XOR})   # SPEC N-16
 _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY: Type.BOOL,
             Type.STR_LIST: Type.STR, Type.OBJ_LIST: Type.OBJ,     # (STR_LIST: tier S2a, the items of a list[str] method)
-            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, **ir.ROW_TYPE}
+            Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.BYTES_LIST: Type.BYTES, **ir.ROW_TYPE}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
 }            # every other MathFunc: 1
@@ -735,7 +737,7 @@ class _Checker:
     def dict_kinds(self, e: object) -> ir.DictKinds | None:
         """The key and value types of the DICT expression `e` (already checked), or None after an error."""
         cls = type(e)
-        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList):
+        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList, DictKeys, DictItems):
             return e.kinds if self.good_kinds(e.kinds) else None
         if cls is SetOp:
             return self.dict_kinds(e.left)
@@ -855,6 +857,27 @@ class _Checker:
         self.result(e, Type.DICT)
         return e
 
+    def e_DictKeys(self, e: DictKeys, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose keys are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictKeys")
+            if e.kinds != (kinds[0], Type.NONE):
+                self.error(TYPE, f"DictKeys of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
+    def e_DictItems(self, e: DictItems, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose items are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictItems")
+            ok = (Type.I64, Type.STR, Type.BOOL)
+            if kinds[0] not in ok or kinds[1] not in ok:
+                self.error(TYPE, f"DictItems of a dict of {kinds!r}: a tuple element is an int, a str or a bool")
+            if not (isinstance(e.kinds, tuple) and e.kinds == ((kinds[0], kinds[1]), Type.NONE)):
+                self.error(TYPE, f"DictItems of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
     def e_SetDisplay(self, e: SetDisplay, state: _State) -> ir.Expr:
         if not isinstance(e.elements, tuple):
             self.error(STRUCTURE, "SetDisplay has a tuple of elements")
@@ -880,7 +903,7 @@ class _Checker:
         a, ka = self.set_operand(e.left, state, "the left operand of a set comparison")
         b, kb = self.set_operand(e.right, state, "the right operand of a set comparison")
         self.dict_same(kb, ka, "the right operand of a set comparison")
-        if e.op not in ("<=", "<", ">=", ">", "disjoint"):
+        if e.op not in ("<=", "<", ">=", ">", "disjoint", "==", "!="):
             self.error(STRUCTURE, f"SetCompare {e.op!r}")
         self.result(e, Type.BOOL)
         return dataclasses.replace(e, left=a, right=b)
@@ -2355,13 +2378,14 @@ class _Checker:
             for x in elts:
                 self.slot(x, Type.STR_OPT, "element of a list of str | None")
         else:
-            elts = tuple(self.str_operand(x, state, "element of a list of str") for x in e.elts)
+            want = Type.BYTES if e.type is Type.BYTES_LIST else Type.STR        # (#443 S2: a list of bytes)
+            elts = tuple(self.str_operand(x, state, "element of a list of str", want) for x in e.elts)
         self.result(e, e.type if e.type in _STR_LISTS else Type.STR_LIST)
         return dataclasses.replace(e, elts=elts)
 
     def e_StrListLen(self, e: StrListLen, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
-        if getattr(value, "type", None) is not Type.STR_OPT_LIST:
+        if getattr(value, "type", None) not in (Type.STR_OPT_LIST, Type.BYTES_LIST):     # (#443 S2: list[bytes])
             self.slot(value, Type.STR_LIST, "argument of len()")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
@@ -2369,10 +2393,11 @@ class _Checker:
     def e_StrListIndex(self, e: StrListIndex, state: _State) -> ir.Expr:
         value = self.expr(e.value, state)
         opt = getattr(value, "type", None) is Type.STR_OPT_LIST            # tier S2a: an item may be None
-        if not opt:
+        byt = getattr(value, "type", None) is Type.BYTES_LIST              # #443 S2: a bytes item
+        if not opt and not byt:
             self.slot(value, Type.STR_LIST, "indexed list of str")
         index = self.int_operand(e.index, state, "index of a list of str")
-        self.result(e, Type.STR_OPT if opt else Type.STR)
+        self.result(e, Type.STR_OPT if opt else Type.BYTES if byt else Type.STR)
         return dataclasses.replace(e, value=value, index=index)
 
     # --- AOT mode, tier S2b: dict[K, V] (ir.py "dict[K, V]") ---
@@ -2775,7 +2800,7 @@ class _Checker:
         if vt not in (Type.STR, *_STR_LISTS):
             self.error(TYPE, "ForStr iterates a str or a list of str")
         var = s.var
-        want = Type.STR_OPT if vt is Type.STR_OPT_LIST else Type.STR     # tier S2a: the items of a list[str | None]
+        want = Type.STR_OPT if vt is Type.STR_OPT_LIST else Type.BYTES if vt is Type.BYTES_LIST else Type.STR  # (S2a, #443)
         if not isinstance(var, str) or self.scalars.get(var) is not want:
             self.error(TYPE, f"ForStr target {var!r} must be a declared {want.value} local")
         if var in self.entry:
@@ -2810,16 +2835,103 @@ class _Checker:
         self.slot(secs, Type.F64, "argument of time.sleep")
         return dataclasses.replace(s, seconds=secs), state
 
+    def s_Try(self, s: Try, state: _State):
+        """Tier S3b: the body may stop anywhere, so a handler starts from the state at the head of the `try` (what the
+        body assigned is not known to be assigned) with the guard facts of the names nothing in the statement assigns;
+        the state after is the meet of the end of the body and its `else` and the ends of the handlers."""
+        handlers = s.handlers
+        final = s.final
+        if not (isinstance(handlers, tuple) and (handlers or final) and all(type(h) is Handler for h in handlers)
+                and isinstance(final, tuple)):
+            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler or a finally block")
+            return s, state
+        killed = _assigned_names(s.body) | _assigned_names(s.orelse) | _assigned_names(final)
+        for h in handlers:
+            killed |= _assigned_names(h.body)
+        base_facts, base_refine = self.facts, self.refine
+        body, st = self.block(s.body, state)
+        orelse, st_else = self.block(s.orelse, st)
+        ends: _State = st_else
+        out = []
+        for h in handlers:
+            ranges = h.ranges
+            if not (isinstance(ranges, tuple) and ranges and all(
+                    isinstance(r, tuple) and len(r) == 2 and all(type(x) is int for x in r) and r[0] >= 1 and r[1] >= 1
+                    and r[0] + r[1] - 1 <= aotexc.max_id() for r in ranges)):
+                self.error(STRUCTURE, f"Handler ranges {ranges!r} are not (class id, size) pairs of the class table")
+            self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+            self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+            hb, sh = self.block(h.body, state)
+            ends = _meet(ends, sh)
+            out.append(dataclasses.replace(h, body=hb))
+        self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+        self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+        if final:
+            # tier S3c: the `finally` block runs after the body stopped anywhere, so it starts from the state at the head of
+            # the `try`; what it assigns is assigned afterwards, and a block that cannot end ends the statement
+            fb, sf = self.block(final, state)
+            if sf is None:
+                ends = None
+            elif ends is not None and state is not None:
+                ends = ends | (sf - state)
+            return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse, final=fb), ends
+        return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse), ends
+
+    def s_ExcBind(self, s: ExcBind, state: _State):
+        names = []
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR),
+                           (s.repr, Type.STR), (s.name, Type.STR)):
+            if name is None:
+                continue
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"ExcBind target '{name}' must be a declared {want.value} local")
+            self.refine.pop(name, None)
+            self.facts.pop(name, None)
+            names.append(name)
+        if s.text is None or s.cls is None or s.argk is None or s.rtext is None:
+            self.error(STRUCTURE, "ExcBind needs the text, class and argument kind locals")
+        return s, (None if state is None else state | set(names))
+
+    def s_Reraise(self, s: Reraise, state: _State):
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR)):
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"Reraise of '{name}', which is not a declared {want.value} local")
+            elif state is not None and name not in state:
+                self.error(STRUCTURE, f"Reraise reads '{name}' before it is assigned")
+        if s.obj is not None and state is not None and s.obj not in state:
+            self.error(STRUCTURE, f"Reraise reads '{s.obj}' before it is assigned")
+        return s, None
+
+    def e_ExcObj(self, e: ExcObj, state: _State) -> ir.Expr:
+        if not self.known_class(e.cls, "ExcObj") or not self.classes[e.cls].is_exc:
+            self.error(CLASS, f"ExcObj of '{e.cls}', which is not an exception class")
+        self.result(e, Type.OBJ)
+        return e
+
     def s_Raise(self, s: Raise, state: _State):
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            obj = self.expr(s.obj, state)
+            if self.known_class(s.kind, "Raise") and not self.classes[s.kind].is_exc:
+                self.error(CLASS, f"Raise of '{s.kind}', which is not an exception class")
+            if getattr(obj, "type", None) is not Type.OBJ:
+                self.error(TYPE, f"the object of raise {s.kind} is a {getattr(obj, 'type', None)}")
+            return dataclasses.replace(s, obj=obj), None
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
-        return s, state
+        if s.value is not None:             # tier S3a: the program's `raise C(arg)`
+            value = self.expr(s.value, state)
+            want = (Type.STR, Type.I64, Type.F64, Type.BOOL) if s.kind == "KeyError" else (Type.STR,)
+            if getattr(value, "type", None) not in want:
+                self.error(TYPE, f"the argument of raise {s.kind} is a {getattr(value, 'type', None)}")
+            s = dataclasses.replace(s, value=value)
+        return s, None                      # the path ends here (a function may end in a raise)
 
     def s_SysExit(self, s: SysExit, state: _State):
         if s.code is None:
             return s, state
         code = self.expr(s.code, state)
-        self.slot(code, Type.I64, "argument of sys.exit")
+        self.slot(code, Type.STR if getattr(code, "type", None) is Type.STR and self.aot else Type.I64,
+                  "argument of sys.exit")
         return dataclasses.replace(s, code=code), state
 
     def stray(self, e: NewArray | CopyArray, state: _State) -> ir.Expr:
@@ -3092,7 +3204,8 @@ class _Checker:
         reverse = self.expr(s.reverse, state)
         self.slot(reverse, Type.BOOL, f"reverse of the sort of '{s.array}'")
         at = self.list_changed(s.array, "sort", state)
-        if at not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) and at is not None:
+        if at not in (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY, Type.BYTES_LIST) \
+                and at is not None:
             self.error(TYPE, f"sort of '{s.array}' ({at.value}): only a list of int, float or str is sorted")
         return dataclasses.replace(s, reverse=reverse), state
 
@@ -3101,7 +3214,8 @@ class _Checker:
         self.slot(reverse, Type.BOOL, f"reverse of the keyed sort of '{s.keys[0] if s.keys else ''}'")
         if not s.keys:
             self.error(TYPE, "keyed sort with no keys")
-        allowed = (Type.I64_ARRAY, Type.STR_LIST) if len(s.keys) > 1 else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST)
+        allowed = (Type.I64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY) if len(s.keys) > 1 \
+            else (Type.I64_ARRAY, Type.F64_ARRAY, Type.STR_LIST, Type.BOOL_ARRAY)   # #443 S2: bool keys are 0 and 1
         for k in s.keys:
             kt = self.list_of(k, "keyed sort", state)
             if kt not in allowed and kt is not None:
@@ -3115,8 +3229,8 @@ class _Checker:
 
     def s_ListRemove(self, s: ListRemove, state: _State):
         at = self.list_changed(s.array, "remove", state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
-                and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST,
+                      Type.DICT_LIST) and at is not None:     # (#443 S2: dicts by value, identity first)
             self.error(TYPE, f"remove from '{s.array}' ({at.value}): only a list of int is searched")
         return dataclasses.replace(s, value=self.list_item(s.value, at, "remove", s.array, state)), state
 
@@ -3176,7 +3290,8 @@ class _Checker:
         a = self.list_of(e.left, "comparison", state)
         b = self.list_of(e.right, "comparison", state)
         if a is not None and b is not None and (a is not b or a not in (Type.I64_ARRAY, *_STR_LISTS, Type.BOOL_ARRAY, Type.LIST_LIST,
-                                                                  Type.STR_LIST_LIST)):
+                                                                  Type.STR_LIST_LIST, Type.DICT_LIST)
+                                                    or a is Type.DICT_LIST and e.op.name not in ("EQ", "NE")):
             self.error(TYPE, f"comparison of '{e.left}' ({a.value}) and '{e.right}' ({b.value}): two lists of int or "
                              "two lists of str")
         if e.type is not Type.BOOL or type(e.op) is not CompareKind:
@@ -3198,8 +3313,8 @@ class _Checker:
         if not self.aot:
             self.error(UNKNOWN, "ListSearch is an AOT-mode node")
         at = self.list_of(e.array, e.op, state)
-        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST) \
-                and at is not None:
+        if at not in (Type.I64_ARRAY, *_STR_LISTS, Type.OBJ_LIST, Type.BOOL_ARRAY, Type.LIST_LIST, Type.STR_LIST_LIST,
+                      Type.DICT_LIST) and at is not None:     # (#443 S2: dicts by value, identity first)
             self.error(TYPE, f"{e.op} of '{e.array}' ({at.value}): only a list of int or of str is searched")
         want = Type.BOOL if e.op == "in" else Type.I64
         if e.op not in ("index", "count", "in") or e.type is not want:
@@ -3285,11 +3400,20 @@ class _Checker:
         if not (isinstance(s.values, tuple) and s.values):
             self.error(STRUCTURE, "ReturnTuple has no values")
             return s, None
-        values = tuple(self.expr(v, state) for v in s.values)
+        # #443 S2 (AOT): an element list of a returned list of tuples is a list name or a call returning one, handed
+        # to the caller as a list return value is
+        values = tuple(self.array_value(v, state) if self.aot and getattr(v, "type", None) in (
+            Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY) else self.expr(v, state) for v in s.values)
         for k, v in enumerate(values):
-            if getattr(v, "type", None) not in ir.SCALARS and getattr(v, "type", None) is not Type.STR:
-                self.error(TYPE, f"value {k + 1} of ReturnTuple is {getattr(getattr(v, 'type', None), 'value', '?')}, "
-                                 "not an i64, f64, bool or str")
+            t = getattr(v, "type", None)
+            if t in (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY) and type(v) not in (Local, Call):
+                self.error(ESCAPE, f"value {k + 1} of ReturnTuple is a list that is not a name or a call")
+            if t is Type.OBJ and self.aot and k < len(self.fn.tuple_cls) and self.fn.tuple_cls[k] is not None:
+                continue                # #443 S2 step B: an instance element (the back end checks its class)
+            if t not in ir.SCALARS and t is not Type.STR and not (self.aot and t in (
+                    Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)):
+                self.error(TYPE, f"value {k + 1} of ReturnTuple is {getattr(t, 'value', '?')}, "
+                                 "not an i64, f64, bool or str (or, AOT, a list of int, float, bool or str)")
         if self.fn.returns is not Type.OBJ:
             self.error(TYPE, f"ReturnTuple in a function returning {getattr(self.fn.returns, 'value', self.fn.returns)}")
         first = ir.aot_tuple_kinds(self.fn)
@@ -3319,8 +3443,20 @@ class _Checker:
             self.error(TYPE, f"Unpack of {len(targets)} names from the {len(kinds)} values of "
                              f"'{s.call.function}'")
         for k, t in enumerate(targets):
-            if t in self.arrays or t in self.larrays:
+            if self.aot and t in self.larrays:
+                # #443 S2: an element list of a returned list of tuples, bound as `t = call` binds a list local
+                if kinds is not None and k < len(kinds) and self.larrays[t] is not kinds[k]:
+                    self.error(TYPE, f"Unpack target '{t}' is {self.larrays[t].value} but '{s.call.function}' returns "
+                                     f"{kinds[k].value} there")
+            elif t in self.arrays or t in self.larrays:
                 self.error(ARRAY_USE, f"Unpack target '{t}' is a list")
+            elif self.aot and self.scalars.get(t) is Type.STR_LIST:
+                if kinds is not None and k < len(kinds) and kinds[k] is not Type.STR_LIST:
+                    self.error(TYPE, f"Unpack target '{t}' is list[str] but '{s.call.function}' returns "
+                                     f"{kinds[k].value} there")
+            elif self.aot and self.scalars.get(t) is Type.OBJ and callee is not None \
+                    and k < len(callee.tuple_cls) and callee.tuple_cls[k] is not None:
+                pass                    # #443 S2 step B: an instance element into an instance local
             elif self.scalars.get(t) not in ir.SCALARS and self.scalars.get(t) is not Type.STR:
                 self.error(TYPE, f"Unpack target '{t}' is not a declared scalar or str local")
             elif kinds is not None and k < len(kinds) and self.scalars[t] is not kinds[k]:
@@ -3763,6 +3899,7 @@ class _Checker:
                     if isinstance(v.targets, tuple)}
         unpacked |= {t for vs in assigned.values() for v in vs if type(v) is DictPopItem
                      for t, _ in ir.dict_bound(v) if isinstance(t, str)}
+        unpacked |= {t for t, vs in assigned.items() if any(type(v) is ExcBind for v in vs)}      # tier S3b
         self.eligible = frozenset(
             n for n in assigned
             if self.scalars.get(n) is Type.I64 and n not in params and n not in loop_vars
@@ -3933,9 +4070,46 @@ class _RegionScan:
         self.ptr: dict[str, str | None] = {}            # consumer: pointer parameter / local -> class
         self.scalars = {p.name: p.type for p in fn.params if isinstance(p, Param)}
         self.scalars.update(fn.locals)
+        # SPEC N-12c step 1 (#440): a host's OBJ locals are region locals (`t = make(d); ... check(t)`):
+        # local -> its producers; `defined` is the set definitely assigned at the statement being scanned
+        self.rlocals: dict[str, set[str]] = {}
+        self.defined: set[str] = set()
 
     def fail(self) -> None:
         self.ok = False
+
+    def lfail(self) -> None:
+        """A refusal of the region-local rule (SPEC N-12c step 1): kept apart so a mutation test can
+        disable exactly this rule."""
+        self.fail()
+
+    def init_rlocals(self) -> None:
+        """A host's OBJ local is a region local only when every assignment to it is a plain `Assign` of a
+        producer `Call` (one class for all of them) and the function holds no snapshot, no continuation
+        and no virtual object (no path can write it back to an interpreter frame). Its reads are checked
+        where they appear: only as the region argument of a consumer call, after a definite assignment."""
+        fn = self.fn
+        objs = [n for n, t in fn.locals.items() if t is Type.OBJ]
+        if not objs:
+            return
+        if self.role != "h" or fn.entry_globals or fn.resumes or fn.virtual:
+            self.lfail()
+            return
+        for n in objs:
+            self.rlocals[n] = set()
+        for st in _nodes(fn.body):
+            if type(st) is Assign and st.target in self.rlocals:
+                v = st.value
+                if type(v) is Call and v.function in self.P and v.type is Type.OBJ and not v.redo \
+                        and len(v.args) == len(self.funcs[v.function].params):
+                    self.rlocals[st.target].add(v.function)
+                else:
+                    self.lfail()
+            elif isinstance(st, ir.Stmt) and getattr(st, "target", None) in self.rlocals:
+                self.lfail()                     # bound by anything but an Assign (a loop variable, ...)
+        for n, ps in self.rlocals.items():
+            if len({self.P[p] for p in ps}) != 1:
+                self.lfail()                     # never assigned, or producers of two classes
 
     def field_kind(self, cls: str, field: str):
         lay, cd = self.R.get(cls), self.cds.get(cls)
@@ -4042,6 +4216,12 @@ class _RegionScan:
                         ok, c = self.ptrclass(a)
                         if not (ok and c == p.cls):
                             self.fail()
+                    elif (self.role == "h" and type(a) is Local and a.name in self.rlocals
+                          and a.type is Type.OBJ and self.rlocals[a.name]
+                          and {self.P[x] for x in self.rlocals[a.name]} == {p.cls}):
+                        if a.name not in self.defined:
+                            self.lfail()         # read before a definite assignment
+                        self.sites.extend((x, e.function) for x in sorted(self.rlocals[a.name]))
                     elif (type(a) is Call and a.function in self.P and self.P[a.function] == p.cls
                           and a.type is Type.OBJ and not a.redo
                           and len(a.args) == len(self.funcs[a.function].params)):
@@ -4098,7 +4278,11 @@ class _RegionScan:
                 self.fail()
             elif t is Assign:
                 target = self.scalars.get(st.target)
-                if target is Type.OBJ:
+                if target is Type.OBJ and st.target in self.rlocals:
+                    for x in st.value.args if type(st.value) is Call else ():
+                        self.sc(x)               # (the shape was checked by init_rlocals)
+                    self.defined.add(st.target)
+                elif target is Type.OBJ:
                     if not self.ptrclass(st.value)[0]:
                         self.fail()
                 elif target in _REGION_SCALARS:
@@ -4107,17 +4291,25 @@ class _RegionScan:
                     self.fail()
             elif t is If:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.then)
+                then = self.defined
+                self.defined = set(before)
                 self.block(st.orelse)
+                self.defined &= then             # definitely assigned after: on both branches
             elif t is While:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before            # the body may run zero times
             elif t is ForRange:
                 if st.par is not None or self.scalars.get(st.var) not in _REGION_SCALARS:
                     self.fail()
                 self.sc(st.start)
                 self.sc(st.stop)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before
             elif t is Return:
                 if st.value is None:
                     self.fail()
@@ -4135,8 +4327,11 @@ class _RegionScan:
             if not isinstance(p, Param) or (p.type not in _REGION_SCALARS and not (
                     p.type is Type.OBJ and self.role == "c" and p.cls is not None)):
                 self.fail()
-        if any(t not in _REGION_SCALARS and not (t is Type.OBJ and self.role == "c")
-               for t in fn.locals.values()):
+        if any(t not in _REGION_SCALARS and t is not Type.OBJ for t in fn.locals.values()):
+            self.fail()
+        if self.role == "h":
+            self.init_rlocals()
+        elif self.role == "p" and any(t is Type.OBJ for t in fn.locals.values()):
             self.fail()
         if (fn.returns is Type.OBJ) != (self.role == "p") or (
                 self.role != "p" and fn.returns not in _REGION_SCALARS):
@@ -4243,6 +4438,12 @@ def _assigned(body: object, counts: dict[str, int] | None = None) -> dict[str, i
                 _assigned(st.orelse, counts)
             elif cls in (While, ForRange, ForObj, ForStr, ForObjList, ForDict, ForDictList):
                 _assigned(st.body, counts)
+            elif cls is Try:                                # tier S3b
+                _assigned(st.body, counts)
+                _assigned(st.orelse, counts)
+                for h in st.handlers:
+                    _assigned(h.body, counts)
+                _assigned(st.final, counts)
     return counts
 
 
@@ -4259,6 +4460,16 @@ def _assigned_values(body: object, out: dict[str, list[object]]) -> None:
             elif cls is If:
                 _assigned_values(st.then, out)
                 _assigned_values(st.orelse, out)
+            elif cls is Try:                                # tier S3b
+                _assigned_values(st.body, out)
+                _assigned_values(st.orelse, out)
+                for h in st.handlers:
+                    _assigned_values(h.body, out)
+                _assigned_values(st.final, out)
+            elif cls is ExcBind:
+                for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name):
+                    if t is not None:
+                        out.setdefault(t, []).append(st)    # filled by the runtime: no interval of its own
             elif cls in (While, ForRange, ForStr, ForObjList, ForDictList):
                 _assigned_values(st.body, out)
             elif cls is ForDict:
@@ -4283,6 +4494,11 @@ def _loop_vars(body: object) -> set[str]:
             cls = type(st)
             if cls is If:
                 out |= _loop_vars(st.then) | _loop_vars(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _loop_vars(st.body) | _loop_vars(st.orelse)
+                for h in st.handlers:
+                    out |= _loop_vars(h.body)
+                out |= _loop_vars(st.final)
             elif cls in (While, ForObj, ForObjList):
                 out |= _loop_vars(st.body)
             elif cls is ForDictList:
@@ -4313,6 +4529,13 @@ def _assigned_names(body: object) -> set[str]:
                 out |= {v for v, _ in ir.dict_bound(st) if isinstance(v, str)}
             elif cls is If:
                 out |= _assigned_names(st.then) | _assigned_names(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _assigned_names(st.body) | _assigned_names(st.orelse)
+                for h in st.handlers:
+                    out |= _assigned_names(h.body)
+                out |= _assigned_names(st.final)
+            elif cls is ExcBind:
+                out |= {t for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name) if t is not None}
             elif cls is While:
                 out |= _assigned_names(st.body)
             elif cls is ForObj:
