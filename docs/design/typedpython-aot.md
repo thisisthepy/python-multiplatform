@@ -1861,6 +1861,52 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
 3. Wake order of several waiters: no promise beyond CPython's (none). Proposed yes.
 4. One PR (T1d) after the `__del__` + T1 batch is on develop. Proposed yes.
 
+- **T1d as built (agent proposal, not owner-confirmed; `test_aot_tier_t1d.py`, `test_aot_threads_stress_t1d.py`).** What
+  landed, and where it differs from the design above.
+  - *Timed waits*: one monotonic deadline wait, `tpa_cnd_wait_until` (Linux: `CLOCK_MONOTONIC` condition attribute;
+    macOS: `pthread_cond_timedwait_relative_np` against `CLOCK_UPTIME_RAW`; Windows: `SleepConditionVariableSRW` with the
+    remaining milliseconds). A timeout is converted as CPython converts it: NaN is `ValueError('Invalid value NaN (not a
+    number)')`, a value past the 64-bit nanosecond clock is `OverflowError('timestamp out of range for C PyTime_t')`,
+    `Lock.acquire` and `join` round away from zero and check `PY_TIMEOUT_MAX` (`OverflowError('timeout value is too
+    large')`), `SimpleQueue.get` rounds up. The checks run in CPython's order (`join` of a thread not started is the
+    RuntimeError first; `join(nan)` of a finished thread is still the ValueError). An `int` timeout goes through
+    `float()` (AOT has no int to float parameter conversion), so an int past 2**53 is rounded first.
+  - *Event.wait*, found on the way (fixed): it waited for the flag, so a `set()` followed at once by `clear()` could
+    leave a waiter blocked for ever; CPython's waiter returns True. The event now counts its sets and a waiter returns
+    when the count moves (`test_event_wait_returns_after_a_set_even_when_cleared_at_once`, red first).
+  - *Monitor*: `tpa_qmon` (one mutex, three conditions) as designed; a queue's list field also takes its stripe lock
+    inside the monitor (the generated field code always does; the lint holds, since nothing waits under a stripe lock).
+    A wait with a timeout that is not positive unlocks, yields and relocks, as CPython's `Condition.wait(0)` does.
+  - *Prelude*: each queue class's list field and its element methods are named after the class (`_tp_items_Queue_int`,
+    `_tp_put_Queue_int`, `_tp_get_Queue_int`): the front end keys a list of tuples field and a method with a tuple
+    parameter by name, so two queue classes may not share those names. The type checker's spelling of a queue type
+    (`queue.Queue[int]`, `_queue.SimpleQueue[prog.Job]`) maps to its class (`aotthreads.SPELLED`), and the probes of a
+    comprehension spell a rewritten call as the program wrote it, so `[q.get() for _ in range(n)]` is typed.
+  - *Element types (differs)*: `bytes`, `str | None` and sets are `aot/thread-queue-type`: the AOT mode has no
+    `list[...]` field of those kinds yet. A `PriorityQueue` of tuples takes tuples of `int` and `str` only: comparing
+    tuples with a float element is `aot/identity` in AOT (CPython tests each pair by identity first). An instance of a
+    `__del__` class is `aot/thread-queue-type` rather than `aot/thread-share`: the FIFO keeps a consumed item until it
+    compacts its list, so the destructor would run later than CPython's. A shared queue whose items may hold it again (a
+    cyclic-capable element class) is `aot/thread-cycle`.
+  - *Existing limits that show here*: a `get` of a tuple queue is unpacked or bound (`k, v = q.get()`), as any method
+    returning a tuple; a method of a `get` result is called on a bound name (`ev = q.get(); ev.is_set()`). `xs =
+    o.method()` of a list now binds the list a method returns (it took only module functions).
+  - *Library and wasm*: `import queue` alone is refused with its own name (`aot/library-thread`, `aot/thread-platform`).
+  - *The threads subset after T1d*: the T1c subset; `join(timeout)`, `acquire(blocking, timeout)` /
+    `acquire(timeout=t)` and `Event.wait(timeout)`; `queue.Queue`, `LifoQueue`, `PriorityQueue`, `SimpleQueue` with
+    `put`, `get`, `put_nowait`, `get_nowait`, `qsize`, `empty`, `full`, `task_done`, `join`, `shutdown`, `maxsize`,
+    `is_shutdown` and `Empty`, `Full`, `ShutDown`. *Refusals added*: `aot/thread-queue-type` (no element type, a family
+    mismatch between annotation and constructor, the element kinds above, a `PriorityQueue` element AOT does not order),
+    `aot/thread-api` (a queue subclass, the internals, `SimpleQueue.maxsize`, a method a family lacks, `acquire(timeout=None)`,
+    more arguments or out-of-order keywords with side effects). `join(timeout)`, `acquire(timeout=)` and
+    `Event.wait(timeout)` leave the T1c refusal list.
+  - *Tests*: `test_aot_tier_t1d.py` (timed forms and errors differential; timed waits and queue timeouts by outcome
+    predicates checked against CPython 3.15t; queue order, Full, Empty, shutdown, checked timeouts, every uncaught line,
+    element kinds, refusals) and `test_aot_threads_stress_t1d.py` (N producers and M consumers each item once, bounded
+    LIFO and priority churn with timed puts and gets, `task_done`/`join` then an immediate shutdown, a SimpleQueue with
+    timed Event and Lock waits; plain, `TP_SANITIZE=1`, `TP_SANITIZE=thread`). The T1c lint forbids the timed waits and
+    the monitor under a container lock, and MinGW compiles both.
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes
