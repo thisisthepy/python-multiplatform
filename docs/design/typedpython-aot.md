@@ -763,7 +763,7 @@ Design for PR-S3 (agent proposal, written 2026-12-05; **not owner-confirmed**, l
   `with_traceback`, `add_note` / `__notes__`, `e.__class__` assignment, `sys.exc_info`, `traceback`, `warnings`.
 - `with`: refused (`aot/with`, as the other statements of section 4.3). There are no context managers in the provided
   library, and a user one needs `__enter__` / `__exit__` plus the suppression rule; a later step may add them on top
-  of this design.
+  of this design (it did: PR-S3e, section 4.3.4).
 - Refused because the program could observe what AOT does not do (principle 1): a bare `except:` and `except
   BaseException` (they also catch `KeyboardInterrupt`, which AOT never raises, D4 and section 7: `aot/exc-base`),
   `except RecursionError` (recursion runs to the C stack limit, D4: `aot/exc-recursion`), `except SystemExit` (v1,
@@ -1221,6 +1221,43 @@ corpus; the generated C of the T1b corpus and of a program without `with` unchan
 3. The class of the context expression is resolved from the program text (annotations), not from inferred types.
    Proposed: accept; an unannotated local assigned from something else needs an annotation.
 4. `contextlib.contextmanager` stays refused (no generators in the AOT mode).
+
+**S3e as built (agent proposal, not owner-confirmed; `typedpython/aotwith.py`, `test_aot_tier_s3e.py`).** What landed, and where
+it differs from the text above (each difference keeps CPython's behaviour or refuses):
+
+- *Desugaring.* As designed, in two phases: `aotwith.desugar` (before T1b and S3d, in the program check, `aot-check` and the
+  front end) rewrites the statements and the two methods; `aotwith.finish` (after S3d assigned the user exception ids) turns the
+  class test markers of `_tp_cm_exit` into id range tests. The generated handler is marked `tp_with_all`, which
+  `aotexc.classify_except` reads as `BaseException` (the only place that class is caught); the marker calls `_tp_exc_cls(e)` and
+  `_tp_exc_text(e)` become the handler's hidden class id and text locals (`aotexc._Rewrite`).
+- *`issubclass(exc_type, C)`* is `_tp_wtype(k) != 0 and <range test>`, where the generated module function `_tp_wtype` raises
+  CPython's `TypeError: issubclass() arg 1 must be a class` for no exception (a chained comparison around a call is not
+  lowered, so the check is its own operand). `str(exc)` is `"None" if k == 0 else text`.
+- *`as` targets.* A name, a fixed tuple of names or a field is stored right after `__enter__`, outside the protected region:
+  in the AOT mode that store cannot fail (the tuple shape and the field are checked when the program is built), so this is
+  CPython's order. A target with a subscript (whose store can raise) goes through the hidden local `_tp_wvN` annotated with
+  `__enter__`'s return type and is stored inside the region, so `__exit__` sees its failure; it needs that annotation
+  (`aot/with-exit` otherwise). A name target takes `__enter__`'s return annotation (it is not probed for inference).
+- *Several items.* `with a, b:` is split into nested statements only when one of its items is a manager of the program; a
+  statement with only locks is left whole for T1b, so its C is unchanged (tested against the C with S3e switched off).
+- *Function ends.* A function whose last statement is a `with` whose body returns still needs a `return` after it: the front
+  end sees the path where `__exit__` suppresses, on which CPython returns None.
+- *`__del__`.* `aot/with-del` is decided in the emitter on the real `DelSet` (a hidden `_tp_wm` / `_tp_wv` local of a class in
+  it), not on the syntactic estimate. The body's finalizers, an `as` value with `__del__` and the frames kept by an exception
+  that `__exit__` suppresses come out in CPython's order (tested).
+- *`str(exc)`* is refused when the program names `SystemExit` or calls `sys.exit` anywhere (a syntactic test of the closed
+  world), as designed.
+- *Refusal codes.* `aot/with` in the build (was `aot/statement` "with") and in `aot-check` for a statement S3e does not take,
+  `aot/with-exit`, `aot/with-del`, `aot/with-contextlib` (an `import contextlib` / `from contextlib import ...` also keeps its
+  `aot/import`). An exception class used as a manager stays `aot/with` (its dunders are S3d's `aot/exc-override`).
+- *Fix found on the way.* A user exception object (S3d) passing a `finally` block (S3c) was raised again with its class and
+  text only, so an outer handler read its fields through NULL. The `finally` path now keeps the object in a `void *` local
+  (released at cleanup) and puts it back; a program without user exception classes generates the C it did before. Red test
+  `test_a_user_exception_keeps_its_object_through_a_finally` in `test_aot_tier_s3d.py`.
+- *Sanitizers.* `test_aot_tier_s3e.py` runs under ASan and UBSan (`TP_SANITIZE=1`) except the library test, which needs the
+  ASan runtime preloaded into the interpreter (Linux CI only).
+- *Not done.* A manager whose class is not known from the program text (an unannotated local assigned from a container
+  element, say), `repr(exc)` and `exc_type.__name__` in `__exit__`, a manager with `__del__`, `contextlib`.
 
 ### 4.4 Tier T, threads
 
