@@ -2761,7 +2761,8 @@ class _Checker:
         if at is not None and at not in _STR_LISTS:
             self.error(TYPE, f"StrListStore into '{s.array}' ({at.value})")
         value = self.expr(s.value, state)
-        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.STR, f"value stored into '{s.array}'")
+        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.BYTES if at is Type.BYTES_LIST else Type.STR,
+                  f"value stored into '{s.array}'")      # (#443 T1d: a bytes item of a list[bytes])
         idx = self.expr(s.index, state)
         self.slot(idx, Type.I64, f"index of a store into '{s.array}'")
         return dataclasses.replace(s, index=idx, value=value), state

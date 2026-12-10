@@ -593,9 +593,9 @@ class _Gen:
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.uses_str = True
             return "tpa_str *"
-        if fd.type is Type.STR_LIST:
+        if fd.type in STR_LISTS:
             self.uses_str = True
-            return "tpa_str_list *"                        # #443 S2: a list[str] field
+            return "tpa_str_list *"                        # #443 S2: a list[str] field (T1d: list[str | None], list[bytes])
         if fd.type is Type.OBJ_LIST:
             return "tpa_obj_list *"                        # tier S2a: a list of instances (fd.cls their class)
         if fd.type is Type.DICT:
@@ -861,7 +861,7 @@ class _Gen:
             ptr, rel = "tpa_f64_list *", "tpa_f64_release"
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             ptr, rel = "tpa_str *", "tpa_str_release"
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             ptr, rel = "tpa_str_list *", "tpa_str_list_release"
         elif fd.type is Type.BOOL_ARRAY:
             ptr, rel = "tpa_i64_list *", "tpa_i64_release"
@@ -894,7 +894,7 @@ class _Gen:
             out.append(f"{ind}tpa_f64_release(p->f_{mf});")
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             out.append(f"{ind}tpa_str_release(p->f_{mf});")
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             out.append(f"{ind}tpa_str_list_release(p->f_{mf});")
         elif fd.type is Type.BOOL_ARRAY:
             out.append(f"{ind}tpa_i64_release(p->f_{mf});")
@@ -3252,7 +3252,7 @@ class _Fn:
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
             self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
-        if fd.type is Type.STR_LIST:
+        if fd.type in STR_LISTS:
             t = self.lslot()                               # #443 S2: a list of str, held as a list field is
             self.emit(f"{lk}tpa_str_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
@@ -4751,7 +4751,7 @@ class _Fn:
         elif fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_obj_list_set(&{lval}, {val});{ul}")    # tier S2b (the new reference first)
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_str_list_set(&{lval}, {val});{ul}")    # #443 S2 (the new reference first)
         elif fd.type in LIST:

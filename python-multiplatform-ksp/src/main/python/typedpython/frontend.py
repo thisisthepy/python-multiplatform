@@ -1207,6 +1207,8 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.BOOL_ARRAY)     # #443 S2: a list of bool (0 and 1 in an int64 list, as a local)
     if kind.replace(" ", "") in ("list[str]", "List[str]", "typing.List[str]"):
         return ir.FieldDecl(fname, Type.STR_LIST)       # #443 S2: a list of str (acyclic: a str holds nothing)
+    if (sl := AOT_KIND.get(_aot_kind(kind))) in (Type.STR_OPT_LIST, Type.BYTES_LIST):
+        return ir.FieldDecl(fname, sl)                  # #443 T1d: a list of `str | None` or of bytes (acyclic)
     # class or class | None (including string forward references)
     stripped = kind.strip("'\"")
     optional = False
@@ -2551,6 +2553,10 @@ class _Lowerer:
             value = self.value(value_node)
             if self.local_type(array, line) is Type.STR_OPT_LIST:
                 value = self.coerce(value, Type.STR_OPT, value_node, f"the item stored into `{array}`")
+            elif self.local_type(array, line) is Type.BYTES_LIST:
+                if value.type is not Type.BYTES:            # #443 T1d: `xs[i] = b` of a list[bytes]
+                    raise Skip(line, f"`{_src(node)}` stores {TYPE_NAME.get(value.type, value.type.value)} into a list "
+                                     "of bytes")
             elif value.type is not Type.STR:
                 raise Skip(line, f"`{_src(node)}` stores {TYPE_NAME.get(value.type, value.type.value)} into a list of "
                                  "str")
@@ -3184,6 +3190,9 @@ class _Lowerer:
             return self.dict_coerce(self.dict_operand(a, p.kinds), p.kinds, a, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.type is Type.DICT_LIST and p.kinds is not None:
             return self.dict_list_value(a, p.kinds, f"parameter `{p.name}` of `{callee}`")
+        if self.info.aot and isinstance(p, ir.Param) and p.type is Type.STR_OPT:
+            # #443 T1d: a `str | None` parameter of a method takes None, as one of a module function does (tier S2a)
+            return self.coerce(self.value(a), Type.STR_OPT, a, f"parameter `{p.name}` of `{callee}`")
         return self.value(a)
 
     def is_dict_node(self, node: ast.expr) -> bool:
@@ -3952,7 +3961,7 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST, *ir.LIST_LISTS):
+        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS):
             return None
         held = self.temp(fg)
         if fg.type is Type.OBJ_LIST:

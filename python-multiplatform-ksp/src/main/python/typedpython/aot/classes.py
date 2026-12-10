@@ -538,7 +538,8 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
         if decl.is_exc:
             report(lines.get(c, 1), "aot/del-exc-class", c, f"exception class `{c}` holds or has a finalizer: not supported")
         for fd in decl.field_decls:
-            if fd.type in (Type.DICT, Type.DICT_LIST, Type.STR_LIST) or fd.type in ir.LIST_LISTS:
+            if fd.type in (Type.DICT, Type.DICT_LIST, Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST) \
+                    or fd.type in ir.LIST_LISTS:
                 if fd.cls in del_set:
                     report(lines.get(c, 1), "aot/del-container-op", f"{c}.{fd.name}",
                            f"field `{c}.{fd.name}` is a container of `{fd.cls}`: only a list of instances releases in a "
