@@ -60,9 +60,11 @@ goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads
 4. Tag the `main` merge commit `v3.15.0`. The tag must equal `v<pythonVersion>[-<suffix>]` or the
    bundle job fails. The push starts `maven-central.yml` (and `desktop-release.yml`).
 5. The upload runs in the environment `maven-central` (add required reviewers there if wanted) with
-   publishing type `USER_MANAGED`: the validated deployment waits in the Central Portal until someone
-   presses Publish. A manual run with `dry_run` off, `tag` set and `publishing_type` AUTOMATIC
-   publishes without that pause.
+   publishing type `AUTOMATIC` (owner, 2026-12-11: nobody presses Publish in the Central Portal):
+   the deployment is published as soon as Central validates it, and the job waits until it reads
+   PUBLISHING or PUBLISHED. A manual run with `dry_run` off and `tag` set does the same;
+   `publishing_type` USER_MANAGED is left only for a deliberate hold, which then waits in the
+   Portal for Publish.
 6. Publishing cannot be undone. After it appears on repo1.maven.org, resolve
    `org.thisisthepy:python-multiplatform:3.15.0` from `mavenCentral()` and drop the "Not published
    yet" notes from README.md and docs/locale/README_ko.md.
