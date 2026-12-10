@@ -1729,6 +1729,138 @@ same helper if a stress test shows starvation).
     of a shared instance, the one escape site, the lint of its sections) and `test_aot_threads_stress_t1c.py` (appends,
     inserts, pops and a sort against readers; every item seen is whole).
 
+#### 4.4.2 Design for PR-T1d: `queue` and timed waits
+
+Design for T1d (agent proposal, written 2026-12-11; **not owner-confirmed**, leader review pending). T1 decision 2 (section
+4.4.1) asked which synchronisation primitives beyond `Lock` and `Event` are in 1.0 and named `queue.Queue` the most asked
+for; it was never answered. T1d proposes `queue` plus the timed waits that `queue` needs anyway, which also lift three
+T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). Facts below were measured on CPython
+3.15.0rc1 free-threaded (macOS arm64).
+
+**CPython facts the output must match.**
+
+- `queue.Empty` is `_queue.Empty` (the C module's class): an uncaught one prints the final line `_queue.Empty`,
+  `type(e).__name__` is `Empty`, `str(e)` is `''`. `queue.Full` and `queue.ShutDown` (3.13+) are defined in `queue.py`:
+  uncaught lines `queue.Full` and `queue.ShutDown`. All three derive from `Exception` directly.
+- `get_nowait()`, `get(False)` and `get(True, t)` past the timeout raise `Empty()`; `put_nowait(x)`, `put(x, False)` and
+  `put(x, True, t)` on a full queue raise `Full()`.
+- A negative timeout is `ValueError("'timeout' must be a non-negative number")`, for both `get` and `put`; one call too
+  many of `task_done()` is `ValueError('task_done() called too many times')`.
+- `maxsize <= 0` is unbounded (`Queue(-5)` takes any number of items and `full()` is False); `maxsize` is a plain
+  attribute.
+- After `shutdown()`, `put` raises `ShutDown`; `get` returns the remaining items and then raises `ShutDown`;
+  `shutdown(immediate=True)` drops the items, wakes every waiter, and lets `join()` return.
+- Order is FIFO for `Queue`, LIFO for `LifoQueue`, smallest first for `PriorityQueue` (heapq), and FIFO for
+  `SimpleQueue`, which has no `maxsize`, `task_done`, `join` or `shutdown`. CPython does not promise which of several
+  waiting getters gets an item, and AOT does not promise it either: tests judge such programs by outcome predicates, as in
+  T1c.
+
+**Accepted subset.**
+
+1. `import queue` and `from queue import Queue, LifoQueue, PriorityQueue, SimpleQueue, Empty, Full, ShutDown`.
+2. A queue's element type comes from an annotation, as a list's does: `q: queue.Queue[int] = queue.Queue()`, a
+   parameter `q: Queue[Job]`, or a field. A queue with no element type anywhere is `aot/thread-queue-type`.
+3. `Queue(maxsize)` takes an `int` expression or nothing; `SimpleQueue()` takes nothing.
+4. Methods:
+   - `put(x)`, `put(x, block)`, `put(x, block, timeout)`, and the same arguments by keyword.
+   - `get()`, `get(block)`, `get(block, timeout)`, and the same arguments by keyword.
+   - `put_nowait`, `get_nowait`, `qsize`, `empty`, `full`.
+   - `task_done`, `join`, `shutdown()` and `shutdown(immediate)`.
+   - The `maxsize` attribute.
+   - A timeout is an `int`, a `float` or `None`.
+5. Element types are every kind a shared list holds in T1b/T1c:
+   - `int`, `float`, `bool`, `str`, `str | None`, `bytes`.
+   - Instances of compiled classes.
+   - `Lock`, `Event` and queues themselves.
+   - Tuples of those, and lists, dicts and sets.
+
+   `PriorityQueue` also needs elements that `<` compares in AOT: `int`, `float`, `str`, and tuples of those, compared
+   lexicographically; any other element type is `aot/thread-queue-type`.
+6. `except queue.Empty`, `except queue.Full`, `except queue.ShutDown`, and the same names imported bare. The three
+   classes are also caught by `except Exception`.
+7. Timed waits elsewhere:
+   - `Thread.join(timeout)`.
+   - `Lock.acquire(blocking, timeout)` and `Lock.acquire(timeout=t)`, which return a bool.
+   - `Event.wait(timeout)`, which returns the flag.
+
+   As measured:
+   - `acquire(True, -1)` waits forever, since -1 is the default.
+   - Any other negative timeout of `acquire` is `ValueError('timeout value must be a non-negative number')`.
+   - A timeout with `blocking=False` is `ValueError("can't specify a timeout for a non-blocking call")`.
+   - `join` and `wait` treat a negative timeout as 0.
+   - `SimpleQueue` has only `put`, `put_nowait`, `get`, `get_nowait`, `qsize` and `empty`.
+
+**How it is built.**
+
+- *Desugar (aotthreads.py).* As `Lock`, `Event` and `Thread` are, each queue class becomes a compiled class added to the
+  program only when the program names it.
+  - There is one class per element kind: `_tp_Queue_<k>`, `_tp_LifoQueue_<k>`, `_tp_PriorityQueue_<k>` and
+    `_tp_SimpleQueue_<k>`, where `<k>` is the mangled kind name used by the list kinds.
+  - Each class's methods are written in Python in the prelude: a `list[T]` field `items`, a head index (so `get` is O(1)
+    amortised, and the list is compacted when the head passes half), `maxsize`, `unfinished` and `is_shutdown`, and one
+    native monitor field.
+  - The classes are compiled by the AOT compiler itself, so element counting, release and the collector rules are the
+    ones every list already has.
+  - Keyword arguments and the optional `block`/`timeout` arguments are filled in at the call site by the desugar, since
+    AOT has no default parameter values.
+- *Native monitor (tp_aot_thread.h).* `tpa_qmon` holds one mutex and three conditions (`not_empty`, `not_full`,
+  `all_tasks_done`), as CPython's `Queue` does. It has `enter`, `leave`, `wait(cond, deadline)`, `notify(cond)` and
+  `notify_all(cond)`.
+  - Deadlines use a monotonic clock:
+    - Linux: `pthread_cond_timedwait` with `CLOCK_MONOTONIC` set through `pthread_condattr_setclock`.
+    - macOS: `pthread_cond_timedwait_relative_np`.
+    - Windows: `SleepConditionVariableSRW`, with the remaining milliseconds recomputed after each wake.
+  - A wake before the deadline re-checks the predicate, as CPython's `Condition.wait_for` does.
+  - The same timed wait gives `join(timeout)` (the thread's done condition), `acquire(timeout)` (a timed wait on the lock's
+    condition) and `Event.wait(timeout)`.
+- *Exceptions.* `Empty`, `Full` and `ShutDown` are prelude exception classes of S3d, with the qualified names `_queue.Empty`,
+  `queue.Full` and `queue.ShutDown` in `TPA_EXC_USER_QUALS` and the bare names in `type(e).__name__`.
+- *Sharing and escape (escape.py).*
+  - A queue object is a synchronisation object like `Lock`: it may be a Thread argument, a module slot, a field or a
+    list element, and its own state is guarded by its monitor, not by stripe locks.
+  - An element passed to `put` escapes to every thread that can reach the queue. So an instance of a cyclic-capable class
+    is `aot/thread-cycle` and an instance of a `__del__` class is `aot/thread-share`, as for a shared list.
+  - A container element becomes a shared container, under the T1b/T1c locks.
+- *Lock rules.* L1 to L3 gain the monitor: no monitor wait inside a container lock, and no container lock held across a
+  monitor wait. `put` and `get` take only the monitor, and release a replaced or dropped element after `leave`.
+  `shutdown(immediate=True)` releases the dropped items after `leave`. The T1c lint scans the new runtime functions.
+
+**Refusals.**
+
+- `aot/thread-queue-type`: a queue without an element type, or a `PriorityQueue` of an element type that `<` does not
+  compare.
+- `aot/thread-api`:
+  - A subclass of a queue class.
+  - The internal attributes `queue`, `mutex`, `not_empty`, `not_full`, `all_tasks_done`, `unfinished_tasks`, `_put`,
+    `_get`, `_qsize` and `_init`.
+  - `queue.Queue` used as a value other than a constructor call or an annotation.
+- `aot/library-thread`: a queue anywhere in an `aot-lib` build. Threads are refused there.
+- Everything T1a to T1c refuses stays refused.
+
+**Tests.**
+
+- `test_aot_tier_t1d.py`:
+  - Differential with `threaded_diff`: producer and consumer, many producers into one consumer, the `maxsize` back
+    pressure, `task_done` with `join`, `shutdown` in both forms, LIFO, priority and `SimpleQueue` order, `get_nowait` on
+    empty and `put_nowait` on full, and every uncaught line.
+  - Timeouts through outcome predicates checked against CPython 3.15t first, for example "`Empty` after at least the
+    timeout".
+  - The refusals.
+  - The lint of the monitor functions.
+- `test_aot_threads_stress_t1d.py`: a work queue with N producers and M consumers that sums every item exactly once, and a
+  bounded queue under churn. It runs plain, with `TP_SANITIZE=1` and with `TP_SANITIZE=thread`.
+- On Windows, the timed wait is checked by the same tests (the shard job). MinGW compiles the monitor in
+  `test_threaded_c_compiles_for_windows_with_mingw`.
+
+**Decisions this step needs (agent proposal).**
+
+1. Is `queue` (all four classes) in 1.0, together with the timed waits? This is T1 decision 2. Proposed yes: the work is one
+   native monitor plus prelude classes over the existing list machinery.
+2. `PriorityQueue` limited to elements that AOT can order (numbers, `str`, tuples of those). Proposed yes; an instance
+   element with `__lt__` waits for user rich comparison in AOT.
+3. Wake order of several waiters: no promise beyond CPython's (none). Proposed yes.
+4. One PR (T1d) after the `__del__` + T1 batch is on develop. Proposed yes.
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes
