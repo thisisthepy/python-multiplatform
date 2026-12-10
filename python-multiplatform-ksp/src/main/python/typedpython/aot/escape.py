@@ -58,8 +58,11 @@ class Site:
     node: ast.AST | None = None
 
     def desc(self) -> str:
-        what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event",
-                "Queue": f"{(self.cls or '').split('_')[2]}()"}.get(self.kind, self.kind)
+        if self.kind == "Queue":                       # `_tp_Queue_int` -> `Queue()`
+            what = (self.cls or "_tp_Queue").split("_")[2] + "()"
+        else:
+            what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event"}.get(self.kind,
+                                                                                                          self.kind)
         return f"{self.target} = {what}" if self.target else what
 
 
