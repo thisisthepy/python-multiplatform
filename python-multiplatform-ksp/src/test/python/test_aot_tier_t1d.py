@@ -241,3 +241,365 @@ THREAD_API_T1D = [
 @pytest.mark.parametrize("case", THREAD_API_T1D, ids=[c[0] for c in THREAD_API_T1D])
 def test_refused_timed_forms(tmp_path: Path, case):
     assert "aot/thread-api" in refused(tmp_path, case[1])
+
+
+# --- queue ------------------------------------------------------------------------------------------------------------
+
+def test_queue_producer_consumer_task_done_join(tmp_path: Path):
+    """A bounded `Queue` between two threads: back pressure (`maxsize` 3), `task_done` and `join`, in order."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        def producer(q: queue.Queue[int], n: int) -> None:
+            for i in range(n):
+                q.put(i)
+            q.put(-1)
+
+
+        def consumer(q: queue.Queue[int], out: list[int]) -> None:
+            while True:
+                x = q.get()
+                if x < 0:
+                    q.task_done()
+                    break
+                out.append(x)
+                q.task_done()
+
+
+        def main() -> None:
+            q: queue.Queue[int] = queue.Queue(3)
+            out: list[int] = []
+            p = threading.Thread(target=producer, args=(q, 500))
+            c = threading.Thread(target=consumer, args=(q, out))
+            p.start()
+            c.start()
+            p.join()
+            q.join()
+            c.join()
+            ok = True
+            for i in range(500):
+                if out[i] != i:
+                    ok = False
+            print(len(out), sum(out), ok, q.qsize(), q.empty(), q.full(), q.maxsize)
+    """, status=0)
+
+
+def test_queue_orders(tmp_path: Path):
+    """LIFO, the heap order of `PriorityQueue` (`heapq`'s: equal keys and -0.0 as CPython orders them; tuples of int and
+    str) and `SimpleQueue`, all imported both ways."""
+    threaded_diff(tmp_path, """
+        import queue
+        from queue import LifoQueue, PriorityQueue, SimpleQueue
+
+
+        def main() -> None:
+            lq: LifoQueue[str] = LifoQueue()
+            for s in ["a", "b", "c"]:
+                lq.put(s)
+            print(lq.get(), lq.get(), lq.get(), lq.empty())
+            pq: PriorityQueue[float] = PriorityQueue()
+            fs: list[float] = [3.0, 1.0, 2.0, 0.0, -0.0, 1.0, 0.5]
+            for f in fs:
+                pq.put(f)
+            for _ in range(7):
+                print(pq.get())
+            tq: queue.PriorityQueue[tuple[int, str]] = queue.PriorityQueue()
+            tq.put((2, "b"))
+            tq.put((1, "z"))
+            tq.put((2, "a"))
+            tq.put((1, "y"))
+            for _ in range(4):
+                k, v = tq.get()
+                print(k, v)
+            iq: queue.PriorityQueue[int] = queue.PriorityQueue()
+            xs: list[int] = [5, 3, 9, 1, 7, 3, 0, 8, 2, 6, 4]
+            for x in xs:
+                iq.put(x)
+            print([iq.get() for _ in range(11)])
+            sq: SimpleQueue[int] = SimpleQueue()
+            sq.put(5)
+            sq.put_nowait(6)
+            sq.put(7, False, 1.0)
+            print(sq.get(), sq.get_nowait(), sq.get(False), sq.qsize(), sq.empty())
+            fq: queue.Queue[str] = queue.Queue()
+            for i in range(100):
+                fq.put(str(i))
+            got = ""
+            for i in range(60):
+                got = fq.get()
+            for i in range(100, 130):
+                fq.put(str(i))
+            print(got, fq.qsize(), fq.get())
+    """, status=0)
+
+
+def test_queue_full_empty_and_shutdown(tmp_path: Path):
+    """`Full` and `Empty` from the non-blocking and timed forms, both `shutdown` forms, `task_done` called too often, the
+    exceptions' repr and str, and a negative `maxsize` (unbounded)."""
+    threaded_diff(tmp_path, """
+        import queue
+        from queue import Empty, Full, ShutDown
+
+
+        def main() -> None:
+            bq: queue.Queue[int] = queue.Queue(maxsize=1)
+            bq.put(1)
+            try:
+                bq.put_nowait(2)
+            except Full as e:
+                print("full", repr(e), str(e), bq.full())
+            try:
+                bq.put(2, timeout=0.01)
+            except queue.Full:
+                print("full again")
+            try:
+                bq.put(2, False)
+            except Full:
+                print("full nowait")
+            bq.shutdown()
+            print(bq.is_shutdown)
+            try:
+                bq.put(3)
+            except ShutDown as e:
+                print("shutdown", repr(e))
+            print(bq.get())
+            try:
+                bq.get()
+            except queue.ShutDown:
+                print("drained")
+            iq: queue.Queue[int] = queue.Queue()
+            iq.put(1)
+            iq.put(2)
+            iq.shutdown(immediate=True)
+            print(iq.qsize())
+            try:
+                iq.task_done()
+            except ValueError as e:
+                print(e)
+            iq.join()
+            eq: queue.LifoQueue[int] = queue.LifoQueue()
+            try:
+                eq.get_nowait()
+            except Empty as e:
+                print("empty", repr(e), str(e))
+            try:
+                eq.get(timeout=0.01)
+            except Empty:
+                print("empty again")
+            nq: queue.Queue[int] = queue.Queue(-5)
+            for i in range(10):
+                nq.put(i)
+            print(nq.full(), nq.qsize())
+    """, status=0)
+
+
+def test_queue_timeout_checks(tmp_path: Path):
+    """The checked timeouts, as CPython 3.15t reports them: a negative timeout of a blocking get (also on a queue with
+    items) and of a blocking put that must wait are ValueErrors, a timeout of `block=False` is ignored, `SimpleQueue`'s get
+    converts its timeout first (NaN a ValueError, a huge one an OverflowError) even with items."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        def get(q: queue.Queue[int], b: bool, x: float) -> None:
+            try:
+                print(q.get(b, x))
+            except ValueError as e:
+                print("ValueError", e)
+            except OverflowError as e:
+                print("OverflowError", e)
+            except queue.Empty:
+                print("Empty")
+
+
+        def sget(q: queue.SimpleQueue[int], b: bool, x: float) -> None:
+            try:
+                print(q.get(b, x))
+            except ValueError as e:
+                print("ValueError", e)
+            except OverflowError as e:
+                print("OverflowError", e)
+            except queue.Empty:
+                print("Empty")
+
+
+        def main() -> None:
+            q: queue.Queue[int] = queue.Queue(1)
+            xs: list[float] = [-1.0, -0.5, 0.0, 1e300, float("inf")]
+            for x in xs:
+                get(q, True, x)
+                get(q, False, x)
+            q.put(1)
+            get(q, True, -1.0)
+            get(q, False, -1.0)
+            try:
+                q.put(2, True, -1.0)
+            except ValueError as e:
+                print("ValueError", e)
+            try:
+                q.put(2, False, -1.0)
+            except queue.Full:
+                print("Full")
+            print(q.get(True, 0.0))
+            sq: queue.SimpleQueue[int] = queue.SimpleQueue()
+            ys: list[float] = [-1.0, float("nan"), 1e300, 0.0, 0.001]
+            for x in ys:
+                sget(sq, True, x)
+                sget(sq, False, x)
+            sq.put(4)
+            for x in ys:
+                sq.put(4)
+                sget(sq, True, x)
+    """, status=0)
+
+
+@pytest.mark.parametrize("which", ["empty", "full", "shutdown", "simple"])
+def test_queue_uncaught(tmp_path: Path, which: str):
+    """An uncaught queue exception ends the program as CPython's does: `_queue.Empty` (the C module's class), `queue.Full`
+    and `queue.ShutDown` on the last stderr line, status 1."""
+    body = {
+        "empty": "    q: queue.Queue[int] = queue.Queue()\n    q.get(timeout=0.01)\n",
+        "full": "    q: queue.Queue[int] = queue.Queue(1)\n    q.put(1)\n    q.put_nowait(2)\n",
+        "shutdown": "    q: queue.LifoQueue[str] = queue.LifoQueue()\n    q.shutdown()\n    q.put(\"x\")\n",
+        "simple": "    q: queue.SimpleQueue[float] = queue.SimpleQueue()\n    print(q.empty())\n    q.get(False)\n",
+    }[which]
+    threaded_diff(tmp_path, "import queue\n\n\ndef main() -> None:\n" + body, status=1)
+
+
+def test_queue_get_timeout_waits(tmp_path: Path):
+    """A timed get of an empty queue raises Empty after the timeout; a timed put of a full one raises Full after it; a
+    get whose item comes from another thread in time returns it."""
+    outcome_lines(tmp_path, """
+        import queue
+
+
+        def later(q: queue.Queue[int]) -> None:
+            time.sleep(0.1)
+            q.put(7)
+
+
+        def main() -> None:
+            q: queue.Queue[int] = queue.Queue(1)
+            t0 = time.monotonic()
+            try:
+                q.get(timeout=0.2)
+            except queue.Empty:
+                print("t", time.monotonic() - t0, "empty")
+            q.put(1)
+            t0 = time.monotonic()
+            try:
+                q.put(2, timeout=0.2)
+            except queue.Full:
+                print("t", time.monotonic() - t0, "full")
+            q.get()
+            th = threading.Thread(target=later, args=(q,))
+            t0 = time.monotonic()
+            th.start()
+            print("got", q.get(timeout=10.0))
+            th.join()
+            sq: queue.SimpleQueue[int] = queue.SimpleQueue()
+            t0 = time.monotonic()
+            try:
+                sq.get(True, 0.2)
+            except queue.Empty:
+                print("t", time.monotonic() - t0, "sq empty")
+    """, _within(0.2), runs=3)
+
+
+def test_queue_element_kinds(tmp_path: Path):
+    """A queue holds instances (passed between threads), bool, Lock, Event, queues, lists and dicts."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        class Job:
+            n: int
+            name: str
+
+            def __init__(self, n: int, name: str) -> None:
+                self.n = n
+                self.name = name
+
+
+        def work(jobs: queue.Queue[Job], done: queue.Queue[str]) -> None:
+            while True:
+                j = jobs.get()
+                if j.n < 0:
+                    break
+                done.put(j.name + "!" + str(j.n * 2))
+
+
+        def main() -> None:
+            jobs: queue.Queue[Job] = queue.Queue()
+            done: queue.Queue[str] = queue.Queue()
+            t = threading.Thread(target=work, args=(jobs, done))
+            t.start()
+            for i in range(3):
+                jobs.put(Job(i, "j" + str(i)))
+            jobs.put(Job(-1, "end"))
+            t.join()
+            while not done.empty():
+                print(done.get())
+            bq: queue.LifoQueue[bool] = queue.LifoQueue()
+            bq.put(True)
+            bq.put(False)
+            print(bq.get(), bq.get())
+            lk_q: queue.Queue[threading.Lock] = queue.Queue()
+            lk_q.put(threading.Lock())
+            lk = lk_q.get()
+            print(lk.acquire(False), lk.locked())
+            ev_q: queue.SimpleQueue[threading.Event] = queue.SimpleQueue()
+            ev_q.put(threading.Event())
+            ev = ev_q.get()
+            print(ev.is_set())
+            qq: queue.Queue[queue.Queue[int]] = queue.Queue()
+            inner: queue.Queue[int] = queue.Queue()
+            inner.put(7)
+            qq.put(inner)
+            i2 = qq.get()
+            print(i2.get())
+            lq: queue.Queue[list[int]] = queue.Queue()
+            xs: list[int] = [1, 2]
+            lq.put(xs)
+            ys = lq.get()
+            ys.append(3)
+            print(xs)
+            dq: queue.Queue[dict[str, int]] = queue.Queue()
+            dq.put({"a": 1})
+            print(dq.get())
+    """, status=0)
+
+
+QUEUE_REFUSED = [
+    ("bytes", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[bytes] = queue.Queue()\n"),
+    ("optional_str", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[str | None] = queue.Queue()\n"),
+    ("set", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[set[int]] = queue.Queue()\n"),
+    ("untyped", "aot/thread-queue-type", "def main() -> None:\n    q = queue.Queue()\n    q.put(1)\n"),
+    ("family_mismatch", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[int] = queue.LifoQueue()\n"),
+    ("priority_instance", "aot/thread-queue-type",
+     "class P:\n    n: int\n\n    def __init__(self) -> None:\n        self.n = 1\n\n\n"
+     "def main() -> None:\n    q: queue.PriorityQueue[P] = queue.PriorityQueue()\n"),
+    ("priority_float_tuple", "aot/thread-queue-type",
+     "def main() -> None:\n    q: queue.PriorityQueue[tuple[float, str]] = queue.PriorityQueue()\n"),
+    ("subclass", "aot/thread-api",
+     "class Q(queue.Queue[int]):\n    pass\n\n\ndef main() -> None:\n    q = Q()\n"),
+    ("internals", "aot/thread-api", "def main() -> None:\n    q: queue.Queue[int] = queue.Queue()\n    print(q.mutex)\n"),
+    ("simple_maxsize", "aot/thread-api",
+     "def main() -> None:\n    q: queue.SimpleQueue[int] = queue.SimpleQueue()\n    print(q.maxsize)\n"),
+]
+
+
+@pytest.mark.parametrize("case", QUEUE_REFUSED, ids=[c[0] for c in QUEUE_REFUSED])
+def test_queue_refused(tmp_path: Path, case):
+    assert case[1] in refused(tmp_path, "import queue\n\n\n" + case[2])
+
+
+def test_queue_refused_in_a_library(tmp_path: Path):
+    from test_aot_tier_t1a import _write
+    from typedpython import aot
+    mod = _write(tmp_path, "import queue\n\n\ndef f(x: int) -> int:\n    q: queue.Queue[int] = queue.Queue()\n"
+                 "    q.put(x)\n    return q.get()\n", "lib.py")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate_library(mod, exports=["f"], prefix="p")
+    assert "aot/library-thread" in {f.rule for f in raised.value.findings}
