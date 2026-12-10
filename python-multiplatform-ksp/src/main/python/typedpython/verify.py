@@ -375,7 +375,7 @@ from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsEx
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
-from .ir import ListSort, ListSortKeyed
+from .ir import ListSort, ListSortKeyed, TupleLock
 from .ir import ListCompare, ListConcat, ListRepeat, ListSlice, ListDelete, ListSetSlice
 from .ir import ForObjList, ObjListDisplay, ObjListIndex, ObjListLen, ObjListStore, StrListStore, TupleIndex
 from .ir import (
@@ -444,6 +444,7 @@ RAISE_KINDS = frozenset(aotexc.RAISABLE)
 _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
+                        TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
@@ -3192,6 +3193,10 @@ class _Checker:
             self.error(TYPE, f"slice of '{s.array}' ({at.value}) assigned from '{s.other}' ({other.value})")
         return dataclasses.replace(s, **self.list_bounds(s, state)), state
 
+    def s_TupleLock(self, s: TupleLock, state: _State):
+        """Tier T1c: a critical section's start or end (tuples.py); it reads and changes no local."""
+        return s, state
+
     def s_ListClear(self, s: ListClear, state: _State):
         self.list_changed(s.array, "clear", state)
         return s, state
@@ -4933,7 +4938,8 @@ def verify(module: Module, *, aot: bool = False) -> tuple[Module, list[Diagnosti
     skipped = dict(module.skipped)
     for name, reason in {**skipped_classes, **reasons}.items():
         skipped.setdefault(name, reason)
-    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants), diags
+    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants,
+                  tuple_groups=module.tuple_groups), diags
 
 
 # Nodes that are an effect or run user code (an impure Call is checked against the callee's signature).

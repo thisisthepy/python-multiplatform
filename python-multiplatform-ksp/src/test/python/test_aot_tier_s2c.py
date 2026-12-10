@@ -1850,3 +1850,40 @@ def test_a_list_of_tuples_with_a_float_element_is_not_sorted(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(_write(tmp_path, src))
     assert "float element" in str(raised.value)
+
+
+POP_ROWS_LOOP = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    m: list[list[int]] = [[i, i + 1] for i in range(n)]
+    f: list[list[float]] = [[i * 0.5] for i in range(n)]
+    s: list[list[str]] = [[str(i), "x"] for i in range(n)]
+    total = 0
+    while len(m) > 0:
+        r = m.pop()
+        r.append(1)
+        total += sum(r)
+    acc = 0.0
+    while len(f) > 0:
+        g = f.pop(0)
+        acc += g[0]
+    words = 0
+    while len(s) > 0:
+        w = s.pop()
+        words += len(w[0]) + len(w)
+    print(total, acc, words)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_popping_bound_rows_in_a_loop_releases_each_row_once(tmp_path: Path, monkeypatch):
+    """`r = m.pop()` of a list of lists in a loop: the row moves to `r`, so the pop's out slot must start empty on every
+    pass (it held the previous row, which `r` already released: a double free that AddressSanitizer reports). No thread."""
+    monkeypatch.setenv("TP_SANITIZE", "1")
+    _compare(tmp_path, POP_ROWS_LOOP, [["0"], ["1"], ["5"], ["40"]])

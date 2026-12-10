@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotexc, frontend
-from typedpython.aotcheck import Finding
+from typedpython import aotexc, aotthreads, frontend
+from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
 MATH_FUNCTIONS = {
@@ -81,6 +81,8 @@ class Program:
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
+    threads: dict[str, object] = field(default_factory=dict)  # tier T1a: bind function name -> aotthreads.Site
+    uses_threading: bool = False                             # tier T1a: the program imports `threading`
 
     def bodies(self) -> dict[str, object]:
         """IR function name -> an object with `.body` (the function's own statements, original nodes)
@@ -470,6 +472,8 @@ class _Checker:
         elif isinstance(s, ast.Delete):
             # tier S2a: `del a[i]`, `del a[i:j:k]` of a list (the front end checks `a` is one)
             for t in s.targets:
+                if isinstance(t, ast.Name):
+                    continue                            # tier D1: `del x` of an instance name (the front end checks it)
                 if self.subscript_target(t) or self.slice_target(t):
                     self.subscript_parts(t)
                     self.inner_receiver(t.value)        # type: ignore[attr-defined]
@@ -1360,7 +1364,7 @@ def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int
     return "\n".join(lines), marked
 
 
-def analyze(entry: Path, *, library: bool = False) -> Program:
+def analyze(entry: Path, *, library: bool = False, target: str | None = None) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
     there is not part of the program (it is blanked before anything reads the source, `program.source` is the
@@ -1379,9 +1383,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
+    for line, rule, name, message in th.findings:
+        rep.error(line, rule, name, message)
     for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
         rep.error(line, rule, name, message)
-    program = Program(entry, entry.name, source, tree, realtime=marked)
+    program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
+                      uses_threading=th.used)
 
     # -- module level
     has_math = False
@@ -1389,6 +1397,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     has_time = False
     main_guards: list[ast.If] = []
     seen_names: dict[str, int] = {}
+    finalizers = finalizer_classes(tree.body)          # PR-D1d: what a default, a class attribute or a global may not hold
+
+    def del_defaults(fn: ast.FunctionDef, owner: str) -> None:
+        for d in fn.args.defaults + [d for d in fn.args.kw_defaults if d is not None]:
+            if makes_finalizable(d, finalizers):
+                rep.error(d, "aot/del-global", owner, f"a default value of `{owner}` holds an instance of a class with "
+                          "`__del__`: CPython finalises it at interpreter shutdown in no defined order")
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str) and i == 0:
             continue
@@ -1411,11 +1426,18 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                       "`from collections.abc import KeysView, ValuesView, ItemsView` are supported in the AOT mode")
         elif isinstance(s, ast.FunctionDef):
             program.functions.append(s)
+            del_defaults(s, s.name)
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
         elif isinstance(s, ast.ClassDef):
             program.classes.append(s)
+            for x in s.body:
+                if isinstance(x, ast.FunctionDef):
+                    del_defaults(x, f"{s.name}.{x.name}")
+                elif isinstance(x, (ast.Assign, ast.AnnAssign)) and makes_finalizable(x.value, finalizers):
+                    rep.error(x, "aot/del-global", s.name, f"a class attribute of `{s.name}` holds an instance of a class "
+                              "with `__del__`: CPython finalises it at interpreter shutdown in no defined order")
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
@@ -1426,15 +1448,26 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                 rep.error(s, "aot/class", s.name, f"class `{s.name}` has a metaclass or class keyword")
             bases = [b for b in s.bases if not (isinstance(b, ast.Name) and b.id == "object")]
             if bases:
-                rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                          "(inheritance is outside PR-O1)")
+                has_del = lambda c: any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)   # noqa: E731
+                base_del = any(isinstance(b, ast.Name) and any(c.name == b.id and has_del(c) for c in program.classes)
+                               for b in bases)
+                if has_del(s) or base_del:         # PR-D1a: inheritance from or of a class with a finalizer
+                    rep.error(s, "aot/del-inherit", s.name, f"class `{s.name}` is, or inherits from, a class with `__del__` "
+                              "(inheritance of a finalizer is outside the AOT mode)")
+                else:
+                    rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
+                              "(inheritance is outside PR-O1)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
             try:
                 _, v = frontend.aot_constant(s, program.consts)
             except ValueError as e:
-                rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
+                if makes_finalizable(s.value, finalizers):
+                    rep.error(s, "aot/del-global", name, f"the module global `{name}` holds an instance of a class with "
+                              "`__del__`: CPython finalises globals at shutdown in no defined order")
+                else:
+                    rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
             else:
                 if name in seen_names:
                     rep.error(s, "aot/redefinition", name, f"`{name}` is bound twice at module level "
@@ -1564,6 +1597,9 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                     checker.field_list_class[(c.name, st.target.id)] = lc
                 if _is_dict_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))
+                elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",
+                                                                      "list[list[str]]"):
+                    checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1c: `self.names = []` (the front end types it)
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:

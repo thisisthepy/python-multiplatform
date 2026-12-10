@@ -70,6 +70,10 @@ struct tpa_gc_head {
     tpa_gc_head *gc_next;
     int64_t gc_refs;
     const tpa_gc_type *gc_type;
+#if defined(TPA_THREADS) && defined(TP_CHECK_PROVEN)
+    const void *gc_owner;       /* the collector state of the thread that tracked it (review of #503, note 5: a
+                                 * check, in the sanitizer job, that no tracked object is released on another thread) */
+#endif
 };
 
 /* The common prefix of every tracked struct (`tpa_gc_head gc; tpa_rc_t rc; ...`): the collector's view of a
@@ -86,7 +90,9 @@ typedef struct tpa_gc_state {
     tpa_gc_head tracked;        /* the sentinel of the circular list of every tracked object alive */
     int initialised;
     int collecting;
-    int64_t count;              /* tracked allocations net of tracked frees since the last collection */
+    int64_t count;              /* tracked allocations net of tracked frees since the last collection, floored at
+                                 * zero (a free never takes it below 0), so it is "allocations since it last touched
+                                 * zero": at least as eager as the plain net count (review of #503, note 4) */
     int64_t threshold;          /* a collection runs when count reaches it */
     int64_t live;               /* tracked objects alive */
     int64_t collections;        /* statistics (TPA_GC_STATS): collections at safepoints ... */
@@ -113,6 +119,16 @@ static inline tpa_gc_state *tpa_gc__state(void)
     return g;
 }
 
+#if defined(TP_CHECK_PROVEN)
+static inline void tpa_gc__fatal(const char *what)
+{
+    fflush(stdout);
+    fprintf(stderr, "SystemError: the cycle collector's invariant failed (%s)\n", what);
+    fflush(stderr);
+    abort();
+}
+#endif
+
 static inline void tpa_gc__unlink(tpa_gc_head *h)
 {
     h->gc_prev->gc_next = h->gc_next;
@@ -135,6 +151,9 @@ static inline void tpa_gc_track(tpa_gc_head *h, const tpa_gc_type *type)
     tpa_gc_state *g = tpa_gc__state();
     h->gc_type = type;
     h->gc_refs = 0;
+#if defined(TPA_THREADS) && defined(TP_CHECK_PROVEN)
+    h->gc_owner = g;
+#endif
     tpa_gc__append(&g->tracked, h);
     g->live += 1;
     g->count += 1;
@@ -145,22 +164,17 @@ static inline void tpa_gc_track(tpa_gc_head *h, const tpa_gc_type *type)
 static inline void tpa_gc_untrack(tpa_gc_head *h)
 {
     tpa_gc_state *g = tpa_gc__state();
+#if defined(TPA_THREADS) && defined(TP_CHECK_PROVEN)
+    if (h->gc_owner != (const void *)g) {
+        tpa_gc__fatal("a tracked object is released on a thread other than the one that created it");
+    }
+#endif
     tpa_gc__unlink(h);
     g->live -= 1;
     if (g->count > 0) {
         g->count -= 1;
     }
 }
-
-#if defined(TP_CHECK_PROVEN)
-static inline void tpa_gc__fatal(const char *what)
-{
-    fflush(stdout);
-    fprintf(stderr, "SystemError: the cycle collector's invariant failed (%s)\n", what);
-    fflush(stderr);
-    abort();
-}
-#endif
 
 static void tpa_gc__visit_decref(tpa_gc_head *q, void *arg)
 {

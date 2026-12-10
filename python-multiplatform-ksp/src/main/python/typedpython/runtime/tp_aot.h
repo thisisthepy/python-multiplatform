@@ -118,6 +118,203 @@ typedef int64_t tpa_rc_t;
 #define TPA_RC_LOAD(l) ((l)->rc)
 #endif
 
+/* Tier T1b (design 4.4.1, agent proposal, not owner-confirmed): the locks and field accesses of objects shared between
+ * threads. Only a program the thread-escape analysis found a shared container or instance in defines TPA_SHARED, so every
+ * other program (and a library build) is byte for byte what it was.
+ *
+ * Stripe locks. One spin lock guards the content of a container (a growable list's length and items) or the mutable
+ * reference fields of an instance. The word is not in the object (no layout, no library ABI change) but in a table of
+ * TPA_STRIPES flags chosen by the object's address. The rules that make this safe (design L1 to L3): (L1) a stripe lock is
+ * a leaf: the code between lock and unlock reads or writes the object's memory, retains or releases a counted value
+ * and calls the allocator, takes no other stripe lock (an operation touches one object), no program Lock, blocks on nothing
+ * and runs no program code, so the wait for a stripe is bounded by a critical section of runtime C; (L2) an operation that
+ * can raise decides under the lock and raises after the unlock; (L3) no callback exists under a lock (the keys and hashes are
+ * those of the provided types). Two unrelated objects on one stripe only wait for each other, never deadlock. The flag is
+ * acquired with an exchange (acquire order) and released with a store (release order); a waiter pauses the CPU and yields its
+ * time slice after 64 failed tries. */
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+#define TPA_STRIPES 64
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef volatile long tpa_stripe_t;
+#define TPA__STRIPE_TRY(f) (_InterlockedExchange((f), 1) == 0)
+#define TPA__STRIPE_CLEAR(f) ((void)_InterlockedExchange((f), 0))
+#if defined(_M_ARM64)
+#define TPA__STRIPE_RELAX() __yield()
+#else
+#define TPA__STRIPE_RELAX() _mm_pause()
+#endif
+#define TPA__STRIPE_YIELD() ((void)SwitchToThread())  /* (a waiter gives its time slice to a preempted holder) */
+#else
+typedef _Atomic int tpa_stripe_t;
+#define TPA__STRIPE_TRY(f) (atomic_exchange_explicit((f), 1, memory_order_acquire) == 0)
+#define TPA__STRIPE_CLEAR(f) atomic_store_explicit((f), 0, memory_order_release)
+#if defined(__x86_64__) || defined(__i386__)
+#define TPA__STRIPE_RELAX() __asm__ volatile("pause")
+#elif defined(__aarch64__)
+#define TPA__STRIPE_RELAX() __asm__ volatile("yield" ::: "memory")
+#else
+#define TPA__STRIPE_RELAX() ((void)0)
+#endif
+#if defined(_WIN32)                    /* MinGW, clang on Windows: no sched_yield */
+#define TPA__STRIPE_YIELD() ((void)SwitchToThread())
+#else
+#define TPA__STRIPE_YIELD() ((void)sched_yield())
+#endif
+#endif
+typedef struct { tpa_stripe_t flag; char pad[60]; } tpa_stripe_slot;     /* one cache line each */
+static tpa_stripe_slot tpa__stripes[TPA_STRIPES];
+
+static inline tpa_stripe_t *tpa__stripe_of(const void *p)
+{
+    return &tpa__stripes[((uintptr_t)p >> 4) % TPA_STRIPES].flag;
+}
+
+static inline void tpa_lock_obj(const void *p)
+{
+    tpa_stripe_t *f = tpa__stripe_of(p);
+    unsigned spins = 0;
+    while (!TPA__STRIPE_TRY(f)) {
+        TPA__STRIPE_RELAX();
+        if (++spins >= 64u) {
+            TPA__STRIPE_YIELD();
+            spins = 0;
+        }
+    }
+}
+
+static inline void tpa_unlock_obj(const void *p)
+{
+    TPA__STRIPE_CLEAR(tpa__stripe_of(p));
+}
+
+static inline void tpa__spin(tpa_stripe_t *f)
+{
+    unsigned spins = 0;
+    while (!TPA__STRIPE_TRY(f)) {
+        TPA__STRIPE_RELAX();
+        if (++spins >= 64u) {
+            TPA__STRIPE_YIELD();
+            spins = 0;
+        }
+    }
+}
+
+/* Tier T1c: the stripes of two objects (a comparison, `extend` / `update` / a set operation from another shared
+ * container), the lower stripe first, one stripe when both objects are on it (L1: a second container lock only in
+ * order). */
+static inline void tpa_lock_obj2(const void *a, const void *b)
+{
+    tpa_stripe_t *fa = tpa__stripe_of(a), *fb = tpa__stripe_of(b);
+    if (fa == fb) {
+        tpa__spin(fa);
+    }
+    else if ((uintptr_t)fa < (uintptr_t)fb) {
+        tpa__spin(fa);
+        tpa__spin(fb);
+    }
+    else {
+        tpa__spin(fb);
+        tpa__spin(fa);
+    }
+}
+
+static inline void tpa_unlock_obj2(const void *a, const void *b)
+{
+    tpa_stripe_t *fa = tpa__stripe_of(a), *fb = tpa__stripe_of(b);
+    TPA__STRIPE_CLEAR(fa);
+    if (fb != fa) {
+        TPA__STRIPE_CLEAR(fb);
+    }
+}
+
+/* Tier T1c: the in-object lock of a container that carries one (a big-capable list of int and a list of str: their flag
+ * of tp_aot_int.h and tp_aot_str.h; a dict or a set: the flag below, present only under TPA_SHARED), HELD by the
+ * generated code around one whole operation. The runtime's own functions lock the same flag for their single operations
+ * (a pin, a store); while the generated code holds it, they see it in `tpa__io_held` (thread-local) and do not lock it
+ * again, so the whole operation (an insert, a sort with its pin and write-back, a loop step) runs under one critical
+ * section that every other access of that container also takes. Order (L1): the stripes are taken before any in-object
+ * lock, never after; two in-object locks of the generated code in address order; the runtime nests an in-object lock only
+ * into a container held by another (a dict value of a dict, a row of a list), which is lower in the type's nesting, so
+ * no cycle of waits exists. */
+static TPA_THREAD_LOCAL const void *tpa__io_held[2];
+
+static inline int tpa__io_is_held(const void *p)
+{
+    return tpa__io_held[0] == p || tpa__io_held[1] == p;
+}
+
+#define TPA_IO(p) ((tpa_stripe_t *)(void *)&(p)->lock)
+
+static inline void tpa_hold_io(tpa_stripe_t *f, const void *p)
+{
+    tpa__spin(f);
+    tpa__io_held[tpa__io_held[0] == NULL ? 0 : 1] = p;
+}
+
+static inline void tpa_unhold_io(tpa_stripe_t *f, const void *p)
+{
+    if (tpa__io_held[0] == p) {
+        tpa__io_held[0] = NULL;
+    }
+    else {
+        tpa__io_held[1] = NULL;
+    }
+    TPA__STRIPE_CLEAR(f);
+}
+
+static inline void tpa_hold_io2(tpa_stripe_t *fa, const void *a, tpa_stripe_t *fb, const void *b)
+{
+    if (a == b) {
+        tpa_hold_io(fa, a);
+    }
+    else if ((uintptr_t)a < (uintptr_t)b) {
+        tpa_hold_io(fa, a);
+        tpa_hold_io(fb, b);
+    }
+    else {
+        tpa_hold_io(fb, b);
+        tpa_hold_io(fa, a);
+    }
+}
+
+static inline void tpa_unhold_io2(tpa_stripe_t *fa, const void *a, tpa_stripe_t *fb, const void *b)
+{
+    tpa_unhold_io(fa, a);
+    if (a != b) {
+        tpa_unhold_io(fb, b);
+    }
+}
+
+/* Scalar fields of a shared instance and the length of a shared list: relaxed atomic loads and stores (a racing reader sees
+ * the old or the new value, never a torn one, and the C program has no data race the compiler may exploit). */
+#if defined(_MSC_VER) && !defined(__clang__)      /* x86-64 and ARM64 loads and stores of one aligned word are single instructions */
+static inline int64_t tpa_fld_ld_i64(const int64_t *p) { return *(const volatile int64_t *)p; }
+static inline void tpa_fld_st_i64(int64_t *p, int64_t v) { *(volatile int64_t *)p = v; }
+static inline uint8_t tpa_fld_ld_u8(const uint8_t *p) { return *(const volatile uint8_t *)p; }
+static inline void tpa_fld_st_u8(uint8_t *p, uint8_t v) { *(volatile uint8_t *)p = v; }
+static inline double tpa_fld_ld_f64(const double *p) { return *(const volatile double *)p; }
+static inline void tpa_fld_st_f64(double *p, double v) { *(volatile double *)p = v; }
+#else
+static inline int64_t tpa_fld_ld_i64(const int64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void tpa_fld_st_i64(int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline uint8_t tpa_fld_ld_u8(const uint8_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void tpa_fld_st_u8(uint8_t *p, uint8_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline double tpa_fld_ld_f64(const double *p)
+{
+    int64_t w = __atomic_load_n((const int64_t *)(const void *)p, __ATOMIC_RELAXED);
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d;
+}
+static inline void tpa_fld_st_f64(double *p, double v)
+{
+    int64_t w;
+    memcpy(&w, &v, sizeof w);
+    __atomic_store_n((int64_t *)(void *)p, w, __ATOMIC_RELAXED);
+}
+#endif
+#endif
+
 #if defined(TPA_LIBRARY)
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define TPA_EXPORT __declspec(dllexport)
@@ -191,7 +388,13 @@ typedef struct {
     /* Tier S3d: the object of a program `raise` of a user exception class (an owned reference, NULL for every runtime
      * error and every built-in class). `text` and `argk` are then also its own fields. */
     void *obj;
+    /* PR-D1b (#443, design 6.3.4): the frames the pending exception keeps alive (CPython's traceback), as released when the
+     * exception dies. NULL for every exception that passed through no frame holding an instance of a class with `__del__`. */
+    struct tpa_keep *keep;
 } tpa_exc_t;
+struct tpa_keep;
+static void tpa_keep_free(struct tpa_keep *k);
+static TPA_THREAD_LOCAL struct tpa_keep *tpa_handled;      /* the exception being handled (or passing a `finally`) */
 
 static TPA_THREAD_LOCAL tpa_exc_t tpa_exc;
 
@@ -254,6 +457,11 @@ static inline void tpa_exc_clear_text(void)
         void *o = tpa_exc.obj;
         tpa_exc.obj = NULL;
         tpa_exc_obj_release(o);
+    }
+    if (tpa_exc.keep != NULL) {                  /* PR-D1b: the exception dies, the frames it kept are released */
+        struct tpa_keep *k = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(k);
     }
 }
 
@@ -2549,7 +2757,13 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
  * and list_ass_slice). `P` is the function prefix, `L` the list type, `CT` the item type, `RET` / `REL` retain and
  * release an item (nothing for a list of numbers), `RESIZE` the list's resize. The list is left whole (its length and
  * every slot) before any removed item is released, CPython's order (the S2 review, S3). */
-#define TPA__DEF_LIST_SPLICE(P, L, CT, RET, REL, RESIZE)                                           \
+#define TPA__NO_DOWN(l) 0
+#if defined(TPA_DEL_SLICE_UP)
+#define TPA__SLICE_DOWN_OK 0                    /* tests only: the mutant that releases a contiguous slice upward */
+#else
+#define TPA__SLICE_DOWN_OK 1
+#endif
+#define TPA__DEF_LIST_SPLICE(P, L, CT, RET, REL, RESIZE, DOWN)                                    \
     static TPA_UNUSED int P##delitem(L *l, int64_t i)                                             \
     {                                                                                             \
         int64_t slot, n = l->len;                                                                 \
@@ -2569,6 +2783,7 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
     {                                                                                             \
         int64_t first, by, n, k, w, len = l->len;                                                 \
         CT *gone;                                                                                 \
+        int contig = (!(has & TPA_SLICE_STEP) || step == 1) && TPA__SLICE_DOWN_OK;                 \
         if (tpa__slice(len, start, stop, step, has, &first, &by, &n)) {                           \
             return -1;                                                                            \
         }                                                                                         \
@@ -2592,8 +2807,15 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
         if (RESIZE(l, len - n)) {                                                                 \
             l->len = len - n;                                                                     \
         }                                                                                         \
-        for (k = 0; k < n; k++) {                                                                 \
-            REL(gone[k]);                                                                         \
+        if (DOWN(l) && contig) {        /* list_ass_slice: a contiguous run goes highest first */  \
+            for (k = n - 1; k >= 0; k--) {                                                        \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
+        }                                                                                         \
+        else {                                                                                    \
+            for (k = 0; k < n; k++) {                                                             \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
         }                                                                                         \
         free(gone);                                                                               \
         return 0;                                                                                 \
@@ -2659,8 +2881,15 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
                 l->d[first + k * by] = items[k];                                                  \
             }                                                                                     \
         }                                                                                         \
-        for (k = 0; k < n; k++) {                                                                 \
-            REL(gone[k]);                                                                         \
+        if (DOWN(l) && by == 1 && TPA__SLICE_DOWN_OK) {                                           \
+            for (k = n - 1; k >= 0; k--) {                                                        \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
+        }                                                                                         \
+        else {                                                                                    \
+            for (k = 0; k < n; k++) {                                                             \
+                REL(gone[k]);                                                                     \
+            }                                                                                     \
         }                                                                                         \
         free(items);                                                                              \
         free(gone);                                                                               \
@@ -2668,10 +2897,10 @@ TPA__DEF_LIST_MAKE(i64, int64_t)
     }
 #define TPA__NO_OWN(x) ((void)(x))
 #if defined(TPA_GROW_F64)
-TPA__DEF_LIST_SPLICE(tpa_f64_, tpa_f64_list, double, TPA__NO_OWN, TPA__NO_OWN, tpa_f64__resize)
+TPA__DEF_LIST_SPLICE(tpa_f64_, tpa_f64_list, double, TPA__NO_OWN, TPA__NO_OWN, tpa_f64__resize, TPA__NO_DOWN)
 #endif
 #if defined(TPA_GROW_I64)
-TPA__DEF_LIST_SPLICE(tpa_i64_, tpa_i64_list, int64_t, TPA__NO_OWN, TPA__NO_OWN, tpa_i64__resize)
+TPA__DEF_LIST_SPLICE(tpa_i64_, tpa_i64_list, int64_t, TPA__NO_OWN, TPA__NO_OWN, tpa_i64__resize, TPA__NO_DOWN)
 #endif
 
 /* Tier S2a: a list of instances of one compiled class (`list[C]`, ir OBJ_LIST): owned references in a block that
@@ -2690,7 +2919,15 @@ struct tpa_obj_list {
     tpa_obj_fn rel;
     void (*free_self)(tpa_obj_list *l);     /* frees the list object once its items are gone: plain, or (a list of a
                                              * cyclic-capable class, tp_aot_gc.h) untracked first */
+    int down;                               /* PR-D1c (6.3.4): the items are instances of a class with a finalizer; they are
+                                             * released from the highest index down, as CPython releases a list's items */
 };
+
+#if defined(TPA_DEL_LIST_UP)
+#define TPA_OBJ_LIST_DOWN(l) ((void)(l), 0)             /* tests only: the mutant that releases a list upward */
+#else
+#define TPA_OBJ_LIST_DOWN(l) ((l)->down)
+#endif
 
 static void tpa_obj_list__free_plain(tpa_obj_list *l)
 {
@@ -2785,15 +3022,25 @@ static TPA_UNUSED void tpa_obj_list_release(tpa_obj_list *l)
         int64_t i, n = l->len;
         void **d = l->d;
         tpa_obj_fn rel = l->rel;                /* (read before the list object is freed) */
+        int down = TPA_OBJ_LIST_DOWN(l);
         l->d = NULL;
         l->len = 0;
         /* The order is not what keeps this safe: nothing reaches a list whose count is 0, and a release runs no
          * user code. Its effect is that a tracked list leaves the collector's list, and its block is freed, before
          * the item releases below cascade (they may free other tracked objects and their lists). */
         l->free_self(l);
-        for (i = 0; i < n; i++) {
-            if (d[i] != NULL) {
-                rel(d[i]);
+        if (down) {                             /* PR-D1c: a list of finalizable instances, highest index first */
+            for (i = n - 1; i >= 0; i--) {
+                if (d[i] != NULL) {
+                    rel(d[i]);
+                }
+            }
+        }
+        else {
+            for (i = 0; i < n; i++) {
+                if (d[i] != NULL) {
+                    rel(d[i]);
+                }
             }
         }
         free(d);
@@ -2907,11 +3154,19 @@ static TPA_UNUSED void tpa_obj_list_clear(tpa_obj_list *l)
 {
     int64_t i, n = l->len;
     void **d = l->d;
+    int down = TPA_OBJ_LIST_DOWN(l);
     l->d = NULL;
     l->len = 0;
     l->cap = 0;
-    for (i = 0; i < n; i++) {
-        l->rel(d[i]);
+    if (down) {                                 /* PR-D1c: list_clear releases from the highest index down */
+        for (i = n - 1; i >= 0; i--) {
+            l->rel(d[i]);
+        }
+    }
+    else {
+        for (i = 0; i < n; i++) {
+            l->rel(d[i]);
+        }
     }
     free(d);
 }
@@ -3005,7 +3260,7 @@ static TPA_UNUSED int tpa_obj_list_remove(tpa_obj_list *l, const void *v)
 
 #define TPA__OBJ_RET(x) l->ret(x)
 #define TPA__OBJ_REL(x) l->rel(x)
-TPA__DEF_LIST_SPLICE(tpa_obj_list_, tpa_obj_list, void *, TPA__OBJ_RET, TPA__OBJ_REL, tpa_obj_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_obj_list_, tpa_obj_list, void *, TPA__OBJ_RET, TPA__OBJ_REL, tpa_obj_list__resize, TPA_OBJ_LIST_DOWN)
 
 /* Tier S2a: the outcome of a list comparison (Objects/listobject.c list_richcompare) once the first differing pair,
  * or the lengths, give `c` (<0, 0, >0); `op` 0..5 is == != < <= > >=. */
@@ -3770,6 +4025,398 @@ static inline void tpa_trash_leave(void)
         tpa_trash__drain(t);
     }
 }
+
+/* PR-D1a (#443, docs/design/typedpython-aot.md 6.3.4): the release of a class in DelSet (a class with `__del__`, and
+ * every class that holds one). CPython calls `__del__` when the count reaches zero, then releases the fields in the order
+ * they were first stored in `__init__`, then frees the memory; a field that holds the last reference to another such
+ * object runs that object's `__del__` nested inside. The order is observable, so nothing is deferred (no trash
+ * limit): `tpa_del_drop` replays the nested order with an explicit work stack on the heap (frame: object, its class
+ * record, the next field index), in constant C stack. A `__del__` that itself drops objects starts its own drain.
+ *
+ * The class record `tpa_del_vt`: `run` calls `__del__` (NULL when the class has none), `field(obj, i, &vt)` releases
+ * field `i` and returns the object of a class-typed field whose count reached zero (with its record), n is the
+ * number of fields to release. */
+typedef struct tpa_del_vt tpa_del_vt;
+struct tpa_del_vt {
+    void (*run)(void *obj);
+    void *(*field)(void *obj, unsigned i, const tpa_del_vt **cvt);
+    unsigned n;
+};
+
+static void tpa_obj_list_release_v(void *p) TPA_UNUSED;
+static void tpa_obj_list_release_v(void *p) { tpa_obj_list_release((tpa_obj_list *)p); }     /* PR-D1c: a frame group item */
+
+typedef struct tpa_del_frame {
+    void *obj;
+    const tpa_del_vt *vt;
+    unsigned i;
+    unsigned started;
+} tpa_del_frame;
+
+#if defined(TPA_DEL_STATS)
+static int64_t tpa_del_stat_new, tpa_del_stat_del;      /* tests only: constructions and finalizers run */
+static void tpa_del__report(void)
+{
+    fflush(stdout);
+    fprintf(stderr, "tpa_del: new=%lld freed=%lld\n", (long long)tpa_del_stat_new, (long long)tpa_del_stat_del);
+    fflush(stderr);
+}
+static int tpa_del_registered;
+#define TPA_DEL_NEW() do { if (!tpa_del_registered) { tpa_del_registered = 1; atexit(tpa_del__report); } tpa_del_stat_new++; } while (0)
+#define TPA_DEL_FREED() (tpa_del_stat_del++)
+#else
+#define TPA_DEL_NEW() ((void)0)
+#define TPA_DEL_FREED() ((void)0)
+#endif
+
+#if defined(TPA_DEL_DEFER)
+static struct { void *obj; const tpa_del_vt *vt; } tpa_del_parked[1 << 16];
+static size_t tpa_del_nparked, tpa_del_depth;
+static void tpa_del_drop_real(void *obj, const tpa_del_vt *vt);
+static void tpa_del_park(void *obj, const tpa_del_vt *vt)
+{
+    tpa_del_parked[tpa_del_nparked].obj = obj;
+    tpa_del_parked[tpa_del_nparked].vt = vt;
+    tpa_del_nparked++;
+}
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt) TPA_UNUSED;
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
+{
+    tpa_del_depth++;
+    tpa_del_drop_real(obj, vt);
+    if (--tpa_del_depth == 0) {
+        while (tpa_del_nparked > 0) {
+            tpa_del_nparked--;
+            tpa_del_depth++;
+            tpa_del_drop_real(tpa_del_parked[tpa_del_nparked].obj, tpa_del_parked[tpa_del_nparked].vt);
+            tpa_del_depth--;
+        }
+    }
+}
+static void tpa_del_drop_real(void *obj, const tpa_del_vt *vt)
+#else
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt) TPA_UNUSED;
+static void tpa_del_drop(void *obj, const tpa_del_vt *vt)
+#endif
+{
+    tpa_del_frame small[8];
+    tpa_del_frame *stk = small;
+    size_t len = 0, cap = sizeof small / sizeof small[0];
+    stk[len].obj = obj;
+    stk[len].vt = vt;
+    stk[len].i = 0;
+    stk[len].started = 0;
+    len = 1;
+    while (len > 0) {
+        tpa_del_frame *f = &stk[len - 1];
+        if (!f->started) {
+            f->started = 1;
+            if (f->vt->run != NULL) {
+                f->vt->run(f->obj);
+            }
+        }
+        if (f->i < f->vt->n) {
+            const tpa_del_vt *cvt = NULL;
+            void *child = f->vt->field(f->obj, f->i++, &cvt);
+            if (child != NULL) {
+#if defined(TPA_DEL_DEFER)
+                /* tests only (-DTPA_DEL_DEFER=n): the mutant that CPython's trashcan resembles: past depth n a child is parked
+                 * and released after the current drain, which changes the order of `__del__` calls in a branching structure */
+                if (len >= (size_t)TPA_DEL_DEFER) {
+                    tpa_del_park(child, cvt);
+                    continue;
+                }
+#endif
+                if (len == cap) {
+                    size_t ncap = cap * 2;
+                    tpa_del_frame *grown = (tpa_del_frame *)malloc(ncap * sizeof *grown);
+                    if (grown == NULL) {
+                        fprintf(stderr, "MemoryError\n");
+                        abort();
+                    }
+                    memcpy(grown, stk, len * sizeof *grown);
+                    if (stk != small) {
+                        free(stk);
+                    }
+                    stk = grown;
+                    cap = ncap;
+                }
+                stk[len].obj = child;
+                stk[len].vt = cvt;
+                stk[len].i = 0;
+                stk[len].started = 0;
+                len++;
+            }
+            continue;
+        }
+        free(f->obj);
+        len--;
+    }
+    if (stk != small) {
+        free(stk);
+    }
+}
+
+/* Around a `__del__` call: the pending exception (if a release happens during an unwind) is saved and put back, and an
+ * exception that leaves `__del__` is not propagated (CPython prints it as ignored and goes on). Rule (A) of the design: the
+ * runtime writes the last line CPython writes, `Class: message`, to standard error, without flushing standard output. */
+typedef struct { int pending; tpa_exc_t saved; } tpa_del_ctx;
+
+static inline void tpa_del_enter(tpa_del_ctx *c) TPA_UNUSED;
+static inline void tpa_del_enter(tpa_del_ctx *c)
+{
+    c->pending = tpa_exc.kind != 0;
+    if (c->pending) {
+        c->saved = tpa_exc;
+        memset(&tpa_exc, 0, sizeof tpa_exc);
+    }
+}
+
+static inline void tpa_del_report_ignored(void) TPA_UNUSED;
+static inline void tpa_del_report_ignored(void)
+{
+    if (tpa_exc.text != NULL) {
+        tpa_exc_text_write(tpa_exc.text);
+    }
+    else if (tpa_exc.msg[0] != '\0') {
+        fprintf(stderr, "%s: %s\n", tpa_exc_name(tpa_exc.kind), tpa_exc.msg);
+    }
+    else {
+        fprintf(stderr, "%s\n", tpa_exc_name(tpa_exc.kind));
+    }
+    fflush(stderr);
+}
+
+static inline void tpa_del_leave(tpa_del_ctx *c, int status) TPA_UNUSED;
+static inline void tpa_del_leave(tpa_del_ctx *c, int status)
+{
+    if (status != 0) {
+        tpa_del_report_ignored();
+        tpa_exc_clear();
+    }
+    if (c->pending) {
+        tpa_exc = c->saved;
+    }
+}
+
+static inline void tpa_del_resurrected(void) TPA_UNUSED;
+static inline void tpa_del_resurrected(void)
+{
+    fprintf(stderr, "internal error: an object outlived its __del__ (the resurrection proof failed)\n");
+    abort();
+}
+
+/* PR-D1b (#443, design 6.3.4 rule 7): a frame an exception passes through stays alive, with its slots as they were, until the
+ * exception dies. A function that fails and holds instances of a class in DelSet moves them (in release order: the last slot
+ * first, the parameters last) into a frame group on the pending exception's keep record instead of releasing them. A keep
+ * record frees its groups deepest first, then its cause, then its context (`BaseException_clear`: traceback, cause, context),
+ * and the exception that was being handled when it was raised is its context. A group is shared by the exceptions whose
+ * tracebacks hold the frame (a frame that caught one exception and fails with the next is in both chains) and is released
+ * by the last holder. */
+typedef struct tpa_fitem { void *obj; void (*rel)(void *); } tpa_fitem;
+typedef struct tpa_fgroup {
+    int rc;
+    unsigned n, cap;
+    tpa_fitem *it;
+} tpa_fgroup;
+
+typedef struct tpa_keep {
+    int rc;
+    tpa_fgroup **g;
+    unsigned n, cap;
+    struct tpa_keep *cause, *ctx;
+} tpa_keep;
+
+static tpa_fgroup *tpa_fgroup_new(void) TPA_UNUSED;
+static tpa_fgroup *tpa_fgroup_new(void)
+{
+    tpa_fgroup *g = (tpa_fgroup *)calloc(1, sizeof *g);
+    if (g == NULL) {
+        fprintf(stderr, "MemoryError\n");
+        abort();
+    }
+    g->rc = 1;
+    return g;
+}
+
+static void tpa_fgroup_add(tpa_fgroup *g, void *obj, void (*rel)(void *)) TPA_UNUSED;
+static void tpa_fgroup_add(tpa_fgroup *g, void *obj, void (*rel)(void *))
+{
+    if (g->n == g->cap) {
+        unsigned cap = g->cap != 0 ? g->cap * 2 : 4;
+        void *grown = realloc(g->it, cap * sizeof *g->it);
+        if (grown == NULL) {
+            fprintf(stderr, "MemoryError\n");
+            abort();
+        }
+        g->it = (tpa_fitem *)grown;
+        g->cap = cap;
+    }
+    g->it[g->n].obj = obj;
+    g->it[g->n].rel = rel;
+    g->n++;
+}
+
+static void tpa_fgroup_release(tpa_fgroup *g) TPA_UNUSED;
+static void tpa_fgroup_release(tpa_fgroup *g)
+{
+    unsigned i;
+    if (g == NULL || --g->rc > 0) {
+        return;
+    }
+    for (i = 0; i < g->n; i++) {
+        void *o = g->it[i].obj;
+        g->it[i].obj = NULL;
+        g->it[i].rel(o);
+    }
+    free(g->it);
+    free(g);
+}
+
+static tpa_keep *tpa_keep_new(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_new(void)
+{
+    tpa_keep *k = (tpa_keep *)calloc(1, sizeof *k);
+    if (k == NULL) {
+        fprintf(stderr, "MemoryError\n");
+        abort();
+    }
+    k->rc = 1;
+    return k;
+}
+
+static void tpa_keep_free(tpa_keep *k)
+{
+    unsigned i;
+    if (k == NULL || --k->rc > 0) {
+        return;
+    }
+    for (i = 0; i < k->n; i++) {
+        tpa_fgroup *g = k->g[i];
+        k->g[i] = NULL;
+        tpa_fgroup_release(g);
+    }
+    free(k->g);
+    {
+        tpa_keep *cause = k->cause, *ctx = k->ctx;
+        k->cause = k->ctx = NULL;
+        tpa_keep_free(cause);
+        tpa_keep_free(ctx);
+    }
+    free(k);
+}
+
+static void tpa_keep_add_group(tpa_keep *k, tpa_fgroup *g) TPA_UNUSED;
+static void tpa_keep_add_group(tpa_keep *k, tpa_fgroup *g)
+{
+    if (k->n == k->cap) {
+        unsigned cap = k->cap != 0 ? k->cap * 2 : 4;
+        void *grown = realloc(k->g, cap * sizeof *k->g);
+        if (grown == NULL) {
+            fprintf(stderr, "MemoryError\n");
+            abort();
+        }
+        k->g = (tpa_fgroup **)grown;
+        k->cap = cap;
+    }
+    g->rc++;
+    k->g[k->n++] = g;
+}
+
+/* The pending exception's keep record (made on first use); it takes the exception being handled as its context. */
+static tpa_keep *tpa_keep_pending(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_pending(void)
+{
+    if (tpa_exc.keep == NULL) {
+        tpa_exc.keep = tpa_keep_new();
+        if (tpa_handled != NULL) {
+            tpa_handled->rc++;
+            tpa_exc.keep->ctx = tpa_handled;
+        }
+    }
+    return tpa_exc.keep;
+}
+
+/* A failing function hands its frame over: the group joins the pending exception's traceback. */
+static void tpa_keep_frame(tpa_fgroup *g) TPA_UNUSED;
+static void tpa_keep_frame(tpa_fgroup *g)
+{
+    tpa_keep_add_group(tpa_keep_pending(), g);
+    tpa_fgroup_release(g);                      /* the failing frame's own reference */
+}
+
+/* A handler (or a `finally` block that passes an exception) takes the pending exception's keep record out of the record:
+ * the exception lives until the handler ends. The handled exception of the enclosing handler becomes its context. */
+static tpa_keep *tpa_keep_take(void) TPA_UNUSED;
+static tpa_keep *tpa_keep_take(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    tpa_exc.keep = NULL;
+    if (k == NULL) {
+        k = tpa_keep_new();                     /* nothing was kept, but the exception still has a context */
+    }
+    if (k->ctx == NULL && tpa_handled != NULL && tpa_handled != k) {
+        tpa_handled->rc++;
+        k->ctx = tpa_handled;
+    }
+    return k;
+}
+
+/* A bare `raise` (or `raise e`) puts the exception's keep record back as the pending exception's. */
+static void tpa_keep_put(tpa_keep *k) TPA_UNUSED;
+static void tpa_keep_put(tpa_keep *k)
+{
+    if (tpa_exc.keep != NULL && tpa_exc.keep != k) {
+        tpa_keep *old = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(old);
+    }
+    tpa_exc.keep = k;
+}
+
+/* Leave a handler by a failure: a new exception is pending; it takes the handled exception as its context when it has
+ * none, and the handler's own reference is given up (the exception lives as long as the new one does). */
+static void tpa_keep_leave_failing(tpa_keep *k) TPA_UNUSED;
+static void tpa_keep_leave_failing(tpa_keep *k)
+{
+    if (k == NULL) {
+        return;
+    }
+    if (tpa_exc.keep != k) {
+        tpa_keep *p = tpa_keep_pending();
+        if (p->ctx == NULL) {
+            k->rc++;
+            p->ctx = k;
+        }
+    }
+    tpa_keep_free(k);
+}
+
+/* The exit of an uncaught exception: the context chain is released first (measured, CPython 3.15), then the traceback. */
+static void tpa_keep_free_uncaught(void) TPA_UNUSED;
+static void tpa_keep_free_uncaught(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    if (k != NULL) {
+        tpa_keep *ctx = k->ctx;
+        k->ctx = NULL;
+        tpa_keep_free(ctx);
+    }
+}
+
+#if defined(TPA_LIBRARY)
+/* PR-D1d (#443, design 6.3.4): an exported call that fails hands the exception to a caller that holds no traceback, so the
+ * frames the exception kept die before the call returns (in CPython the caller's handler ends with them; their `__del__`
+ * runs on the calling thread, inside the downcall). The record's class and message stay for `last_error`: a `__del__` that
+ * runs here saves and restores them, and an error that leaves it goes to standard error (rule (A)). */
+static void tpa_lib_drop_keep(void) TPA_UNUSED;
+static void tpa_lib_drop_keep(void)
+{
+    tpa_keep *k = tpa_exc.keep;
+    tpa_exc.keep = NULL;
+    tpa_keep_free(k);
+}
+#endif
 
 /* The objects of a region of one type: `TPA_REGION_FOREACH(T, obj, region) { ... }` runs the statement for every
  * object the region holds, in allocation order inside a chunk (the chunks newest first). The generated

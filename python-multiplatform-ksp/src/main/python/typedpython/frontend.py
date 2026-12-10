@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -457,15 +457,18 @@ class _Signature:
 AOT_ENTRY = "__tp_main"      # the IR name of the `if __name__ == "__main__":` block in AOT mode
 
 
-def lower(path: Path, *, aot: bool = False) -> ir.Module:
+def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
     """The IR of the module at `path`. `aot=True` is the AOT mode (module docstring, `verify.verify(m,
-    aot=True)` is its verifier); it is off by default and nothing differs from the default mode then."""
+    aot=True)` is its verifier); it is off by default and nothing differs from the default mode then.
+    `tuple_shared` (AOT tier T1c): `(function, name) -> bool`, may a list of tuples be shared between threads (None
+    in a program without threads); the tuple pass writes one lock around every operation on such a list."""
     path = Path(path).resolve()
     source = path.read_text()
     if aot:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
@@ -487,6 +490,7 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
     skipped: dict[str, str] = {}
     early_kinds: dict[str, dict[str, list[tuple[int, str]]]] | None = None
     tuple_problems: dict[str, str] = {}
+    tuple_groups: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = {}
     if aot:
         # tier S2a: every function's locals typed on the source as written, then each fixed-shape tuple split into
         # one local per element on the AST the lowering reads (typedpython/tuples.py, design 4.3.2 "Tuples")
@@ -526,7 +530,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         loop_problems.update(loops.row_loops(every, rewritten.kinds))   # ... and `for row in m` of a list of lists
         # ... and a range object held in a name is its bounds (typedpython/ranges.py), after the loops that read it
         rewritten.kinds, range_problems = ranges.rewrite(every, rewritten.kinds)
-        split = tuples.split(tree, rewritten.kinds)
+        split = tuples.split(tree, rewritten.kinds, shared=tuple_shared)
+        tuple_groups = split.groups
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
                                                     **rewritten.problems, **vartuple_problems}
     class_decls, class_skips = _classes(tree, source, info, aot)
@@ -605,7 +610,8 @@ def lower(path: Path, *, aot: bool = False) -> ir.Module:
         if (f.name in marked or f.name in fastmath_marked) else f
         for f in functions
     ]
-    return ir.Module(path.stem, tuple(functions), skipped, tuple(class_decls.values()))
+    return ir.Module(path.stem, tuple(functions), skipped, tuple(class_decls.values()),
+                     tuple_groups={q: g for q, g in tuple_groups.items() if g})
 
 
 # --- AOT mode: the entry block and the module constants ---------------------------------------------
@@ -1185,6 +1191,8 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.DICT, kinds=dk)         # tier S2b: a dict or a set (acyclic)
     if (dk := _dict_list_kinds(kind)) is not None:
         return ir.FieldDecl(fname, Type.DICT_LIST, kinds=dk)    # tier S2b: a list of dicts (acyclic)
+    if (ll := LIST_LIST_KINDS.get(kind.strip("'\"").replace(" ", "").replace("|None", " | None"))) is not None:
+        return ir.FieldDecl(fname, ll)                  # #443 T1c: a list of lists (acyclic: its rows hold no object)
     if kind in SCALAR_KIND:
         return ir.FieldDecl(fname, SCALAR_KIND[kind])
     if kind.strip("'\"") == "str":
@@ -1304,7 +1312,7 @@ def _class_decl(
         field_decls = tuple(decls_list)
     exc_id = getattr(node, "tp_exc_id", None)             # tier S3d: set by aotexc.desugar
     return ir.ClassDecl(name, fields, init is not None and _trivial_init(init, fields), has_del, field_decls,
-                        exc_id is not None, exc_id or 0)
+                        exc_id is not None, exc_id or 0, getattr(node, "tp_native", ""))
 
 
 def _assigned_attributes(n: ast.AST) -> list[ast.Attribute]:
@@ -1366,6 +1374,12 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
     return "|".join(parts) if changed else kind
 
 
+_THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
+                   "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
+                   "LockType": "_tp_Lock", "_thread.LockType": "_tp_Lock",      # (the spelling before Python 3.13)
+                   "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
+
+
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:
     """`C`, `C | None`, `None | C`, `Optional[C]`, `"C | None"` (an annotation spelled by
     `_annotation_kind`) -> (C, optional) for a compiled class C, else None."""
@@ -1376,6 +1390,8 @@ def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] |
             kind, optional = kind[len(prefix):-1], True
     parts = [p.strip("'\"") for p in kind.split("|")]
     named = [p for p in parts if p != "None"]
+    if len(named) == 1 and named[0] not in classes and _THREAD_SPELLED.get(named[0]) in classes:
+        named = [_THREAD_SPELLED[named[0]]]         # tier T1a: how the type checker spells `threading.Thread` / `Lock`
     if len(named) != 1 or named[0] not in classes:
         return None
     return named[0], optional or len(named) != len(parts)
@@ -1419,6 +1435,14 @@ def _targets(
     return found
 
 
+def _del_shape(fn: ast.FunctionDef) -> bool:
+    """tier D1 (#443): `def __del__(self) -> None:` exactly (one positional parameter, no default, no decorator)."""
+    a = fn.args
+    return (fn.name == "__del__" and len(a.args) == 1 and not a.posonlyargs and not a.kwonlyargs and a.vararg is None
+            and a.kwarg is None and not a.defaults and not fn.decorator_list
+            and isinstance(fn.returns, ast.Constant) and fn.returns.value is None)
+
+
 def _method_targets(
     tree: ast.Module, info: _ModuleInfo, aot: bool = False,
 ) -> list[tuple[str, ast.FunctionDef, str | None]]:
@@ -1447,7 +1471,8 @@ def _method_targets(
             if st.decorator_list:
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
-            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None)):
+            elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None
+                                                            or _del_shape(st))):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:
@@ -2269,6 +2294,9 @@ class _Lowerer:
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == aotexc.SETARGS:
                 return self.aot_setargs(node.value)                     # tier S3d: BaseException.__init__(self, *args)
+            if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id in tuples.LOCK_MARKERS:
+                return self.tuple_lock_stmt(node.value)                 # tier T1c: the marker tuples.py wrote
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
                     and node.value.func.id == comprehensions.KEYSORT:
                 return self.keyed_sort_stmt(node.value)                 # tier S2c: the marker comprehensions.py wrote
@@ -3915,7 +3943,7 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST):
+        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST, *ir.LIST_LISTS):
             return None
         held = self.temp(fg)
         if fg.type is Type.OBJ_LIST:
@@ -4023,9 +4051,20 @@ class _Lowerer:
                 self.hoist_ok = False
                 out += self.take() + [ir.DictDelete(d, key)]
                 continue
+            if isinstance(t, ast.Name) and self.is_local(t.id) and t.id in self.params or (
+                    isinstance(t, ast.Name) and t.id in self.bindings):
+                # tier D1 (#443): `del x` of a local that holds a class instance: the name is emptied, then its value released.
+                # Lowered as an assignment of None that the emitter reads as an unbind (the name must not be read again:
+                # the emitter checks every later read of it in the function)
+                cls, _ = self.cls_of_name(t.id)
+                if cls is None:
+                    raise Skip(node.lineno, f"`del {t.id}` is outside the AOT mode (only a name that holds an instance of "
+                                            "a compiled class)")
+                out.append(ir.Assign(t.id, ir.Const(Type.OBJ, None), unbind=True))
+                continue
             if not (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and self.is_list_name(t.value.id)):
                 raise Skip(node.lineno, f"`del {_src(t)}` is outside the AOT mode (only `del a[i]` and `del a[i:j]` of "
-                                        "a list)")
+                                        "a list, and `del x` of a name that holds an instance)")
             array = t.value.id
             self.hoist_ok = False
             self.list_effect(array)
@@ -4175,6 +4214,15 @@ class _Lowerer:
         self.hoist_ok = False
         self.list_effect(array)
         return self.take() + [ir.ListSort(array, reverse)]
+
+    def tuple_lock_stmt(self, node: ast.Call) -> list[ir.Stmt]:
+        """`TLOCK(a0, a1, ...)` / `TUNLOCK(...)` around an operation on lists of tuples another thread may reach, or
+        `OLOCK(o)` / `OUNLOCK(o)` around the element fields of a list of tuples field (tier T1c, tuples.py)."""
+        name = node.func.id                                                 # type: ignore[attr-defined]
+        assert node.args and all(isinstance(a, ast.Name) for a in node.args)
+        names = tuple(a.id for a in node.args)                              # type: ignore[attr-defined]
+        return [ir.TupleLock(names, obj=name in (tuples.OLOCK, tuples.OUNLOCK),
+                             acquire=name in (tuples.TLOCK, tuples.OLOCK), other_path=name == tuples.TUNLOCK_ELSE)]
 
     def keyed_sort_stmt(self, node: ast.Call) -> list[ir.Stmt]:
         """`KEYSORT(keys, reverse, a0, a1, ...)` (tier S2c, comprehensions.py): the keys computed, the lists `a0`, ...
@@ -4540,6 +4588,10 @@ class _Lowerer:
             elif fd is not None and fd.type is Type.DICT_LIST:             # tier S2b: a list of dicts
                 assert fd.kinds is not None
                 value = self.dict_list_value(value_node, fd.kinds, f"field `{cls}.{target.attr}`")
+            elif fd is not None and fd.type in STR_LISTS and isinstance(value_node, ast.List) and not value_node.elts:
+                value = ir.StrListDisplay(fd.type, ())                      # #443 T1c: `self.names = []`
+            elif fd is not None and fd.type in ir.LIST_LISTS:              # #443 T1c: a list of lists
+                value = self.list_list_value(value_node, fd.type, f"field `{cls}.{target.attr}`")
             elif fd is not None and fd.type is Type.DICT:                  # tier S2b: dicts are invariant
                 assert fd.kinds is not None
                 value = self.dict_coerce(self.dict_operand(value_node, fd.kinds), fd.kinds, value_node,

@@ -1089,12 +1089,21 @@ static TPA_UNUSED int tpa_raise_exit(int status)
 
 static TPA_UNUSED void tpa_exit_pending(void)
 {
+    int status;
     if (tpa_exc.argk == 6 && tpa_exc.text != NULL) {
         tpa_str__write(tpa_exc.text, stderr, 0);
         fputc('\n', stderr);
-        tpa_exit_status(1);
+        status = 1;
     }
-    tpa_exit_status(atoi(tpa_exc.msg));
+    else {
+        status = atoi(tpa_exc.msg);
+    }
+    {                                   /* PR-D1b: the frames SystemExit kept are released (their `__del__` runs) first */
+        tpa_keep *k = tpa_exc.keep;
+        tpa_exc.keep = NULL;
+        tpa_keep_free(k);
+    }
+    tpa_exit_status(status);
 }
 #endif
 
@@ -1157,6 +1166,11 @@ static inline void tpa_str_list__lock(const tpa_str_list *l)
 {
     tpa_int_list_lock_t *f = &((tpa_str_list *)l)->lock;      /* the lock is not part of the list's value */
     unsigned spins = 0;
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {                 /* T1c: the generated code holds it around the whole operation */
+        return;
+    }
+#endif
     while (!TPA_INT_LIST__LOCK_TRY(f)) {
         TPA_INT_LIST__RELAX();
         if (++spins >= 64u) {
@@ -1168,6 +1182,11 @@ static inline void tpa_str_list__lock(const tpa_str_list *l)
 
 static inline void tpa_str_list__unlock(const tpa_str_list *l)
 {
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {
+        return;
+    }
+#endif
     TPA_INT_LIST__LOCK_CLEAR(&((tpa_str_list *)l)->lock);
 }
 
@@ -1521,7 +1540,7 @@ static TPA_UNUSED int tpa_str_list_pop(tpa_str_list *l, int has_index, int64_t i
 
 #define TPA__STR_RET(x) tpa_str_retain(x)
 #define TPA__STR_REL(x) tpa_str_release(x)
-TPA__DEF_LIST_SPLICE(tpa_str_list__sp_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_str_list__sp_, tpa_str_list, tpa_str *, TPA__STR_RET, TPA__STR_REL, tpa_str_list__resize, TPA__NO_DOWN)
 #define tpa_str_list_delitem tpa_str_list__sp_delitem
 #define tpa_str_list_delslice tpa_str_list__sp_delslice
 #if defined(TPA_THREADS)

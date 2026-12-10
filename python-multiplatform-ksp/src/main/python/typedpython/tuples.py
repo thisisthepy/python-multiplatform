@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from dataclasses import dataclass, field
 
 from typedpython.comprehensions import KEYSORT
@@ -72,6 +73,28 @@ ELEMENT_KINDS = ("int", "float", "bool", "str")
 LIST_ELEMENT_KINDS = ("int", "float", "bool", "str")    # (a list of tuples: one list per element)
 TUPLE_INDEX = "__tp_tuple_index"   # `t[i]`: TUPLE_INDEX(i, t__0, t__1, ...), lowered to ir.TupleIndex
 _SEQ = "__"                     # element locals are `<name>__<i>`
+# tier T1c (#443): the critical section around one operation on lists of tuples another thread may reach (all the element
+# lists of each list under ONE lock, the stripe of its first element list), and around the element fields of a list of
+# tuples field of an instance another thread may reach (the instance's lock). Written only in a program with threads, only
+# for a list or an instance the thread-escape analysis says may be shared; lowered to ir.TupleLock.
+TLOCK = "__tp_tlock"
+TUNLOCK = "__tp_tunlock"
+OLOCK = "__tp_olock"
+OUNLOCK = "__tp_ounlock"
+TUNLOCK_ELSE = "__tp_tunlock_else"     # the same section's unlock on the other path of an `if` (a `for` step that ends)
+LOCK_MARKERS = (TLOCK, TUNLOCK, OLOCK, OUNLOCK, TUNLOCK_ELSE)
+_TEMP_LIST = re.compile(r"_tp[tfr]\d+")    # the pass's own hidden lists: fresh copies and displays, never shared
+# builtins that change no list: a hoisted read may move over them (tier T1c)
+_QUIET_CALLS = frozenset({"len", "str", "repr", "abs", "int", "float", "bool", "ord", "chr", "min", "max", "round"})
+
+
+def _marker(fn: str, names: list[str]) -> ast.stmt:
+    return ast.Expr(value=ast.Call(func=_name(fn), args=[_name(n) for n in names], keywords=[]))
+
+
+def _is_marker(s: ast.stmt) -> bool:
+    return isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) \
+        and s.value.func.id in LOCK_MARKERS
 
 Kinds = dict[str, dict[str, list[tuple[int, str]]]]
 
@@ -149,6 +172,9 @@ def annotation_list_shape(ann: ast.expr | None) -> tuple[str, ...] | None:
 class Split:
     kinds: Kinds
     problems: dict[str, str] = field(default_factory=dict)      # IR function name -> skip reason ("line N: ...")
+    # tier T1c: function -> element list -> (the element lists of its list of tuples, may that list be shared); only in a
+    # program with threads
+    groups: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = field(default_factory=dict)
 
 
 class _Problem(Exception):
@@ -205,9 +231,11 @@ def _flat_annotation(shape: tuple[str, ...]) -> ast.expr:
     return ast.parse(f"tuple[{', '.join(kinds)}]", mode="eval").body
 
 
-def split(tree: ast.Module, kinds: Kinds) -> Split:
+def split(tree: ast.Module, kinds: Kinds, shared=None) -> Split:
     """Rewrite every function of `tree` in place (module functions and methods) and return the element locals' kinds
-    beside the others, and the functions this step cannot compile with the reason."""
+    beside the others, and the functions this step cannot compile with the reason. `shared` (tier T1c): `(function,
+    name) -> bool`, may the list of tuples (or the instance) `name` be reached by another thread; None in a program
+    without threads, whose rewrite does not change."""
     _CLASSES.clear()
     _CLASSES.update(c.name for c in tree.body if isinstance(c, ast.ClassDef))
     out = Split({q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()})
@@ -231,9 +259,14 @@ def split(tree: ast.Module, kinds: Kinds) -> Split:
             continue
         work = _Function(q, fn, top, out.kinds.setdefault(q, {}), params, returns, lparams, fields, methods, inits,
                          mreturns, lreturns, mlists, ilists, lfields)
+        work.shared_fn = shared
         original = copy.deepcopy(fn)
         try:
             work.run()
+            if shared is not None and work.lists:
+                out.groups[q] = {c: (tuple(work.elem(b, i) for i in range(len(_leaf_kinds(sh)))), work.is_shared(b))
+                                 for b, sh in work.lists.items() for c in
+                                 (work.elem(b, i) for i in range(len(_leaf_kinds(sh))))}
             if _nested(returns.get(q)):
                 fn.returns = _flat_annotation(returns[q])          # type: ignore[arg-type]
             if q in lreturns:
@@ -500,6 +533,108 @@ class _Function:
         self.pre: list[ast.stmt] = []                       # statements the current statement needs first
         self.quiet_pre: list[ast.stmt] = []                 # such statements whose move is unobservable (#443 S2)
         self.temp_n = 0
+        # tier T1c: a program with threads; a list of tuples another thread may reach is read and changed in critical
+        # sections (`locked`), and a whole item read inside an expression is read first, into temporaries (`lpre`)
+        self.shared_fn = None
+        self.lpre: list[ast.stmt] = []
+        self.header: tuple[set[int], set[int], bool, bool] = (set(), set(), False, False)
+
+    # -- tier T1c: lists of tuples another thread may reach
+
+    def is_shared(self, base: str) -> bool:
+        """May the list of tuples (or the instance) `base` of this function be reached by another thread?"""
+        if self.shared_fn is None or _TEMP_LIST.fullmatch(base):
+            return False
+        return bool(self.shared_fn(self.q, base))
+
+    def locked(self, stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """`stmts` (element list operations and nothing that runs program code) as one critical section of every shared
+        list of tuples they touch: `TLOCK(its element lists...)`, the statements, `TUNLOCK(...)`. Unchanged when none is
+        shared. Markers already inside are dropped (one section)."""
+        if self.shared_fn is None:
+            return stmts
+        body = [x for x in stmts if not _is_marker(x)]
+        cols = {self.elem(b, i): b for b, sh in self.lists.items() for i in range(len(_leaf_kinds(sh)))}
+        bases: list[str] = []
+        for st in body:
+            for n in ast.walk(st):
+                if not isinstance(n, ast.Name) or n.id not in cols:
+                    continue
+                if not isinstance(n.ctx, ast.Load) and not (isinstance(st, ast.AugAssign) and st.target is n):
+                    continue                    # (binding an element list to a name is no operation on the list)
+                b = cols[n.id]
+                if b not in bases and self.is_shared(b):
+                    bases.append(b)
+        if not bases:
+            return body
+        names = [self.elem(b, i) for b in bases for i in range(len(_leaf_kinds(self.lists[b])))]
+        return [_marker(TLOCK, names), *body, _marker(TUNLOCK, names)]
+
+    def olocked(self, obj: str, stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """The element field reads or stores of a list of tuples field of `obj` under the instance's lock, when shared."""
+        if not self.is_shared(obj):
+            return stmts
+        return [_marker(OLOCK, [obj]), *stmts, _marker(OUNLOCK, [obj])]
+
+    def scan_header(self, s: ast.stmt) -> None:
+        """Which nodes of the expressions `s` evaluates before its body run after a call of program code (a read of an
+        item moved before the statement must not pass such a call)."""
+        if isinstance(s, (ast.If, ast.While)):
+            roots: list[ast.AST] = [s.test]
+        elif isinstance(s, ast.For):
+            roots = [s.iter]
+        elif isinstance(s, (ast.Try, ast.FunctionDef, ast.ClassDef)):
+            roots = []
+        elif isinstance(s, ast.Assign):
+            roots = [s.value, *s.targets]
+        elif isinstance(s, ast.AnnAssign):
+            roots = [x for x in (s.value, s.target) if x is not None]
+        else:
+            roots = [s]
+        ids: set[int] = set()
+        after: set[int] = set()
+        state = {"call": False}
+
+        def visit(n: ast.AST) -> None:
+            ids.add(id(n))
+            if state["call"]:
+                after.add(id(n))
+            for c in ast.iter_child_nodes(n):
+                visit(c)
+            if isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and n.func.id in _QUIET_CALLS
+                                                and n.func.id not in self.locals):
+                state["call"] = True
+
+        for r in roots:
+            visit(r)
+        self.header = (ids, after, state["call"], isinstance(s, ast.While))
+
+    def hoist_read(self, name: str, k: ast.expr, node: ast.expr, line: int) -> list[ast.expr]:
+        """`name[k]`, an item of a shared list of tuples used inside an expression: its elements read in one critical
+        section before the statement (`lpre`), into temporaries."""
+        ids, after, called, in_while = self.header
+        if in_while or (id(node) in after if id(node) in ids else called):
+            raise _Problem(line, f"`{ast.unparse(node)}`: an item of the list of tuples `{name}`, which another thread may "
+                                 "change, is read whole before the statement runs; here a call comes first (or it is "
+                                 "a `while` condition), so bind the item to a name first (`t = "
+                                 f"{ast.unparse(node)}`)")
+        temps = [self.temp(kd, line) for kd in _leaf_kinds(self.lists[name])]
+        self.lpre += self.locked([ast.Assign(targets=[_name(t, ast.Store())],
+                                             value=ast.Subscript(value=c, slice=copy.deepcopy(k), ctx=ast.Load()))
+                                  for t, c in zip(temps, self.comps(name))])
+        return [_name(t) for t in temps]
+
+    def hoist_value(self, e: ast.expr, node: ast.expr, kind: str, line: int, before: list[ast.stmt] | None = None
+                    ) -> ast.expr:
+        """`e` (a comparison of lists of tuples) computed in one critical section before the statement."""
+        ids, after, called, in_while = self.header
+        if in_while or (id(node) in after if id(node) in ids else called):
+            raise _Problem(line, f"`{ast.unparse(node)}`: a list of tuples another thread may change is compared before "
+                                 "the statement runs; here a call comes first (or it is a `while` condition), so bind "
+                                 "the comparison to a name first")
+        r = self.temp(kind, line)
+        self.lpre += self.locked([*(before or []), ast.Assign(targets=[_name(r, ast.Store())], value=e)])
+        return _name(r)
 
     # -- which names are tuples
 
@@ -639,7 +774,12 @@ class _Function:
             if self.lists[e.value.id] != shape:
                 raise _Problem(line, f"`{ast.unparse(e)}` is not a `tuple[{', '.join(shape)}]` ({what})")
             k = self.index_temp(e.slice, line, out)
-            return [ast.Subscript(value=c, slice=copy.deepcopy(k), ctx=ast.Load()) for c in self.comps(e.value.id)]
+            reads = [ast.Subscript(value=c, slice=copy.deepcopy(k), ctx=ast.Load()) for c in self.comps(e.value.id)]
+            if self.is_shared(e.value.id):              # tier T1c: the item read whole, first
+                temps = [self.temp(kd, line) for kd in _leaf_kinds(shape)]
+                out += self.locked([ast.Assign(targets=[_name(t, ast.Store())], value=r) for t, r in zip(temps, reads)])
+                return [_name(t) for t in temps]
+            return reads
         els = _Exprs(self).tuple_elements(e)
         given = _Exprs(self).kinds(e)
         if els is None or len(els) != len(shape) or (given is not None and given != shape):
@@ -723,6 +863,10 @@ class _Function:
         out: list[ast.stmt] = []
         for s in body:
             saved, self.pre = self.pre, []
+            saved_l, self.lpre = self.lpre, []
+            saved_h = self.header
+            if self.shared_fn is not None:
+                self.scan_header(s)
             calls = [n for n in ast.walk(s) if isinstance(n, ast.Call) and not (
                 isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "len")) and not (
                 isinstance(n.func, ast.Attribute) and n.func.attr in ("index", "count", "remove")
@@ -737,7 +881,10 @@ class _Function:
                                              "searches or orders a list of tuples, which is done before the "
                                              "statement, so bind the call's value to a name first")
                 new = self.pre + new
+            if self.lpre:
+                new = self.lpre + new
             self.pre = saved
+            self.lpre, self.header = saved_l, saved_h
             for n in new:
                 ast.copy_location(n, s)
                 ast.fix_missing_locations(n)
@@ -870,7 +1017,7 @@ class _Function:
         if isinstance(s, ast.While):
             before = len(self.pre)
             s.test = self.expr(s.test)
-            if len(self.pre) != before:
+            if len(self.pre) != before or self.lpre:
                 raise _Problem(line, f"`while {ast.unparse(s.test)}`: the condition prints or searches a list of "
                                      "tuples, which is computed before a statement and so would be computed once; "
                                      "bind it to a name inside the loop")
@@ -1135,6 +1282,11 @@ class _Function:
             else:
                 vals.append(ast.Call(func=ast.Attribute(value=c, attr="pop", ctx=ast.Load()),
                                      args=[copy.deepcopy(k)] if k is not None else [], keywords=[]))
+        if self.is_shared(name):
+            # tier T1c: every element read (or popped) in one critical section, into temporaries
+            temps = [self.temp(kd, line) for kd in _leaf_kinds(self.lists[name])]
+            out += self.locked([ast.Assign(targets=[_name(t, ast.Store())], value=v) for t, v in zip(temps, vals)])
+            return out, [_name(t) for t in temps]
         if op == "pop" and len(vals) > 1:
             # (every pop is a value of its own: bind them in order, each element list loses its item together)
             temps = [self.temp(kd, line) for kd in _leaf_kinds(self.lists[name])]
@@ -1162,9 +1314,10 @@ class _Function:
         if src is None or self.lists.get(src) != shape:
             raise _Problem(line, f"`{ast.unparse(s)}`: the field `{target.attr}` is a `list[tuple[{', '.join(shape)}]]` "
                                  "and is given a list of tuples of that shape")
-        return out + [ast.Assign(targets=[ast.Attribute(value=_name(target.value.id), attr=f"{target.attr}{_SEQ}{i}",
-                                                        ctx=ast.Store())], value=_name(self.elem(src, i)))
-                      for i in range(len(_leaf_kinds(shape)))]
+        return out + self.olocked(target.value.id, [
+            ast.Assign(targets=[ast.Attribute(value=_name(target.value.id), attr=f"{target.attr}{_SEQ}{i}",
+                                              ctx=ast.Store())], value=_name(self.elem(src, i)))
+            for i in range(len(_leaf_kinds(shape)))])
 
     def hidden_list(self, value: ast.expr, shape: tuple[str, ...], line: int) -> str:
         """`value` bound to a new hidden list of tuples of `shape` before the statement (`pre`); its name."""
@@ -1200,6 +1353,7 @@ class _Function:
                     self.pre = saved
                     setattr(value, side, _name(made))       # type: ignore[arg-type]
         cols: list[ast.expr]
+        field_obj: str | None = None
         if isinstance(value, ast.List):
             rows = [self.values_once(e, shape, line, out, f"an item of the list `{name}`") for e in value.elts]
             cols = [ast.List(elts=[r[i] for r in rows], ctx=ast.Load()) for i in range(len(_leaf_kinds(shape)))]
@@ -1216,6 +1370,7 @@ class _Function:
                 raise _Problem(line, f"the field `{value.attr}` is a list of tuples of another shape than `{name}`")
             cols = [ast.Attribute(value=_name(value.value.id), attr=f"{value.attr}{_SEQ}{i}", ctx=ast.Load())
                     for i in range(len(_leaf_kinds(shape)))]
+            field_obj = value.value.id
         elif self.list_call(value) is not None:
             if self.list_call(value) != shape:
                 raise _Problem(line, f"`{ast.unparse(value)}` returns a list of tuples of another shape than `{name}`")
@@ -1252,7 +1407,8 @@ class _Function:
         for t, k in zip(targets, _leaf_kinds(shape)):        # (an annotated binding is not probed: its kinds are written here)
             if self.kind_of(t, line) is None:
                 self.kinds.setdefault(t, []).append((line, f"list[{k}]"))
-        return out + [ast.Assign(targets=[_name(t, ast.Store())], value=c) for t, c in zip(targets, cols)]
+        assigns: list[ast.stmt] = [ast.Assign(targets=[_name(t, ast.Store())], value=c) for t, c in zip(targets, cols)]
+        return out + (self.olocked(field_obj, assigns) if field_obj is not None else self.locked(assigns))
 
     def columns(self, e: ast.expr, shape: tuple[str, ...], line: int, out: list[ast.stmt],
                 name: str) -> list[ast.expr]:
@@ -1291,8 +1447,9 @@ class _Function:
                     raise _Problem(line, f"`{ast.unparse(s)}`: slice assignment to a list of tuples is not in this step")
                 vals = self.values_once(s.value, self.lists[name], line, out, f"stored into `{name}`")
                 k = self.index_temp(target.slice, line, out)
-                return out + [ast.Assign(targets=[ast.Subscript(value=c, slice=copy.deepcopy(k), ctx=ast.Store())],
-                                         value=v) for c, v in zip(self.comps(name), vals)]
+                return out + self.locked([ast.Assign(targets=[ast.Subscript(value=c, slice=copy.deepcopy(k),
+                                                                            ctx=ast.Store())], value=v)
+                                          for c, v in zip(self.comps(name), vals)])
             return None
         if isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name) and s.target.id in self.lists:
             name = s.target.id
@@ -1301,8 +1458,8 @@ class _Function:
                 raise _Problem(line, f"`{ast.unparse(s)}`: a list of tuples is extended in place by another list of "
                                      "tuples of its shape or a display of tuples (`+=`)")
             cols = self.columns(s.value, self.lists[name], line, out, name)
-            return out + [ast.AugAssign(target=_name(a.id, ast.Store()), op=ast.Add(), value=b)  # type: ignore[attr-defined]
-                          for a, b in zip(self.comps(name), cols)]
+            return out + self.locked([ast.AugAssign(target=_name(a.id, ast.Store()), op=ast.Add(), value=b)  # type: ignore[attr-defined]
+                                      for a, b in zip(self.comps(name), cols)])
         if isinstance(s, ast.Delete) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Subscript) \
                 and isinstance(s.targets[0].value, ast.Name) and s.targets[0].value.id in self.lists:
             t = s.targets[0]
@@ -1314,8 +1471,8 @@ class _Function:
             else:
                 k = self.index_temp(t.slice, line, out)
                 key = lambda: copy.deepcopy(k)                                   # noqa: E731
-            return out + [ast.Delete(targets=[ast.Subscript(value=c, slice=key(), ctx=ast.Del())])
-                          for c in self.comps(name)]
+            return out + self.locked([ast.Delete(targets=[ast.Subscript(value=c, slice=key(), ctx=ast.Del())])
+                                      for c in self.comps(name)])
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) \
                 and s.value.func.id == KEYSORT and len(s.value.args) == 3 and isinstance(s.value.args[2], ast.Name) \
                 and (s.value.args[2].id in self.lists
@@ -1326,7 +1483,7 @@ class _Function:
             if isinstance(keys, ast.Name) and keys.id in self.lists:
                 keys = ast.Tuple(elts=self.comps(keys.id), ctx=ast.Load())
             arrays = self.comps(lst.id) if lst.id in self.lists else [lst]   # type: ignore[attr-defined]
-            return [ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[keys, rev, *arrays], keywords=[]))]
+            return self.locked([ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[keys, rev, *arrays], keywords=[]))])
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute) \
                 and isinstance(s.value.func.value, ast.Name) and s.value.func.value.id in self.lists:
             call = s.value
@@ -1339,8 +1496,8 @@ class _Function:
                 return None
 
             def each(method: str, per: list[list[ast.expr]]) -> list[ast.stmt]:
-                return [ast.Expr(value=ast.Call(func=ast.Attribute(value=c, attr=method, ctx=ast.Load()), args=a,
-                                                keywords=[])) for c, a in zip(self.comps(name), per)]
+                return self.locked([ast.Expr(value=ast.Call(func=ast.Attribute(value=c, attr=method, ctx=ast.Load()),
+                                                            args=a, keywords=[])) for c, a in zip(self.comps(name), per)])
 
             if m == "append" and len(call.args) == 1:
                 vals = self.values_once(call.args[0], shape, line, out, f"appended to `{name}`")
@@ -1361,8 +1518,9 @@ class _Function:
                 saved, self.pre = self.pre, []
                 at = self.list_find(name, call.args[0], line, "remove", call)
                 found, self.pre = self.pre, saved
-                return found + [ast.Delete(targets=[ast.Subscript(value=c, slice=copy.deepcopy(at), ctx=ast.Del())])
-                                for c in self.comps(name)]
+                return self.locked(found + [ast.Delete(targets=[ast.Subscript(value=c, slice=copy.deepcopy(at),
+                                                                              ctx=ast.Del())])
+                                            for c in self.comps(name)])
             return None
         if isinstance(s, ast.For) and isinstance(s.iter, ast.Name) and s.iter.id in self.lists:
             return self.for_list(s)
@@ -1423,14 +1581,15 @@ class _Function:
                 out.append(ast.Assign(targets=[_name(r, ast.Store())], value=rev))
                 rev = _name(r)
         keys = []
+        sort: list[ast.stmt] = []
         for c, k in zip(self.comps(name), shape):
             t = self.temp(f"list[{k}]", line)
-            out.append(ast.Assign(targets=[_name(t, ast.Store())],
-                                  value=ast.Subscript(value=c, slice=ast.Slice(), ctx=ast.Load())))
+            sort.append(ast.Assign(targets=[_name(t, ast.Store())],
+                                   value=ast.Subscript(value=c, slice=ast.Slice(), ctx=ast.Load())))
             keys.append(_name(t))
-        out.append(ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[ast.Tuple(elts=keys, ctx=ast.Load()), rev,
-                                                                       *self.comps(name)], keywords=[])))
-        return out
+        sort.append(ast.Expr(value=ast.Call(func=_name(KEYSORT), args=[ast.Tuple(elts=keys, ctx=ast.Load()), rev,
+                                                                        *self.comps(name)], keywords=[])))
+        return out + self.locked(sort)          # (tier T1c: the copies of the keys and the sort, one critical section)
 
     def for_list(self, s: ast.For) -> list[ast.stmt]:
         """`for t in L` / `for a, b in L`: CPython's list iterator (the length read at each step, so items appended in
@@ -1495,6 +1654,20 @@ class _Function:
         test = ast.Compare(left=_name(idx), ops=[ast.Lt()], comparators=[
             ast.Call(func=_name("len"), args=[self.comps(name)[0]], keywords=[])])
         start = ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0))
+        if self.is_shared(name):
+            # tier T1c: CPython's list iterator step (the length and the item) as one critical section; the body runs
+            # outside it. `ok` ends the loop as the test does (so `else` runs and `continue` takes the next step).
+            # (the unlock is written on both paths of the `if`, so the item's names are assigned where they are read)
+            ok = self.temp("bool", line)
+            names_ = [self.elem(name, i) for i in range(len(_leaf_kinds(shape)))]
+            region = [_marker(TLOCK, names_), ast.Assign(targets=[_name(ok, ast.Store())], value=test),
+                      ast.If(test=_name(ok), body=[*heads, _marker(TUNLOCK, names_), step, *body],
+                             orelse=[_marker(TUNLOCK_ELSE, names_)])]
+            for n in region:
+                ast.copy_location(n, s)
+                ast.fix_missing_locations(n)
+            return [start, ast.Assign(targets=[_name(ok, ast.Store())], value=ast.Constant(True)),
+                    ast.While(test=_name(ok), body=region, orelse=orelse)]
         return [start, ast.While(test=test, body=[*heads, step, *body], orelse=orelse)]
 
     def list_operand(self, e: ast.expr) -> str | None:
@@ -1578,8 +1751,8 @@ class _Function:
             body=[ast.If(test=match, body=on_hit, orelse=[]),
                   ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(), value=ast.Constant(1))],
             orelse=[])
-        self.pre += [ast.Assign(targets=[_name(res, ast.Store())], value=start),
-                     ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)), loop]
+        self.pre += self.locked([ast.Assign(targets=[_name(res, ast.Store())], value=start),
+                                 ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)), loop])
         if mode in ("in", "count"):
             return _name(res)
         # (no raise statement in an AOT program yet: an empty list[int] raises CPython's own ValueError and message,
@@ -1616,9 +1789,9 @@ class _Function:
             body=[sep, add(ast.JoinedStr(values=_nested_pieces(cell, shape))),
                   ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(), value=ast.Constant(1))],
             orelse=[])
-        self.pre += [ast.Assign(targets=[_name(acc, ast.Store())], value=ast.Constant("[")),
-                     ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)),
-                     loop, add(ast.Constant("]"))]
+        self.pre += self.locked([ast.Assign(targets=[_name(acc, ast.Store())], value=ast.Constant("[")),
+                                 ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)),
+                                 loop, add(ast.Constant("]"))])
         return _name(acc)
 
     def for_tuple(self, s: ast.For) -> list[ast.stmt]:
@@ -1678,6 +1851,8 @@ class _Exprs(ast.NodeTransformer):
             if not _pure(k):
                 raise _Problem(e.lineno, f"`{ast.unparse(e)}`: an item of a list of tuples is read here by a name or a "
                                          "constant index (bind the index to a name first)")
+            if self.f.is_shared(e.value.id):
+                return self.f.hoist_read(e.value.id, k, e, e.lineno)        # tier T1c: read whole, first
             return [ast.Subscript(value=c, slice=copy.deepcopy(k), ctx=ast.Load()) for c in self.f.comps(e.value.id)]
         return None
 
@@ -1956,12 +2131,15 @@ class _Exprs(ast.NodeTransformer):
                                  "by identity first in CPython (a NaN equals itself there), which an AOT program does not "
                                  "have (aot/identity)")
         ca, cb = self.f.comps(a), self.f.comps(b)
+        shared = self.f.is_shared(a) or self.f.is_shared(b)     # tier T1c: computed in one critical section, first
         if isinstance(op, (ast.Eq, ast.NotEq)):
             cmp = ast.Eq if isinstance(op, ast.Eq) else ast.NotEq
             parts: list[ast.expr] = [ast.Compare(left=x, ops=[cmp()], comparators=[y]) for x, y in zip(ca, cb)]
-            if len(parts) == 1:
-                return parts[0]
-            return ast.BoolOp(op=ast.And() if isinstance(op, ast.Eq) else ast.Or(), values=parts)
+            whole = parts[0] if len(parts) == 1 else ast.BoolOp(op=ast.And() if isinstance(op, ast.Eq) else ast.Or(),
+                                                                 values=parts)
+            if shared:
+                return self.f.hoist_value(whole, node, "bool", line)
+            return whole
         if not isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
             raise _Problem(line, f"`{ast.unparse(node)}`: `is` and `in` of lists of tuples are not in this step")
         idx = self.f.temp("int", line)
@@ -1974,18 +2152,23 @@ class _Exprs(ast.NodeTransformer):
 
         inside = [ast.Compare(left=_name(idx), ops=[ast.Lt()], comparators=[length(c[0])]) for c in (ca, cb)]
         same = [ast.Compare(left=at(x), ops=[ast.Eq()], comparators=[at(y)]) for x, y in zip(ca, cb)]
-        self.f.pre += [ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)),
-                       ast.While(test=ast.BoolOp(op=ast.And(), values=inside + same),
-                                 body=[ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(),
-                                                     value=ast.Constant(1))], orelse=[])]
+        scan: list[ast.stmt] = [ast.Assign(targets=[_name(idx, ast.Store())], value=ast.Constant(0)),
+                                ast.While(test=ast.BoolOp(op=ast.And(), values=inside + same),
+                                          body=[ast.AugAssign(target=_name(idx, ast.Store()), op=ast.Add(),
+                                                              value=ast.Constant(1))], orelse=[])]
+        if not shared:
+            self.f.pre += scan
         result: ast.expr = ast.Constant(isinstance(op, (ast.LtE, ast.GtE)))     # (never reached: the items differ)
         for x, y in reversed(list(zip(ca, cb))):
             result = ast.IfExp(test=ast.Compare(left=at(x), ops=[ast.NotEq()], comparators=[at(y)]),
                                body=ast.Compare(left=at(x), ops=[type(op)()], comparators=[at(y)]), orelse=result)
         ended = ast.BoolOp(op=ast.Or(), values=[
             ast.Compare(left=_name(idx), ops=[ast.GtE()], comparators=[length(c[0])]) for c in (ca, cb)])
-        return ast.IfExp(test=ended, body=ast.Compare(left=length(ca[0]), ops=[type(op)()], comparators=[length(cb[0])]),
-                         orelse=result)
+        value = ast.IfExp(test=ended, body=ast.Compare(left=length(ca[0]), ops=[type(op)()], comparators=[length(cb[0])]),
+                          orelse=result)
+        if shared:
+            return self.f.hoist_value(value, node, "bool", line, before=scan)
+        return value
 
     def visit_Compare(self, node: ast.Compare) -> ast.expr:
         if len(node.ops) != 1:
