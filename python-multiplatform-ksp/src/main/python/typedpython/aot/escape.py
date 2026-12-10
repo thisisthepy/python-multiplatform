@@ -238,7 +238,9 @@ class _Analysis:
             name = f.attr
             args = list(e.args)
             for cn, m in self.methods.get(name, []):
-                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread", "Event") and self.sites[s].cls == cn}
+                # (#443 T1d: a queue's methods too, so an item `put` reaches the queue's list and is shared with it, R4)
+                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread", "Event", "Queue")
+                        and self.sites[s].cls == cn}
                 if mine:
                     out |= self.bind_call(f"{cn}.{name}", m, args, mine)
             vals = [self.ev(a) for a in args]
