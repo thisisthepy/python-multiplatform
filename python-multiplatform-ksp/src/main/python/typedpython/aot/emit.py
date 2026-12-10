@@ -288,6 +288,7 @@ class _Gen:
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
         self.del_set: frozenset[str] = self.cls_analysis.del_set        # PR-D1a: empty for most programs, C unchanged then
+        self.user_exc = any(c.is_exc for c in module.classes)             # tier S3d: the program has user exception classes
         if self.del_set:
             self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
         self.del_slot_cache: dict[str, list[str] | None] = {}
@@ -1206,6 +1207,7 @@ class _Fin:
     needs: set[str] = dataclasses.field(default_factory=set)
     kp: str = ""            # PR-D1b: the pending exception's keep record while the `finally` block runs, and the handled pointer saved
     saved: str = ""
+    obj: str = ""           # tier S3d: the pending exception's object (a user exception class instance) while the block runs
 
     @property
     def catch(self) -> str:
@@ -1265,6 +1267,7 @@ class _Fn:
         self.obj_slots: list[tuple[str, str]] = []   # (cls, slot_name) class temporaries: released at cleanup
         self.list_slots: list[tuple[str, str]] = []  # (kind, slot_name) retained mutable list field reads
         self.pystr_slots: list[str] = []         # tier S1: `tpa_str *` temporaries, each owns its value; released at cleanup
+        self.excobj_slots: list[str] = []        # tier S3d: exception objects a `finally` holds; released at cleanup
         self.objlist_slots: list[str] = []       # tier S2a: `tpa_obj_list *` temporaries, released at cleanup
         self.strlist_slots: list[str] = []       # tier S1b: `tpa_str_list *` temporaries, the same
         self.dict_slots: list[str] = []          # tier S2b: `tpa_dict *` temporaries, the same
@@ -4066,6 +4069,9 @@ class _Fn:
         if self.g.del_set:
             fin.kp = self.tmp("tpa_keep *", "NULL")
             fin.saved = self.tmp("tpa_keep *", "NULL")
+        if self.g.user_exc:             # tier S3d: the object goes with the class and text (no user class: the C is as it was)
+            fin.obj = self.tmp("void *", "NULL")
+            self.excobj_slots.append(fin.obj)
         self.emit(f"{fin.pend} = 0;")
         self.push_scope("fin", fin)
         self.push_catch(fin.catch)
@@ -4082,6 +4088,8 @@ class _Fn:
             if fin.kp:
                 self.emit(f"{fin.kp} = tpa_keep_take();")           # PR-D1b: the exception, and its frames, pass the block
             self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
+            if fin.obj:
+                self.emit(f"tpa_exc_obj_release({fin.obj}); {fin.obj} = tpa_exc_take_obj();")
         self.emit(f"{fin.fin}:;")
         if fin.kp:
             self.emit(f"{fin.saved} = tpa_handled; if ({fin.pend} == {PEND_EXC}) {{ tpa_handled = {fin.kp}; }}")
@@ -4107,6 +4115,8 @@ class _Fn:
             self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
             self.depth += 1
             self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            if fin.obj:
+                self.emit(f"tpa_exc_set_obj({fin.obj}); tpa_exc_obj_release({fin.obj}); {fin.obj} = NULL;")
             if fin.kp:
                 self.emit(f"tpa_keep_put({fin.kp}); {fin.kp} = NULL;")
             self.emit(self.fail())
@@ -6001,6 +6011,8 @@ class _Fn:
             releases.append(f"    free({n});")
         for n in self.pystr_slots:
             releases.append(f"    tpa_str_release({n});")
+        for n in self.excobj_slots:
+            releases.append(f"    tpa_exc_obj_release({n});")
         for n in self.strlist_slots:
             releases.append(f"    tpa_str_list_release({n});")
         for n in self.objlist_slots:
