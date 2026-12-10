@@ -15,7 +15,8 @@ element cell of a container). A site is *shared* when one of these roots holds, 
       whose contents hold no other object (its only reference is the thread's);
   R2  it is a module slot a thread target reads (the slot travels to the thread as an extra argument, so this is R1 by
       another path; it is reported as R2: the slot is accessed by the main program and by a thread);
-  R3  it is a `Lock`, an `Event` (T1c) or a Thread handle (their state is always atomic);
+  R3  it is a `Lock`, an `Event` (T1c), a queue (T1d) or a Thread handle (their state is always atomic or under
+      their own lock);
   R4  it is stored into (or reachable from) a shared site.
 
 Differences from the design text, named in "T1b as built": there are no thread contexts `M` / `T_k` / MANY (a slot reaches a
@@ -30,7 +31,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-from typedpython.aotthreads import ARGS, EVENT, LOCK, THREAD
+from typedpython.aotthreads import ARGS, EVENT, LOCK, QUEUE_FAMILIES, THREAD
 
 MUTANT_NOTHING_SHARED = False           # test hook: the analysis answers "nothing is shared" (a mutant the tests must catch)
 MAIN_FN = "__tp_main"                   # frontend.AOT_ENTRY: the `if __name__ == "__main__":` block
@@ -57,7 +58,8 @@ class Site:
     node: ast.AST | None = None
 
     def desc(self) -> str:
-        what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event"}.get(self.kind, self.kind)
+        what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event",
+                "Queue": f"{(self.cls or '').split('_')[2]}()"}.get(self.kind, self.kind)
         return f"{self.target} = {what}" if self.target else what
 
 
@@ -198,7 +200,8 @@ class _Analysis:
             if n in self.fns and n != MAIN_FN:
                 return self.bind_call(n, self.fns[n], list(e.args))
             if n in self.classes:
-                kind = "Lock" if n == LOCK else "Thread" if n == THREAD else "Event" if n == EVENT else "inst"
+                kind = "Lock" if n == LOCK else "Thread" if n == THREAD else "Event" if n == EVENT else \
+                    "Queue" if _is_queue(n) else "inst"
                 s = self.new_site(e, kind, n)
                 site = {s}
                 init = f"{n}.__init__"
@@ -457,7 +460,7 @@ class _Analysis:
         res = Result(sites=self.sites, threads=bool(self.info))
         shared = res.shared
         for s in self.sites:
-            if s.kind in ("Lock", "Thread", "Event"):
+            if s.kind in ("Lock", "Thread", "Event", "Queue"):
                 shared[s.id] = f"R3: a {s.kind} is shared by every thread that holds it ({_where(s)})"
         for site, call, fn in self.carriers:
             info = self.info.get(site.cls or "")
@@ -511,8 +514,13 @@ def _where(s: Site) -> str:
 
 def shared_classes(res: Result) -> frozenset[str]:
     """The user classes with at least one shared instance site: their sites are heap-rc and their fields guarded."""
-    return frozenset(s.cls for s in res.sites if s.kind == "inst" and s.id in res.shared and s.cls
-                     and not s.cls.startswith("_tp_"))
+    return frozenset(s.cls for s in res.sites if (s.kind == "inst" or s.kind == "Queue") and s.id in res.shared and s.cls
+                     and (not s.cls.startswith("_tp_") or s.kind == "Queue"))
+
+
+def _is_queue(cls: str) -> bool:
+    """Tier T1d: a generated queue class (`_tp_Queue_int`, `_tp_PriorityQueue_float`, ...)."""
+    return any(cls.startswith(f"_tp_{f}_") for f in QUEUE_FAMILIES)
 
 
 def analyze(tree: ast.Module, threads: dict[str, object] | None) -> Result:

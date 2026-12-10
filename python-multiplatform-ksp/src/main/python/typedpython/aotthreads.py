@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from dataclasses import dataclass, field
 
 LOCK = "_tp_Lock"
@@ -78,6 +79,377 @@ class {EVENT}:
     def wait(self) -> bool:
         return True
 '''
+
+
+# --- tier T1d: `queue` -----------------------------------------------------------------------------------------------
+# The four classes of `queue`, one compiled class per element type (`_tp_Queue_<k>` ...), written here in Python over a
+# `list[T]` and the native monitor (`tpa_qmon`, tp_aot_thread.h), as CPython's queue.py writes them over a deque and a
+# `Condition` (the method bodies follow queue.py 3.15 line by line). A method enters the monitor, and a `finally` leaves it,
+# as CPython's `with self.not_empty:`; what a `get` or a `shutdown` drops is held by a local until after the monitor is
+# left (L2). The `_tp_` names (the list, the head index, the unfinished count, the monitor's natives) are not the names
+# CPython has, so a program cannot reach them; `maxsize` and `is_shutdown` are CPython's own attributes.
+QUEUE_FAMILIES = ("Queue", "LifoQueue", "PriorityQueue", "SimpleQueue")
+QUEUE_EXC = {"Empty": "_tp_Empty", "Full": "_tp_Full", "ShutDown": "_tp_ShutDown"}
+# the bare name (`type(e).__name__`, `repr(e)`) and CPython's qualified name (the uncaught line) of each
+QUEUE_EXC_NAMES = {"_tp_Empty": ("Empty", "_queue.Empty"), "_tp_Full": ("Full", "queue.Full"),
+                   "_tp_ShutDown": ("ShutDown", "queue.ShutDown")}
+QUEUE_INTERNAL = frozenset({"queue", "mutex", "not_empty", "not_full", "all_tasks_done", "unfinished_tasks", "_put", "_get",
+                            "_qsize", "_init"})
+QUEUE_METHODS = {
+    "Queue": frozenset({"put", "put_nowait", "get", "get_nowait", "qsize", "empty", "full", "task_done", "join", "shutdown"}),
+    "SimpleQueue": frozenset({"put", "put_nowait", "get", "get_nowait", "qsize", "empty"}),
+}
+
+_Q_EXC_PRELUDE = '''
+class _tp_Empty(Exception):
+    pass
+
+
+class _tp_Full(Exception):
+    pass
+
+
+class _tp_ShutDown(Exception):
+    pass
+'''
+
+# the natives every queue class has (the emitter writes their C: `_Gen.native_body`)
+_Q_NATIVES = '''
+    def _tp_mon_new(self) -> None:
+        pass
+
+    def _tp_enter(self) -> None:
+        pass
+
+    def _tp_leave(self) -> None:
+        pass
+
+    def _tp_wait(self, c: int) -> None:
+        pass
+
+    def _tp_wait_s(self, c: int, s: float, check: bool) -> None:
+        pass
+
+    def _tp_notify(self, c: int) -> None:
+        pass
+
+    def _tp_notify_all(self, c: int) -> None:
+        pass
+
+    def _tp_now(self) -> float:
+        return 0.0
+'''
+
+_Q_HEAD = '''
+class {C}:
+    _tp_items: list[{T}]
+    _tp_head: int
+    maxsize: int
+    _tp_unfinished: int
+    is_shutdown: bool
+
+    def __init__(self, maxsize: int) -> None:
+        self._tp_mon_new()
+        self.maxsize = maxsize
+        items: list[{T}] = []
+        self._tp_items = items
+        self._tp_head = 0
+        self._tp_unfinished = 0
+        self.is_shutdown = False
+''' + _Q_NATIVES + '''
+    def _tp_qsize(self) -> int:
+        items: list[{T}] = self._tp_items
+        return len(items) - self._tp_head
+
+    def task_done(self) -> None:
+        self._tp_enter()
+        try:
+            unfinished: int = self._tp_unfinished - 1
+            if unfinished <= 0:
+                if unfinished < 0:
+                    raise ValueError("task_done() called too many times")
+                self._tp_notify_all(2)
+            self._tp_unfinished = unfinished
+        finally:
+            self._tp_leave()
+
+    def join(self) -> None:
+        self._tp_enter()
+        try:
+            while self._tp_unfinished != 0:
+                self._tp_wait(2)
+        finally:
+            self._tp_leave()
+
+    def qsize(self) -> int:
+        self._tp_enter()
+        n: int = self._tp_qsize()
+        self._tp_leave()
+        return n
+
+    def empty(self) -> bool:
+        self._tp_enter()
+        n: int = self._tp_qsize()
+        self._tp_leave()
+        return n == 0
+
+    def full(self) -> bool:
+        self._tp_enter()
+        n: int = self._tp_qsize()
+        m: int = self.maxsize
+        self._tp_leave()
+        return 0 < m and m <= n
+
+    def _tp_put(self, item: {T}, block: bool, has_timeout: bool, timeout: float) -> None:
+        self._tp_enter()
+        try:
+            if self.is_shutdown:
+                raise _tp_ShutDown()
+            if self.maxsize > 0:
+                if not block:
+                    if self._tp_qsize() >= self.maxsize:
+                        raise _tp_Full()
+                elif not has_timeout:
+                    while self._tp_qsize() >= self.maxsize:
+                        self._tp_wait(1)
+                        if self.is_shutdown:
+                            raise _tp_ShutDown()
+                elif timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                else:
+                    endtime: float = self._tp_now() + timeout
+                    while self._tp_qsize() >= self.maxsize:
+                        remaining: float = endtime - self._tp_now()
+                        if remaining <= 0.0:
+                            raise _tp_Full()
+                        self._tp_wait_s(1, remaining, True)
+                        if self.is_shutdown:
+                            raise _tp_ShutDown()
+            items: list[{T}] = self._tp_items
+{PUT}
+            self._tp_unfinished = self._tp_unfinished + 1
+            self._tp_notify(0)
+        finally:
+            self._tp_leave()
+
+    def _tp_get(self, block: bool, has_timeout: bool, timeout: float) -> {T}:
+        self._tp_enter()
+        try:
+            if self.is_shutdown and self._tp_qsize() == 0:
+                raise _tp_ShutDown()
+            if not block:
+                if self._tp_qsize() == 0:
+                    raise _tp_Empty()
+            elif not has_timeout:
+                while self._tp_qsize() == 0:
+                    self._tp_wait(0)
+                    if self.is_shutdown and self._tp_qsize() == 0:
+                        raise _tp_ShutDown()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime: float = self._tp_now() + timeout
+                while self._tp_qsize() == 0:
+                    remaining: float = endtime - self._tp_now()
+                    if remaining <= 0.0:
+                        raise _tp_Empty()
+                    self._tp_wait_s(0, remaining, True)
+                    if self.is_shutdown and self._tp_qsize() == 0:
+                        raise _tp_ShutDown()
+{GET}
+        finally:
+            self._tp_leave()
+        return item
+
+    def _tp_shutdown(self, immediate: bool) -> None:
+        self._tp_enter()
+        try:
+            self.is_shutdown = True
+            if immediate:
+                n: int = self._tp_qsize()
+                if n > 0:
+                    dropped: list[{T}] = self._tp_items
+                    empty: list[{T}] = []
+                    self._tp_items = empty
+                    self._tp_head = 0
+                    if self._tp_unfinished > n:
+                        self._tp_unfinished = self._tp_unfinished - n
+                    else:
+                        self._tp_unfinished = 0
+                self._tp_notify_all(2)
+            self._tp_notify_all(0)
+            self._tp_notify_all(1)
+        finally:
+            self._tp_leave()
+'''
+
+# `_put` and `_get` of each kind, inside the monitor (the indentation of the `try` body); `_get` leaves the item in
+# `item`, returned after the `finally` (a tuple holding a str is not returned from inside a `try` with a `finally`)
+_Q_PUT = {
+    "Queue": "            items.append(item)",
+    "LifoQueue": "            items.append(item)",
+    "PriorityQueue": "            items.append(item)\n            self._tp_siftdown(items, 0, len(items) - 1)",
+}
+# FIFO: a head index (`get` is O(1)); the list is copied without its consumed head once that is more than half of it, the
+# old list held by `dropped` until after the monitor is left (L2)
+_Q_GET = {
+    "Queue": '''            dropped: list[{T}] = self._tp_items
+            item: {T} = dropped[self._tp_head]
+            self._tp_head = self._tp_head + 1
+            if self._tp_head >= 16 and self._tp_head * 2 >= len(dropped):
+                rest: list[{T}] = []
+                k: int = self._tp_head
+                while k < len(dropped):
+                    rest.append(dropped[k])
+                    k = k + 1
+                self._tp_items = rest
+                self._tp_head = 0
+            self._tp_notify(1)''',
+    "LifoQueue": '''            items: list[{T}] = self._tp_items
+            item: {T} = items.pop()
+            self._tp_notify(1)''',
+    # heapq.heappop, then `not_full.notify()`
+    "PriorityQueue": '''            items: list[{T}] = self._tp_items
+            lastelt: {T} = items.pop()
+            item: {T} = lastelt
+            if len(items) > 0:
+                item = items[0]
+                items[0] = lastelt
+                self._tp_siftup(items, 0)
+            self._tp_notify(1)''',
+}
+
+# heapq's `_siftdown` and `_siftup` (the C module `_heapq` makes the same comparisons in the same order)
+_Q_HEAP = '''
+    def _tp_siftdown(self, heap: list[{T}], startpos: int, pos: int) -> None:
+        newitem: {T} = heap[pos]
+        while pos > startpos:
+            parentpos: int = (pos - 1) >> 1
+            parent: {T} = heap[parentpos]
+            if newitem < parent:
+                heap[pos] = parent
+                pos = parentpos
+            else:
+                break
+        heap[pos] = newitem
+
+    def _tp_siftup(self, heap: list[{T}], pos: int) -> None:
+        endpos: int = len(heap)
+        startpos: int = pos
+        newitem: {T} = heap[pos]
+        childpos: int = 2 * pos + 1
+        while childpos < endpos:
+            rightpos: int = childpos + 1
+            if rightpos < endpos:
+                left: {T} = heap[childpos]
+                right: {T} = heap[rightpos]
+                if not left < right:
+                    childpos = rightpos
+            child: {T} = heap[childpos]
+            heap[pos] = child
+            pos = childpos
+            childpos = 2 * pos + 1
+        heap[pos] = newitem
+        self._tp_siftdown(heap, startpos, pos)
+'''
+
+# `_queue.SimpleQueue` (C): no bound, no task count, no shutdown; `put` ignores `block` and `timeout`; `get` converts its
+# timeout first (`_PyTime_ROUND_CEILING`, a negative one is a ValueError) and then waits
+_Q_SIMPLE = '''
+class {C}:
+    _tp_items: list[{T}]
+    _tp_head: int
+
+    def __init__(self) -> None:
+        self._tp_mon_new()
+        items: list[{T}] = []
+        self._tp_items = items
+        self._tp_head = 0
+''' + _Q_NATIVES + '''
+    def _tp_sq_timeout(self, timeout: float) -> bool:
+        return True
+
+    def _tp_qsize(self) -> int:
+        items: list[{T}] = self._tp_items
+        return len(items) - self._tp_head
+
+    def qsize(self) -> int:
+        self._tp_enter()
+        n: int = self._tp_qsize()
+        self._tp_leave()
+        return n
+
+    def empty(self) -> bool:
+        self._tp_enter()
+        n: int = self._tp_qsize()
+        self._tp_leave()
+        return n == 0
+
+    def _tp_put(self, item: {T}, block: bool, has_timeout: bool, timeout: float) -> None:
+        self._tp_enter()
+        items: list[{T}] = self._tp_items
+        items.append(item)
+        self._tp_notify(0)
+        self._tp_leave()
+
+    def _tp_get(self, block: bool, has_timeout: bool, timeout: float) -> {T}:
+        waits: bool = block
+        if block and has_timeout:
+            waits = self._tp_sq_timeout(timeout)
+        self._tp_enter()
+        try:
+            if self._tp_qsize() == 0:
+                if not waits:
+                    raise _tp_Empty()
+                if not has_timeout:
+                    while self._tp_qsize() == 0:
+                        self._tp_wait(0)
+                else:
+                    endtime: float = self._tp_now() + timeout
+                    while self._tp_qsize() == 0:
+                        remaining: float = endtime - self._tp_now()
+                        if remaining <= 0.0:
+                            raise _tp_Empty()
+                        self._tp_wait_s(0, remaining, False)
+''' + _Q_GET["Queue"].replace("\n            self._tp_notify(1)", "") + '''
+        finally:
+            self._tp_leave()
+        return item
+'''
+
+
+def queue_class_text(family: str, cls: str, elem: str) -> str:
+    """The prelude class `cls` of `family[elem]`. Its list field is named after the class: the tuple pass of the front end
+    keys a list-of-tuples field by its name, so two classes may not share the name with different types (and the methods
+    that take or return an element are each class's own, `queue_member`)."""
+    if family == "SimpleQueue":
+        text = _Q_SIMPLE
+    else:
+        text = _Q_HEAD.replace("{PUT}", _Q_PUT[family]).replace("{GET}", _Q_GET[family])
+        if family == "PriorityQueue":
+            text += _Q_HEAP
+    text = text.replace("{C}", cls).replace("{T}", elem)
+    return re.sub(r"\b(_tp_items|_tp_put|_tp_get|_tp_siftdown|_tp_siftup)\b", lambda m: queue_member(m.group(1), cls), text)
+
+
+def queue_member(name: str, cls: str) -> str:
+    """The name of a prelude member that takes or returns an element (`_tp_put` of `_tp_Queue_int` is
+    `_tp_put_Queue_int`): a method with a tuple parameter is resolved by its name over all classes, so each class's is its
+    own."""
+    return f"{name}_{cls[len('_tp_'):]}"
+
+
+# How the type checker spells a queue type (`queue.Queue[int]`, `_queue.SimpleQueue[prog.Job]`, `queue.Queue[_thread.lock]`)
+# -> the generated class, for a local whose type is inferred (`x = qs.get()` of a queue of queues). Filled by `desugar`
+# for the module being compiled (replaced by every call, as `aotexc.USER`).
+SPELLED: dict[str, str] = {}
+_NATIVE_SPELLING = {LOCK: "Lock", THREAD: "Thread", EVENT: "Event", "lock": "Lock", "LockType": "Lock"}
+
+
+def queue_spelling(kind: str) -> str:
+    """A type's spelling without blanks and module qualifiers (`queue.Queue[q.Job]` -> `Queue[Job]`)."""
+    out = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\.", "", kind.replace(" ", "").strip("'\""))
+    return re.sub(r"\b(_tp_Lock|_tp_Thread|_tp_Event|lock|LockType)\b", lambda m: _NATIVE_SPELLING[m.group(1)], out)
 
 
 # tier T1d: the timed forms, added to their class only in a program that uses them (every other program keeps its C)
@@ -153,6 +525,8 @@ class _Names(ast.NodeTransformer):
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         d = self.d
+        if isinstance(node.value, ast.Name) and node.value.id in d.qmods:          # tier T1d: `queue.X`
+            return self.queue_name(node, node.attr)
         if isinstance(node.value, ast.Name) and node.value.id in d.mods:
             if node.attr in _CLASS:
                 d.event_used |= node.attr == "Event"
@@ -169,7 +543,31 @@ class _Names(ast.NodeTransformer):
                      "`name`, `daemon`, `ident`, `native_id`, `is_alive()`, `run()` and no `daemon` or `name` store)")
         return node
 
+    def queue_name(self, node: ast.expr, attr: str) -> ast.AST:
+        """A `queue` name used as a value: an exception class is the generated one; a queue class is a constructor or an
+        annotation only (`visit_Call`, `visit_Subscript`); anything else of the module is outside the tier."""
+        if attr in QUEUE_EXC:
+            return ast.copy_location(ast.Name(id=QUEUE_EXC[attr], ctx=ast.Load()), node)
+        if attr in QUEUE_FAMILIES:
+            self.d.refuse(node, "aot/thread-api", f"queue.{attr}",
+                          f"`queue.{attr}` is used as a value: it is called (`queue.{attr}()`) or written as an annotation with "
+                          f"its element type (`queue.{attr}[int]`)")
+            return node
+        self.d.refuse(node, "aot/thread-api", f"queue.{attr}",
+                      f"`queue.{attr}` is outside the threads tier (`Queue`, `LifoQueue`, `PriorityQueue`, `SimpleQueue`, "
+                      "`Empty`, `Full` and `ShutDown` only)")
+        return node
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        fam = self.d.qref(node.value)
+        if fam in QUEUE_FAMILIES:                       # tier T1d: `queue.Queue[T]` is the generated class of T
+            elem = self.visit(node.slice)
+            return ast.copy_location(ast.Name(id=self.d.qclass(fam, elem, node), ctx=ast.Load()), node)  # type: ignore[arg-type]
+        return self.generic_visit(node)
+
     def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id in self.d.qnames and isinstance(node.ctx, ast.Load):
+            return self.queue_name(node, self.d.qnames[node.id])
         which = self.d.names.get(node.id)
         if which is not None and isinstance(node.ctx, ast.Load):
             self.d.event_used |= which == "Event"
@@ -177,7 +575,8 @@ class _Names(ast.NodeTransformer):
         return node
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
-        if self.d.callee(node.func) is not None:       # the callee is rewritten by phase 2; its arguments now
+        if self.d.callee(node.func) is not None or self.d.qref(node.func) in QUEUE_FAMILIES:
+            # the callee is rewritten by phase 2 (a queue constructor: by the annotation it is assigned to); its arguments now
             node.args = [self.visit(a) for a in node.args]
             node.keywords = [self.visit(k) for k in node.keywords]
             return node
@@ -185,6 +584,12 @@ class _Names(ast.NodeTransformer):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         for b in node.bases:
+            fam = self.d.qref(b.value if isinstance(b, ast.Subscript) else b)
+            if fam in QUEUE_FAMILIES:
+                self.d.refuse(node, "aot/thread-api", node.name, f"class `{node.name}` derives from `queue.{fam}` (a subclass "
+                              "of a queue class is outside the threads tier)")
+                node.bases = [x for x in node.bases if x is not b]
+                continue
             if self.d.callee(b) is not None or (isinstance(b, ast.Attribute) and isinstance(b.value, ast.Name)
                                                 and b.value.id in self.d.mods):
                 self.d.refuse(node, "aot/thread-api", node.name,
@@ -204,6 +609,7 @@ class _Sites(ast.NodeTransformer):
         self.post: list[ast.stmt] = []                  # ... and after it
         self.scope: dict[str, str] | None = None        # tier T1d: name -> class of the function being visited
         self.cls: str | None = None                     # ... and the class whose method it is
+        self.ret: ast.expr | None = None                # ... and its return annotation
 
     def visit(self, node: ast.AST):
         if not isinstance(node, ast.stmt):
@@ -264,9 +670,27 @@ class _Sites(ast.NodeTransformer):
             return [_at_loc(hold, like), _at_loc(call, like)]
         return node
 
+    # -- tier T1d: a queue constructor takes its class from what it is assigned to, returned as or passed to
+
+    def expect(self, e: ast.expr | None, ann: ast.expr | str | None) -> None:
+        if isinstance(e, ast.Call) and self.d.qref(e.func) in QUEUE_FAMILIES and ann is not None:
+            name = ann if isinstance(ann, str) else ann.id if isinstance(ann, ast.Name) else None
+            if name in self.d.qfamily:
+                e.tp_qcls = name                        # type: ignore[attr-defined]
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        self.expect(node.value, node.annotation)
+        return self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return) -> ast.AST:
+        self.expect(node.value, self.ret)
+        return self.generic_visit(node)
+
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         """`t = threading.Thread(...)` / `lock = threading.Lock()`: the local's class is written out (the type checker
         spells it `Thread` / `lock`, not the generated class)."""
+        if len(node.targets) == 1:
+            self.expect(node.value, self.kind_of(node.targets[0]))
         kind = self.d.callee(node.value.func) if isinstance(node.value, ast.Call) else None
         node = self.generic_visit(node)                 # type: ignore[assignment]
         if kind is not None and isinstance(node, ast.Assign) and len(node.targets) == 1 \
@@ -287,15 +711,36 @@ class _Sites(ast.NodeTransformer):
                 d.refuse(node, "aot/thread-api", kind, f"`{kind}()` takes no argument")
             return ast.copy_location(ast.Call(func=ast.Name(id=_CLASS[kind], ctx=ast.Load()), args=[], keywords=[]), node)
         if kind == "Thread":
+            kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+            tgt, argv = kw.get("target"), kw.get("args")
+            if isinstance(tgt, ast.Name) and tgt.id in d.fns and isinstance(argv, ast.Tuple):
+                for a, p in zip(argv.elts, d.fns[tgt.id].args.args):
+                    self.expect(a, p.annotation)
             node = self.generic_visit(node)             # type: ignore[assignment]
             d.pre = self.pre
             d.post = self.post
             return d.thread_site(node)                  # type: ignore[arg-type]
+        fam = d.qref(node.func)
+        if fam in QUEUE_FAMILIES or (isinstance(node.func, ast.Name) and node.func.id in d.qfamily):
+            return _src_of(self.queue_new(node, fam), ast.unparse(node))
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _REWRITTEN:
+            src = ast.unparse(node)                     # (T1d: what the program wrote, for the type checker's probes)
+            got = self.visit_call_attr(node)
+            return _src_of(got, src) if got is not node else got
+        return self.visit_call_attr(node)
+
+    def visit_call_attr(self, node: ast.Call) -> ast.AST:
+        d = self.d
+        if isinstance(node.func, ast.Name) and node.func.id in d.fns:
+            for a, p in zip(node.args, d.fns[node.func.id].args.args):
+                self.expect(a, p.annotation)
         node = self.generic_visit(node)                 # type: ignore[assignment]
         f = node.func                                   # type: ignore[attr-defined]
         if isinstance(f, ast.Attribute):
             args, kws = node.args, node.keywords        # type: ignore[attr-defined]
             recv = self.kind_of(f.value)
+            if recv in d.qfamily:
+                return self.queue_method(node, f, d.qfamily[recv])     # type: ignore[arg-type]
             if f.attr == "acquire" and (args or kws) and recv in (LOCK, None):
                 return self.acquire(node, f, recv)          # type: ignore[arg-type]
             elif f.attr == "wait" and (args or kws) and (recv == EVENT or (recv is None and "wait" not in d.user_members)):
@@ -326,6 +771,93 @@ class _Sites(ast.NodeTransformer):
                 return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_join_t", ctx=ast.Load()),
                                         args=[_as_float(t)], keywords=[]), node)
         return node
+
+    def queue_new(self, node: ast.Call, fam: str | None) -> ast.AST:
+        """`queue.Queue(maxsize)` (the class from the annotation it is assigned to, returned as or passed to) or
+        `queue.Queue[T](maxsize)`: the generated class, with `maxsize` given (0 when it is not: no bound)."""
+        d = self.d
+        cls = node.func.id if fam is None else getattr(node, "tp_qcls", None)          # type: ignore[attr-defined]
+        node = self.generic_visit(node)                 # type: ignore[assignment]
+        fam = fam or d.qfamily[cls]                     # type: ignore[index]
+        if cls is None:
+            d.refuse(node, "aot/thread-queue-type", f"queue.{fam}",
+                     f"`queue.{fam}()` has no element type: assign it to a name, a field or a parameter annotated with one "
+                     f"(`q: queue.{fam}[int] = queue.{fam}()`), or write it (`queue.{fam}[int]()`)")
+            return node
+        if d.qfamily[cls] != fam:
+            d.refuse(node, "aot/thread-queue-type", f"queue.{fam}",
+                     f"`queue.{fam}()` is assigned to a `{d.qfamily[cls]}[{d.qelem[cls]}]`: annotate a queue with its own class")
+            return node
+        if fam == "SimpleQueue":
+            if node.args or node.keywords:
+                d.refuse(node, "aot/thread-api", "SimpleQueue", "`SimpleQueue()` takes no argument")
+            args: list[ast.expr] = []
+        else:
+            got = _params(node, ("maxsize",))
+            if got is None:
+                d.refuse(node, "aot/thread-api", fam, f"`{fam}(maxsize)` takes one argument, `maxsize`")
+                return node
+            args = [got.get("maxsize", ast.Constant(value=0))]
+        return _at_loc(ast.Call(func=ast.Name(id=cls, ctx=ast.Load()), args=args, keywords=[]), node)
+
+    def queue_method(self, node: ast.Call, f: ast.Attribute, fam: str) -> ast.AST:
+        """A method of a queue (tier T1d): the optional and keyword arguments are written out, since AOT has no default
+        parameter values; `put_nowait(x)` is `put(x, False)` and `get_nowait()` is `get(False)`, as in queue.py."""
+        d = self.d
+        allowed = QUEUE_METHODS["SimpleQueue" if fam == "SimpleQueue" else "Queue"]
+        m = f.attr
+        if m not in allowed:
+            if m in QUEUE_METHODS["Queue"] or m in QUEUE_INTERNAL:
+                d.refuse(node, "aot/thread-api", f"{fam}.{m}",
+                         f"`{fam}.{m}` is not provided (a `{fam}` has {', '.join(sorted(allowed))})")
+            return node
+        spec = {"put": ("item", "block", "timeout"), "put_nowait": ("item",), "get": ("block", "timeout"), "get_nowait": (),
+                "shutdown": ("immediate",)}.get(m, ())
+        got = _params(node, spec)
+        if got is None or (m in ("put", "put_nowait") and "item" not in got):
+            d.refuse(node, "aot/thread-api", f"{fam}.{m}", f"`{fam}.{m}` takes {', '.join(spec) or 'no argument'}"
+                     + (" (keywords in that order unless they are names or constants)" if spec else ""))
+            return node
+
+        cls = self.kind_of(f.value) or ""
+
+        def call(name: str, args: list[ast.expr]) -> ast.AST:
+            if name in ("_tp_put", "_tp_get"):
+                name = queue_member(name, cls)
+            return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr=name, ctx=ast.Load()), args=args, keywords=[]),
+                           node)
+
+        def timed() -> list[ast.expr]:
+            t = got.get("timeout")                      # type: ignore[union-attr]
+            if t is None or _is_none(t):
+                return [ast.Constant(value=False), ast.Constant(value=0.0)]
+            return [ast.Constant(value=True), _as_float(t)]
+        if m == "put":
+            return call("_tp_put", [got["item"], _bool(got.get("block", ast.Constant(value=True))), *timed()])
+        if m == "put_nowait":
+            return call("_tp_put", [got["item"], ast.Constant(value=False), ast.Constant(value=False),
+                                    ast.Constant(value=0.0)])
+        if m == "get":
+            return call("_tp_get", [_bool(got.get("block", ast.Constant(value=True))), *timed()])
+        if m == "get_nowait":
+            return call("_tp_get", [ast.Constant(value=False), ast.Constant(value=False), ast.Constant(value=0.0)])
+        if m == "shutdown":
+            return call("_tp_shutdown", [_bool(got.get("immediate", ast.Constant(value=False)))])
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        """The internal attributes of CPython's `Queue` (`queue`, `mutex`, the conditions, `unfinished_tasks`, `_put`, ...)
+        and an attribute a `SimpleQueue` does not have are refused (tier T1d)."""
+        d = self.d
+        if d.queue_used:
+            recv = self.kind_of(node.value)
+            fam = d.qfamily.get(recv or "")
+            if (node.attr in QUEUE_INTERNAL and (fam is not None or (recv is None and node.attr not in d.user_members))) \
+                    or (fam == "SimpleQueue" and node.attr in ("maxsize", "is_shutdown")):
+                d.refuse(node, "aot/thread-api", f".{node.attr}",
+                         f"`.{node.attr}` of a {fam or 'queue'} is not provided (the internals of CPython's queue classes are "
+                         "not part of the threads tier)")
+        return self.generic_visit(node)
 
     def acquire(self, node: ast.Call, f: ast.Attribute, recv: str | None) -> ast.AST:
         """`Lock.acquire(blocking)`, `acquire(blocking, timeout)` and the keyword forms. A constant `blocking` with no timeout
@@ -363,12 +895,13 @@ class _Sites(ast.NodeTransformer):
     # -- tier T1d: what a receiver is, read off the annotations (the desugar runs before the types are known)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
-        saved = self.scope
+        saved, saved_ret = self.scope, self.ret
         self.scope = self.d.scope_kinds(node.body, node.args.args, self.cls)
+        self.ret = node.returns
         try:
             return self.generic_visit(node)
         finally:
-            self.scope = saved
+            self.scope, self.ret = saved, saved_ret
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         saved = self.cls
@@ -399,6 +932,29 @@ class _Sites(ast.NodeTransformer):
         return None
 
 
+def _orderable(e: ast.expr) -> bool:
+    """Is `e` an element type that `<` compares in the AOT mode (a PriorityQueue's)?"""
+    if isinstance(e, ast.Name):
+        return e.id in ("int", "float", "str")
+    if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == "tuple":
+        # (a tuple with a float element is not compared in the AOT mode: CPython tests each pair by identity first, so a
+        # NaN equals itself there, aot/identity)
+        parts = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
+        return bool(parts) and all(isinstance(p, ast.Name) and p.id in ("int", "str") for p in parts)
+    return False
+
+
+# element types a queue's list cannot hold in the AOT mode (no `list[...]` field of them: `bytes`, `str | None`, sets)
+_NOT_QUEUE_ELEM = re.compile(r"\b(bytes|bytearray|None|Optional|set|frozenset)\b")
+
+
+def _bool(e: ast.expr) -> ast.expr:
+    """A `block` or `immediate` argument as the bool the prelude takes (CPython reads its truth)."""
+    if isinstance(e, ast.Constant):
+        return ast.Constant(value=bool(e.value))
+    return ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[e], keywords=[])
+
+
 def _params(node: ast.Call, names: tuple[str, ...]) -> dict[str, ast.expr] | None:
     """The arguments of a call by parameter name, or None when they do not fit `names` (too many, unknown or repeated
     keywords, or keywords whose written order differs from the parameter order while one of them may have an effect, which
@@ -415,6 +971,17 @@ def _params(node: ast.Call, names: tuple[str, ...]) -> dict[str, ast.expr] | Non
     if order != sorted(order) and not all(isinstance(k.value, (ast.Name, ast.Constant)) for k in node.keywords):
         return None
     return out
+
+
+# tier T1d: the methods whose calls the desugar may rewrite (`tp_src` keeps the call as written)
+_REWRITTEN = frozenset({"put", "put_nowait", "get", "get_nowait", "shutdown", "acquire", "wait", "join"})
+
+
+def _src_of(node: ast.AST, src: str) -> ast.AST:
+    """`node` (a rewritten call) remembers the call as written (`comprehensions._src`, the type checker's probes)."""
+    if isinstance(node, ast.Call):
+        node.tp_src = src                               # type: ignore[attr-defined]
+    return node
 
 
 def _is_none(e: ast.expr) -> bool:
@@ -459,6 +1026,12 @@ class _Desugar:
         self.event_used = False                          # T1c: the program names threading.Event
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
         self.timed: set[str] = set()                     # T1d: "acquire", "wait", "join": the timed forms the program uses
+        self.qmods: set[str] = set()                     # T1d: names bound to the module `queue`
+        self.qnames: dict[str, str] = {}                 # T1d: local name -> "Queue", ..., "Empty", ... (from queue import)
+        self.qclasses: dict[tuple[str, str], str] = {}   # T1d: (family, element annotation) -> the generated class
+        self.qfamily: dict[str, str] = {}                # T1d: generated class -> "Queue" | "LifoQueue" | ...
+        self.qelem: dict[str, str] = {}                  # T1d: generated class -> its element annotation
+        self.queue_used = False                          # T1d: the program imports `queue`
         self.fields: dict[str, dict[str, str]] = {}      # T1d: class -> field -> the class its annotation names
 
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
@@ -473,6 +1046,46 @@ class _Desugar:
             return self.names[f.id]
         return None
 
+    # -- tier T1d: `queue`
+
+    def qref(self, e: ast.expr) -> str | None:
+        """"Queue", ..., "Empty", ... when `e` names one of the `queue` classes, else None."""
+        if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id in self.qmods \
+                and (e.attr in QUEUE_FAMILIES or e.attr in QUEUE_EXC):
+            return e.attr
+        if isinstance(e, ast.Name) and e.id in self.qnames:
+            return self.qnames[e.id]
+        return None
+
+    def qclass(self, family: str, elem: ast.expr, at: ast.AST) -> str:
+        """The generated class of a `family[elem]` (one per family and element annotation)."""
+        text = ast.unparse(elem)
+        key = (family, text)
+        if key in self.qclasses:
+            return self.qclasses[key]
+        base = f"_tp_{family}_" + (re.sub(r"[^0-9A-Za-z]+", "_", text).strip("_") or "x")
+        name = base
+        while name in self.qfamily:
+            name = f"{base}_{len(self.qfamily)}"
+        self.qclasses[key] = name
+        self.qfamily[name] = family
+        self.qelem[name] = text
+        from typedpython.aotcheck import annotation_names
+        if annotation_names(elem) & self.finalizers:
+            self.refuse(at, "aot/thread-queue-type", f"{family}[{text}]",
+                        f"a `{family}` of `{text}`, which holds an instance of a class with `__del__`: the queue's list may "
+                        "keep a reference to an item after `get` returned it, so the finalizer could run later than in CPython")
+        if _NOT_QUEUE_ELEM.search(text):
+            self.refuse(at, "aot/thread-queue-type", f"{family}[{text}]",
+                        f"a `{family}` of `{text}`: the AOT mode keeps a queue's items in a `list[{text}]` field, which it "
+                        "does not have for `bytes`, `str | None` and sets (a queue holds `int`, `float`, `bool`, `str`, "
+                        "instances, `Lock`, `Event`, queues, tuples, lists and dicts)")
+        elif family == "PriorityQueue" and not _orderable(elem):
+            self.refuse(at, "aot/thread-queue-type", f"PriorityQueue[{text}]",
+                        f"a `PriorityQueue` of `{text}`: its elements are compared with `<`, which the AOT mode does for `int`, "
+                        "`float`, `str` and tuples of `int` and `str`")
+        return name
+
     # -- tier T1d: the class of a name or a field, read off the annotations
 
     def kind_of_value(self, v: ast.expr | None, known: dict[str, str]) -> str | None:
@@ -480,8 +1093,13 @@ class _Desugar:
             k = self.callee(v.func)
             if k is not None:
                 return _CLASS[k]
-            if isinstance(v.func, ast.Name) and v.func.id.startswith("_tp_") and v.func.id[:1] == "_":
+            if isinstance(v.func, ast.Name) and v.func.id in self.qfamily:
                 return v.func.id
+            f = v.func
+            if isinstance(f, ast.Attribute) and f.attr in ("get", "get_nowait"):      # an item of a queue of queues
+                recv = known.get(f.value.id) if isinstance(f.value, ast.Name) else None
+                if recv in self.qelem:
+                    return self.qelem[recv]
         if isinstance(v, ast.Name):
             return known.get(v.id)
         return None
@@ -545,6 +1163,26 @@ class _Desugar:
                 if rest:
                     s.names = rest
                     body.append(s)
+            elif isinstance(s, ast.Import) and any(a.name == "queue" for a in s.names):
+                first = first or s.lineno                 # tier T1d
+                self.queue_used = True
+                for a in s.names:
+                    if a.name == "queue":
+                        self.qmods.add(a.asname or "queue")
+                rest = [a for a in s.names if a.name != "queue"]
+                if rest:
+                    s.names = rest
+                    body.append(s)
+            elif isinstance(s, ast.ImportFrom) and s.level == 0 and s.module == "queue":
+                first = first or s.lineno
+                self.queue_used = True
+                for a in s.names:
+                    if a.name in QUEUE_FAMILIES or a.name in QUEUE_EXC:
+                        self.qnames[a.asname or a.name] = a.name
+                    else:
+                        self.refuse(s, "aot/thread-api", f"queue.{a.name}",
+                                    f"`queue.{a.name}` is outside the threads tier (`Queue`, `LifoQueue`, `PriorityQueue`, "
+                                    "`SimpleQueue`, `Empty`, `Full` and `ShutDown` only)")
             elif isinstance(s, ast.ImportFrom) and s.level == 0 and s.module == "threading":
                 first = first or s.lineno
                 for a in s.names:
@@ -802,13 +1440,14 @@ class _Desugar:
         first = self.imports()
         if first is None:
             return None
+        mod = "threading" if self.mods or self.names else "queue"     # (tier T1d: `queue` is refused with it)
         if library:
-            self.refuse(first, "aot/library-thread", "threading",
-                        "`threading` is not allowed in a library build (`aot-lib`): the host owns the threads")
+            self.refuse(first, "aot/library-thread", mod,
+                        f"`{mod}` is not allowed in a library build (`aot-lib`): the host owns the threads")
             return first
         if target is not None and target.startswith("wasm"):
-            self.refuse(first, "aot/thread-platform", "threading",
-                        f"`threading` is not available for the target `{target}` (no thread primitive)")
+            self.refuse(first, "aot/thread-platform", mod,
+                        f"`{mod}` is not available for the target `{target}` (no thread primitive)")
             return first
         self.start_sites()
         self.slots()
@@ -837,6 +1476,20 @@ def desugar(tree: ast.Module, *, library: bool = False, target: str | None = Non
     prelude[1].tp_native = "thread"                        # type: ignore[attr-defined]
     if d.event_used:
         prelude[2].tp_native = "event"                     # type: ignore[attr-defined]  (tier T1c)
+    SPELLED.clear()
+    for cls, fam in d.qfamily.items():
+
+        def spelled(text: str) -> str:
+            for c2, f2 in d.qfamily.items():                 # a queue of queues: the inner class as the checker spells it
+                text = re.sub(rf"\b{c2}\b", f"{f2}[{d.qelem[c2]}]", text)
+            return text
+        SPELLED[queue_spelling(f"{fam}[{spelled(d.qelem[cls])}]")] = cls
+    if d.queue_used:                                       # tier T1d: the exceptions and the queue classes the program names
+        prelude += _parse(_Q_EXC_PRELUDE, first)
+        for cls, fam in d.qfamily.items():
+            got = _parse(queue_class_text(fam, cls, d.qelem[cls]), first)
+            got[0].tp_native = "queue"                     # type: ignore[attr-defined]
+            prelude += got
     at = len(tree.body)
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.If) and isinstance(s.test, ast.Compare) and isinstance(s.test.left, ast.Name) \

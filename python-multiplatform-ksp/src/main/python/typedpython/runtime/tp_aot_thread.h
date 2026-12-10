@@ -10,7 +10,9 @@
  * Contents:
  *   - tpa_lock: a flag guarded by a mutex and a condition (CPython's Lock may be released by a thread other than the
  *     acquirer, and unlocking a mutex from another thread is undefined, so the lock itself is not a mutex);
- *   - tpa_event (T1c): a flag, a mutex and a condition (`set`, `clear`, `is_set`, `wait()`);
+ *   - tpa_event (T1c): a flag, a mutex and a condition (`set`, `clear`, `is_set`, `wait()`, T1d `wait(timeout)`);
+ *   - the timed waits of T1d (a deadline on the monotonic clock; `join(timeout)`, `acquire(blocking, timeout)`) and
+ *     tpa_qmon, the monitor of the `queue` classes (one mutex, three conditions);
  *   - tpa_thread: the control block of one Thread (counted: the handle object, the running thread and the registry
  *     each hold a reference), start, join, the registry of the threads the exit waits for, and the 8 MiB stack;
  *   - the exception report of a thread (`Exception in thread <name>:` and the `Class: message` line, written together
@@ -34,8 +36,11 @@
 
 #if defined(_WIN32)
 #include <process.h>
+#define tpa_thread_yield() ((void)SwitchToThread())
 #else
 #include <pthread.h>
+#include <sched.h>
+#define tpa_thread_yield() ((void)sched_yield())
 #endif
 
 #define TPA_THREAD_STACK (8u * 1024u * 1024u)
@@ -443,6 +448,91 @@ static TPA_UNUSED int tpa_event_wait_timed(tpa_event *e, double timeout, int *ou
     }
     *out = e->gen != g;
     tpa_mtx_unlock(&e->m);
+    return 0;
+}
+
+/* ---- the queue monitor (tier T1d) ---------------------------------------------------------------------------------
+ * `queue.Queue` and its kin (`LifoQueue`, `PriorityQueue`, `SimpleQueue`) are compiled classes written in Python in the
+ * desugar's prelude (aotthreads.py); their state is guarded by this monitor, as CPython's `Queue` guards its deque with one
+ * mutex and three conditions over it: 0 `not_empty`, 1 `not_full`, 2 `all_tasks_done`. The prelude's methods enter the
+ * monitor, wait on a condition (which leaves it while waiting) and leave it before they return or raise; a waiter holds no
+ * container lock (L1: a container lock is a leaf, never held across program code, and these functions are called only by
+ * program code), and the elements a `get` or a `shutdown` drops are released after the monitor is left (L2). */
+typedef struct tpa_qmon {
+    tpa_mtx_t m;
+    tpa_cnd_t c[3];
+} tpa_qmon;
+
+static TPA_UNUSED tpa_qmon *tpa_qmon_new(void)
+{
+    tpa_qmon *q = (tpa_qmon *)calloc(1, sizeof *q);
+    if (q != NULL) {
+        tpa_mtx_init(&q->m);
+        tpa_cnd_init(&q->c[0]);
+        tpa_cnd_init(&q->c[1]);
+        tpa_cnd_init(&q->c[2]);
+    }
+    return q;
+}
+
+static TPA_UNUSED void tpa_qmon_free(void *p)
+{
+    tpa_qmon *q = (tpa_qmon *)p;
+    if (q != NULL) {
+        tpa_cnd_destroy(&q->c[0]);
+        tpa_cnd_destroy(&q->c[1]);
+        tpa_cnd_destroy(&q->c[2]);
+        tpa_mtx_destroy(&q->m);
+        free(q);
+    }
+}
+
+static TPA_UNUSED void tpa_qmon_enter(tpa_qmon *q) { tpa_mtx_lock(&q->m); }
+static TPA_UNUSED void tpa_qmon_leave(tpa_qmon *q) { tpa_mtx_unlock(&q->m); }
+static TPA_UNUSED void tpa_qmon_wait(tpa_qmon *q, int64_t k) { tpa_cnd_wait(&q->c[k], &q->m); }
+static TPA_UNUSED void tpa_qmon_notify(tpa_qmon *q, int64_t k) { tpa_cnd_signal(&q->c[k]); }
+static TPA_UNUSED void tpa_qmon_notify_all(tpa_qmon *q, int64_t k) { tpa_cnd_broadcast(&q->c[k]); }
+
+/* `Condition.wait(s)` inside the monitor: a time that is not > 0 (zero, negative, NaN) does not block (CPython's waiter
+ * lock is tried once), so the monitor is only left and entered again; a positive time is converted as a lock wait converts
+ * it (`check`: with the PY_TIMEOUT_MAX check of `Lock.acquire`, which a `Condition` makes and `SimpleQueue` does not) and
+ * waited for once, up to that long. The caller re-checks its predicate. 0, or -1 with the error raised (the monitor is
+ * still held, as CPython's `Condition.wait` holds its lock again when it raises). */
+static TPA_UNUSED int tpa_qmon_wait_s(tpa_qmon *q, int64_t k, double s, int check)
+{
+    int64_t ns = 0;
+    int why;
+    if (!(s > 0)) {
+        tpa_mtx_unlock(&q->m);
+        tpa_thread_yield();
+        tpa_mtx_lock(&q->m);
+        return 0;
+    }
+    why = tpa_timeout_ns(s, 1, &ns);
+    if (why == 0 && check) {
+        why = tpa_timeout_max_ok(ns);
+    }
+    if (why != 0) {
+        return tpa_timeout_raise(why);
+    }
+    tpa_cnd_wait_until(&q->c[k], &q->m, tpa_deadline_after(ns));
+    return 0;
+}
+
+/* `SimpleQueue.get(True, timeout)`'s conversion (`_PyTime_ROUND_CEILING`): NaN and out of range as everywhere, then a
+ * negative time is `ValueError: 'timeout' must be a non-negative number`. 0 and `*nonzero` (0 when it converted to 0 ns,
+ * which does not wait), or -1 with the error raised. */
+static TPA_UNUSED int tpa_sq_timeout(double s, int *nonzero)
+{
+    int64_t ns = 0;
+    int why = tpa_timeout_ns(s, 0, &ns);
+    if (why != 0) {
+        return tpa_timeout_raise(why);
+    }
+    if (ns < 0) {
+        return tpa_raise(TPA_ValueError, "'timeout' must be a non-negative number");
+    }
+    *nonzero = ns != 0;
     return 0;
 }
 

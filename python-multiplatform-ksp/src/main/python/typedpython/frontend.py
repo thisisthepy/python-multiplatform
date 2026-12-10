@@ -1384,6 +1384,10 @@ def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] |
     """`C`, `C | None`, `None | C`, `Optional[C]`, `"C | None"` (an annotation spelled by
     `_annotation_kind`) -> (C, optional) for a compiled class C, else None."""
     kind = kind.strip("'\"")
+    if aotthreads.SPELLED and "[" in kind:
+        q = aotthreads.SPELLED.get(aotthreads.queue_spelling(kind))
+        if q is not None and q in classes:
+            return q, False                           # tier T1d: how the type checker spells a queue (`queue.Queue[int]`)
     optional = False
     for prefix in ("Optional[", "typing.Optional["):
         if kind.startswith(prefix) and kind.endswith("]"):
@@ -2699,6 +2703,11 @@ class _Lowerer:
         made = self.list_make(node, want)                                  # tier S2a
         if made is not None:
             return made
+        if self.info.aot and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            # tier T1d: a method that returns a list (`xs = q.get()` of a `queue.Queue[list[int]]`)
+            e = self.value(node)
+            if e.type == want:
+                return e
         if isinstance(node, ast.Attribute):
             fg = self.field_get(node)
             if fg is not None:
