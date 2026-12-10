@@ -50,8 +50,9 @@ python-multiplatform 은 **진짜 CPython 인터프리터**를 Kotlin Multiplatf
 
 ## 🚀 빠른 시작
 
-> **아직 배포되지 않았다.** Maven Central 이나 JitPack 에 릴리스가 없다. 아래처럼 소스에서 빌드한다.
-> 릴리스가 나오면 좌표를 공지한다.
+Maven Central 에 `org.thisisthepy:python-multiplatform:3.15.0` 으로 올라가 있다(버전은 내장한 CPython 을
+가리킨다). Gradle 플러그인 `org.thisisthepy.python.multiplatform.bindings` 도 같은 버전이다. Kotlin
+Multiplatform 프로젝트에 넣는 방법은 [시작 가이드](../guide/getting-started.html)에 있고, 데모는 소스에서 돌린다.
 
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform

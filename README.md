@@ -50,8 +50,10 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
 
 ## 🚀 Quick start
 
-> **Not published yet.** No release is on Maven Central or JitPack today. Build from source (below);
-> coordinates will be announced when a release exists.
+On Maven Central as `org.thisisthepy:python-multiplatform:3.15.0` (the version names the CPython it
+embeds), with the Gradle plugin `org.thisisthepy.python.multiplatform.bindings` at the same version.
+Add it to a Kotlin Multiplatform project as in the [getting-started guide](docs/guide/getting-started.html),
+or run the demo from source:
 
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform
