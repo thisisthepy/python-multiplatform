@@ -344,7 +344,7 @@ MATH_ARITY = {
     ir.MathFunc.SINH: 1, ir.MathFunc.COSH: 1, ir.MathFunc.TANH: 1, ir.MathFunc.FABS: 1,
     ir.MathFunc.HYPOT: 2, ir.MathFunc.POW: 2, ir.MathFunc.COPYSIGN: 2, ir.MathFunc.FMOD: 2,
     ir.MathFunc.ISNAN: 1, ir.MathFunc.ISINF: 1, ir.MathFunc.ISFINITE: 1,
-    ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1,
+    ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1, ir.MathFunc.NAN_PAIR: 2,
 }
 _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.SQRT, ir.MathFunc.EXP, ir.MathFunc.LOG, ir.MathFunc.SIN,
@@ -5779,6 +5779,12 @@ class _Lowerer:
                 direct = self.direct_call(name, node)
                 if direct is not None:
                     return direct
+            if self.info.aot and name == ir.MathFunc.NAN_PAIR.value and not self.is_local(name) \
+                    and name not in self.env and len(node.args) == 2 and not node.keywords:
+                # #443 T1d: the tuple pass's test of a float position of two ordered tuples (tuples.py)
+                pair = [self.value(a) for a in node.args]
+                if all(e.type is Type.F64 for e in pair):
+                    return ir.MathCall(Type.BOOL, ir.MathFunc.NAN_PAIR, tuple(pair))
 
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
                 and func.value.id == "math" and self.info.stdlib_math \
@@ -6337,6 +6343,8 @@ class _Lowerer:
             func = ir.MathFunc(attr)
         except ValueError:
             return None
+        if func is ir.MathFunc.NAN_PAIR:
+            return None                         # (#443 T1d: the tuple pass's own, not an attribute of `math`)
         if not self.info.aot and func not in _DEFAULT_MATH_FUNCS:
             return None
         if len(node.args) != MATH_ARITY[func]:

@@ -3624,6 +3624,8 @@ class _Fn:
             return self.bad("aot/type", e.func.value, "a math function takes floats")
         if e.func in (ir.MathFunc.ISNAN, ir.MathFunc.ISINF, ir.MathFunc.ISFINITE):
             return f"tpa_math_{e.func.value}({args[0]})"
+        if e.func is ir.MathFunc.NAN_PAIR:
+            return f"tpa_nan_pair({args[0]}, {args[1]})"     # #443 T1d: two ordered tuples (tuples.py)
         if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC):
             return self.fallible_int(f"tpa_math_{e.func.value}({args[0]}, @)")
         return self.fallible("double", f"tpa_math_{e.func.value}({', '.join(args)}, @)")

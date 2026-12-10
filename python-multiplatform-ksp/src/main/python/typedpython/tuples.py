@@ -2234,6 +2234,14 @@ class _Exprs(ast.NodeTransformer):
         floats = any(k == "float" for k in (ka or ()) + (kb or ())) or any(
             isinstance(e, ast.Constant) and isinstance(e.value, float) for e in a + b) or any(
             isinstance(e, ast.Name) and any(k == "float" for _, k in self.f.kinds.get(e.id, [])) for e in a + b)
+        ordering = isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+        fa = fb = None
+        if floats and ordering:
+            # #443 T1d: an ordering finds the first position whose pair is unequal. A float pair is unequal by `!=` but
+            # for two NaNs, which CPython calls equal when they are one object: `_tp_nan_pair` stops the program there
+            # (tpa_nan_pair); a NaN against a number, and an int against a float, are compared as CPython compares them
+            fa, fb = self.float_positions(a, ka, line), self.float_positions(b, kb, line)
+            floats = fa is None or fb is None
         if floats:
             raise _Problem(line, f"`{ast.unparse(node)}`: comparing tuples with a float element tests each pair by "
                                  "identity first in CPython (a NaN equals itself there), which an AOT program does not "
@@ -2257,8 +2265,30 @@ class _Exprs(ast.NodeTransformer):
                    ast.GtE: len(a) >= len(b)}[type(op)]
         result: ast.expr = ast.Constant(lengths)
         for i in reversed(differ):
+            body: ast.expr = ast.Compare(left=copy.deepcopy(a[i]), ops=[type(op)()], comparators=[copy.deepcopy(b[i])])
+            if fa is not None and fb is not None and fa[i] and fb[i]:
+                body = ast.BoolOp(op=ast.Or(), values=[ast.Call(func=_name("_tp_nan_pair"), args=[
+                    copy.deepcopy(a[i]), copy.deepcopy(b[i])], keywords=[]), body])
             result = ast.IfExp(test=ast.Compare(left=a[i], ops=[ast.NotEq()], comparators=[b[i]]),
-                               body=ast.Compare(left=copy.deepcopy(a[i]), ops=[type(op)()],
-                                                comparators=[copy.deepcopy(b[i])]),
-                               orelse=result)
+                               body=body, orelse=result)
         return result
+
+    def float_positions(self, elems: list[ast.expr], ks: tuple[str, ...] | None, line: int) -> list[bool] | None:
+        """#443 T1d: which elements of a tuple about to be ordered are floats (from the tuple's kinds, else from each
+        element: a constant, or a name the type checker typed); None when one is not known."""
+        if ks is not None and len(ks) == len(elems) and all(isinstance(k, str) for k in ks):
+            return [k == "float" for k in ks]
+        out: list[bool] = []
+        for e in elems:
+            if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
+                e = e.operand
+            if isinstance(e, ast.Constant):
+                out.append(isinstance(e.value, float))
+                continue
+            if not isinstance(e, ast.Name):
+                return None
+            found = {k for _, k in self.f.kinds.get(e.id, [])}
+            if len(found) != 1:
+                return None
+            out.append(found == {"float"})
+        return out
