@@ -918,3 +918,25 @@ def test_mutant_join_as_noop_is_caught(tmp_path: Path, monkeypatch):
     bad = aot.build(src, tmp_path / "bad")
     out = subprocess.run([str(bad)], capture_output=True, env=_env(), timeout=60).stdout
     assert out != py.stdout and out.startswith(b"after join")        # the output test changed: the mutant is caught
+
+
+def test_lock_list_compiles_when_the_checker_uses_the_older_typeshed(tmp_path: Path, monkeypatch):
+    """The Windows runner's Pyrefly once checked against typeshed before Python 3.13, which spells `threading.Lock`
+    `_thread.LockType`: a local bound from a `list[threading.Lock]` element became `obj` (CI 48301377365). The config
+    now names the running Python's version, and the older spelling is a lock as well."""
+    from typedpython import pyrefly
+    assert f'python-version = "{sys.version_info.major}.{sys.version_info.minor}"' in pyrefly._config([])
+    real = pyrefly._config
+    monkeypatch.setattr(pyrefly, "_config", lambda paths: real(paths).replace(
+        f'python-version = "{sys.version_info.major}.{sys.version_info.minor}"', 'python-version = "3.12"'))
+    src = _write(tmp_path, HEAD + textwrap.dedent("""
+        def main() -> None:
+            locks: list[threading.Lock] = []
+            for i in range(2):
+                locks.append(threading.Lock())
+            first = locks[0]
+            first.acquire()
+            first.release()
+            print("ok")
+    """).lstrip() + MAIN)
+    assert "_tp_Lock" in aot.generate(src)

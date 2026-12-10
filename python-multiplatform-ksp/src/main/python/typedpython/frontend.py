@@ -1376,6 +1376,7 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
 
 _THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
                    "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
+                   "LockType": "_tp_Lock", "_thread.LockType": "_tp_Lock",      # (the spelling before Python 3.13)
                    "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
 
 
