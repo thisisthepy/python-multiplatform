@@ -1631,3 +1631,127 @@ def named(n: int) -> tuple[str, int]:
     # since ABI version 5 a str element of a returned tuple crosses the boundary (two out pointers)
     _, _, d = library.generate_library(p, exports=["named"], prefix="p")
     assert d["functions"][0]["returns"] == ["str", "i64"]
+
+
+OPT_STR_LIST_FIELD = """
+class Box:
+    os: list[str | None]
+
+    def __init__(self) -> None:
+        self.os = [None]
+
+    def add(self, o: str | None) -> None:
+        self.os.append(o)
+
+
+def main() -> None:
+    x = Box()
+    x.add("q")
+    x.add(None)
+    print(x.os, len(x.os), x.os[0], x.os[1])
+    os: list[str | None] = x.os
+    print(None in os, "q" in os, os.count(None), os.index("q"))
+    for o in x.os:
+        print(o is None, o)
+    os[0] = "s"
+    print(x.os.pop(), x.os, f"{x.os}", str(x.os))
+    x.os = []
+    x.os.append("w")
+    x.os.insert(0, None)
+    more: list[str | None] = ["k", None]
+    x.os.extend(more)
+    x.os.reverse()
+    x.os.remove(None)
+    print(x.os, len(x.os))
+    x.os = ["a", None]
+    print(x.os)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_optional_str_field(tmp_path: Path):
+    """#443 T1d: a class field `list[str | None]`, built as the list[str] field is (a counted `tpa_str_list` whose items
+    may be NULL): stored, read, grown, searched, printed and rebound, and a method parameter of `str | None` that takes
+    None. Red before: the field was left to the interpreter (the front end did not lower `__init__`)."""
+    _compare(tmp_path, OPT_STR_LIST_FIELD, [[]])
+
+
+FLOAT_TUPLE_ORDER = """
+import math
+
+
+def cmp(a: tuple[float, str], b: tuple[float, str]) -> None:
+    print(a < b, a <= b, a > b, a >= b)
+
+
+def mixed(a: tuple[int, str], b: tuple[float, str]) -> None:
+    print(a < b, a <= b, b < a, b >= a)
+
+
+def three(a: tuple[int, float, float], b: tuple[int, float, float]) -> None:
+    print(a < b, b < a, a <= b, b >= a)
+
+
+def main() -> None:
+    cmp((1.0, "a"), (2.0, "b"))
+    cmp((1.0, "b"), (1.0, "a"))
+    cmp((0.0, "a"), (-0.0, "b"))
+    cmp((-0.0, "b"), (0.0, "a"))
+    cmp((float("inf"), "a"), (math.inf, "b"))
+    cmp((-math.inf, "z"), (-1e308, "a"))
+    cmp((float("nan"), "a"), (1.0, "b"))
+    cmp((1.0, "a"), (float("nan"), "b"))
+    cmp((5e-324, "a"), (0.0, "b"))
+    mixed((2 ** 53 + 1, "a"), (float(2 ** 53), "b"))
+    mixed((2 ** 53, "b"), (float(2 ** 53), "a"))
+    mixed((1, "b"), (1.0, "a"))
+    mixed((-3, "a"), (-2.5, "a"))
+    three((1, 2.0, float("nan")), (1, 2.5, float("nan")))
+    three((1, 2.0, 3.0), (1, 2.0, float("nan")))
+    three((0, 1.0, 2.0), (0, 1.0, 2.0))
+    x = 1.5
+    t = (x, "a")
+    n = float("nan")
+    u = (n, "a")
+    print(t < t, t <= t, u < u, u <= u, u >= u)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_tuple_ordering_with_float_elements(tmp_path: Path):
+    """#443 T1d: `<`, `<=`, `>`, `>=` of tuples with float elements, CPython's lexicographic order measured on 3.15t: the
+    first unequal pair decides (-0.0 equals 0.0, so the next element decides), a NaN against a number is unequal and
+    orders False, an int against a float is compared exactly (2**53 + 1 against 2.0**53), a tuple against itself is equal
+    at every position (one object, also for a NaN). Red before: aot/identity."""
+    _compare(tmp_path, FLOAT_TUPLE_ORDER, [[]])
+
+
+def test_tuple_ordering_with_two_nans_at_one_position_stops(tmp_path: Path):
+    """#443 T1d: two NaNs at one position of two ordered tuples are equal in CPython when they are one float object and
+    unequal otherwise (`(nan, 1) < (nan, 2)` is True for one `nan`, `(float("nan"), 1) < (float("nan"), 2)` is False,
+    measured on 3.15t); a compiled program does not know which, so it stops there with `aot/identity` on standard error
+    and status 1 (agent proposal, not owner-confirmed). `==` of float tuples stays refused at compile time."""
+    import subprocess
+    from test_aot_tier_s1 import _env, _need_cc
+    _need_cc()
+    src = _write(tmp_path, "def main() -> None:\n    nan = float('nan')\n    a = (nan, 1)\n    b = (nan, 2)\n"
+                 "    print('before')\n    print(a < b)\n    print('after')\n\n\nif __name__ == '__main__':\n    main()\n")
+    import sys
+    py = subprocess.run([sys.executable, str(src)], capture_output=True)
+    assert py.stdout.replace(b"\r\n", b"\n") == b"before\nTrue\nafter\n", py
+    exe = aot.build(src, tmp_path / "prog_bin")
+    nat = subprocess.run([str(exe)], capture_output=True, env=_env())
+    assert nat.returncode == 1, (nat.returncode, nat.stderr)
+    assert nat.stdout.replace(b"\r\n", b"\n") == b"before\n", nat.stdout
+    assert b"aot/identity" in nat.stderr, nat.stderr
+    eq = _write(tmp_path, "def f(i: int) -> bool:\n    t = (i * 0.5, 1)\n    u = (i * 0.25, 1)\n    return t == u\n\n\n"
+                "def main() -> None:\n    print(f(1))\n\n\nif __name__ == '__main__':\n    main()\n", "eq.py")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(eq)
+    assert "aot/identity" in str(raised.value)
