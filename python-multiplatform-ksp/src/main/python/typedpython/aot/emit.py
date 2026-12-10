@@ -329,6 +329,17 @@ class _Gen:
                     "return 0;"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
+        elif n == "_tp_Lock._tp_acquire_t":          # tier T1d: acquire(blocking, timeout), CPython's checks in the runtime
+            body = [lock, "int got = 0;", "if (tpa_lock_acquire_timed(l, v_blocking ? 1 : 0, v_timeout, &got) != 0) { return -1; }",
+                    "*out = got;", "return 0;"]
+        elif n == "_tp_Event._tp_wait_t":            # tier T1d: wait(timeout), the flag (whether a set came in time)
+            body = ["int got = 0;", "if (tpa_event_wait_timed((tpa_event *)v_self->nat, v_timeout, &got) != 0) { return -1; }",
+                    "*out = got;", "return 0;"]
+        elif n == "_tp_Thread._tp_join_t":           # tier T1d: join(timeout)
+            body = ["int r = tpa_thread_join_timed((tpa_thread *)v_self->nat, v_timeout);",
+                    'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
+                    'if (r == -2) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }',
+                    "if (r != 0) { return tpa_timeout_raise(-2 - r); }", "return 0;"]
         elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
             body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     "return 0;"]

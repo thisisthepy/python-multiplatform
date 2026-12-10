@@ -80,6 +80,26 @@ class {EVENT}:
 '''
 
 
+# tier T1d: the timed forms, added to their class only in a program that uses them (every other program keeps its C)
+_TIMED = {
+    "acquire": (LOCK, "    def _tp_acquire_t(self, blocking: bool, timeout: float) -> bool:\n        return True\n"),
+    "join": (THREAD, "    def _tp_join_t(self, timeout: float) -> None:\n        pass\n"),
+    "wait": (EVENT, "    def _tp_wait_t(self, timeout: float) -> bool:\n        return True\n"),
+}
+
+
+def _prelude(d: "_Desugar") -> str:
+    text = _PRELUDE + (_PRELUDE_EVENT if d.event_used else "")
+    for what in sorted(d.timed):
+        cls, method = _TIMED[what]
+        if cls == EVENT and not d.event_used:
+            continue
+        head = f"class {cls}:\n"
+        at = text.index(head) + len(head)
+        text = text[:at] + method + "\n" + text[at:]
+    return text
+
+
 @dataclass
 class Site:
     """One `Thread(...)` construction: the index k of its generated names, its line, the target's name, the explicit name
@@ -182,6 +202,8 @@ class _Sites(ast.NodeTransformer):
         self.hidden = 0
         self.pre: list[ast.stmt] = []                   # statements to run before the one being visited
         self.post: list[ast.stmt] = []                  # ... and after it
+        self.scope: dict[str, str] | None = None        # tier T1d: name -> class of the function being visited
+        self.cls: str | None = None                     # ... and the class whose method it is
 
     def visit(self, node: ast.AST):
         if not isinstance(node, ast.stmt):
@@ -273,36 +295,137 @@ class _Sites(ast.NodeTransformer):
         f = node.func                                   # type: ignore[attr-defined]
         if isinstance(f, ast.Attribute):
             args, kws = node.args, node.keywords        # type: ignore[attr-defined]
-            if f.attr == "acquire" and (args or kws):
-                if "acquire" in d.user_members:
-                    d.refuse(node, "aot/thread-api", "acquire",
-                             "a class of this program defines `acquire`, so `acquire(<argument>)` cannot be told from "
-                             "`Lock.acquire(False)`; use `lock.acquire()` or rename the method")
+            recv = self.kind_of(f.value)
+            if f.attr == "acquire" and (args or kws) and recv in (LOCK, None):
+                return self.acquire(node, f, recv)          # type: ignore[arg-type]
+            elif f.attr == "wait" and (args or kws) and (recv == EVENT or (recv is None and "wait" not in d.user_members)):
+                got = _params(node, ("timeout",))           # type: ignore[arg-type]
+                if got is None:
+                    d.refuse(node, "aot/thread-api", "wait", "`Event.wait` takes one argument, `timeout`")
                     return node
-                flag = None
-                if len(args) == 1 and not kws and isinstance(args[0], ast.Constant) and isinstance(args[0].value, bool):
-                    flag = args[0].value
-                elif not args and len(kws) == 1 and kws[0].arg == "blocking" and isinstance(kws[0].value, ast.Constant) \
-                        and isinstance(kws[0].value.value, bool):
-                    flag = kws[0].value.value
-                if flag is None:
-                    d.refuse(node, "aot/thread-api", "acquire",
-                             "`Lock.acquire` takes no argument, `False` or `True` (`blocking=` too); `timeout=` is outside "
-                             "the first threads step")
+                t = got["timeout"]
+                if _is_none(t):
+                    node.args, node.keywords = [], []   # type: ignore[attr-defined]
                     return node
-                node.args, node.keywords = [], []       # type: ignore[attr-defined]
-                if not flag:
-                    f.attr = "try_acquire"
-            elif f.attr == "wait" and (args or kws) and "wait" not in d.user_members:
-                d.refuse(node, "aot/thread-api", "wait", "`Event.wait(timeout)` is outside the threads tier (`wait()` "
-                         "waits until the event is set)")
-            elif f.attr == "join" and "join" not in d.user_members and (
+                d.timed.add("wait")                         # tier T1d: `wait(timeout)` returns the flag
+                return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_wait_t", ctx=ast.Load()),
+                                        args=[_as_float(t)], keywords=[]), node)
+            elif f.attr == "join" and (args or kws) and (recv == THREAD or (recv is None and "join" not in d.user_members and (
                     any(k.arg == "timeout" for k in kws)
                     or any(isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (int, float)))
-                           for a in args)):          # (`"x".join(items)` is the str method)
-                d.refuse(node, "aot/thread-api", "join", "`Thread.join(timeout)` is outside the first threads step "
-                         "(`join()` waits for the thread)")
+                           for a in args)))):            # (`"x".join(items)` is the str method)
+                got = _params(node, ("timeout",))           # type: ignore[arg-type]
+                if got is None:
+                    d.refuse(node, "aot/thread-api", "join", "`Thread.join` takes one argument, `timeout`")
+                    return node
+                t = got["timeout"]
+                if _is_none(t):
+                    node.args, node.keywords = [], []   # type: ignore[attr-defined]
+                    return node
+                d.timed.add("join")                         # tier T1d: `join(timeout)` returns None, ended or not
+                return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_join_t", ctx=ast.Load()),
+                                        args=[_as_float(t)], keywords=[]), node)
         return node
+
+    def acquire(self, node: ast.Call, f: ast.Attribute, recv: str | None) -> ast.AST:
+        """`Lock.acquire(blocking)`, `acquire(blocking, timeout)` and the keyword forms. A constant `blocking` with no timeout
+        is T1a's `acquire()` / `try_acquire()`; anything else is `_tp_acquire_t(blocking, timeout)` (tier T1d), whose C makes
+        CPython's checks, with -1 (the default, no timeout) when the timeout is not given."""
+        d = self.d
+        if recv is None and "acquire" in d.user_members:
+            d.refuse(node, "aot/thread-api", "acquire",
+                     "a class of this program defines `acquire`, so `acquire(<argument>)` cannot be told from "
+                     "`Lock.acquire(False)`; use `lock.acquire()` or rename the method")
+            return node
+        got = _params(node, ("blocking", "timeout"))
+        if got is None:
+            d.refuse(node, "aot/thread-api", "acquire", "`Lock.acquire` takes `blocking` and `timeout`, in that order when "
+                     "both are given by keyword and are not names or constants")
+            return node
+        b, t = got.get("blocking"), got.get("timeout")
+        if t is None and (b is None or (isinstance(b, ast.Constant) and isinstance(b.value, bool))):
+            node.args, node.keywords = [], []
+            if b is not None and not b.value:                       # type: ignore[attr-defined]
+                f.attr = "try_acquire"
+            return node
+        if t is not None and _is_none(t):
+            d.refuse(node, "aot/thread-api", "acquire", "`Lock.acquire(timeout=None)` is a TypeError in CPython (the timeout "
+                     "is a number; -1, the default, waits for ever)")
+            return node
+        d.timed.add("acquire")
+        blocking = b if b is not None else ast.Constant(value=True)
+        if not (isinstance(blocking, ast.Constant) and isinstance(blocking.value, bool)):
+            blocking = ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[blocking], keywords=[])
+        timeout = _as_float(t) if t is not None else ast.Constant(value=-1.0)
+        return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_acquire_t", ctx=ast.Load()),
+                                args=[blocking, timeout], keywords=[]), node)
+
+    # -- tier T1d: what a receiver is, read off the annotations (the desugar runs before the types are known)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        saved = self.scope
+        self.scope = self.d.scope_kinds(node.body, node.args.args, self.cls)
+        try:
+            return self.generic_visit(node)
+        finally:
+            self.scope = saved
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        saved = self.cls
+        self.cls = node.name
+        try:
+            return self.generic_visit(node)
+        finally:
+            self.cls = saved
+
+    def visit_If(self, node: ast.If) -> ast.AST:
+        if self.scope is None and isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Name) \
+                and node.test.left.id == "__name__":
+            self.scope = self.d.scope_kinds(node.body, [], None)
+            try:
+                return self.generic_visit(node)
+            finally:
+                self.scope = None
+        return self.generic_visit(node)
+
+    def kind_of(self, e: ast.expr) -> str | None:
+        """The class of `e` when the annotations say it (a name of this scope, `self.f`, `x.f`), else None."""
+        if isinstance(e, ast.Name):
+            return (self.scope or {}).get(e.id)
+        if isinstance(e, ast.Attribute):
+            owner = self.cls if isinstance(e.value, ast.Name) and e.value.id == "self" and self.cls else self.kind_of(e.value)
+            if owner is not None:
+                return self.d.fields.get(owner, {}).get(e.attr)
+        return None
+
+
+def _params(node: ast.Call, names: tuple[str, ...]) -> dict[str, ast.expr] | None:
+    """The arguments of a call by parameter name, or None when they do not fit `names` (too many, unknown or repeated
+    keywords, or keywords whose written order differs from the parameter order while one of them may have an effect, which
+    a positional call would evaluate in another order)."""
+    if len(node.args) > len(names) or any(isinstance(a, ast.Starred) for a in node.args):
+        return None
+    out = dict(zip(names, node.args))
+    order = []
+    for k in node.keywords:
+        if k.arg is None or k.arg not in names or k.arg in out:
+            return None
+        out[k.arg] = k.value
+        order.append(names.index(k.arg))
+    if order != sorted(order) and not all(isinstance(k.value, (ast.Name, ast.Constant)) for k in node.keywords):
+        return None
+    return out
+
+
+def _is_none(e: ast.expr) -> bool:
+    return isinstance(e, ast.Constant) and e.value is None
+
+
+def _as_float(e: ast.expr) -> ast.expr:
+    """A timeout as the float the runtime takes (an int constant folded, anything else through `float(...)`)."""
+    if isinstance(e, ast.Constant) and isinstance(e.value, (int, float)) and not isinstance(e.value, bool):
+        return ast.Constant(value=float(e.value))
+    return ast.Call(func=ast.Name(id="float", ctx=ast.Load()), args=[e], keywords=[])
 
 
 class _Desugar:
@@ -335,6 +458,8 @@ class _Desugar:
         self.with_count = 0
         self.event_used = False                          # T1c: the program names threading.Event
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
+        self.timed: set[str] = set()                     # T1d: "acquire", "wait", "join": the timed forms the program uses
+        self.fields: dict[str, dict[str, str]] = {}      # T1d: class -> field -> the class its annotation names
 
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
         line = node if isinstance(node, int) else getattr(node, "lineno", 1)
@@ -347,6 +472,62 @@ class _Desugar:
         if isinstance(f, ast.Name) and f.id in self.names:
             return self.names[f.id]
         return None
+
+    # -- tier T1d: the class of a name or a field, read off the annotations
+
+    def kind_of_value(self, v: ast.expr | None, known: dict[str, str]) -> str | None:
+        if isinstance(v, ast.Call):
+            k = self.callee(v.func)
+            if k is not None:
+                return _CLASS[k]
+            if isinstance(v.func, ast.Name) and v.func.id.startswith("_tp_") and v.func.id[:1] == "_":
+                return v.func.id
+        if isinstance(v, ast.Name):
+            return known.get(v.id)
+        return None
+
+    def scope_kinds(self, body: list[ast.stmt], params: list[ast.arg], cls: str | None) -> dict[str, str]:
+        """name -> the class of the name, for the names of one function (or of the `__main__` block) whose annotation, or
+        whose value (a constructor of a threads class, another such name, the loop over a list of them), says it."""
+        known: dict[str, str] = {}
+        for a in params:
+            if a.annotation is not None:
+                known[a.arg] = ast.unparse(a.annotation)
+        for _ in range(2):                              # (a name bound from a name bound later in the text)
+            for n in (x for st in body for x in ast.walk(st)):
+                if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    known[n.target.id] = ast.unparse(n.annotation)
+                elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                    k = self.kind_of_value(n.value, known)
+                    if k is not None:
+                        known.setdefault(n.targets[0].id, k)
+                elif isinstance(n, ast.For) and isinstance(n.target, ast.Name):
+                    it = n.iter
+                    seq = known.get(it.id) if isinstance(it, ast.Name) else (
+                        self.fields.get(cls or "", {}).get(it.attr) if isinstance(it, ast.Attribute)
+                        and isinstance(it.value, ast.Name) and it.value.id == "self" else None)
+                    if seq is not None and seq.startswith("list[") and seq.endswith("]"):
+                        known.setdefault(n.target.id, seq[5:-1])
+        return known
+
+    def class_fields(self) -> None:
+        for c in self.tree.body:
+            if not isinstance(c, ast.ClassDef):
+                continue
+            got: dict[str, str] = {}
+            for st in c.body:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    got[st.target.id] = ast.unparse(st.annotation)
+            for n in ast.walk(c):
+                if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Attribute) \
+                        and isinstance(n.target.value, ast.Name) and n.target.value.id == "self":
+                    got.setdefault(n.target.attr, ast.unparse(n.annotation))
+                elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Attribute) \
+                        and isinstance(n.targets[0].value, ast.Name) and n.targets[0].value.id == "self":
+                    k = self.kind_of_value(n.value, {})
+                    if k is not None:
+                        got.setdefault(n.targets[0].attr, k)
+            self.fields[c.name] = got
 
     # -- imports
 
@@ -632,6 +813,7 @@ class _Desugar:
         self.start_sites()
         self.slots()
         self.tree.body = _Names(self).visit(self.tree) .body                          # type: ignore[attr-defined]
+        self.class_fields()
         self.tree.body = _Sites(self).visit(self.tree).body                           # type: ignore[attr-defined]
         return first
 
@@ -650,7 +832,7 @@ def desugar(tree: ast.Module, *, library: bool = False, target: str | None = Non
         return Result([], [])
     if library or (target is not None and target.startswith("wasm")):
         return Result(d.found, [], True)
-    prelude = _parse(_PRELUDE + (_PRELUDE_EVENT if d.event_used else ""), first)
+    prelude = _parse(_prelude(d), first)
     prelude[0].tp_native = "lock"                          # type: ignore[attr-defined]
     prelude[1].tp_native = "thread"                        # type: ignore[attr-defined]
     if d.event_used:

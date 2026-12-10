@@ -52,6 +52,7 @@ static inline void tpa_cnd_init(tpa_cnd_t *c) { InitializeConditionVariable(c); 
 static inline void tpa_cnd_destroy(tpa_cnd_t *c) { (void)c; }
 static inline void tpa_cnd_wait(tpa_cnd_t *c, tpa_mtx_t *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
 static inline void tpa_cnd_broadcast(tpa_cnd_t *c) { WakeAllConditionVariable(c); }
+static inline void tpa_cnd_signal(tpa_cnd_t *c) { WakeConditionVariable(c); }
 #define TPA_STATIC_MTX_INIT SRWLOCK_INIT
 #else
 typedef pthread_mutex_t tpa_mtx_t;
@@ -60,12 +61,140 @@ static inline void tpa_mtx_init(tpa_mtx_t *m) { pthread_mutex_init(m, NULL); }
 static inline void tpa_mtx_destroy(tpa_mtx_t *m) { pthread_mutex_destroy(m); }
 static inline void tpa_mtx_lock(tpa_mtx_t *m) { pthread_mutex_lock(m); }
 static inline void tpa_mtx_unlock(tpa_mtx_t *m) { pthread_mutex_unlock(m); }
+#if defined(__APPLE__)
 static inline void tpa_cnd_init(tpa_cnd_t *c) { pthread_cond_init(c, NULL); }
+#else
+/* tier T1d: a timed wait measures its deadline on the monotonic clock (a change of the wall clock moves no timeout) */
+static inline void tpa_cnd_init(tpa_cnd_t *c)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+}
+#endif
 static inline void tpa_cnd_destroy(tpa_cnd_t *c) { pthread_cond_destroy(c); }
 static inline void tpa_cnd_wait(tpa_cnd_t *c, tpa_mtx_t *m) { pthread_cond_wait(c, m); }
 static inline void tpa_cnd_broadcast(tpa_cnd_t *c) { pthread_cond_broadcast(c); }
+static inline void tpa_cnd_signal(tpa_cnd_t *c) { pthread_cond_signal(c); }
 #define TPA_STATIC_MTX_INIT PTHREAD_MUTEX_INITIALIZER
 #endif
+
+/* ---- timed waits (tier T1d) -----------------------------------------------------------------------------------------
+ * A deadline is a time of the monotonic clock in nanoseconds (`tpa_mono_ns`). `tpa_cnd_wait_until` waits on the condition
+ * until it is signalled, a spurious wake, or the deadline; it returns 1 when the deadline has passed, else 0, and every
+ * caller re-checks its predicate in a loop, as CPython's `Condition.wait_for` does.
+ *   Linux and the other POSIX systems: `pthread_cond_timedwait` on a condition whose clock is CLOCK_MONOTONIC;
+ *   macOS: `pthread_cond_timedwait_relative_np` with the time left (its conditions have no clock attribute);
+ *   Windows: `SleepConditionVariableSRW` with the milliseconds left, recomputed after every wake. */
+static inline int64_t tpa_mono_ns(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (int64_t)(c.QuadPart / f.QuadPart) * 1000000000 + (int64_t)((c.QuadPart % f.QuadPart) * 1000000000 / f.QuadPart);
+#elif defined(__APPLE__)
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+#endif
+}
+
+/* `time.monotonic()` of the queue's deadlines (CPython's `queue` imports `monotonic as time`), in seconds */
+static inline double tpa_mono_s(void)
+{
+    return (double)tpa_mono_ns() * 1e-9;
+}
+
+static TPA_UNUSED int tpa_cnd_wait_until(tpa_cnd_t *c, tpa_mtx_t *m, int64_t deadline)
+{
+    int64_t left = deadline - tpa_mono_ns();
+    if (left <= 0) {
+        return 1;
+    }
+#if defined(_WIN32)
+    {
+        int64_t ms = (left + 999999) / 1000000;               /* rounded up: never wake before the deadline for good */
+        if (ms >= (int64_t)INFINITE) {
+            ms = (int64_t)INFINITE - 1;
+        }
+        SleepConditionVariableSRW(c, m, (DWORD)ms, 0);
+    }
+#elif defined(__APPLE__)
+    {
+        struct timespec rel;
+        rel.tv_sec = (time_t)(left / 1000000000);
+        rel.tv_nsec = (long)(left % 1000000000);
+        pthread_cond_timedwait_relative_np(c, m, &rel);
+    }
+#else
+    {
+        struct timespec abs_t;
+        abs_t.tv_sec = (time_t)(deadline / 1000000000);
+        abs_t.tv_nsec = (long)(deadline % 1000000000);
+        pthread_cond_timedwait(c, m, &abs_t);
+    }
+#endif
+    return tpa_mono_ns() >= deadline ? 1 : 0;
+}
+
+/* The deadline `left` nanoseconds from now, saturated (a wait of 292 years is a wait for ever, as near as matters). */
+static inline int64_t tpa_deadline_after(int64_t left)
+{
+    int64_t now = tpa_mono_ns();
+    return left > INT64_MAX - now ? INT64_MAX : now + left;
+}
+
+/* CPython's conversion of a timeout in seconds to its 64-bit nanosecond clock (`_PyTime_FromSecondsObject` of a float):
+ * 0 converted, 1 NaN (`ValueError: Invalid value NaN (not a number)`), 2 out of range (`OverflowError: timestamp out of
+ * range for C PyTime_t`). `away`: rounded away from zero (`_PyTime_ROUND_TIMEOUT`, what `Lock.acquire`, `Condition.wait`
+ * and `Thread.join` use), else towards +inf (`_PyTime_ROUND_CEILING`, `SimpleQueue.get`). */
+static TPA_UNUSED int tpa_timeout_ns(double s, int away, int64_t *out)
+{
+    volatile double d;
+    if (isnan(s)) {
+        return 1;
+    }
+    d = s;
+    d *= 1e9;
+    d = (away && d < 0) ? floor(d) : ceil(d);
+    if (!((double)INT64_MIN <= d && d < -(double)INT64_MIN)) {
+        return 2;
+    }
+    *out = (int64_t)d;
+    return 0;
+}
+
+/* The largest timeout of a lock wait (`PY_TIMEOUT_MAX`, in microseconds): `OverflowError: timeout value is too large` past
+ * it. On Windows a wait is a 32-bit count of milliseconds. */
+#if defined(_WIN32)
+#define TPA_TIMEOUT_MAX_US ((int64_t)0xFFFFFFFE * 1000)
+#else
+#define TPA_TIMEOUT_MAX_US (INT64_MAX / 1000)
+#endif
+
+/* The checks of a timed lock wait (`lock_acquire_parse_args` after the conversion): 0, or 3 when the timeout is too large. */
+static inline int tpa_timeout_max_ok(int64_t ns)
+{
+    int64_t us = ns / 1000 + (ns % 1000 != 0 ? 1 : 0);        /* `_PyTime_AsMicroseconds(t, _PyTime_ROUND_TIMEOUT)` */
+    return us > TPA_TIMEOUT_MAX_US ? 3 : 0;
+}
+
+/* Raises the error of a failed conversion or check (1, 2 or 3 above); returns -1. */
+static TPA_UNUSED int tpa_timeout_raise(int why)
+{
+    if (why == 1) {
+        return tpa_raise(TPA_ValueError, "Invalid value NaN (not a number)");
+    }
+    if (why == 2) {
+        return tpa_raise(TPA_OverflowError, "timestamp out of range for C PyTime_t");
+    }
+    return tpa_raise(TPA_OverflowError, "timeout value is too large");
+}
 
 /* ---- the output locks --------------------------------------------------------------------------------------------- */
 /* A C stream lock is recursive, so the single `fwrite`s of the runtime (each takes the lock itself) run inside it. */
@@ -126,6 +255,60 @@ static TPA_UNUSED int tpa_lock_acquire(tpa_lock *l, int blocking)
     return got;
 }
 
+/* tier T1d: `acquire(blocking, timeout)` after CPython's checks (the emitter's `_tp_acquire_t`): `ns` < 0 waits for ever,
+ * 0 tries once, else waits at most `ns` nanoseconds. 1 when it took the flag, else 0. */
+static TPA_UNUSED int tpa_lock_acquire_ns(tpa_lock *l, int64_t ns)
+{
+    int got;
+    int64_t deadline;
+    if (ns < 0) {
+        return tpa_lock_acquire(l, 1);
+    }
+    if (ns == 0) {
+        return tpa_lock_acquire(l, 0);
+    }
+    deadline = tpa_deadline_after(ns);
+    tpa_mtx_lock(&l->m);
+    while (l->held) {
+        if (tpa_cnd_wait_until(&l->c, &l->m, deadline) && l->held) {
+            break;
+        }
+    }
+    got = !l->held;
+    if (got) {
+        l->held = 1;
+    }
+    tpa_mtx_unlock(&l->m);
+    return got;
+}
+
+/* `Lock.acquire(blocking, timeout)` (`lock_acquire_parse_args`): the timeout is converted first, then a timeout with a
+ * non-blocking call and a negative timeout other than -1 (the default, "no timeout") are ValueErrors, then a timeout
+ * past PY_TIMEOUT_MAX is an OverflowError. 0 and the result in `*got`, or -1 with the error raised. */
+static TPA_UNUSED int tpa_lock_acquire_timed(tpa_lock *l, int blocking, double timeout, int *got)
+{
+    int64_t ns = 0;
+    int why = tpa_timeout_ns(timeout, 1, &ns);
+    const int64_t unset = -1000000000;
+    if (why != 0) {
+        return tpa_timeout_raise(why);
+    }
+    if (!blocking && ns != unset) {
+        return tpa_raise(TPA_ValueError, "can't specify a timeout for a non-blocking call");
+    }
+    if (ns < 0 && ns != unset) {
+        return tpa_raise(TPA_ValueError, "timeout value must be a non-negative number");
+    }
+    if (!blocking) {
+        ns = 0;
+    }
+    else if (ns != unset && tpa_timeout_max_ok(ns) != 0) {
+        return tpa_timeout_raise(3);
+    }
+    *got = tpa_lock_acquire_ns(l, ns == unset ? -1 : ns);
+    return 0;
+}
+
 /* 0 released, -1 it was not locked (`RuntimeError: release unlocked lock`). */
 static TPA_UNUSED int tpa_lock_release(tpa_lock *l)
 {
@@ -160,6 +343,7 @@ typedef struct tpa_event {
     tpa_mtx_t m;
     tpa_cnd_t c;
     int flag;
+    uint64_t gen;                   /* tier T1d: the number of `set` calls, so a waiter knows it was notified */
 } tpa_event;
 
 static TPA_UNUSED tpa_event *tpa_event_new(void)
@@ -186,6 +370,7 @@ static TPA_UNUSED void tpa_event_set(tpa_event *e)
 {
     tpa_mtx_lock(&e->m);
     e->flag = 1;
+    e->gen++;
     tpa_cnd_broadcast(&e->c);
     tpa_mtx_unlock(&e->m);
 }
@@ -206,14 +391,59 @@ static TPA_UNUSED int tpa_event_is_set(tpa_event *e)
     return v;
 }
 
+/* `wait()`: True at once when the flag is up, else after the next `set`, even when a `clear` ran before this waiter woke
+ * (CPython's `Event.wait` returns what `Condition.wait` returns: whether it was notified, not the flag at wake-up). */
 static TPA_UNUSED int tpa_event_wait(tpa_event *e)
 {
+    uint64_t g;
     tpa_mtx_lock(&e->m);
-    while (!e->flag) {
-        tpa_cnd_wait(&e->c, &e->m);
+    if (!e->flag) {
+        g = e->gen;
+        while (e->gen == g) {
+            tpa_cnd_wait(&e->c, &e->m);
+        }
     }
     tpa_mtx_unlock(&e->m);
     return 1;
+}
+
+/* tier T1d: `wait(timeout)`. The flag up: True. Else `Condition.wait(timeout)`: a timeout that is not > 0 (negative, zero,
+ * NaN) does not wait and gives False; a positive one is converted as `Lock.acquire` converts it (errors as there) and the
+ * result is whether a `set` came before the deadline. 0 and the result in `*out`, or -1 with the error raised. */
+static TPA_UNUSED int tpa_event_wait_timed(tpa_event *e, double timeout, int *out)
+{
+    uint64_t g;
+    int64_t ns = 0, deadline;
+    int why;
+    tpa_mtx_lock(&e->m);
+    if (e->flag) {
+        tpa_mtx_unlock(&e->m);
+        *out = 1;
+        return 0;
+    }
+    if (!(timeout > 0)) {
+        tpa_mtx_unlock(&e->m);
+        *out = 0;
+        return 0;
+    }
+    why = tpa_timeout_ns(timeout, 1, &ns);
+    if (why == 0) {
+        why = tpa_timeout_max_ok(ns);
+    }
+    if (why != 0) {
+        tpa_mtx_unlock(&e->m);
+        return tpa_timeout_raise(why);
+    }
+    deadline = tpa_deadline_after(ns);
+    g = e->gen;
+    while (e->gen == g) {
+        if (tpa_cnd_wait_until(&e->c, &e->m, deadline) && e->gen == g) {
+            break;
+        }
+    }
+    *out = e->gen != g;
+    tpa_mtx_unlock(&e->m);
+    return 0;
 }
 
 /* ---- Thread ------------------------------------------------------------------------------------------------------- */
@@ -470,6 +700,40 @@ static TPA_UNUSED int tpa_thread_join(tpa_thread *t)
     tpa_mtx_lock(&t->m);
     while (!t->done) {
         tpa_cnd_wait(&t->c, &t->m);
+    }
+    tpa_mtx_unlock(&t->m);
+    return 0;
+}
+
+/* tier T1d: `join(timeout)`: as `join()` for the two RuntimeErrors, then `timeout = max(timeout, 0)` (a NaN stays NaN) is
+ * converted (the errors of `tpa_timeout_ns`: -3 NaN, -4 out of range) and the thread is waited for at most that long.
+ * 0 when it returned (whether or not the thread ended, as CPython's `join` returns None either way). */
+static TPA_UNUSED int tpa_thread_join_timed(tpa_thread *t, double timeout)
+{
+    int started, why;
+    int64_t ns = 0, deadline;
+    tpa_mtx_lock(&t->m);
+    started = t->started;
+    tpa_mtx_unlock(&t->m);
+    if (!started) {
+        return -1;
+    }
+    if (tpa_thread__self == t) {
+        return -2;
+    }
+    if (timeout < 0) {
+        timeout = 0;
+    }
+    why = tpa_timeout_ns(timeout, 1, &ns);
+    if (why != 0) {
+        return -2 - why;
+    }
+    deadline = tpa_deadline_after(ns);
+    tpa_mtx_lock(&t->m);
+    while (!t->done) {
+        if (tpa_cnd_wait_until(&t->c, &t->m, deadline)) {
+            break;
+        }
     }
     tpa_mtx_unlock(&t->m);
     return 0;
