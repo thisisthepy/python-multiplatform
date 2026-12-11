@@ -344,14 +344,10 @@ def test_semaphore_uncaught_error_lines(tmp_path: Path):
 
 def test_semaphore_ambiguous_receiver_is_refused(tmp_path: Path):
     assert "aot/thread-api" in refused(tmp_path, """
-        def make() -> threading.Semaphore:
-            return threading.Semaphore(1)
-
-
         def main() -> None:
-            s = make()
-            print(s.acquire(False))
-            print(s.acquire(timeout=0.1))
+            ss: list[threading.Semaphore] = [threading.Semaphore(1)]
+            print(ss[0].acquire(False))
+            print(ss[0].acquire(timeout=0.1))
     """)
 
 
@@ -838,3 +834,129 @@ def test_barrier_refusals(tmp_path: Path):
         def main() -> None:
             b = threading.Barrier(1, action=act)
     """)
+
+
+# --- where the objects may live -----------------------------------------------------------------------------------------
+
+def test_sync_objects_as_fields_list_elements_and_module_slots(tmp_path: Path):
+    """The five are values like a Lock: a field of an instance, an element of a list, a module slot read by a thread
+    target, and an argument of a thread."""
+    threaded_diff(tmp_path, """
+        gate = threading.Semaphore(0)
+        cv = threading.Condition()
+        flags: list[int] = [0]
+
+
+        class Pool:
+            sem: threading.BoundedSemaphore
+            rl: threading.RLock
+
+            def __init__(self, n: int) -> None:
+                self.sem = threading.BoundedSemaphore(n)
+                self.rl = threading.RLock()
+
+            def work(self) -> int:
+                with self.sem:
+                    with self.rl:
+                        with self.rl:
+                            return 7
+
+
+        def slot_worker() -> None:
+            with cv:
+                flags[0] = 1
+                cv.notify_all()
+            gate.release()
+
+
+        def main() -> None:
+            p = Pool(2)
+            print(p.work())
+            rl = p.rl
+            sem = p.sem
+            print(rl.locked(), sem.acquire(False))
+            rs: list[threading.RLock] = []
+            rs.append(threading.RLock())
+            rs.append(threading.RLock())
+            for r in rs:
+                with r:
+                    print(r.locked())
+            t = threading.Thread(target=slot_worker)
+            t.start()
+            gate.acquire()
+            with cv:
+                while flags[0] == 0:
+                    cv.wait()
+            t.join()
+            print("done", flags[0])
+    """, status=0)
+
+
+def test_new_runtime_functions_take_no_container_lock():
+    """L1 to L3 for what T1e adds to tp_aot_thread.h: the condition, the recursive lock and the monitor's `notify_n` call no
+    container lock (they take their own mutex, which is a leaf too: nothing is called under it)."""
+    import re as _re
+    text = (Path(__file__).resolve().parents[2] / "main/python/typedpython/runtime/tp_aot_thread.h").read_text(encoding="utf-8")
+    for fn in ("tpa_cond_wait", "tpa_cond_notify", "tpa_lock_release_save", "tpa_lock_acquire_restore", "tpa_qmon_notify_n"):
+        at = text.index(f" {fn}(")
+        body = text[at:text.index("\n}\n", at)]
+        assert not _re.search(r"\btpa_lock_obj2?\(|\btpa_hold_io2?\(|__lock\(|\btpf_", body), fn
+
+
+def test_t1e_c_compiles_for_windows_with_mingw(tmp_path: Path):
+    import shutil
+    import subprocess
+    import textwrap
+
+    from test_aot_tier_s1 import _write
+    from typedpython import aot
+    from typedpython.aot import cc as cc_mod
+    from test_aot_tier_t1a import HEAD, MAIN
+    mingw = "x86_64-w64-mingw32-gcc"
+    if shutil.which(mingw) is None:
+        pytest.skip("needs the MinGW-w64 cross compiler")
+    src = _write(tmp_path, HEAD + textwrap.dedent('''
+        def tripped() -> None:
+            print("t")
+
+
+        def work(r: threading.RLock, c: threading.Condition, s: threading.BoundedSemaphore, b: threading.Barrier) -> None:
+            with r:
+                with r:
+                    with c:
+                        c.wait(0.01)
+                        c.notify(2)
+            print(s.acquire(True, 0.5), c.wait_for(tripped_flag, 0.01))
+            s.release()
+            b.wait(1.0)
+
+
+        def tripped_flag() -> bool:
+            return True
+
+
+        def main() -> None:
+            r = threading.RLock()
+            c = threading.Condition(r)
+            s = threading.BoundedSemaphore(1)
+            b = threading.Barrier(1, tripped)
+            t = threading.Thread(target=work, args=(r, c, s, b))
+            t.start()
+            t.join()
+    ''').lstrip() + MAIN)
+    c_file = tmp_path / "w.c"
+    c_file.write_text(aot.generate(src), encoding="utf-8")
+    r = subprocess.run([mingw, "-std=c11", "-fsyntax-only", "-Wno-unknown-pragmas", "-Werror=implicit-function-declaration",
+                        f"-I{cc_mod.RUNTIME_DIR}", str(c_file)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr[-3000:]
+
+
+def test_unnamed_classes_add_nothing_to_a_program(tmp_path: Path):
+    """A program that names none of the five generates the C it did before (no class, no native)."""
+    from test_aot_tier_s1 import _write
+    from test_aot_tier_t1a import HEAD, MAIN
+    from typedpython import aot
+    src = _write(tmp_path, HEAD + "def main() -> None:\n    lk = threading.Lock()\n    lk.acquire()\n    lk.release()\n" + MAIN)
+    c = aot.generate(src)
+    for name in ("tpa_cond", "RLock", "Semaphore", "Barrier", "tpa_qmon_notify_n"):
+        assert name not in c.replace("tpa_cond_t", ""), name

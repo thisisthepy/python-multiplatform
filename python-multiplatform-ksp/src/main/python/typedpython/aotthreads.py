@@ -1650,6 +1650,10 @@ class _Desugar:
                 return _CLASS[k]
             if isinstance(v.func, ast.Name) and v.func.id in self.qfamily:
                 return v.func.id
+            if isinstance(v.func, ast.Name) and v.func.id in self.classes and not v.func.id.startswith("_tp_"):
+                return v.func.id                                  # (T1e: `p = Pool(2)`, so `p.sem` is a field of Pool)
+            if isinstance(v.func, ast.Name) and v.func.id in self.fns and self.fns[v.func.id].returns is not None:
+                return ast.unparse(self.fns[v.func.id].returns)   # (a function annotated `-> C`)
             f = v.func
             if isinstance(f, ast.Attribute) and f.attr in ("get", "get_nowait"):      # an item of a queue of queues
                 recv = known.get(f.value.id) if isinstance(f.value, ast.Name) else None
@@ -1657,6 +1661,10 @@ class _Desugar:
                     return self.qelem[recv]
         if isinstance(v, ast.Name):
             return known.get(v.id)
+        if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):        # (T1e: `sem = p.sem`)
+            owner = known.get(v.value.id)
+            if owner is not None:
+                return self.fields.get(owner, {}).get(v.attr)
         return None
 
     def scope_kinds(self, body: list[ast.stmt], params: list[ast.arg], cls: str | None) -> dict[str, str]:
