@@ -412,9 +412,10 @@ static TPA_UNUSED int tpa_event_wait(tpa_event *e)
     return 1;
 }
 
-/* tier T1d: `wait(timeout)`. The flag up: True. Else `Condition.wait(timeout)`: a timeout that is not > 0 (negative, zero,
- * NaN) does not wait and gives False; a positive one is converted as `Lock.acquire` converts it (errors as there) and the
- * result is whether a `set` came before the deadline. 0 and the result in `*out`, or -1 with the error raised. */
+/* tier T1d: `wait(timeout)`. The flag up: True. Else `Condition.wait(timeout)` of CPython 3.15.2: a timeout <= 0 does not
+ * wait and gives False; any other (a NaN included, `ValueError: Invalid value NaN (not a number)` since 3.15.2, where the
+ * waiter's `acquire` rejects it) is converted as `Lock.acquire` converts it (errors as there) and the result is whether a
+ * `set` came before the deadline. 0 and the result in `*out`, or -1 with the error raised. */
 static TPA_UNUSED int tpa_event_wait_timed(tpa_event *e, double timeout, int *out)
 {
     uint64_t g;
@@ -426,7 +427,7 @@ static TPA_UNUSED int tpa_event_wait_timed(tpa_event *e, double timeout, int *ou
         *out = 1;
         return 0;
     }
-    if (!(timeout > 0)) {
+    if (timeout <= 0) {
         tpa_mtx_unlock(&e->m);
         *out = 0;
         return 0;
@@ -493,8 +494,8 @@ static TPA_UNUSED void tpa_qmon_wait(tpa_qmon *q, int64_t k) { tpa_cnd_wait(&q->
 static TPA_UNUSED void tpa_qmon_notify(tpa_qmon *q, int64_t k) { tpa_cnd_signal(&q->c[k]); }
 static TPA_UNUSED void tpa_qmon_notify_all(tpa_qmon *q, int64_t k) { tpa_cnd_broadcast(&q->c[k]); }
 
-/* `Condition.wait(s)` inside the monitor: a time that is not > 0 (zero, negative, NaN) does not block (CPython's waiter
- * lock is tried once), so the monitor is only left and entered again; a positive time is converted as a lock wait converts
+/* `Condition.wait(s)` inside the monitor (CPython 3.15.2): a time <= 0 does not block (CPython's waiter lock is tried
+ * once), so the monitor is only left and entered again; a positive time is converted as a lock wait converts
  * it (`check`: with the PY_TIMEOUT_MAX check of `Lock.acquire`, which a `Condition` makes and `SimpleQueue` does not) and
  * waited for once, up to that long. The caller re-checks its predicate. 0, or -1 with the error raised (the monitor is
  * still held, as CPython's `Condition.wait` holds its lock again when it raises). */
@@ -502,7 +503,7 @@ static TPA_UNUSED int tpa_qmon_wait_s(tpa_qmon *q, int64_t k, double s, int chec
 {
     int64_t ns = 0;
     int why;
-    if (!(s > 0)) {
+    if (s <= 0) {                    /* a NaN goes on to the conversion: ValueError, as 3.15.2's waiter `acquire` */
         tpa_mtx_unlock(&q->m);
         tpa_thread_yield();
         tpa_mtx_lock(&q->m);
