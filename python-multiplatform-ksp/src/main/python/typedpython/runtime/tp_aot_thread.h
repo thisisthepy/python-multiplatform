@@ -659,6 +659,154 @@ static TPA_UNUSED int tpa_sq_timeout(double s, int *nonzero)
     return 0;
 }
 
+/* ---- Condition (tier T1e) -----------------------------------------------------------------------------------------
+ * `threading.Condition` over a `Lock` or an `RLock` (a `tpa_lock`, counted here so the condition keeps the block of its lock
+ * alive). The waiters are a FIFO list of records, each on its waiter's stack with its own condition variable, guarded by the
+ * condition's mutex: `notify(n)` marks and signals the first n, a timed-out waiter takes itself off the list. `wait` follows
+ * threading.py: the lock must be owned (`_is_owned`), the record is appended before the lock is released completely
+ * (`_release_save`, an RLock at any depth), and the lock comes back with its depth (`_acquire_restore`) also when the wait
+ * raises. A waiter holds no container lock (L1: `wait` is called only by program code). */
+typedef struct tpa_cwait {
+    struct tpa_cwait *next;
+    tpa_cnd_t c;
+    int notified;
+} tpa_cwait;
+
+typedef struct tpa_cond {
+    tpa_mtx_t m;
+    tpa_lock *lk;
+    tpa_cwait *head;
+    tpa_cwait *tail;
+} tpa_cond;
+
+/* takes one reference of `lk` (a new RLock when it is NULL: `Condition()`) */
+static TPA_UNUSED tpa_cond *tpa_cond_new(tpa_lock *lk)
+{
+    tpa_cond *cv = (tpa_cond *)calloc(1, sizeof *cv);
+    if (cv == NULL) {
+        return NULL;
+    }
+    if (lk == NULL) {
+        lk = tpa_lock_new(1);
+        if (lk == NULL) {
+            free(cv);
+            return NULL;
+        }
+    }
+    else {
+        tpa_lock_ref(lk);
+    }
+    cv->lk = lk;
+    tpa_mtx_init(&cv->m);
+    return cv;
+}
+
+static TPA_UNUSED void tpa_cond_free(void *p)
+{
+    tpa_cond *cv = (tpa_cond *)p;
+    if (cv != NULL) {
+        tpa_lock_free(cv->lk);
+        tpa_mtx_destroy(&cv->m);
+        free(cv);
+    }
+}
+
+/* with `cv->m` held: takes `w` off the list (a no-op when a notify took it) */
+static void tpa_cond__unlink(tpa_cond *cv, tpa_cwait *w)
+{
+    tpa_cwait **pp = &cv->head, *prev = NULL;
+    while (*pp != NULL) {
+        if (*pp == w) {
+            *pp = w->next;
+            if (cv->tail == w) {
+                cv->tail = prev;
+            }
+            return;
+        }
+        prev = *pp;
+        pp = &(*pp)->next;
+    }
+}
+
+/* `Condition.wait(timeout)`: `has` false is no timeout. 0 and whether it was notified in `*out`, or -1 with the error raised. */
+static TPA_UNUSED int tpa_cond_wait(tpa_cond *cv, int has, double timeout, int *out)
+{
+    tpa_cwait w;
+    int64_t saved = 0, ns = 0;
+    int why = 0;
+    if (!tpa_lock_is_owned(cv->lk)) {
+        return tpa_raise(TPA_RuntimeError, "cannot wait on un-acquired lock");
+    }
+    w.next = NULL;
+    w.notified = 0;
+    tpa_cnd_init(&w.c);
+    tpa_mtx_lock(&cv->m);
+    if (cv->tail != NULL) {
+        cv->tail->next = &w;
+    }
+    else {
+        cv->head = &w;
+    }
+    cv->tail = &w;
+    tpa_mtx_unlock(&cv->m);
+    if (tpa_lock_release_save(cv->lk, &saved) != 0) {
+        tpa_mtx_lock(&cv->m);
+        tpa_cond__unlink(cv, &w);
+        tpa_mtx_unlock(&cv->m);
+        tpa_cnd_destroy(&w.c);
+        return tpa_raise(TPA_RuntimeError, "release unlocked lock");
+    }
+    tpa_mtx_lock(&cv->m);
+    if (!has) {
+        while (!w.notified) {
+            tpa_cnd_wait(&w.c, &cv->m);
+        }
+    }
+    else if (timeout > 0 || timeout != timeout) {       /* a NaN is not <= 0: the waiter's acquire rejects it (3.15.2) */
+        why = tpa_timeout_ns(timeout, 1, &ns);
+        if (why == 0) {
+            why = tpa_timeout_max_ok(ns);
+        }
+        if (why == 0) {
+            int64_t deadline = tpa_deadline_after(ns);
+            while (!w.notified) {
+                if (tpa_cnd_wait_until(&w.c, &cv->m, deadline) && !w.notified) {
+                    break;
+                }
+            }
+        }
+    }
+    *out = w.notified;
+    if (!w.notified) {
+        tpa_cond__unlink(cv, &w);
+    }
+    tpa_mtx_unlock(&cv->m);
+    tpa_cnd_destroy(&w.c);
+    tpa_lock_acquire_restore(cv->lk, saved);
+    return why != 0 ? tpa_timeout_raise(why) : 0;
+}
+
+/* `notify(n)` (`notify_all`: n = INT64_MAX): 0, or -1 with `RuntimeError: cannot notify on un-acquired lock` */
+static TPA_UNUSED int tpa_cond_notify(tpa_cond *cv, int64_t n)
+{
+    if (!tpa_lock_is_owned(cv->lk)) {
+        return tpa_raise(TPA_RuntimeError, "cannot notify on un-acquired lock");
+    }
+    tpa_mtx_lock(&cv->m);
+    while (cv->head != NULL && n > 0) {
+        tpa_cwait *w = cv->head;
+        cv->head = w->next;
+        if (cv->head == NULL) {
+            cv->tail = NULL;
+        }
+        w->notified = 1;
+        tpa_cnd_signal(&w->c);
+        n--;
+    }
+    tpa_mtx_unlock(&cv->m);
+    return 0;
+}
+
 /* ---- Thread ------------------------------------------------------------------------------------------------------- */
 typedef struct tpa_thread {
     tpa_rc_t rc;                    /* the handle object, the running thread and the registry each hold one */

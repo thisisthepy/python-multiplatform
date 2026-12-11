@@ -89,6 +89,69 @@ class {RLOCK}:
     def locked(self) -> bool:
         return True
 '''
+_PRELUDE_COND = f'''
+class {COND}:
+    def __init__(self) -> None:
+        pass
+
+    def _tp_bind_new(self) -> None:
+        pass
+
+    def _tp_bind_lock(self, lk: {LOCK}) -> None:
+        pass
+
+    def acquire(self) -> bool:
+        return True
+
+    def try_acquire(self) -> bool:
+        return True
+
+    def _tp_acquire_t(self, blocking: bool, timeout: float) -> bool:
+        return True
+
+    def release(self) -> None:
+        pass
+
+    def locked(self) -> bool:
+        return True
+
+    def wait(self) -> bool:
+        return True
+
+    def _tp_wait_t(self, timeout: float) -> bool:
+        return True
+
+    def notify(self) -> None:
+        pass
+
+    def _tp_notify_n(self, n: int) -> None:
+        pass
+
+    def notify_all(self) -> None:
+        pass
+
+    def _tp_now(self) -> float:
+        return 0.0
+
+
+def _tp_cond_new() -> {COND}:
+    c: {COND} = {COND}()
+    c._tp_bind_new()
+    return c
+
+
+def _tp_cond_lock(lk: {LOCK}) -> {COND}:
+    c: {COND} = {COND}()
+    c._tp_bind_lock(lk)
+    return c
+'''
+# (the same for a Condition over an RLock; the native class has one body for both, the types differ)
+_PRELUDE_COND_RLOCK = f'''
+def _tp_cond_rlock(lk: {RLOCK}) -> {COND}:
+    c: {COND} = {COND}()
+    c._tp_bind_rlock(lk)
+    return c
+'''
 # tier T1c: added only to a program that names `Event` (every other program keeps the C it had)
 _PRELUDE_EVENT = f'''
 class {EVENT}:
@@ -575,6 +638,13 @@ _TIMED = {
 
 def _prelude(d: "_Desugar") -> str:
     text = _PRELUDE + (_PRELUDE_EVENT if d.event_used else "") + (_PRELUDE_RLOCK if "RLock" in d.sync else "")
+    if "Condition" in d.sync:
+        text += _PRELUDE_COND
+        if "RLock" in d.sync:
+            text += _PRELUDE_COND_RLOCK
+            head = f"class {COND}:\n"
+            at = text.index(head) + len(head)
+            text = text[:at] + f"    def _tp_bind_rlock(self, lk: {RLOCK}) -> None:\n        pass\n\n" + text[at:]
     for what in sorted(d.timed):
         classes, method = _TIMED[what]
         for cls in classes:
@@ -833,6 +903,8 @@ class _Sites(ast.NodeTransformer):
             if node.args or node.keywords:              # type: ignore[attr-defined]
                 d.refuse(node, "aot/thread-api", kind, f"`{kind}()` takes no argument")
             return ast.copy_location(ast.Call(func=ast.Name(id=_CLASS[kind], ctx=ast.Load()), args=[], keywords=[]), node)
+        if kind == "Condition":
+            return self.cond_new(node)
         if kind in ("Semaphore", "BoundedSemaphore"):
             d.note(kind)
             node = self.generic_visit(node)             # type: ignore[assignment]
@@ -878,7 +950,16 @@ class _Sites(ast.NodeTransformer):
                 return self.sem_method(node, f, recv)                  # type: ignore[arg-type]
             if f.attr == "acquire" and (args or kws) and recv in (LOCK, RLOCK, None):
                 return self.acquire(node, f, recv)          # type: ignore[arg-type]
-            elif f.attr == "wait" and (args or kws) and (recv == EVENT or (recv is None and "wait" not in d.user_members)):
+            elif f.attr == "wait_for" and recv in (COND, None) and "wait_for" not in d.user_members:
+                return self.wait_for(node, f)                      # tier T1e
+            elif f.attr == "notify" and (args or kws) and recv in (COND, None) and "notify" not in d.user_members:
+                got = _params(node, ("n",))                        # type: ignore[arg-type]
+                if got is None or "n" not in got:
+                    d.refuse(node, "aot/thread-args", "notify", "`Condition.notify` takes one argument, `n`")
+                    return node
+                return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_notify_n", ctx=ast.Load()),
+                                        args=[got["n"]], keywords=[]), node)
+            elif f.attr == "wait" and (args or kws) and (recv in (EVENT, COND, BARRIER) or (recv is None and "wait" not in d.user_members)):
                 got = _params(node, ("timeout",))           # type: ignore[arg-type]
                 if got is None:
                     d.refuse(node, "aot/thread-api", "wait", "`Event.wait` takes one argument, `timeout`")
@@ -1027,6 +1108,82 @@ class _Sites(ast.NodeTransformer):
         return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_acquire_t", ctx=ast.Load()),
                                 args=[blocking, timeout], keywords=[]), node)
 
+    def cond_new(self, node: ast.Call) -> ast.AST:
+        """`Condition()` (its own RLock), `Condition(None)` and `Condition(lock)` of a lock whose class (Lock or RLock) the
+        annotations give: a call of the prelude function that binds the native condition to that lock's block."""
+        d = self.d
+        d.note("Condition")
+        node = self.generic_visit(node)                 # type: ignore[assignment]
+        got = _params(node, ("lock",))                  # type: ignore[arg-type]
+        if got is None:
+            d.refuse(node, "aot/thread-args", "Condition", "`Condition` takes one argument, `lock`")
+            return node
+        lk = got.get("lock")
+        if lk is None or _is_none(lk):
+            fn = "_tp_cond_new"
+            args: list[ast.expr] = []
+        else:
+            k = self.kind_of(lk)
+            if k is None and isinstance(lk, ast.Call):
+                c = d.callee(lk.func)
+                k = _CLASS[c] if c is not None else None
+            if k == LOCK:
+                fn = "_tp_cond_lock"
+            elif k == RLOCK:
+                fn, d.sync = "_tp_cond_rlock", d.sync | {"RLock"}
+            else:
+                d.refuse(node, "aot/thread-api", "Condition", "`Condition(lock)`: the class of `lock` (Lock or RLock) is not "
+                         "known here; annotate the name, the parameter or the field, or write the constructor call")
+                return node
+            args = [lk]
+        return ast.copy_location(ast.Call(func=ast.Name(id=fn, ctx=ast.Load()), args=args, keywords=[]), node)
+
+    def wait_for(self, node: ast.Call, f: ast.Attribute) -> ast.AST:
+        """`cond.wait_for(pred[, timeout])` with `pred` the name of a module-level function of no parameters that returns a
+        bool: a call of a generated module function that is threading.py's loop (`pred` called inline; the module slots it
+        reads are its extra parameters, as for a thread target)."""
+        d = self.d
+        got = _params(node, ("predicate", "timeout"))   # type: ignore[arg-type]
+        pred = got.get("predicate") if got else None
+        if got is None or pred is None:
+            d.refuse(node, "aot/thread-args", "wait_for", "`wait_for` takes `predicate` and `timeout`")
+            return node
+        fn = d.fns.get(pred.id) if isinstance(pred, ast.Name) else None
+        slots = d.needs.get(pred.id, []) if isinstance(pred, ast.Name) else []
+        if fn is None or len(fn.args.args) != len(slots) or fn.args.defaults or fn.args.vararg or fn.args.kwarg \
+                or fn.args.kwonlyargs:
+            d.refuse(node, "aot/thread-api", "wait_for", "`wait_for(predicate)`: the predicate is the name of a module-level "
+                     "function of no parameters (a lambda makes a closure, which the AOT mode does not have; keep the state "
+                     "the predicate reads in a module-level list or object)")
+            return node
+        if fn.returns is None or ast.unparse(fn.returns) != "bool":
+            d.refuse(node, "aot/thread-api", "wait_for", f"`{pred.id}` is a predicate: annotate it `-> bool` (the result of "
+                     "`wait_for` is its last result)")
+            return node
+        t = got.get("timeout")
+        timed = t is not None and not _is_none(t)
+        key = (pred.id, timed)
+        if key not in d.waitfors:
+            d.waitfors[key] = f"_tp_wf_{len(d.waitfors)}"
+            params = "".join(f", {a.arg}: {ast.unparse(a.annotation)}" for a in fn.args.args)
+            call = f"{pred.id}({', '.join(a.arg for a in fn.args.args)})"
+            clock = ("        if not have_end:\n"
+                     "            endtime = c._tp_now() + waittime\n"
+                     "            have_end = True\n"
+                     "        else:\n"
+                     "            waittime = endtime - c._tp_now()\n"
+                     "            if waittime <= 0.0:\n"
+                     "                brk = True\n") if timed else ""
+            wait = "c._tp_wait_t(waittime)" if timed else "c.wait()"
+            text = (f"def {d.waitfors[key]}(c: {COND}, timeout: float{params}) -> bool:\n"
+                    "    endtime: float = 0.0\n    have_end: bool = False\n    waittime: float = timeout\n"
+                    f"    brk: bool = False\n    result: bool = {call}\n"
+                    f"    while (not result) and not brk:\n{clock}"
+                    f"        if not brk:\n            {wait}\n            result = {call}\n    return result\n")
+            d.defs += _parse(text, node.lineno)
+        args = [f.value, _as_float(t) if timed else ast.Constant(value=0.0)] + [ast.Name(id=n, ctx=ast.Load()) for n in slots]
+        return _at_loc(ast.Call(func=ast.Name(id=d.waitfors[key], ctx=ast.Load()), args=args, keywords=[]), node)
+
     def sem_method(self, node: ast.Call, f: ast.Attribute, recv: str | None) -> ast.AST:
         """`Semaphore.acquire(blocking, timeout)` and `release(n)` of a receiver of a known class (a Semaphore's `timeout` is
         None by default and a negative one is 0, unlike a Lock's, so the receiver must be known where a program also has
@@ -1152,7 +1309,8 @@ def _params(node: ast.Call, names: tuple[str, ...]) -> dict[str, ast.expr] | Non
 
 
 # tier T1d: the methods whose calls the desugar may rewrite (`tp_src` keeps the call as written)
-_REWRITTEN = frozenset({"put", "put_nowait", "get", "get_nowait", "shutdown", "acquire", "wait", "join", "release"})
+_REWRITTEN = frozenset({"put", "put_nowait", "get", "get_nowait", "shutdown", "acquire", "wait", "join", "release", "wait_for",
+                        "notify"})
 
 
 def _src_of(node: ast.AST, src: str) -> ast.AST:
@@ -1203,6 +1361,7 @@ class _Desugar:
         self.with_count = 0
         self.event_used = False                          # T1c: the program names threading.Event
         self.sync: set[str] = set()                      # T1e: the SYNC classes the program names
+        self.waitfors: dict[tuple[str, bool], str] = {}  # T1e: (predicate, timed) -> the generated `wait_for` function
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
         self.timed: set[str] = set()                     # T1d: "acquire", "wait", "join": the timed forms the program uses
         self.qmods: set[str] = set()                     # T1d: names bound to the module `queue`
@@ -1428,6 +1587,9 @@ class _Desugar:
                 if isinstance(n, ast.Call):
                     if isinstance(n.func, ast.Name) and n.func.id in self.fns:
                         c.add(n.func.id)
+                    if isinstance(n.func, ast.Attribute) and n.func.attr == "wait_for" and n.args \
+                            and isinstance(n.args[0], ast.Name) and n.args[0].id in self.fns:
+                        c.add(n.args[0].id)             # (T1e: the generated loop calls the predicate where this is called)
                     if self.callee(n.func) == "Thread":
                         for k in n.keywords:
                             if k.arg == "target" and isinstance(k.value, ast.Name) and k.value.id in self.fns:
@@ -1639,10 +1801,23 @@ class _Desugar:
         self.tree.body = _Names(self).visit(self.tree) .body                          # type: ignore[attr-defined]
         self.class_fields()
         self.tree.body = _Sites(self).visit(self.tree).body                           # type: ignore[attr-defined]
+        if self.sync:
+            self.internals()
         return first
 
+    def internals(self) -> None:
+        """T1e: the attributes of the five classes that are not part of the subset (CPython's internals, `notifyAll`)."""
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Attribute) and n.attr in _SYNC_REFUSED and n.attr not in self.user_members:
+                self.refuse(n, "aot/thread-api", f".{n.attr}", f"`.{n.attr}` is " + _SYNC_REFUSED[n.attr])
 
-_TAGS = {LOCK: "lock", THREAD: "thread", EVENT: "event", RLOCK: "lock"}
+
+_INTERNAL = "an internal of `threading` (not part of the AOT subset)"
+_SYNC_REFUSED = {"notifyAll": "deprecated (it warns): use `notify_all()`"} | {
+    a: _INTERNAL for a in ("_lock", "_cond", "_value", "_waiters", "_is_owned", "_release_save", "_acquire_restore",
+                           "_state", "_count", "_parties", "_initial_value", "_action", "_timeout", "_at_fork_reinit",
+                           "_enter", "_exit", "_break", "_release")}
+_TAGS = {LOCK: "lock", THREAD: "thread", EVENT: "event", RLOCK: "lock", COND: "cond"}
 
 
 def _at_loc(new: ast.AST, like: ast.AST) -> ast.AST:

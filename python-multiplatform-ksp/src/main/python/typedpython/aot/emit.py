@@ -76,7 +76,7 @@ _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wai
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event", "queue")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+_NAT = ("lock", "thread", "event", "queue", "cond")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
 #                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
@@ -329,6 +329,12 @@ class _Gen:
         rec = n.startswith("_tp_RLock.")                 # tier T1e: an RLock is the Lock's block made recursive
         if rec:
             n = "_tp_Lock." + n.split(".", 1)[1]
+        cond = "((tpa_cond *)v_self->nat)"
+        if n.startswith("_tp_Condition."):               # tier T1e: a Condition's lock methods are its lock's
+            m = n.split(".", 1)[1]
+            if m in ("acquire", "try_acquire", "release", "locked", "_tp_acquire_t"):
+                n = "_tp_Lock." + m
+                lock = f"tpa_lock *l = {cond}->lk;"
         if n == "_tp_Lock.__init__":
             body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
                     'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
@@ -351,6 +357,25 @@ class _Gen:
                     'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
                     'if (r == -2) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }',
                     "if (r != 0) { return tpa_timeout_raise(-2 - r); }", "return 0;"]
+        elif n == "_tp_Condition._tp_bind_new":        # tier T1e: Condition() makes its own RLock
+            body = ["v_self->nat = tpa_cond_new(NULL);", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    "return 0;"]
+        elif n in ("_tp_Condition._tp_bind_lock", "_tp_Condition._tp_bind_rlock"):
+            body = ["v_self->nat = tpa_cond_new((tpa_lock *)v_lk->nat);",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
+        elif n == "_tp_Condition.wait":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 0, 0.0, &got) != 0) {{ return -1; }}", "*out = got;", "return 0;"]
+        elif n == "_tp_Condition._tp_wait_t":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 1, v_timeout, &got) != 0) {{ return -1; }}", "*out = got;",
+                    "return 0;"]
+        elif n == "_tp_Condition.notify":
+            body = [f"return tpa_cond_notify({cond}, 1);"]
+        elif n == "_tp_Condition._tp_notify_n":
+            body = [f"return tpa_cond_notify({cond}, v_n);"]
+        elif n == "_tp_Condition.notify_all":
+            body = [f"return tpa_cond_notify({cond}, INT64_MAX);"]
+        elif n == "_tp_Condition._tp_now":
+            body = ["*out = tpa_mono_s();", "return 0;"]
         elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
             body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     "return 0;"]
@@ -736,6 +761,8 @@ class _Gen:
                     out.append("    tpa_event_free(p->nat);")
                 elif decl.native == "queue":
                     out.append("    tpa_qmon_free(p->nat);")
+                elif decl.native == "cond":
+                    out.append("    tpa_cond_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:

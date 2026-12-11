@@ -353,3 +353,290 @@ def test_semaphore_ambiguous_receiver_is_refused(tmp_path: Path):
             print(s.acquire(False))
             print(s.acquire(timeout=0.1))
     """)
+
+
+# --- Condition ---------------------------------------------------------------------------------------------------------
+
+def test_condition_unowned_errors_and_timeouts(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def tryit(c: threading.Condition, what: int) -> None:
+            try:
+                if what == 0:
+                    print(c.wait())
+                elif what == 1:
+                    c.notify()
+                elif what == 2:
+                    c.notify_all()
+                elif what == 3:
+                    c.notify(2)
+                else:
+                    print(c.wait(0.01))
+            except RuntimeError as e:
+                print("RuntimeError", e)
+
+
+        def main() -> None:
+            c = threading.Condition()
+            lk = threading.Lock()
+            c2 = threading.Condition(lk)
+            for w in range(5):
+                tryit(c, w)
+                tryit(c2, w)
+            c.acquire()
+            print(c.wait(0), c.wait(-1), c.wait(0.01), c.locked())
+            c.notify()
+            c.notify(0)
+            c.notify(-3)
+            c.notify_all()
+            c.release()
+            c2.acquire()
+            print(c2.wait(0.01), lk.locked(), c2.locked())
+            c2.release()
+            with c:
+                print("in", c.wait(0.01))
+            with c2 as got:
+                print(got, lk.locked())
+            print(lk.locked())
+    """, status=0)
+
+
+def test_condition_wait_releases_an_rlock_at_every_depth(tmp_path: Path):
+    """`wait` gives an RLock up completely (another thread can take it) and gets the depth back; a notify wakes it."""
+    threaded_diff(tmp_path, """
+        def notifier(c: threading.Condition, ready: threading.Event, taken: threading.Event) -> None:
+            ready.wait()
+            with c:
+                taken.set()
+                c.notify()
+
+
+        def main() -> None:
+            c = threading.Condition()
+            ready = threading.Event()
+            taken = threading.Event()
+            t = threading.Thread(target=notifier, args=(c, ready, taken))
+            t.start()
+            c.acquire()
+            c.acquire()
+            c.acquire()
+            ready.set()
+            print(c.wait(30))
+            print(taken.is_set())
+            c.release()
+            c.release()
+            print(c.locked())
+            c.release()
+            print(c.locked())
+            try:
+                c.release()
+            except RuntimeError as e:
+                print("RuntimeError", e)
+            t.join()
+    """, status=0)
+
+
+def test_condition_over_lock_released_by_wait(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def notifier(c: threading.Condition, lk: threading.Lock, ready: threading.Event) -> None:
+            ready.wait()
+            lk.acquire()
+            c.notify()
+            lk.release()
+
+
+        def main() -> None:
+            lk = threading.Lock()
+            c = threading.Condition(lk)
+            ready = threading.Event()
+            t = threading.Thread(target=notifier, args=(c, lk, ready))
+            t.start()
+            lk.acquire()
+            ready.set()
+            print(c.wait(30), lk.locked())
+            lk.release()
+            t.join()
+    """, status=0)
+
+
+def test_condition_producer_consumer_with_wait_loop(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        class Buf:
+            pending: int
+            made: int
+
+            def __init__(self) -> None:
+                self.pending = 0
+                self.made = 0
+
+
+        def producer(c: threading.Condition, b: Buf, n: int) -> None:
+            for i in range(n):
+                with c:
+                    b.pending = b.pending + 1
+                    b.made = b.made + i
+                    c.notify()
+
+
+        def consumer(c: threading.Condition, b: Buf, n: int, out: list[int]) -> None:
+            got = 0
+            while got < n:
+                with c:
+                    while b.pending == 0:
+                        c.wait()
+                    b.pending = b.pending - 1
+                    got += 1
+            out[0] = got
+
+
+        def main() -> None:
+            c = threading.Condition()
+            b = Buf()
+            out: list[int] = [0]
+            p = threading.Thread(target=producer, args=(c, b, 200))
+            q = threading.Thread(target=consumer, args=(c, b, 200, out))
+            q.start()
+            p.start()
+            p.join()
+            q.join()
+            print(out[0], b.pending, b.made)
+    """, status=0)
+
+
+def test_condition_notify_n_wakes_at_most_n(tmp_path: Path):
+    outcome_lines(tmp_path, """
+        class Gate:
+            woken: int
+            open: bool
+            waiting: int
+
+            def __init__(self) -> None:
+                self.woken = 0
+                self.open = False
+                self.waiting = 0
+
+
+        def waiter(c: threading.Condition, g: Gate) -> None:
+            with c:
+                g.waiting = g.waiting + 1
+                got = c.wait(30)
+                if got:
+                    g.woken = g.woken + 1
+
+
+        def main() -> None:
+            c = threading.Condition()
+            g = Gate()
+            ts: list[threading.Thread] = []
+            for i in range(4):
+                ts.append(threading.Thread(target=waiter, args=(c, g)))
+            for t in ts:
+                t.start()
+            while True:
+                with c:
+                    if g.waiting == 4:
+                        break
+                time.sleep(0.001)
+            time.sleep(0.05)
+            with c:
+                c.notify(2)
+            time.sleep(0.1)
+            with c:
+                print("woken", g.woken)
+                c.notify_all()
+            for t in ts:
+                t.join()
+            print("all", g.woken)
+    """, lambda line: line in ("woken 2", "all 4"), runs=3, must={"woken 2", "all 4"})
+
+
+def test_condition_wait_for_with_a_module_function(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        flags: list[int] = []
+
+
+        def ready() -> bool:
+            return len(flags) > 0
+
+
+        def never() -> bool:
+            return False
+
+
+        def setter(c: threading.Condition) -> None:
+            time.sleep(0.05)
+            with c:
+                flags.append(1)
+                c.notify_all()
+
+
+        def main() -> None:
+            c = threading.Condition()
+            with c:
+                print(c.wait_for(never, 0.02), c.wait_for(never, 0), c.wait_for(never, -1.0))
+            try:
+                c.wait_for(never)
+            except RuntimeError as e:
+                print("RuntimeError", e)
+            t = threading.Thread(target=setter, args=(c,))
+            t.start()
+            with c:
+                print(c.wait_for(ready), c.wait_for(ready, 5))
+            t.join()
+    """, status=0)
+
+
+@needs_nan_check
+def test_condition_nan_and_huge_timeouts(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            c = threading.Condition()
+            lk = threading.Lock()
+            c2 = threading.Condition(lk)
+            xs: list[float] = [float("nan"), float("inf"), 1e300, -float("inf")]
+            for x in xs:
+                with c:
+                    c.acquire()
+                    try:
+                        print(c.wait(x))
+                    except ValueError as e:
+                        print("ValueError", e)
+                    except OverflowError as e:
+                        print("OverflowError", e)
+                    print(c.locked())
+                    c.release()
+                with c2:
+                    try:
+                        print(c2.wait(x))
+                    except ValueError as e:
+                        print("ValueError", e)
+                    except OverflowError as e:
+                        print("OverflowError", e)
+                    print(lk.locked())
+    """, status=0)
+
+
+def test_condition_refusals(tmp_path: Path):
+    assert "aot/thread-api" in refused(tmp_path, """
+        def main() -> None:
+            c = threading.Condition()
+            c.notifyAll()
+    """)
+    assert "aot/thread-api" in refused(tmp_path, """
+        def make() -> threading.Lock:
+            return threading.Lock()
+
+
+        def main() -> None:
+            c = threading.Condition(make())
+    """)
+    assert refused(tmp_path, """
+        def main() -> None:
+            c = threading.Condition()
+            with c:
+                c.wait_for(lambda: True)
+    """)
+    assert "aot/thread-api" in refused(tmp_path, """
+        def main() -> None:
+            c = threading.Condition()
+            print(c._lock)
+    """)
