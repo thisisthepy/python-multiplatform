@@ -4430,6 +4430,15 @@ class _Fn:
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
+        if s.unbind and s.target.startswith(HIDDEN_WITH):
+            # tier S3e: the hidden manager of a `with` is let go right after `__exit__` (CPython pops it from its stack);
+            # nothing is read from it later, so the place (a `finally`, a loop) needs no check; a value with no finalizer
+            # in it needs no release before the function's end, and its C is as it was
+            if self.g.del_class(self.target_class(s.target)):
+                self.assign_del(s)
+            elif self.dlist_name(s.target):
+                self.assign_del_list(s)
+            return
         if s.unbind:
             self.check_unbind(s)
             if self.found:
@@ -5899,12 +5908,17 @@ class _Fn:
                      "bool, None, list[float], list[int], compiled class and a tuple of ints, floats and bools)")
         for p in f.entry_globals:
             self.bad("aot/global", p.name, f"the module global `{p.name}` is read at entry, which has no AOT form")
-        if self.g.del_set:              # tier S3e: a manager held by a `with` lives in a hidden local, not on CPython's stack
-            for name, (c, _) in f.local_classes.items():
-                if name.startswith(HIDDEN_WITH) and c in self.g.del_set:
-                    self.bad("aot/with-del", c, f"the context manager or `as` value of class `{c}` (which has or holds an "
-                             "object with `__del__`) would be released at the end of the function, not right after "
-                             "`__exit__` as in CPython")
+        if self.g.del_set:
+            # tier S3e: a manager (or `as` value) a `with` holds in a hidden local is emptied right after `__exit__`, where
+            # CPython pops it from its stack (the `del` aotwith.py writes); a hidden value with no such point is refused
+            dropped = {n.target for st in f.body for n, _ in rep_mod.walk_stmts(st) if isinstance(n, ir.Assign) and n.unbind}
+            held = [(name, c) for name, (c, _) in f.local_classes.items() if c in self.g.del_set]
+            held += [(name, c) for name, c in f.list_classes.items() if c in self.g.del_set]
+            for name, c in held:
+                if name.startswith(HIDDEN_WITH) and name not in dropped:
+                    self.bad("aot/with-del", c, f"the `as` value of class `{c}` (which has or holds an object with "
+                             "`__del__`) held for a target that is not a name would be released at the end of the function, "
+                             "not at its store as in CPython")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
@@ -6116,7 +6130,8 @@ class _Fn:
         if not names:
             return []
         if f.name == MAIN:
-            if not self.main_globals_unbound([n for n, _ in names]):
+            # (a hidden `with` local is no global of CPython's: it is emptied right after `__exit__`)
+            if not self.main_globals_unbound([n for n, _ in names if not n.startswith(HIDDEN_WITH)]):
                 return []
             order = [n for n, _ in names]        # (at most one is bound where the entry can fail: the order is moot)
         else:

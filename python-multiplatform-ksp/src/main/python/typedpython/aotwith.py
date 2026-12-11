@@ -19,11 +19,16 @@ statement (PEP 343) in the S3 subset:
         if not _tp_wh1:
             _tp_wm1._tp_cm_exit(0, "")
 
+In a program that defines `__del__`, the statements from `__enter__` on go inside one more `try` whose `finally` is
+`del _tp_wm1`: the manager is released right after `__exit__`, where CPython pops it from its value stack.
+
 `__enter__` becomes the plain method `_tp_cm_enter`, `__exit__` becomes `_tp_cm_exit(self, _tp_xk: int, _tp_xs: str)` (the
-class id of the exception, 0 for none, and its `str` text) with the uses of its three parameters rewritten. A class test
-in it is the marker `_tp_wcls(k, "C", ...)` / `_tp_wis(k, "C")`, which `finish(tree)` (after `aotexc.desugar` assigned
-the ids of the user exception classes) turns into class id range tests. Every other `with` is left as it is: in a program
-that imports `threading` it is T1b's `with lock:`, elsewhere the program check refuses it (`aot/with`). Pure `ast`."""
+class id of the exception, 0 for none, and its `str` text; then its repr and class name where some `__exit__` reads them)
+with the uses of its three parameters rewritten. A class test in it is the marker `_tp_wcls(k, "C", ...)` /
+`_tp_wis(k, "C")`, which `finish(tree)` (after `aotexc.desugar` assigned the ids of the user exception classes) turns into
+class id range tests. The class of a context expression is read from the
+program text, else from Pyrefly's inference (`_infer`). Every other `with` is left as it is: in a program that imports
+`threading` it is T1b's `with lock:`, elsewhere the program check refuses it (`aot/with`)."""
 from __future__ import annotations
 
 import ast
@@ -36,14 +41,17 @@ ENTER, EXIT = "_tp_cm_enter", "_tp_cm_exit"
 CLS_MARK, TEXT_MARK = "_tp_exc_cls", "_tp_exc_text"     # in a generated handler: the caught exception's class id / text
 RANGE_MARK, IS_MARK = "_tp_wcls", "_tp_wis"             # in `_tp_cm_exit`: class tests, expanded by `finish`
 TYPE_CHECK = "_tp_wtype"                                # issubclass(None, C) is CPython's TypeError
+REPR_MARK, NAME_MARK = "_tp_exc_repr", "_tp_exc_name"  # in a generated handler: the caught exception's repr / class name
 HIDDEN = ("_tp_wm", "_tp_wv")                           # the hidden locals holding a manager or an `__enter__` result
-K, S = "_tp_xk", "_tp_xs"
+K, S, R, N = "_tp_xk", "_tp_xs", "_tp_xr", "_tp_xn"
+PROBE = "_tp_wp"                                        # the probe names of the class inference (`_infer`)
 
 Finding = tuple[int, str, str, str]
 
 _EXIT_USE = ("the parameters of `__exit__` are not values of the AOT mode: only `x is None` / `x is not None`, "
-             "`exc_type is C`, `issubclass(exc_type, C)`, `isinstance(exc, C)` and `str(exc)` / `f\"{exc}\"` / "
-             "`print(exc)` are compiled")
+             "`exc_type is C`, `issubclass(exc_type, C)`, `isinstance(exc, C)`, `str(exc)` / `f\"{exc}\"` / "
+             "`print(exc)`, `repr(exc)`, `type(exc).__name__` and, where an exception is known to be present, "
+             "`exc_type.__name__` / `exc_type.__qualname__` are compiled")
 
 
 def _loc(node: ast.AST, like: ast.AST) -> ast.AST:
@@ -94,9 +102,10 @@ class _Desugar:
         self.exit_ret: dict[str, str] = {}               # class -> "bool" | "None": the return of its `__exit__`
         self.count = 0
         self.need_type_check = False
-        self.sysexit = any((isinstance(n, ast.Name) and n.id == "SystemExit") or (
-            isinstance(n, ast.Attribute) and n.attr == "exit" and isinstance(n.value, ast.Name) and n.value.id == "sys")
-            for n in ast.walk(tree))
+        # a program with a finalizer: the hidden manager is released right after `__exit__` (`del`), as CPython pops it
+        self.drop = any(isinstance(m, ast.FunctionDef) and m.name == "__del__" for c in self.classes.values() for m in c.body)
+        self.inferred: dict[int, str] = {}              # id(context expression) -> its class, as Pyrefly infers it
+        self.want_repr = self.want_name = False         # some `__exit__` reads `repr(exc)` / the class name
 
     def refuse(self, node: ast.AST, rule: str, name: str, message: str) -> None:
         self.found.append((getattr(node, "lineno", 1), rule, name, message))
@@ -154,6 +163,11 @@ class _Desugar:
         return n if n in self.classes else None
 
     def resolve(self, e: ast.expr, scope: "_Scope", seen: frozenset[str] = frozenset()) -> str | None:
+        got = self.resolve_text(e, scope, seen)
+        return got if got is not None else self.inferred.get(id(e))
+
+    def resolve_text(self, e: ast.expr, scope: "_Scope", seen: frozenset[str] = frozenset()) -> str | None:
+        """The class of `e` from the program text (annotations), or None."""
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             if e.func.id in self.classes and e.func.id not in scope.bound:
                 return e.func.id
@@ -228,13 +242,32 @@ class _Desugar:
                         "tested for truth)")
             return
         rw = _ExitRewrite(self, names, star, where)
-        m.body = [rw.visit(s) for s in m.body]
+        m.body = rw.block(m.body)
         m.name = EXIT
         self_arg = pos[0]
         m.args = ast.arguments(posonlyargs=[], args=[self_arg, _loc(ast.arg(arg=K, annotation=_name("int")), m),
                                                      _loc(ast.arg(arg=S, annotation=_name("str")), m)],
                                vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
         ast.fix_missing_locations(m)
+
+    def exit_params(self) -> None:
+        """The repr and the class name of the exception are passed only in a program whose `__exit__` reads them (every
+        `_tp_cm_exit` takes the same parameters: a subclass's method is called through the base's)."""
+        extra = [x for x, on in ((R, self.want_repr), (N, self.want_name)) if on]
+        for name in self.cm:
+            for m in self.classes[name].body:
+                if isinstance(m, ast.FunctionDef) and m.name == EXIT:
+                    m.args.args += [_loc(ast.arg(arg=x, annotation=_name("str")), m) for x in extra]   # type: ignore[misc]
+
+    def exit_args(self, exc: str | None) -> list[ast.expr]:
+        """The arguments of a `_tp_cm_exit` call: of the caught exception `exc`, or (None) of no exception."""
+        if exc is None:
+            out: list[ast.expr] = [ast.Constant(0), ast.Constant("")]
+            out += [ast.Constant("None")] if self.want_repr else []
+            return out + ([ast.Constant("")] if self.want_name else [])
+        out = [_call(_name(CLS_MARK), _name(exc)), _call(_name(TEXT_MARK), _name(exc))]
+        out += [_call(_name(REPR_MARK), _name(exc))] if self.want_repr else []
+        return out + ([_call(_name(NAME_MARK), _name(exc))] if self.want_name else [])
 
     # -- the statements
 
@@ -256,6 +289,8 @@ class _Desugar:
         if not (has_exit and has_enter):
             missed = "__exit__" if not has_exit else "__enter__"
             msg = f"'{cls}' object does not support the context manager protocol (missed {missed} method)"
+            if self.drop:                                        # CPython pops the manager as the TypeError propagates
+                out.append(ast.Delete(targets=[_name(hold, ast.Del())]))
             out.append(ast.Raise(exc=_call(_name("TypeError"), ast.Constant(msg)), cause=None))
             return [_loc(s, node) for s in out]                  # type: ignore[misc]
         enter = methods.get("__enter__") or methods[ENTER]
@@ -277,10 +312,15 @@ class _Desugar:
             v = f"_tp_wv{k}"
             out.append(ast.AnnAssign(target=_name(v, ast.Store()), annotation=copy.deepcopy(enter.returns),
                                      value=_method(hold, ENTER), simple=1))
-            inner_pre.append(ast.Assign(targets=[t], value=_name(v)))
+            store: ast.stmt = ast.Assign(targets=[t], value=_name(v))
+            if self.drop and self.class_name(enter.returns) is not None:
+                # CPython holds the value on the stack only until the store, which consumes it even when it fails (before
+                # `__exit__` runs): the hidden value goes right after the store, on both ways
+                store = ast.Try(body=[store], handlers=[], orelse=[], finalbody=[ast.Delete(targets=[_name(v, ast.Del())])])
+            inner_pre.append(store)
         out.append(ast.AnnAssign(target=_name(hit, ast.Store()), annotation=_name("bool"), value=ast.Constant(False),
                                  simple=1))
-        call = _method(hold, EXIT, _call(_name(CLS_MARK), _name(exc)), _call(_name(TEXT_MARK), _name(exc)))
+        call = _method(hold, EXIT, *self.exit_args(exc))
         if self.exit_ret.get(cls) == "None":
             hbody: list[ast.stmt] = [ast.Expr(value=call), ast.Raise(exc=None, cause=None)]
         else:
@@ -289,8 +329,14 @@ class _Desugar:
                                     body=[ast.Assign(targets=[_name(hit, ast.Store())], value=ast.Constant(True)), *hbody])
         inner = ast.Try(body=[*inner_pre, *node.body], handlers=[handler], orelse=[], finalbody=[])
         fin = ast.If(test=ast.UnaryOp(op=ast.Not(), operand=_name(hit)),
-                     body=[ast.Expr(value=_method(hold, EXIT, ast.Constant(0), ast.Constant("")))], orelse=[])
+                     body=[ast.Expr(value=_method(hold, EXIT, *self.exit_args(None)))], orelse=[])
         outer = ast.Try(body=[inner], handlers=[], orelse=[], finalbody=[fin])
+        if self.drop:
+            # CPython holds the manager on the value stack: its last reference goes right after `__exit__` returns (or
+            # raises), and also when `__enter__` raises, on every way out; the hidden local is emptied at that point
+            entered, out = out[1:], out[:1]
+            outer = ast.Try(body=[*entered, outer], handlers=[], orelse=[],
+                            finalbody=[ast.Delete(targets=[_name(hold, ast.Del())])])
         for s in out:
             _loc(s, node)
         body_ids = {id(n) for s in node.body for n in ast.walk(s)} | {id(n) for n in ast.walk(item.context_expr)}
@@ -370,6 +416,7 @@ class _ExitRewrite(ast.NodeTransformer):
         if star:
             self.params.add(star)
         self.where = where
+        self.present = False            # an exception is known to be present here (a guard on the parameters holds)
 
     def bad(self, node: ast.AST, what: str) -> None:
         self.d.refuse(node, "aot/with-exit", self.where, f"{what}: {_EXIT_USE}")
@@ -382,11 +429,114 @@ class _ExitRewrite(ast.NodeTransformer):
         return _loc(_name(K), like)                              # type: ignore[return-value]
 
     def text(self, like: ast.AST) -> ast.expr:
-        if self.d.sysexit:
-            self.bad(like, "`str` of the exception in a program that raises SystemExit (the exit status record does not "
-                     "keep CPython's text of the `sys.exit` argument)")
         return _loc(ast.IfExp(test=ast.Compare(left=_name(K), ops=[ast.Eq()], comparators=[ast.Constant(0)]),
                               body=ast.Constant("None"), orelse=_name(S)), like)    # type: ignore[return-value]
+
+    def repr(self, like: ast.AST) -> ast.expr:
+        self.d.want_repr = True                                 # (`"None"` is passed when there is no exception)
+        return _loc(_name(R), like)                             # type: ignore[return-value]
+
+    def name(self, like: ast.AST, of_type: bool) -> ast.expr:
+        """`type(exc).__name__` (`'NoneType'` with no exception) or `exc_type.__name__` (only where an exception is known to
+        be present: for None it is CPython's AttributeError, which the AOT exception table does not have)."""
+        self.d.want_name = True
+        if of_type:
+            return _loc(ast.IfExp(test=ast.Compare(left=_name(K), ops=[ast.Eq()], comparators=[ast.Constant(0)]),
+                                  body=ast.Constant("NoneType"), orelse=_name(N)), like)    # type: ignore[return-value]
+        if not self.present:
+            self.bad(like, f"`{ast.unparse(like)}` where `__exit__` may run with no exception (CPython raises "
+                     "AttributeError for None, which is outside the AOT exception table): test `exc_type is not None` "
+                     "first")
+        return _loc(_name(N), like)                             # type: ignore[return-value]
+
+    # -- where an exception is known to be present
+
+    def implies(self, test: ast.expr) -> bool | None:
+        """True when `test` being true means an exception is present, False when it means there is none, else None (read
+        before the test is rewritten)."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            got = self.implies(test.operand)
+            return None if got is None else not got
+        if isinstance(test, ast.BoolOp):
+            got = [self.implies(v) for v in test.values]
+            if isinstance(test.op, ast.And):
+                return True if True in got else (False if False in got else None)
+            return True if all(g is True for g in got) else (False if all(g is False for g in got) else None)
+        if isinstance(test, ast.Compare) and len(test.ops) == 1:
+            left, op, right = test.left, test.ops[0], test.comparators[0]
+            if self.is_param(right):
+                left, right = right, left
+            if self.is_param(left):
+                none = isinstance(right, ast.Constant) and right.value is None
+                if none and isinstance(op, ast.IsNot):
+                    return True
+                if none and isinstance(op, ast.Is):
+                    return False
+                if not none and isinstance(op, (ast.Is, ast.Eq)) and isinstance(right, ast.Name):
+                    return True                                 # `exc_type is C`
+            return None
+        if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and test.func.id in ("isinstance", "issubclass") \
+                and len(test.args) == 2 and self.is_param(test.args[0]):
+            return True
+        return None
+
+    def block(self, stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """The statements of a block; after `if <no exception>: return / raise` the rest knows one is present."""
+        saved = self.present
+        out: list[ast.stmt] = []
+        for st in stmts:
+            got = self.implies(st.test) if isinstance(st, ast.If) else None
+            out.append(self.visit(st))
+            if got is False and st.body and isinstance(st.body[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+                self.present = True
+            elif got is True and st.orelse and isinstance(st.orelse[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+                self.present = True
+        self.present = saved
+        return out
+
+    def visit_If(self, node: ast.If) -> ast.AST:
+        got = self.implies(node.test)
+        node.test = self.visit(node.test)
+        saved = self.present
+        self.present = saved or got is True
+        node.body = self.block(node.body)
+        self.present = saved or got is False
+        node.orelse = self.block(node.orelse)
+        self.present = saved
+        return node
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        got = self.implies(node.test)
+        node.test = self.visit(node.test)
+        saved = self.present
+        self.present = saved or got is True
+        node.body = self.visit(node.body)
+        self.present = saved or got is False
+        node.orelse = self.visit(node.orelse)
+        self.present = saved
+        return node
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        saved = self.present
+        values = []
+        for v in node.values:
+            got = self.implies(v)
+            values.append(self.visit(v))
+            if got is (isinstance(node.op, ast.And)):       # `x is not None and ...` / `x is None or ...`
+                self.present = True
+        node.values = values
+        self.present = saved
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        if node.attr in ("__name__", "__qualname__") and isinstance(node.ctx, ast.Load):
+            v = node.value
+            if self.is_param(v, self.typ):
+                return self.name(node, False)
+            if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "type" and self.builtin("type") \
+                    and len(v.args) == 1 and not v.keywords and self.is_param(v.args[0], self.val):
+                return self.name(node, True)
+        return self.generic_visit(node)
 
     def classes(self, spec: ast.expr, node: ast.AST) -> list[str] | None:
         elts = spec.elts if isinstance(spec, ast.Tuple) else [spec]
@@ -447,6 +597,8 @@ class _ExitRewrite(ast.NodeTransformer):
                 return _loc(_call(_name(RANGE_MARK), self.k(node), *[ast.Constant(n) for n in got]), node)
             if f.id == "str" and len(node.args) == 1 and self.is_param(node.args[0], self.val):
                 return self.text(node)
+            if f.id == "repr" and len(node.args) == 1 and self.is_param(node.args[0], self.val):
+                return self.repr(node)
             if f.id == "print":
                 node.args = [self.text(a) if self.is_param(a, self.val) else self.visit(a) for a in node.args]
                 node.keywords = [self.visit(k) for k in node.keywords]
@@ -454,8 +606,8 @@ class _ExitRewrite(ast.NodeTransformer):
         return self.generic_visit(node)
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> ast.AST:
-        if self.is_param(node.value, self.val) and node.format_spec is None and node.conversion in (-1, 115):
-            node.value = self.text(node.value)
+        if self.is_param(node.value, self.val) and node.format_spec is None and node.conversion in (-1, 115, 114):
+            node.value = self.repr(node.value) if node.conversion == 114 else self.text(node.value)
             node.conversion = -1
             return node
         return self.generic_visit(node)
@@ -482,8 +634,11 @@ def desugar(tree: ast.Module) -> list[Finding]:
                      "methods only from a `with` statement")
     if not d.classes or not any(isinstance(n, ast.With) for n in ast.walk(tree)) and not d.cm:
         return d.found
+    if d.cm:
+        _infer(d)                                # (before the methods are renamed: Pyrefly reads the protocol)
     for name in sorted(d.cm, key=lambda x: list(d.classes).index(x)):
         d.rewrite_class(d.classes[name])
+    d.exit_params()
 
     def block(stmts: list[ast.stmt], scope: _Scope) -> list[ast.stmt]:
         out: list[ast.stmt] = []
@@ -537,6 +692,86 @@ def desugar(tree: ast.Module) -> list[Finding]:
         tree.body.insert(at, helper)
     ast.fix_missing_locations(tree)
     return d.found
+
+
+def _scopes(tree: ast.Module, d: _Desugar):
+    """(statements, scope) of every function, method and entry block the desugaring reads."""
+    for s in tree.body:
+        if isinstance(s, ast.FunctionDef):
+            yield s.body, _Scope(d, s.body, s.args, None)
+        elif isinstance(s, ast.ClassDef):
+            for m in s.body:
+                if isinstance(m, ast.FunctionDef):
+                    yield m.body, _Scope(d, m.body, m.args, s.name)
+        elif isinstance(s, ast.If):
+            yield s.body, _Scope(d, s.body, None, None)
+
+
+_INFERRED: dict[str, dict[int, str]] = {}       # probe text -> probe number -> class (one Pyrefly run per program text)
+
+
+def _infer(d: _Desugar) -> None:
+    """The class of each context expression the program text does not give, as Pyrefly infers it (the local kinds the
+    rest of the AOT mode reads come from the same report): a loop variable, a list or dict item, an unannotated local
+    assigned from such a value. Each such expression is probed on a copy of the module, `with (_tp_wpN := E):` with a
+    load of `_tp_wpN` first in the body, whose type is read; only a compiled context manager class of the program counts.
+    Without Pyrefly nothing is inferred (the statement is refused as before)."""
+    todo: list[ast.expr] = []
+    for body, scope in _scopes(d.tree, d):
+        for st in body:
+            for n in _walk_scope(st):
+                if isinstance(n, ast.With):
+                    todo += [it.context_expr for it in n.items if d.resolve_text(it.context_expr, scope) is None]
+    if not todo:
+        return
+    probe = copy.deepcopy(d.tree)
+    pairs = dict(zip((id(e) for e in todo), range(len(todo))))
+    originals = [n for n in ast.walk(d.tree) if isinstance(n, ast.With)]
+    copies = [n for n in ast.walk(probe) if isinstance(n, ast.With)]
+    for w, wc in zip(originals, copies):
+        loads: list[ast.stmt] = []
+        for it, itc in zip(w.items, wc.items):
+            k = pairs.get(id(it.context_expr))
+            if k is not None:
+                itc.context_expr = ast.NamedExpr(target=_name(f"{PROBE}{k}", ast.Store()), value=itc.context_expr)
+                loads.append(ast.Expr(value=_name(f"{PROBE}{k}")))
+        wc.body = loads + wc.body
+    text = ast.unparse(ast.fix_missing_locations(probe)) + "\n"
+    if text not in _INFERRED:
+        _INFERRED[text] = _run_probe(text)
+    classes = _INFERRED[text]
+    for e in todo:
+        c = classes.get(pairs[id(e)])
+        if c is not None and c in d.cm and c not in d.exc_classes:
+            d.inferred[id(e)] = c
+
+
+def _run_probe(text: str) -> dict[int, str]:
+    import re
+    import tempfile
+    from pathlib import Path
+
+    from typedpython import pyrefly
+    stem = "_tp_with_probe"
+    at: dict[tuple[int, int, int, int], int] = {}
+    for n in ast.walk(ast.parse(text)):
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Name) and n.value.id.startswith(PROBE):
+            v = n.value
+            at[(v.lineno, v.col_offset + 1, v.end_lineno or v.lineno, (v.end_col_offset or 0) + 1)] = int(v.id[len(PROBE):])
+    try:
+        with tempfile.TemporaryDirectory(prefix="typedpython-with-") as work:
+            f = Path(work) / f"{stem}.py"
+            f.write_text(text, encoding="utf-8")
+            report = pyrefly.run([f], [Path(work)])
+            spans = next(iter(report.expression_spans.values()), {})
+    except (pyrefly.PyreflyError, OSError):
+        return {}
+    out: dict[int, str] = {}
+    for span, k in at.items():
+        m = re.fullmatch(rf"{stem}\.(\w+)", spans.get(span, ""))
+        if m:
+            out[k] = m.group(1)
+    return out
 
 
 def _loc_shallow(node: ast.With, like: ast.AST, end: ast.AST) -> None:

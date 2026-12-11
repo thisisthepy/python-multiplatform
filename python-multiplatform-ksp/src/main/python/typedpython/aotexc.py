@@ -78,7 +78,8 @@ SETARGS = "_tp_setargs"          # marker statement: `_tp_setargs(self, "Class",
 EXC_TAKE = "_tp_exc_take"        # marker expression: `_tp_exc_take("Class")`, the pending exception object
 TEXT_FIELD, ARGK_FIELD = "_tp_text", "_tp_argk"
 PSEUDO = "_TpExc"                # the class of a handler's object slot when the handler names no user class
-WITH_MARKS = {"_tp_exc_cls": "cls", "_tp_exc_text": "text"}    # tier S3e (aotwith.py): marker calls in a generated handler
+# tier S3e (aotwith.py): marker calls in a generated handler
+WITH_MARKS = {"_tp_exc_cls": "cls", "_tp_exc_text": "text", "_tp_exc_repr": "repr", "_tp_exc_name": "name"}
 
 
 @dataclass
