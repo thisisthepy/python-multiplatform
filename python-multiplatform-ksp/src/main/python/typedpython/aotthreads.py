@@ -25,14 +25,24 @@ from dataclasses import dataclass, field
 LOCK = "_tp_Lock"
 THREAD = "_tp_Thread"
 EVENT = "_tp_Event"                    # tier T1c: threading.Event
-_CLASS = {"Lock": LOCK, "Thread": THREAD, "Event": EVENT}
+RLOCK = "_tp_RLock"                    # tier T1e: threading.RLock, Condition, Semaphore, BoundedSemaphore, Barrier
+COND = "_tp_Condition"
+SEM = "_tp_Semaphore"
+BSEM = "_tp_BoundedSemaphore"
+BARRIER = "_tp_Barrier"
+_CLASS = {"Lock": LOCK, "Thread": THREAD, "Event": EVENT, "RLock": RLOCK, "Condition": COND, "Semaphore": SEM,
+          "BoundedSemaphore": BSEM, "Barrier": BARRIER}
+# tier T1e: the classes added to the program only when it names them (Event, T1c, is added the same way)
+SYNC = ("RLock", "Condition", "Semaphore", "BoundedSemaphore", "Barrier")
+SYNC_CLASSES = frozenset(_CLASS[k] for k in SYNC)
+BROKEN = "_tp_BrokenBarrierError"
 ARGS = "_tp_Args_"
 BIND = "_tp_bind_"
 SPAWN = "_tp_spawn_"
 
 Finding = tuple[int, str, str, str]            # (line, rule, name, message)
 
-_SCALARS = frozenset({"int", "float", "bool", "str", "str | None", "Optional[str]", LOCK, EVENT})
+_SCALARS = frozenset({"int", "float", "bool", "str", "str | None", "Optional[str]", LOCK, EVENT} | SYNC_CLASSES)
 # attributes of a Thread the first step does not provide; refused unless a class of the program defines the name itself
 _THREAD_ONLY = frozenset({"is_alive", "ident", "native_id", "daemon", "name", "isDaemon", "setDaemon", "getName", "setName",
                           "run"})
@@ -60,6 +70,24 @@ class {THREAD}:
 
     def join(self) -> None:
         pass
+'''
+# tier T1e: the compiled classes of the other synchronisation primitives (each added when the program names it)
+_PRELUDE_RLOCK = f'''
+class {RLOCK}:
+    def __init__(self) -> None:
+        pass
+
+    def acquire(self) -> bool:
+        return True
+
+    def try_acquire(self) -> bool:
+        return True
+
+    def release(self) -> None:
+        pass
+
+    def locked(self) -> bool:
+        return True
 '''
 # tier T1c: added only to a program that names `Event` (every other program keeps the C it had)
 _PRELUDE_EVENT = f'''
@@ -454,21 +482,22 @@ def queue_spelling(kind: str) -> str:
 
 # tier T1d: the timed forms, added to their class only in a program that uses them (every other program keeps its C)
 _TIMED = {
-    "acquire": (LOCK, "    def _tp_acquire_t(self, blocking: bool, timeout: float) -> bool:\n        return True\n"),
-    "join": (THREAD, "    def _tp_join_t(self, timeout: float) -> None:\n        pass\n"),
-    "wait": (EVENT, "    def _tp_wait_t(self, timeout: float) -> bool:\n        return True\n"),
+    "acquire": ((LOCK, RLOCK), "    def _tp_acquire_t(self, blocking: bool, timeout: float) -> bool:\n        return True\n"),
+    "join": ((THREAD,), "    def _tp_join_t(self, timeout: float) -> None:\n        pass\n"),
+    "wait": ((EVENT,), "    def _tp_wait_t(self, timeout: float) -> bool:\n        return True\n"),
 }
 
 
 def _prelude(d: "_Desugar") -> str:
-    text = _PRELUDE + (_PRELUDE_EVENT if d.event_used else "")
+    text = _PRELUDE + (_PRELUDE_EVENT if d.event_used else "") + (_PRELUDE_RLOCK if "RLock" in d.sync else "")
     for what in sorted(d.timed):
-        cls, method = _TIMED[what]
-        if cls == EVENT and not d.event_used:
-            continue
-        head = f"class {cls}:\n"
-        at = text.index(head) + len(head)
-        text = text[:at] + method + "\n" + text[at:]
+        classes, method = _TIMED[what]
+        for cls in classes:
+            head = f"class {cls}:\n"
+            if head not in text:                         # (a class the program does not name)
+                continue
+            at = text.index(head) + len(head)
+            text = text[:at] + method + "\n" + text[at:]
     return text
 
 
@@ -529,7 +558,7 @@ class _Names(ast.NodeTransformer):
             return self.queue_name(node, node.attr)
         if isinstance(node.value, ast.Name) and node.value.id in d.mods:
             if node.attr in _CLASS:
-                d.event_used |= node.attr == "Event"
+                d.note(node.attr)
                 return ast.copy_location(ast.Name(id=_CLASS[node.attr], ctx=ast.Load()), node)
             d.refuse(node, "aot/thread-api", f"threading.{node.attr}",
                      f"`threading.{node.attr}` is outside the threads tier (`Thread`, `Lock` and `Event` only; "
@@ -570,7 +599,7 @@ class _Names(ast.NodeTransformer):
             return self.queue_name(node, self.d.qnames[node.id])
         which = self.d.names.get(node.id)
         if which is not None and isinstance(node.ctx, ast.Load):
-            self.d.event_used |= which == "Event"
+            self.d.note(which)
             return ast.copy_location(ast.Name(id=_CLASS[which], ctx=ast.Load()), node)
         return node
 
@@ -641,7 +670,7 @@ class _Sites(ast.NodeTransformer):
 
             def method(attr: str) -> ast.Call:
                 return ast.Call(func=ast.Attribute(value=name(ast.Load()), attr=attr, ctx=ast.Load()), args=[], keywords=[])
-            hold = ast.AnnAssign(target=name(ast.Store()), annotation=ast.Name(id=LOCK, ctx=ast.Load()),
+            hold = ast.AnnAssign(target=name(ast.Store()), annotation=ast.Name(id=self.with_class(item.context_expr), ctx=ast.Load()),
                                  value=item.context_expr, simple=1)
             if item.optional_vars is not None:
                 enter: ast.stmt = ast.Assign(targets=[item.optional_vars], value=method("acquire"))
@@ -650,6 +679,15 @@ class _Sites(ast.NodeTransformer):
             leave = ast.Try(body=body, handlers=[], orelse=[], finalbody=[ast.Expr(value=method("release"))])
             body = [_at_loc(x, like) for x in (hold, enter, leave)]       # type: ignore[misc]
         return body
+
+    def with_class(self, e: ast.expr) -> str:
+        """The class of a context expression of `with`: a Lock unless the annotations say it is one of the T1e classes (each
+        has `acquire()` and `release()`, which is what `with` is, and True is what `as` gets)."""
+        k = self.kind_of(e)
+        if k is None and isinstance(e, ast.Call):
+            c = self.d.callee(e.func)
+            k = _CLASS[c] if c is not None else (e.func.id if isinstance(e.func, ast.Name) and e.func.id.startswith("_tp_") else None)
+        return k if k in SYNC_CLASSES else LOCK
 
     def visit_Expr(self, node: ast.Expr):
         """`threading.Thread(...).start()` as a statement: the handle is held in a hidden local first (a method is called on
@@ -704,8 +742,8 @@ class _Sites(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         d = self.d
         kind = d.callee(node.func)
-        if kind in ("Lock", "Event"):
-            d.event_used |= kind == "Event"
+        if kind in ("Lock", "Event", "RLock"):
+            d.note(kind)
             node = self.generic_visit(node)             # type: ignore[assignment]
             if node.args or node.keywords:              # type: ignore[attr-defined]
                 d.refuse(node, "aot/thread-api", kind, f"`{kind}()` takes no argument")
@@ -741,7 +779,7 @@ class _Sites(ast.NodeTransformer):
             recv = self.kind_of(f.value)
             if recv in d.qfamily:
                 return self.queue_method(node, f, d.qfamily[recv])     # type: ignore[arg-type]
-            if f.attr == "acquire" and (args or kws) and recv in (LOCK, None):
+            if f.attr == "acquire" and (args or kws) and recv in (LOCK, RLOCK, None):
                 return self.acquire(node, f, recv)          # type: ignore[arg-type]
             elif f.attr == "wait" and (args or kws) and (recv == EVENT or (recv is None and "wait" not in d.user_members)):
                 got = _params(node, ("timeout",))           # type: ignore[arg-type]
@@ -1026,6 +1064,7 @@ class _Desugar:
         self.finalizers = finalizer_classes(tree.body)
         self.with_count = 0
         self.event_used = False                          # T1c: the program names threading.Event
+        self.sync: set[str] = set()                      # T1e: the SYNC classes the program names
         self.needs: dict[str, list[str]] = {}            # T1b: function -> the module slots it reads (they are its extra params)
         self.timed: set[str] = set()                     # T1d: "acquire", "wait", "join": the timed forms the program uses
         self.qmods: set[str] = set()                     # T1d: names bound to the module `queue`
@@ -1039,6 +1078,12 @@ class _Desugar:
     def refuse(self, node: ast.AST | int, rule: str, name: str, message: str) -> None:
         line = node if isinstance(node, int) else getattr(node, "lineno", 1)
         self.found.append((line, rule, name, message))
+
+    def note(self, kind: str) -> None:
+        """The program names `threading.<kind>`: its prelude class is added."""
+        self.event_used |= kind == "Event"
+        if kind in SYNC:
+            self.sync.add(kind)
 
     def callee(self, f: ast.expr) -> str | None:
         if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in self.mods \
@@ -1207,7 +1252,7 @@ class _Desugar:
                 return None
             return s.target.id, s.annotation
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) \
-                and isinstance(s.value, ast.Call) and self.callee(s.value.func) in ("Lock", "Event"):
+                and isinstance(s.value, ast.Call) and self.callee(s.value.func) in ("Lock", "Event") + SYNC:
             return s.targets[0].id, ast.Name(id=_CLASS[self.callee(s.value.func)], ctx=ast.Load())      # type: ignore[index]
         return None
 
@@ -1459,6 +1504,9 @@ class _Desugar:
         return first
 
 
+_TAGS = {LOCK: "lock", THREAD: "thread", EVENT: "event", RLOCK: "lock"}
+
+
 def _at_loc(new: ast.AST, like: ast.AST) -> ast.AST:
     for n in ast.walk(new):
         ast.copy_location(n, like)
@@ -1474,10 +1522,9 @@ def desugar(tree: ast.Module, *, library: bool = False, target: str | None = Non
     if library or (target is not None and target.startswith("wasm")):
         return Result(d.found, [], True)
     prelude = _parse(_prelude(d), first)
-    prelude[0].tp_native = "lock"                          # type: ignore[attr-defined]
-    prelude[1].tp_native = "thread"                        # type: ignore[attr-defined]
-    if d.event_used:
-        prelude[2].tp_native = "event"                     # type: ignore[attr-defined]  (tier T1c)
+    for c in prelude:                                      # the classes whose methods the emitter writes
+        if isinstance(c, ast.ClassDef) and c.name in _TAGS:
+            c.tp_native = _TAGS[c.name]                    # type: ignore[attr-defined]
     SPELLED.clear()
     for cls, fam in d.qfamily.items():
 

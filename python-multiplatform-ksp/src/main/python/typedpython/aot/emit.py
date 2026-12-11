@@ -326,16 +326,18 @@ class _Gen:
         n = f.name
         sig = self.signature(f)
         lock = "tpa_lock *l = (tpa_lock *)v_self->nat;"
+        rec = n.startswith("_tp_RLock.")                 # tier T1e: an RLock is the Lock's block made recursive
+        if rec:
+            n = "_tp_Lock." + n.split(".", 1)[1]
         if n == "_tp_Lock.__init__":
-            body = ["v_self->nat = tpa_lock_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
-                    "return 0;"]
+            body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
         elif n == "_tp_Lock.acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 1);", "return 0;"]
         elif n == "_tp_Lock.try_acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 0);", "return 0;"]
         elif n == "_tp_Lock.release":
-            body = [lock, 'if (tpa_lock_release(l) != 0) { return tpa_raise(TPA_RuntimeError, "release unlocked lock"); }',
-                    "return 0;"]
+            body = [lock, "return tpa_lock_release_raise(l);"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
         elif n == "_tp_Lock._tp_acquire_t":          # tier T1d: acquire(blocking, timeout), CPython's checks in the runtime
