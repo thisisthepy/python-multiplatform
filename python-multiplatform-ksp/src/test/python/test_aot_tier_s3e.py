@@ -711,9 +711,155 @@ if __name__ == "__main__":
 ''')
 
 
-def test_a_manager_with_a_finalizer_is_refused(tmp_path: Path):
-    got = _refused(tmp_path, '''
+# A manager with a finalizer (it is in DelSet): CPython holds it on the value stack, so its last reference goes right after
+# `__exit__` returns, on every way out of the `with` (design 4.3.4, fact 9).
+DEL_CM = '''
+import sys
+
+
+class D:
+    __slots__ = ("n",)
+    n: int
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def __del__(self) -> None:
+        print("del D", self.n)
+
+
 class C:
+    __slots__ = ("n", "ret")
+    n: int
+    ret: bool
+
+    def __init__(self, n: int, ret: bool) -> None:
+        self.n = n
+        self.ret = ret
+
+    def __enter__(self) -> int:
+        print("enter", self.n)
+        return self.n
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        print("exit", self.n, exc_type is None)
+        return self.ret
+
+    def __del__(self) -> None:
+        print("del C", self.n)
+
+
+def work(n: int) -> None:
+    a = D(n)
+    print("work", a.n)
+    raise ValueError("w")
+'''
+
+
+def test_a_manager_with_a_finalizer_is_released_right_after_exit(tmp_path: Path):
+    _compare(tmp_path, DEL_CM + '''
+
+def plain() -> None:
+    with C(1, False):
+        print("body")
+    print("after")
+
+
+def suppressed() -> None:
+    with C(2, True):
+        work(2)
+    print("after")
+
+
+def propagated() -> None:
+    with C(3, False) as k:
+        print("k", k)
+        work(3)
+    print("not reached")
+
+
+def returns() -> int:
+    with C(4, False) as k:
+        return k * 10
+    return -1
+
+
+def loop() -> None:
+    for i in range(3):
+        with C(10 + i, False):
+            if i == 0:
+                continue
+            if i == 2:
+                break
+            print("body", i)
+        print("after", i)
+    print("after the loop")
+
+
+def nested() -> None:
+    with C(20, False), C(21, True):
+        work(21)
+    print("after nested")
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    plain()
+    suppressed()
+    try:
+        propagated()
+    except ValueError:
+        print("caught")
+    print(returns())
+    loop()
+    nested()
+    if n == 1:
+        with C(30, True):
+            sys.exit(3)
+        print("exit suppressed")
+    if n == 2:
+        with C(31, False):
+            sys.exit(4)
+    print("end")
+
+
+if __name__ == "__main__":
+    main()
+''', [["0"], ["1"], ["2"]])
+
+
+def test_a_manager_kept_by_a_name_or_a_frame_lives_on(tmp_path: Path):
+    # `__enter__` returning the manager: the `as` name keeps it until the function ends; a manager held by a field or a
+    # name lives as long as they do; an exception from `__enter__` or `__exit__` keeps the method's frame, so its `self`,
+    # until the handler ends; a class without `__exit__` raises CPython's TypeError and the manager goes as it propagates
+    _compare(tmp_path, DEL_CM + '''
+
+class S:
+    __slots__ = ("n", "mode")
+    n: int
+    mode: int
+
+    def __init__(self, n: int, mode: int) -> None:
+        self.n = n
+        self.mode = mode
+
+    def __enter__(self) -> "S":
+        print("enter S", self.n)
+        if self.mode == 1:
+            raise KeyError("enter")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        print("exit S", self.n)
+        if self.mode == 2:
+            raise RuntimeError("exit")
+        return False
+
+    def __del__(self) -> None:
+        print("del S", self.n)
+
+
+class NoExit:
     __slots__ = ("n",)
     n: int
 
@@ -723,22 +869,326 @@ class C:
     def __enter__(self) -> int:
         return self.n
 
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        return False
-
     def __del__(self) -> None:
-        print("del", self.n)
+        print("del NoExit", self.n)
+
+
+class Box:
+    __slots__ = ("c",)
+    c: C
+
+    def __init__(self, c: C) -> None:
+        self.c = c
+
+
+def as_self() -> None:
+    with S(1, 0) as s:
+        print("body", s.n)
+    print("after, still bound", s.n)
+
+
+def kept_by_name() -> None:
+    c = C(2, False)
+    with c:
+        print("body")
+    print("after, still bound")
+
+
+def kept_by_field() -> None:
+    b = Box(C(3, False))
+    with b.c:
+        print("body")
+    print("after, still in the box")
+
+
+def enter_fails() -> None:
+    with S(4, 1):
+        print("not reached")
+
+
+def exit_fails() -> None:
+    with S(5, 2):
+        print("body")
+
+
+def no_exit() -> None:
+    with NoExit(6):
+        print("not reached")
 
 
 def main() -> None:
-    with C(1) as k:
-        print(k)
+    as_self()
+    print("--")
+    kept_by_name()
+    print("--")
+    kept_by_field()
+    print("--")
+    try:
+        enter_fails()
+    except KeyError:
+        print("caught KeyError")
+    print("--")
+    try:
+        exit_fails()
+    except RuntimeError:
+        print("caught RuntimeError")
+    print("--")
+    try:
+        no_exit()
+    except TypeError as e:
+        print("caught", e)
+    print("end")
 
 
 if __name__ == "__main__":
     main()
 ''')
-    assert "aot/with-del" in got, got
+
+
+def test_a_finalizer_manager_in_the_entry_block_and_a_failing_target(tmp_path: Path):
+    _compare(tmp_path, DEL_CM + '''
+
+class Make:
+    __slots__ = ("n",)
+    n: int
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def __enter__(self) -> D:
+        return D(self.n)
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        print("exit Make", self.n, exc_type is None)
+        return True
+
+    def __del__(self) -> None:
+        print("del Make", self.n)
+
+
+def store(n: int) -> None:
+    xs: list[D] = [D(0)]
+    with Make(n) as xs[n]:
+        print("stored", len(xs))
+    print("after", len(xs))
+
+
+if __name__ == "__main__":
+    store(0)
+    print("--")
+    store(5)
+    print("--")
+    with C(40, False) as k:
+        print("entry", k)
+    print("after the entry with")
+    with C(41, True):
+        work(41)
+    print("end")
+''')
+
+
+# --- managers whose class the front end infers -----------------------------------------------------------------------
+
+def test_a_manager_whose_class_is_inferred(tmp_path: Path):
+    from typedpython import aotcheck
+    src = _compare(tmp_path, CM + '''
+
+def make(name: str) -> Res:
+    return Res(name, False)
+
+
+def pair() -> tuple[Res, Res]:
+    return (Res("p1", False), Res("p2", True))
+
+
+def main() -> None:
+    ms = [Res("a", False), Res("b", True)]
+    for m in ms:
+        with m as k:
+            print("loop", k)
+    for i in range(len(ms)):
+        with ms[i] as k:
+            print("item", i, k)
+            if i == 1:
+                raise ValueError("item")
+    first = ms[0]
+    with first:
+        print("first")
+    built = make("made")
+    with built as k:
+        print("made", k)
+    a, b = pair()
+    with a, b:
+        raise KeyError("pair")
+    with ms[len(ms) - 1]:
+        raise IndexError("last")
+    print("end")
+
+
+if __name__ == "__main__":
+    main()
+''')
+    # aot-check reads the same inference as the build (a threaded program's `with lock:` is tier T there, pending)
+    rules = {(f.rule, f.line) for f in aotcheck.check(src, front_end=False).findings if f.kind == "error"}
+    assert not {r for r in rules if r[0].startswith("aot/with")}, rules
+
+
+def test_an_inferred_manager_beside_a_lock(tmp_path: Path):
+    _compare(tmp_path, '''
+import threading
+
+
+class Tally:
+    __slots__ = ("label",)
+    label: str
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    def __enter__(self) -> str:
+        return self.label
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        print("exit", self.label, exc_type is None)
+        return False
+
+
+lock = threading.Lock()
+counts: list[int] = [0]
+
+
+def work(n: int) -> None:
+    for _ in range(n):
+        with lock:
+            counts[0] += 1
+
+
+def main() -> None:
+    t = threading.Thread(target=work, args=(500,))
+    t.start()
+    t.join()
+    tallies = [Tally("a"), Tally("b")]
+    for m in tallies:
+        with m as label, lock:
+            print(label, counts[0])
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+
+# --- the text of the exception in `__exit__` -------------------------------------------------------------------------
+
+SHOW = '''
+import sys
+
+
+class Boom(ValueError):
+    pass
+
+
+class Pair(Exception):
+    def __init__(self, a: int, b: str) -> None:
+        super().__init__(a, b)
+
+
+class Show:
+    __slots__ = ("ret",)
+    ret: bool
+
+    def __init__(self, ret: bool) -> None:
+        self.ret = ret
+
+    def __enter__(self) -> int:
+        return 0
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        print("str", str(exc), f"[{exc}]", repr(exc), type(exc).__name__)
+        print(exc)
+        if exc_type is not None:
+            print("name", exc_type.__name__, exc_type.__qualname__)
+        if exc is None:
+            return False
+        print("qual", exc_type.__qualname__)
+        return self.ret
+'''
+
+
+def test_str_and_repr_of_a_system_exit_in_exit(tmp_path: Path):
+    _compare(tmp_path, SHOW + '''
+
+def main() -> None:
+    n = int(sys.argv[1])
+    with Show(n >= 20):
+        k = n % 20
+        if k == 0:
+            sys.exit()
+        if k == 1:
+            sys.exit(None)
+        if k == 2:
+            raise SystemExit
+        if k == 3:
+            raise SystemExit(None)
+        if k == 4:
+            sys.exit(True)
+        if k == 5:
+            sys.exit(4294967297)
+        if k == 6:
+            sys.exit(10 ** 30)
+        if k == 7:
+            sys.exit("msg 'q'")
+        if k == 8:
+            raise SystemExit()
+        if k == 9:
+            sys.exit(-3)
+        if k == 10:
+            sys.exit(n * 0 + 7)
+        if k == 11:
+            raise SystemExit(False)
+        if k == 12:
+            sys.exit("")
+    print("after the with")
+
+
+if __name__ == "__main__":
+    main()
+''', [[str(i)] for i in range(13)] + [["20"], ["25"], ["27"]])
+
+
+def test_repr_and_name_of_the_exception_in_exit(tmp_path: Path):
+    _compare(tmp_path, SHOW + '''
+
+def main() -> None:
+    xs = [1, 2]
+    d = {"a": 1}
+    for k in range(10):
+        with Show(True):
+            if k == 1:
+                raise ValueError("v")
+            if k == 2:
+                raise Boom("b")
+            if k == 3:
+                raise Boom()
+            if k == 4:
+                raise Pair(1, "x")
+            if k == 5:
+                raise KeyError("k")
+            if k == 6:
+                print(xs[k])
+            if k == 7:
+                print(d["zz"])
+            if k == 8:
+                print(1 // (k - 8))
+            if k == 9:
+                raise LookupError
+    with Show(False):
+        raise Boom("uncaught")
+
+
+if __name__ == "__main__":
+    main()
+''')
 
 
 # --- threads and libraries -------------------------------------------------------------------------------------------
@@ -860,8 +1310,11 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("exit_def, line", [
     ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        print(exc.args)\n        return False\n", 8),
     ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        print(exc_type.__name__)\n        return False\n", 8),
+    ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        if exc is None:\n            print(exc_type.__qualname__)\n"
+     "        return False\n", 9),
+    ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        print(exc_type.__doc__ if exc_type is not None else 1)\n"
+     "        return False\n", 8),
     ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        x = exc\n        return False\n", 8),
-    ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        print(repr(exc))\n        return False\n", 8),
     ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        return isinstance(exc, OSError)\n", 8),
     ("    def __exit__(self, exc_type, exc, tb) -> bool:\n        return issubclass(exc, ValueError)\n", 8),
     ("    def __exit__(self, exc_type, exc, tb) -> int:\n        return 0\n", 7),
@@ -870,13 +1323,6 @@ if __name__ == "__main__":
 def test_exit_rules_are_refused_with_their_line(tmp_path: Path, exit_def: str, line: int):
     got = _refused(tmp_path, EXIT_HEAD + exit_def + EXIT_TAIL)
     assert line in got.get("aot/with-exit", []), got
-
-
-def test_str_of_the_exception_is_refused_in_a_program_that_raises_systemexit(tmp_path: Path):
-    got = _refused(tmp_path, "import sys\n" + EXIT_HEAD
-                   + "    def __exit__(self, exc_type, exc, tb) -> bool:\n        print(str(exc))\n        return False\n"
-                   + EXIT_TAIL.replace("print(1)", "sys.exit(1)"))
-    assert 10 in got.get("aot/with-exit", []), got
 
 
 def test_direct_calls_of_the_protocol_methods_are_refused(tmp_path: Path):
