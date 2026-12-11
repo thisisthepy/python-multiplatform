@@ -640,3 +640,201 @@ def test_condition_refusals(tmp_path: Path):
             c = threading.Condition()
             print(c._lock)
     """)
+
+
+# --- Barrier ----------------------------------------------------------------------------------------------------------
+
+def test_barrier_single_party_and_errors(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            for n in range(-1, 2):
+                try:
+                    b = threading.Barrier(n)
+                    print("made", n, b.parties, b.n_waiting, b.broken)
+                    print(b.wait(), b.wait())
+                except ValueError as e:
+                    print("ValueError", e)
+            b = threading.Barrier(1)
+            b.abort()
+            print(b.broken)
+            try:
+                b.wait()
+            except threading.BrokenBarrierError as e:
+                print("broken", repr(str(e)), type(e).__name__, isinstance(e, RuntimeError))
+            b.reset()
+            print(b.broken, b.wait())
+            b2 = threading.Barrier(2)
+            try:
+                b2.wait(0.01)
+            except threading.BrokenBarrierError:
+                print("timed out", b2.broken, b2.n_waiting)
+            try:
+                b2.wait()
+            except RuntimeError as e:
+                print("RuntimeError", type(e).__name__)
+            b2.reset()
+            print(b2.broken)
+            b3 = threading.Barrier(2, timeout=0.01)
+            try:
+                b3.wait()
+            except threading.BrokenBarrierError:
+                print("default timeout", b3.broken)
+            b3.reset()
+            ts: list[float] = [0.0, -1.0]
+            for t in ts:
+                try:
+                    b3.wait(t)
+                except threading.BrokenBarrierError:
+                    print("broken by", t)
+                b3.reset()
+            print(b2.parties)
+    """, status=0)
+
+
+@needs_nan_check
+def test_barrier_nan_and_huge_timeouts(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            b = threading.Barrier(2)
+            xs: list[float] = [float("nan"), float("inf"), 1e300]
+            for x in xs:
+                try:
+                    b.wait(x)
+                except ValueError as e:
+                    print("ValueError", e, b.broken, b.n_waiting)
+                except OverflowError as e:
+                    print("OverflowError", e, b.broken, b.n_waiting)
+    """, status=0)
+
+
+def test_barrier_trips_returns_indices_and_runs_action_once(tmp_path: Path):
+    outcome_lines(tmp_path, """
+        trips: list[int] = [0]
+
+
+        def tripped() -> None:
+            print("tripped")
+
+
+        def party(b: threading.Barrier, rounds: int, lk: threading.Lock, seen: list[int]) -> None:
+            for r in range(rounds):
+                i = b.wait()
+                with lk:
+                    seen[i] += 1
+
+
+        def main() -> None:
+            b = threading.Barrier(3, action=tripped)
+            lk = threading.Lock()
+            seen: list[int] = [0, 0, 0]
+            ts: list[threading.Thread] = []
+            for k in range(3):
+                ts.append(threading.Thread(target=party, args=(b, 4, lk, seen)))
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            print("seen", seen[0], seen[1], seen[2], b.n_waiting, b.broken)
+    """, lambda line: line == "tripped" or line == "seen 4 4 4 0 False", runs=3)
+
+
+def test_barrier_action_error_breaks_it(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def bad() -> None:
+            raise KeyError("x")
+
+
+        def main() -> None:
+            b = threading.Barrier(1, bad)
+            try:
+                b.wait()
+            except KeyError as e:
+                print("KeyError", e, b.broken)
+            try:
+                b.wait()
+            except threading.BrokenBarrierError:
+                print("still broken")
+    """, status=0)
+
+
+def test_barrier_timeout_breaks_the_waiting_party_and_the_others(tmp_path: Path):
+    outcome_lines(tmp_path, """
+        def party(b: threading.Barrier, t: float, lk: threading.Lock, res: list[int]) -> None:
+            try:
+                b.wait(t)
+            except threading.BrokenBarrierError:
+                with lk:
+                    res[0] += 1
+
+
+        def main() -> None:
+            b = threading.Barrier(3)
+            lk = threading.Lock()
+            res: list[int] = [0]
+            ts: list[threading.Thread] = []
+            ts.append(threading.Thread(target=party, args=(b, 0.05, lk, res)))
+            ts.append(threading.Thread(target=party, args=(b, 30.0, lk, res)))
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            print("broken", res[0], b.broken)
+    """, lambda line: line == "broken 2 True", runs=3)
+
+
+def test_barrier_uncaught_error_line(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            b = threading.Barrier(2, timeout=0.01)
+            print("go")
+            b.wait()
+    """, status=1)
+
+
+def test_barrier_reset_wakes_waiters_with_broken(tmp_path: Path):
+    outcome_lines(tmp_path, """
+        def party(b: threading.Barrier, lk: threading.Lock, res: list[int]) -> None:
+            try:
+                b.wait()
+            except threading.BrokenBarrierError:
+                with lk:
+                    res[0] += 1
+
+
+        def main() -> None:
+            b = threading.Barrier(3)
+            lk = threading.Lock()
+            res: list[int] = [0]
+            t = threading.Thread(target=party, args=(b, lk, res))
+            t.start()
+            while b.n_waiting == 0:
+                time.sleep(0.001)
+            b.reset()
+            t.join()
+            print("woken", res[0], b.broken, b.n_waiting)
+    """, lambda line: line == "woken 1 False 0", runs=3)
+
+
+def test_barrier_refusals(tmp_path: Path):
+    assert "aot/thread-args" in refused(tmp_path, """
+        def main() -> None:
+            b = threading.Barrier(2, action=print)
+    """)
+    assert "aot/thread-api" in refused(tmp_path, """
+        def main() -> None:
+            b = threading.Barrier(2)
+            b.parties = 3
+    """)
+    assert "aot/thread-api" in refused(tmp_path, """
+        def peek(b: threading.Barrier) -> None:
+            print(b.n_waiting)
+
+
+        def act() -> None:
+            print("a")
+            peek(threading.Barrier(1))
+
+
+        def main() -> None:
+            b = threading.Barrier(1, action=act)
+    """)
