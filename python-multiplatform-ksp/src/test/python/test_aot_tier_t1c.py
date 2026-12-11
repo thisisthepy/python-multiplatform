@@ -159,8 +159,9 @@ def test_event_report_is_r3(tmp_path: Path):
     assert any("Event" in x and "R3" in x for x in text.splitlines()), text
 
 
-@pytest.mark.parametrize("call", ["e.wait(1.0)", "e.wait(timeout=0.5)"])
-def test_event_wait_with_a_timeout_is_refused(tmp_path: Path, call: str):
+@pytest.mark.parametrize("call", ["e.wait(1.0, 2.0)", "e.wait(time=0.5)"])
+def test_event_wait_with_other_arguments_is_refused(tmp_path: Path, call: str):
+    """(`wait(timeout)` is accepted since tier T1d, test_aot_tier_t1d.py.)"""
     assert "aot/thread-api" in refused(tmp_path, f"""
         def main() -> None:
             e = threading.Event()
@@ -1003,10 +1004,12 @@ _UNLOCK = re.compile(r"\b(tpa_unlock_obj2?|tpa_int_list__unlock|tpa_str_list__un
                      r"tpa_dict__unlock2?|tpa_unhold_io2?)\(")
 # what a held container lock never runs: program code (a `tpf_` function), a program Lock or Event, a thread wait, a block
 # on a condition, a sleep (L1); the release of a counted value that may reach zero (L2: freeing runs destructors); a call
-# through a function pointer that is not one of the runtime's own retain or compare helpers (L3)
-_FORBIDDEN = re.compile(r"\btpf_|\btpa_lock_acquire\(|\btpa_event_wait\(|\btpa_thread_join\(|\btpa_mtx_lock\(|"
-                        r"\btpa_cnd_wait\(|\bpthread_cond_wait\(|\bpthread_join\(|\bnanosleep\(|\bSleep\(|\busleep\(|"
-                        r"_release\(|\bfree\(")
+# through a function pointer that is not one of the runtime's own retain or compare helpers (L3). Tier T1d adds the timed
+# waits and the queue monitor (`tpa_qmon_*`), which are blocking calls too.
+_FORBIDDEN = re.compile(r"\btpf_|\btpa_lock_acquire(_ns|_timed)?\(|\btpa_event_wait(_timed)?\(|\btpa_thread_join(_timed)?\(|"
+                        r"\btpa_mtx_lock\(|\btpa_cnd_wait(_until)?\(|\bpthread_cond_(timed)?wait(_relative_np)?\(|"
+                        r"\bSleepConditionVariableSRW\(|\btpa_qmon_|\bpthread_join\(|\bnanosleep\(|\bSleep\(|"
+                        r"\busleep\(|_release\(|\bfree\(")
 
 
 def _lock_regions(text: str) -> list[tuple[int, str]]:
@@ -1139,16 +1142,21 @@ MINGW = "x86_64-w64-mingw32-gcc"
 def test_threaded_c_compiles_for_windows_with_mingw(tmp_path: Path):
     """The Windows branches of the thread runtime (SRW locks, `_beginthreadex`, the stripe and list lock yields, which call
     `SwitchToThread` there: MinGW and clang on Windows have no `sched_yield`) compile against the Windows headers. The CI's
-    Windows job builds with MSVC; this catches a POSIX call left in a `_WIN32` path on any machine with the cross compiler."""
+    Windows job builds with MSVC; this catches a POSIX call left in a `_WIN32` path on any machine with the cross compiler.
+    Tier T1d: the timed waits (`SleepConditionVariableSRW` with the remaining milliseconds) and the queue monitor too."""
     from typedpython.aot import cc as cc_mod
-    src = _write(tmp_path, HEAD + textwrap.dedent('''
-        def work(xs: list[int], d: dict[str, int], ps: list[tuple[int, str]], lk: threading.Lock, ev: threading.Event) -> None:
+    src = _write(tmp_path, HEAD + "import queue\n\n\n" + textwrap.dedent('''
+        def work(xs: list[int], d: dict[str, int], ps: list[tuple[int, str]], lk: threading.Lock, ev: threading.Event,
+                 q: queue.Queue[int]) -> None:
             ev.wait()
+            print(ev.wait(0.5), lk.acquire(True, 0.5))
+            lk.release()
             for i in range(10):
                 with lk:
                     xs.append(i)
                     d[str(i)] = i
                 ps.append((i, str(i)))
+                q.put(i, timeout=1.0)
             xs.sort()
 
 
@@ -1158,11 +1166,17 @@ def test_threaded_c_compiles_for_windows_with_mingw(tmp_path: Path):
             ps: list[tuple[int, str]] = []
             lk = threading.Lock()
             ev = threading.Event()
-            t = threading.Thread(target=work, args=(xs, d, ps, lk, ev))
+            q: queue.Queue[int] = queue.Queue(4)
+            sq: queue.SimpleQueue[str] = queue.SimpleQueue()
+            pq: queue.PriorityQueue[int] = queue.PriorityQueue()
+            t = threading.Thread(target=work, args=(xs, d, ps, lk, ev, q))
             t.start()
             ev.set()
-            t.join()
-            print(len(xs), len(d), len(ps))
+            for _ in range(10):
+                pq.put(q.get(timeout=5.0))
+            sq.put("x")
+            t.join(5.0)
+            print(len(xs), len(d), len(ps), pq.get(), sq.get(True, 1.0))
     ''').lstrip() + MAIN)
     c_file = tmp_path / "w.c"
     c_file.write_text(aot.generate(src), encoding="utf-8")

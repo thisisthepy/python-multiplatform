@@ -1273,9 +1273,9 @@ def _is_list_list_annotation(ann: ast.expr) -> bool:
 
 
 def _is_dict_list_annotation(ann: ast.expr) -> bool:
-    """`list[dict[K, V]]` (tier S2b)."""
+    """`list[dict[K, V]]` (tier S2b) and `list[set[T]]` (#443 T1d: a list of sets, held as a list of dicts is)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("list", "List")
-            and _is_dict_annotation(ann.slice))
+            and (_is_dict_annotation(ann.slice) or _is_set_annotation(ann.slice)))
 
 
 def _is_str_list_annotation(ann: ast.expr) -> bool:
@@ -1600,6 +1600,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                 elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",
                                                                       "list[list[str]]"):
                     checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1c: `self.names = []` (the front end types it)
+                elif _is_str_list_annotation(st.annotation):
+                    checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1d: list[bytes], list[str | None]
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:

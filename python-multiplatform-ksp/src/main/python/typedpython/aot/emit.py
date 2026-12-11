@@ -64,14 +64,19 @@ from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
+from typedpython.aotthreads import QUEUE_EXC_NAMES
 from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
+# tier T1d: the methods of a queue class the emitter writes (aotthreads.py `_Q_NATIVES`)
+_QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wait_s", "_tp_notify", "_tp_notify_all", "_tp_now",
+                   "_tp_sq_timeout"})
 # a native list type -> (the runtime's name for it, its element's C type, its element type)
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event")      # tier T1a (T1c: event): the native classes whose objects hold the runtime's block (`nat`)
+_NAT = ("lock", "thread", "event", "queue")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+#                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
 # tier S2b: the runtime's key and value kinds of a dict (runtime/tp_aot_dict.h). An int is held TAGGED (any int); a bool
@@ -329,6 +334,17 @@ class _Gen:
                     "return 0;"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
+        elif n == "_tp_Lock._tp_acquire_t":          # tier T1d: acquire(blocking, timeout), CPython's checks in the runtime
+            body = [lock, "int got = 0;", "if (tpa_lock_acquire_timed(l, v_blocking ? 1 : 0, v_timeout, &got) != 0) { return -1; }",
+                    "*out = got;", "return 0;"]
+        elif n == "_tp_Event._tp_wait_t":            # tier T1d: wait(timeout), the flag (whether a set came in time)
+            body = ["int got = 0;", "if (tpa_event_wait_timed((tpa_event *)v_self->nat, v_timeout, &got) != 0) { return -1; }",
+                    "*out = got;", "return 0;"]
+        elif n == "_tp_Thread._tp_join_t":           # tier T1d: join(timeout)
+            body = ["int r = tpa_thread_join_timed((tpa_thread *)v_self->nat, v_timeout);",
+                    'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
+                    'if (r == -2) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }',
+                    "if (r != 0) { return tpa_timeout_raise(-2 - r); }", "return 0;"]
         elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
             body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     "return 0;"]
@@ -348,6 +364,22 @@ class _Gen:
             body = ["int r = tpa_thread_join((tpa_thread *)v_self->nat);",
                     'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
                     'if (r != 0) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }', "return 0;"]
+        elif self.native.get(n.rsplit(".", 1)[0]) == "queue" and n.rsplit(".", 1)[1] in _QMON:
+            # tier T1d: the monitor of a queue class (tp_aot_thread.h `tpa_qmon`); the rest of the class is compiled Python
+            q = "(tpa_qmon *)v_self->nat"
+            body = {
+                "_tp_mon_new": ["v_self->nat = tpa_qmon_new();",
+                                'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"],
+                "_tp_enter": [f"tpa_qmon_enter({q});", "return 0;"],
+                "_tp_leave": [f"tpa_qmon_leave({q});", "return 0;"],
+                "_tp_wait": [f"tpa_qmon_wait({q}, v_c);", "return 0;"],
+                "_tp_wait_s": [f"return tpa_qmon_wait_s({q}, v_c, v_s, v_check ? 1 : 0);"],
+                "_tp_notify": [f"tpa_qmon_notify({q}, v_c);", "return 0;"],
+                "_tp_notify_all": [f"tpa_qmon_notify_all({q}, v_c);", "return 0;"],
+                "_tp_now": ["*out = tpa_mono_s();", "return 0;"],
+                "_tp_sq_timeout": ["int nz = 0;", "if (tpa_sq_timeout(v_timeout, &nz) != 0) { return -1; }", "*out = nz;",
+                                   "return 0;"],
+            }[n.rsplit(".", 1)[1]]
         elif n in self.sites_by_bind:
             site = self.sites_by_bind[n]
             body = [f"tpa_thread *t = tpa_thread_new({_c_string(site.name)[0] if site.name is not None else 'NULL'}, "
@@ -375,6 +407,12 @@ class _Gen:
             return out
         classes = {c.name: c for c in self.module.classes}
         for site in esc.sites:
+            if site.kind == "Queue" and site.id in esc.shared and self.cls_analysis.is_cyclic(site.cls or ""):
+                # tier T1d: a queue whose elements may reach it again is tracked by the creating thread's collector
+                out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-cycle", site.cls,
+                                   f"a queue whose items may hold it again (a cyclic-capable class) is shared between "
+                                   f"threads ({esc.shared[site.id]}): the cycle collector belongs to one thread", None))
+                continue
             if (site.id not in esc.shared and site.id not in esc.transfers) or (site.cls or "").startswith("_tp_"):
                 continue
             why = esc.shared.get(site.id) or esc.transfers[site.id]       # (a transfer crosses to another thread too)
@@ -555,9 +593,9 @@ class _Gen:
         if fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.uses_str = True
             return "tpa_str *"
-        if fd.type is Type.STR_LIST:
+        if fd.type in STR_LISTS:
             self.uses_str = True
-            return "tpa_str_list *"                        # #443 S2: a list[str] field
+            return "tpa_str_list *"                        # #443 S2: a list[str] field (T1d: list[str | None], list[bytes])
         if fd.type is Type.OBJ_LIST:
             return "tpa_obj_list *"                        # tier S2a: a list of instances (fd.cls their class)
         if fd.type is Type.DICT:
@@ -689,6 +727,8 @@ class _Gen:
                     out.append("    tpa_lock_free(p->nat);")
                 elif decl.native == "event":
                     out.append("    tpa_event_free(p->nat);")
+                elif decl.native == "queue":
+                    out.append("    tpa_qmon_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:
@@ -821,7 +861,7 @@ class _Gen:
             ptr, rel = "tpa_f64_list *", "tpa_f64_release"
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             ptr, rel = "tpa_str *", "tpa_str_release"
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             ptr, rel = "tpa_str_list *", "tpa_str_list_release"
         elif fd.type is Type.BOOL_ARRAY:
             ptr, rel = "tpa_i64_list *", "tpa_i64_release"
@@ -854,7 +894,7 @@ class _Gen:
             out.append(f"{ind}tpa_f64_release(p->f_{mf});")
         elif fd.type in (Type.STR, Type.STR_OPT, Type.BYTES):
             out.append(f"{ind}tpa_str_release(p->f_{mf});")
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             out.append(f"{ind}tpa_str_list_release(p->f_{mf});")
         elif fd.type is Type.BOOL_ARRAY:
             out.append(f"{ind}tpa_i64_release(p->f_{mf});")
@@ -3212,7 +3252,7 @@ class _Fn:
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
             self.emit(f"{lk}tpa_obj_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
-        if fd.type is Type.STR_LIST:
+        if fd.type in STR_LISTS:
             t = self.lslot()                               # #443 S2: a list of str, held as a list field is
             self.emit(f"{lk}tpa_str_list_set(&{t}, {obj}->f_{mf});{ul}")
             return t
@@ -3584,6 +3624,8 @@ class _Fn:
             return self.bad("aot/type", e.func.value, "a math function takes floats")
         if e.func in (ir.MathFunc.ISNAN, ir.MathFunc.ISINF, ir.MathFunc.ISFINITE):
             return f"tpa_math_{e.func.value}({args[0]})"
+        if e.func is ir.MathFunc.NAN_PAIR:
+            return f"tpa_nan_pair({args[0]}, {args[1]})"     # #443 T1d: two ordered tuples (tuples.py)
         if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC):
             return self.fallible_int(f"tpa_math_{e.func.value}({args[0]}, @)")
         return self.fallible("double", f"tpa_math_{e.func.value}({', '.join(args)}, @)")
@@ -4711,7 +4753,7 @@ class _Fn:
         elif fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_obj_list_set(&{lval}, {val});{ul}")    # tier S2b (the new reference first)
-        elif fd.type is Type.STR_LIST:
+        elif fd.type in STR_LISTS:
             val = self.ev(s.value)
             self.emit(f"{lk}tpa_str_list_set(&{lval}, {val});{ul}")    # #443 S2 (the new reference first)
         elif fd.type in LIST:
@@ -6112,8 +6154,16 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
     ids = range(min(named), max(named) + 1)
     first = min(named)
     assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
-    return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{named.get(i, "SystemError")}"' for i in ids),
-            "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{q}{named.get(i, "SystemError")}"' for i in ids)]
+
+    def bare(i: int) -> str:
+        n = named.get(i, "SystemError")
+        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else n
+
+    def qual(i: int) -> str:                       # (tier T1d: `queue.Empty` is `_queue.Empty`, the others `queue.X`)
+        n = named.get(i, "SystemError")
+        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else q + n
+    return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{bare(i)}"' for i in ids),
+            "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 
 
 def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
