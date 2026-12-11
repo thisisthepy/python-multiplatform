@@ -14,6 +14,7 @@ could leave a waiter blocked for ever (CPython's waiter returns True).
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -115,7 +116,7 @@ def test_event_wait_timeout_returns_the_flag(tmp_path: Path):
 
         def main() -> None:
             ev = threading.Event()
-            print(ev.wait(0.01), ev.wait(-1), ev.wait(0), ev.wait(float("nan")))
+            print(ev.wait(0.01), ev.wait(-1), ev.wait(0))
             big: list[float] = [1e300, float("inf"), 9.3e9]
             for x in big:
                 wait(ev, x)
@@ -128,6 +129,52 @@ def test_event_wait_timeout_returns_the_flag(tmp_path: Path):
             print(ev.wait(k))
     """, status=0)
 
+
+
+def _nan_timeout_raises() -> bool:
+    """CPython 3.15.2 rejects a NaN timeout of `Condition.wait` (its waiter's `acquire` raises ValueError); 3.15.0rc1 tried
+    the waiter once and gave False. The AOT runtime follows 3.15.2, the release the CI runs."""
+    try:
+        threading.Event().wait(float("nan"))
+    except ValueError:
+        return True
+    return False
+
+
+@pytest.mark.skipif(not _nan_timeout_raises(), reason="this CPython predates 3.15.2's NaN check in Condition.wait")
+def test_nan_timeouts_raise_as_cpython_3_15_2(tmp_path: Path):
+    """CI 48681479052 (CPython 3.15.2): `Event.wait(nan)` raised ValueError in CPython and gave False in AOT. A set Event
+    still answers True without looking at the timeout; a queue's timed get and put wait with the NaN remaining time."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        def main() -> None:
+            ev = threading.Event()
+            nan = float("nan")
+            try:
+                print(ev.wait(nan))
+            except ValueError as e:
+                print("ValueError", e)
+            ev.set()
+            print(ev.wait(nan))
+            q: queue.Queue[int] = queue.Queue(1)
+            try:
+                print(q.get(True, nan))
+            except ValueError as e:
+                print("ValueError", e)
+            q.put(1)
+            try:
+                q.put(2, True, nan)
+            except ValueError as e:
+                print("ValueError", e)
+            print(q.get(True, nan))
+            s: queue.SimpleQueue[int] = queue.SimpleQueue()
+            try:
+                print(s.get(True, nan))
+            except ValueError as e:
+                print("ValueError", e)
+    """, status=0)
 
 def test_event_wait_timeout_waits(tmp_path: Path):
     outcome_lines(tmp_path, """

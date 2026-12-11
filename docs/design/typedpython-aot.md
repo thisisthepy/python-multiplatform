@@ -2094,6 +2094,11 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     large')`), `SimpleQueue.get` rounds up. The checks run in CPython's order (`join` of a thread not started is the
     RuntimeError first; `join(nan)` of a finished thread is still the ValueError). An `int` timeout goes through
     `float()` (AOT has no int to float parameter conversion), so an int past 2**53 is rounded first.
+  - *NaN in `Condition.wait`*: CPython 3.15.2 (the release the CI runs) passes a timeout that is not `<= 0` to the
+    waiter's `acquire`, so `Event.wait(nan)` of a clear event and a queue's timed `get`/`put` that would wait raise
+    `ValueError('Invalid value NaN (not a number)')`; 3.15.0rc1 tried the waiter once and gave False (a queue spun). The
+    runtime follows 3.15.2 (CI 48681479052; `test_nan_timeouts_raise_as_cpython_3_15_2`, skipped on a CPython without
+    the check).
   - *Event.wait*, found on the way (fixed): it waited for the flag, so a `set()` followed at once by `clear()` could
     leave a waiter blocked for ever; CPython's waiter returns True. The event now counts its sets and a waiter returns
     when the count moves (`test_event_wait_returns_after_a_set_even_when_cleared_at_once`, red first).
