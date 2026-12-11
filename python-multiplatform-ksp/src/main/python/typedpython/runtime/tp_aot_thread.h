@@ -603,6 +603,18 @@ static TPA_UNUSED void tpa_qmon_leave(tpa_qmon *q) { tpa_mtx_unlock(&q->m); }
 static TPA_UNUSED void tpa_qmon_wait(tpa_qmon *q, int64_t k) { tpa_cnd_wait(&q->c[k], &q->m); }
 static TPA_UNUSED void tpa_qmon_notify(tpa_qmon *q, int64_t k) { tpa_cnd_signal(&q->c[k]); }
 static TPA_UNUSED void tpa_qmon_notify_all(tpa_qmon *q, int64_t k) { tpa_cnd_broadcast(&q->c[k]); }
+/* tier T1e: `Condition.notify(n)`: n signals, or all of them for a large n (a woken waiter re-checks its predicate, so an
+ * extra wake is harmless) */
+static TPA_UNUSED void tpa_qmon_notify_n(tpa_qmon *q, int64_t k, int64_t n)
+{
+    if (n > 64) {
+        tpa_cnd_broadcast(&q->c[k]);
+        return;
+    }
+    while (n-- > 0) {
+        tpa_cnd_signal(&q->c[k]);
+    }
+}
 
 /* `Condition.wait(s)` inside the monitor (CPython 3.15.2): a time <= 0 does not block (CPython's waiter lock is tried
  * once), so the monitor is only left and entered again; a positive time is converted as a lock wait converts

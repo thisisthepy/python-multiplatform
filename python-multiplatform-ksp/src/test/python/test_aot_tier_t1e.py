@@ -149,3 +149,207 @@ def test_rlock_refusals(tmp_path: Path):
             r = threading.RLock()
             print(r._is_owned())
     """)
+
+
+# --- Semaphore and BoundedSemaphore -----------------------------------------------------------------------------------
+
+def test_semaphore_values_and_errors(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            ns: list[int] = [-1, 0, 2]
+            for n in ns:
+                try:
+                    s = threading.Semaphore(n)
+                    print("made", n, s.acquire(False), s.acquire(False), s.acquire(False))
+                except ValueError as e:
+                    print("ValueError", e)
+            s = threading.Semaphore()
+            print(s.acquire(), s.acquire(False), s.acquire(blocking=False))
+            ks: list[int] = [0, -1, 1, 3]
+            for k in ks:
+                try:
+                    s.release(k)
+                    print("released", k)
+                except ValueError as e:
+                    print("ValueError", e)
+            print(s.acquire(), s.acquire(), s.acquire(), s.acquire(False))
+            try:
+                s.acquire(False, 0.0)
+            except ValueError as e:
+                print("ValueError", e)
+            try:
+                s.acquire(blocking=False, timeout=-1.0)
+            except ValueError as e:
+                print("ValueError", e)
+            s.release()
+            print(s.acquire(True, 0.01), s.acquire(timeout=0.01), s.acquire(timeout=-5), s.acquire(True, 0))
+            s.release()
+            with s as got:
+                print("in", got, s.acquire(False))
+            print(s.acquire(False))
+    """, status=0)
+
+
+def test_semaphore_huge_timeouts_raise_as_wait_does(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            s = threading.Semaphore(1)
+            xs: list[float] = [1e300, float("inf")]
+            print(s.acquire(timeout=0.5))
+            for x in xs:
+                try:
+                    print(s.acquire(timeout=x))
+                except OverflowError as e:
+                    print("OverflowError", e)
+            s.release()
+            print(s.acquire(timeout=1e300))
+    """, status=0)
+
+
+@needs_nan_check
+def test_semaphore_nan_timeout(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            s = threading.Semaphore(0)
+            try:
+                s.acquire(timeout=float("nan"))
+            except ValueError as e:
+                print("ValueError", e)
+            s.release()
+            print(s.acquire(timeout=float("nan")))
+    """, status=0)
+
+
+def test_bounded_semaphore_release_too_many(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            b = threading.BoundedSemaphore(2)
+            ks: list[int] = [1, 0, 2, -1]
+            for k in ks:
+                try:
+                    b.release(k)
+                    print("released", k)
+                except ValueError as e:
+                    print("ValueError", e)
+            print(b.acquire(), b.acquire(), b.acquire(False))
+            b.release(2)
+            try:
+                b.release()
+            except ValueError as e:
+                print("ValueError", e)
+            z = threading.BoundedSemaphore(0)
+            try:
+                z.release()
+            except ValueError as e:
+                print("ValueError", e)
+            try:
+                threading.BoundedSemaphore(-3)
+            except ValueError as e:
+                print("ValueError", e)
+            with b:
+                print(b.acquire(False), b.acquire(False))
+            print(b.acquire(False))
+            b.release()
+            b.release()
+            b.release()
+    """, status=1)
+
+
+def test_semaphore_gate_and_pool(tmp_path: Path):
+    """A semaphore as a gate (a thread waits for the other's release) and as a pool of two slots: never more than two
+    threads inside at once, whatever the interleaving."""
+    outcome_lines(tmp_path, """
+        def gate_worker(g: threading.Semaphore, out: list[int]) -> None:
+            g.acquire()
+            out.append(1)
+
+
+        def pool_worker(pool: threading.BoundedSemaphore, lk: threading.Lock, inside: list[int], k: int) -> None:
+            for i in range(20):
+                with pool:
+                    with lk:
+                        inside[0] += 1
+                        if inside[0] > inside[1]:
+                            inside[1] = inside[0]
+                    time.sleep(0.0005)
+                    with lk:
+                        inside[0] -= 1
+
+
+        def main() -> None:
+            g = threading.Semaphore(0)
+            out: list[int] = []
+            t = threading.Thread(target=gate_worker, args=(g, out))
+            t.start()
+            time.sleep(0.05)
+            print("before", len(out))
+            g.release()
+            t.join()
+            print("after", len(out))
+            pool = threading.BoundedSemaphore(2)
+            lk = threading.Lock()
+            inside: list[int] = [0, 0]
+            ts: list[threading.Thread] = []
+            for k in range(5):
+                ts.append(threading.Thread(target=pool_worker, args=(pool, lk, inside, k)))
+            for x in ts:
+                x.start()
+            for x in ts:
+                x.join()
+            print("max", inside[1], "now", inside[0])
+    """, lambda line: line in ("before 0", "after 1", "max 2 now 0", "max 1 now 0"), runs=3)
+
+
+def test_semaphore_timed_acquire_waits_and_gets_it(tmp_path: Path):
+    outcome_lines(tmp_path, """
+        def releaser(s: threading.Semaphore) -> None:
+            time.sleep(0.1)
+            s.release()
+
+
+        def main() -> None:
+            s = threading.Semaphore(0)
+            t0 = time.monotonic()
+            got = s.acquire(timeout=0.2)
+            print("t", time.monotonic() - t0, got)
+            u = threading.Thread(target=releaser, args=(s,))
+            u.start()
+            t0 = time.monotonic()
+            got = s.acquire(True, 30)
+            print("t", time.monotonic() - t0, got)
+            u.join()
+    """, lambda line: (line.split()[-1] == "False" and _within(0.2)(line)) or (line.split()[-1] == "True" and _within(0.1, 10.0)(line)),
+        runs=3)
+
+
+def test_semaphore_uncaught_error_lines(tmp_path: Path):
+    threaded_diff(tmp_path, """
+        def main() -> None:
+            print("a")
+            threading.Semaphore(-1)
+    """, status=1)
+    threaded_diff(tmp_path, """
+        def work(b: threading.BoundedSemaphore) -> None:
+            b.release()
+
+
+        def main() -> None:
+            b = threading.BoundedSemaphore(1)
+            t = threading.Thread(target=work, args=(b,))
+            t.start()
+            t.join()
+            print("done")
+    """, status=0)
+
+
+def test_semaphore_ambiguous_receiver_is_refused(tmp_path: Path):
+    assert "aot/thread-api" in refused(tmp_path, """
+        def make() -> threading.Semaphore:
+            return threading.Semaphore(1)
+
+
+        def main() -> None:
+            s = make()
+            print(s.acquire(False))
+            print(s.acquire(timeout=0.1))
+    """)

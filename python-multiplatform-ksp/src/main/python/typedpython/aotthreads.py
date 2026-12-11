@@ -446,6 +446,91 @@ class {C}:
 '''
 
 
+# --- tier T1e: `Semaphore` and `BoundedSemaphore`, `Barrier` -----------------------------------------------------------
+# Compiled classes over the native monitor (the queue's `tpa_qmon`, one condition), their methods threading.py's line by
+# line (a `with self._cond:` is the monitor entered and a `finally` that leaves it; `Condition.wait(timeout)` is
+# `_tp_wait_s`, whose conversions and errors are 3.15.2's, and `wait()` is `_tp_wait`). The `_tp_` names are not CPython's,
+# so a program cannot reach them.
+_SYNC_NATIVES = _Q_NATIVES + '''
+    def _tp_notify_n(self, c: int, n: int) -> None:
+        pass
+'''
+
+_SEM_TEXT = '''
+class {C}:
+    _tp_value: int
+{FIELD}
+    def __init__(self, value: int) -> None:
+        if value < 0:
+            raise ValueError("semaphore initial value must be >= 0")
+        self._tp_mon_new()
+        self._tp_value = value
+{INIT}''' + _SYNC_NATIVES + '''
+    def acquire(self) -> bool:
+        return self._tp_acquire(True, False, 0.0)
+
+    def try_acquire(self) -> bool:
+        return self._tp_acquire(False, False, 0.0)
+
+    def _tp_acquire(self, blocking: bool, has_timeout: bool, timeout: float) -> bool:
+        if (not blocking) and has_timeout:
+            raise ValueError("can't specify timeout for non-blocking acquire")
+        rc: bool = False
+        self._tp_enter()
+        try:
+            broke: bool = False
+            have_end: bool = False
+            endtime: float = 0.0
+            while self._tp_value == 0 and not broke:
+                if not blocking:
+                    broke = True
+                else:
+                    if has_timeout:
+                        if not have_end:
+                            endtime = self._tp_now() + timeout
+                            have_end = True
+                        else:
+                            timeout = endtime - self._tp_now()
+                            if timeout <= 0.0:
+                                broke = True
+                    if not broke:
+                        if has_timeout:
+                            self._tp_wait_s(0, timeout, True)
+                        else:
+                            self._tp_wait(0)
+            if not broke:
+                self._tp_value = self._tp_value - 1
+                rc = True
+        finally:
+            self._tp_leave()
+        return rc
+
+    def release(self) -> None:
+        self._tp_release_n(1)
+
+    def _tp_release_n(self, n: int) -> None:
+        if n < 1:
+            raise ValueError("n must be one or more")
+        self._tp_enter()
+        try:
+{CHECK}            self._tp_value = self._tp_value + n
+            self._tp_notify_n(0, n)
+        finally:
+            self._tp_leave()
+'''
+
+
+def sem_class_text(bounded: bool) -> str:
+    text = _SEM_TEXT.replace("{C}", BSEM if bounded else SEM)
+    if bounded:
+        text = text.replace("{FIELD}", "    _tp_initial: int\n").replace("{INIT}", "        self._tp_initial = value\n")
+        text = text.replace("{CHECK}", "            if self._tp_value + n > self._tp_initial:\n"
+                            "                raise ValueError(\"Semaphore released too many times\")\n")
+    else:
+        text = text.replace("{FIELD}", "").replace("{INIT}", "").replace("{CHECK}", "")
+    return text
+
+
 def queue_class_text(family: str, cls: str, elem: str) -> str:
     """The prelude class `cls` of `family[elem]`. Its list field is named after the class: the tuple pass of the front end
     keys a list-of-tuples field by its name, so two classes may not share the name with different types (and the methods
@@ -748,6 +833,15 @@ class _Sites(ast.NodeTransformer):
             if node.args or node.keywords:              # type: ignore[attr-defined]
                 d.refuse(node, "aot/thread-api", kind, f"`{kind}()` takes no argument")
             return ast.copy_location(ast.Call(func=ast.Name(id=_CLASS[kind], ctx=ast.Load()), args=[], keywords=[]), node)
+        if kind in ("Semaphore", "BoundedSemaphore"):
+            d.note(kind)
+            node = self.generic_visit(node)             # type: ignore[assignment]
+            got = _params(node, ("value",))             # type: ignore[arg-type]
+            if got is None:
+                d.refuse(node, "aot/thread-args", kind, f"`{kind}` takes one argument, `value`")
+                return node
+            return ast.copy_location(ast.Call(func=ast.Name(id=_CLASS[kind], ctx=ast.Load()),
+                                              args=[got.get("value") or ast.Constant(value=1)], keywords=[]), node)
         if kind == "Thread":
             kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
             tgt, argv = kw.get("target"), kw.get("args")
@@ -779,6 +873,9 @@ class _Sites(ast.NodeTransformer):
             recv = self.kind_of(f.value)
             if recv in d.qfamily:
                 return self.queue_method(node, f, d.qfamily[recv])     # type: ignore[arg-type]
+            if recv in (SEM, BSEM) or (recv is None and f.attr in ("acquire", "release") and (args or kws)
+                                       and d.sync & {"Semaphore", "BoundedSemaphore"}):
+                return self.sem_method(node, f, recv)                  # type: ignore[arg-type]
             if f.attr == "acquire" and (args or kws) and recv in (LOCK, RLOCK, None):
                 return self.acquire(node, f, recv)          # type: ignore[arg-type]
             elif f.attr == "wait" and (args or kws) and (recv == EVENT or (recv is None and "wait" not in d.user_members)):
@@ -930,6 +1027,47 @@ class _Sites(ast.NodeTransformer):
         return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_acquire_t", ctx=ast.Load()),
                                 args=[blocking, timeout], keywords=[]), node)
 
+    def sem_method(self, node: ast.Call, f: ast.Attribute, recv: str | None) -> ast.AST:
+        """`Semaphore.acquire(blocking, timeout)` and `release(n)` of a receiver of a known class (a Semaphore's `timeout` is
+        None by default and a negative one is 0, unlike a Lock's, so the receiver must be known where a program also has
+        semaphores)."""
+        d = self.d
+        args, kws = node.args, node.keywords
+        if recv is None:
+            d.refuse(node, "aot/thread-api", f.attr, f"the class of the receiver of `.{f.attr}(...)` is not known, and this "
+                     "program uses a semaphore, whose arguments mean something else than a lock's: annotate the name, the "
+                     "parameter or the field")
+            return node
+        if f.attr == "release":
+            if not (args or kws):
+                return node
+            got = _params(node, ("n",))
+            if got is None or "n" not in got:
+                d.refuse(node, "aot/thread-args", "release", "`release` takes one argument, `n`")
+                return node
+            return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_release_n", ctx=ast.Load()),
+                                    args=[got["n"]], keywords=[]), node)
+        if f.attr != "acquire" or not (args or kws):
+            return node
+        got = _params(node, ("blocking", "timeout"))
+        if got is None:
+            d.refuse(node, "aot/thread-api", "acquire", "`acquire` takes `blocking` and `timeout`, in that order when both "
+                     "are given by keyword and are not names or constants")
+            return node
+        b, t = got.get("blocking"), got.get("timeout")
+        timed = t is not None and not _is_none(t)
+        if not timed and (b is None or (isinstance(b, ast.Constant) and isinstance(b.value, bool))):
+            node.args, node.keywords = [], []
+            if b is not None and not b.value:                       # type: ignore[attr-defined]
+                f.attr = "try_acquire"
+            return node
+        blocking = b if b is not None else ast.Constant(value=True)
+        if not (isinstance(blocking, ast.Constant) and isinstance(blocking.value, bool)):
+            blocking = ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[blocking], keywords=[])
+        return _at_loc(ast.Call(func=ast.Attribute(value=f.value, attr="_tp_acquire", ctx=ast.Load()),
+                                args=[blocking, ast.Constant(value=timed), _as_float(t) if timed else ast.Constant(value=0.0)],
+                                keywords=[]), node)
+
     # -- tier T1d: what a receiver is, read off the annotations (the desugar runs before the types are known)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
@@ -1014,7 +1152,7 @@ def _params(node: ast.Call, names: tuple[str, ...]) -> dict[str, ast.expr] | Non
 
 
 # tier T1d: the methods whose calls the desugar may rewrite (`tp_src` keeps the call as written)
-_REWRITTEN = frozenset({"put", "put_nowait", "get", "get_nowait", "shutdown", "acquire", "wait", "join"})
+_REWRITTEN = frozenset({"put", "put_nowait", "get", "get_nowait", "shutdown", "acquire", "wait", "join", "release"})
 
 
 def _src_of(node: ast.AST, src: str) -> ast.AST:
@@ -1538,6 +1676,11 @@ def desugar(tree: ast.Module, *, library: bool = False, target: str | None = Non
         for cls, fam in d.qfamily.items():
             got = _parse(queue_class_text(fam, cls, d.qelem[cls]), first)
             got[0].tp_native = "queue"                     # type: ignore[attr-defined]
+            prelude += got
+    for kind, bounded in (("Semaphore", False), ("BoundedSemaphore", True)):          # tier T1e
+        if kind in d.sync:
+            got = _parse(sem_class_text(bounded), first)
+            got[0].tp_native = "queue"                     # type: ignore[attr-defined]  (the monitor's natives)
             prelude += got
     at = len(tree.body)
     for i, s in enumerate(tree.body):

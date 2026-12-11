@@ -71,7 +71,7 @@ from typedpython.ir import Type
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 # tier T1d: the methods of a queue class the emitter writes (aotthreads.py `_Q_NATIVES`)
 _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wait_s", "_tp_notify", "_tp_notify_all", "_tp_now",
-                   "_tp_sq_timeout"})
+                   "_tp_sq_timeout", "_tp_notify_n"})
 # a native list type -> (the runtime's name for it, its element's C type, its element type)
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
@@ -382,6 +382,7 @@ class _Gen:
                 "_tp_wait_s": [f"return tpa_qmon_wait_s({q}, v_c, v_s, v_check ? 1 : 0);"],
                 "_tp_notify": [f"tpa_qmon_notify({q}, v_c);", "return 0;"],
                 "_tp_notify_all": [f"tpa_qmon_notify_all({q}, v_c);", "return 0;"],
+                "_tp_notify_n": [f"tpa_qmon_notify_n({q}, v_c, v_n);", "return 0;"],      # tier T1e
                 "_tp_now": ["*out = tpa_mono_s();", "return 0;"],
                 "_tp_sq_timeout": ["int nz = 0;", "if (tpa_sq_timeout(v_timeout, &nz) != 0) { return -1; }", "*out = nz;",
                                    "return 0;"],
