@@ -391,6 +391,10 @@ class MathFunc(Enum):
     FLOOR = "floor"
     CEIL = "ceil"
     TRUNC = "trunc"
+    # #443 T1d, AOT mode only, never a `math` attribute: `_tp_nan_pair(a, b)`, which the tuple pass writes where two
+    # tuples are ordered at a float position. False, or the program stops when both are NaN (CPython's answer then
+    # depends on whether they are one float object, which an AOT program does not track; tuples.py)
+    NAN_PAIR = "_tp_nan_pair"
 
 
 @dataclass(frozen=True)
@@ -706,6 +710,7 @@ class Stmt:
 class Assign(Stmt):
     target: str
     value: Expr
+    unbind: bool = False        # tier D1: this is `del target` (a name emptied), not an assignment of None
 
 
 @dataclass(frozen=True)
@@ -1873,6 +1878,21 @@ def aot_tuple_kinds(f: "Function") -> tuple[Type, ...] | None:
 
 
 @dataclass(frozen=True)
+class TupleLock(Stmt):
+    """AOT tier T1c: the start (`acquire`) or the end of a critical section the tuple pass (typedpython/tuples.py) wrote
+    around one operation on a list of tuples another thread may reach. `names` are the element lists of the lists of
+    tuples the operation touches (each list of tuples is guarded by ONE lock, the stripe of its first element list), or,
+    with `obj`, the one instance local whose list of tuples field is bound or stored (its element fields under the
+    instance's lock). The emitter takes the lock only when the list or the instance is shared; otherwise it writes
+    nothing. Every other pass ignores it."""
+
+    names: tuple[str, ...]
+    obj: bool = False
+    acquire: bool = True
+    other_path: bool = False        # an unlock of the section already ended on the other path of an `if`
+
+
+@dataclass(frozen=True)
 class If(Stmt):
     cond: Expr                 # BOOL
     then: tuple[Stmt, ...]
@@ -2139,6 +2159,10 @@ class ClassDecl:
     # destructor stored in the object, and `exc_id` is its class id (0 for the pseudo class of a handler's object slot).
     is_exc: bool = False
     exc_id: int = 0
+    # Tier T1a (AOT): a class the emitter writes natively (typedpython/aotthreads.py): "lock" (`threading.Lock`), "thread"
+    # (a Thread handle) or "args" (the carrier of a thread's arguments). Such an object is a counted heap object released
+    # through the destructor stored in it (as an exception object), with the hidden pointer `nat` the runtime owns.
+    native: str = ""
 
 
 @dataclass(frozen=True)
@@ -2151,6 +2175,9 @@ class Module:
     # SPEC N-12b: the producers and consumers that get a second, internal entry taking a region.
     # Set only by `verify`, which recomputes it (a declared set that differs is `verify/region-escape`).
     region_variants: tuple[str, ...] = ()
+    # AOT tier T1c: function -> element list -> (the element lists of its list of tuples, whether that list may be shared
+    # between threads), as typedpython/tuples.py split them (empty in a program without threads)
+    tuple_groups: dict[str, dict[str, tuple[tuple[str, ...], bool]]] = field(default_factory=dict)
 
 
 # --- region field kinds (SPEC N-12b), shared by `verify` (proof) and `cgen` (layout) ---------------------

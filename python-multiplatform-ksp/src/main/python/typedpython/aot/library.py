@@ -161,7 +161,7 @@ from typedpython.aot import emit as emit_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.emit import CTYPE, LIST, mangle
 from typedpython.aot.program import _is_class_annotation, analyze
-from typedpython.aotcheck import Finding
+from typedpython.aotcheck import Finding, annotation_names, finalizer_classes
 from typedpython.ir import Type
 
 ABI_VERSION = 7
@@ -547,8 +547,17 @@ def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[st
                                   "must be an ASCII identifier that is not one of the library's own names "
                                   "(init, shutdown, last_error, free, f64_list..., i64_list..., int_list..., str_list..., dict_i64_...)", name))
             continue
-        problems = []
         a = fn.args
+        # PR-D1d: no handle of a class with a finalizer crosses the C-ABI (every such instance dies inside the call)
+        finals = finalizer_classes(list(getattr(program, "classes", ())))
+        held = sorted({c for ann in [*(x.annotation for x in a.args), fn.returns] for c in annotation_names(ann)} & finals)
+        if held:
+            found.append(_finding(rel, fn.lineno, "aot/library-type", held[0],
+                                  f"`{name}` cannot be exported: its signature mentions `{held[0]}`, a class with a "
+                                  "finalizer (or one that holds one), and no handle of such a class crosses the library "
+                                  "boundary", name))
+            continue
+        problems = []
         class_names = {c.name for c in getattr(program, "classes", ())}
         for arg in a.args:
             shape = _tuple_boundary(arg.annotation, True)
@@ -583,20 +592,35 @@ def reachable(program, roots: list[str]) -> set[str]:
     """The names of the module's functions the `roots` reach through direct calls: a name that is called
     in a function's own source and is a function of the module (over-approximate where a local shadows it,
     which the program check reports anyway)."""
-    defs: dict[str, list[ast.FunctionDef]] = {}
+    defs: dict[str, list[ast.AST]] = {}
     for f in program.functions:
         defs.setdefault(f.name, []).append(f)
+    # PR-D1d: a class the reached code names (a constructor, an annotation) brings its methods (`C.m`, as the IR names them;
+    # a method call has no static target here) and the classes its own body names; a class with a finalizer is always
+    # compiled whole (the analysis of DelSet covers every class of the module)
+    classes = {c.name: c for c in getattr(program, "classes", ())}
     seen: set[str] = set()
     todo = [r for r in roots if r in defs]
+    for c in finalizer_classes(list(classes.values())):
+        defs.setdefault(c, [classes[c]])
+        todo.append(c)
     while todo:
         name = todo.pop()
         if name in seen:
             continue
         seen.add(name)
-        for fn in defs[name]:
+        for fn in defs.get(name, ()):
             for n in ast.walk(fn):
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in defs:
                     todo.append(n.func.id)
+            for c in annotation_names(fn) & set(classes):
+                if c not in seen:
+                    defs.setdefault(c, [classes[c]])
+                    todo.append(c)
+        if name in classes and defs.get(name) == [classes[name]]:
+            for x in classes[name].body:
+                if isinstance(x, ast.FunctionDef):
+                    seen.add(f"{name}.{x.name}")
     return seen
 
 
@@ -707,9 +731,13 @@ def static_data_findings(c_text: str, rel: str) -> list[Finding]:
 # --- the C text, the header, the description --------------------------------------------------------
 
 class _Export:
+    # PR-D1d: a failed call releases, before it returns, the frames its exception kept (`tpa_lib_drop_keep`); a test switch
+    drop_keep = True
+
     def __init__(self, name: str, node: ast.FunctionDef, fn: ir.Function, kinds: tuple[Type, ...] | None,
-                 reps=None, tuple_lists: list[str] | None = None) -> None:
+                 reps=None, tuple_lists: list[str] | None = None, keeps: bool = False) -> None:
         self.name = name
+        self.keeps = keeps          # PR-D1d: the program has a class in DelSet, so a failure may keep frames
         # ABI version 7: the element parameters of a tuple or list-of-tuples parameter, `<p>__<i>` -> (p, i), and
         # whether the result is a list of tuples (one list per element, `tuple_lists` their kinds)
         self.tuple_of: dict[str, tuple[str, int]] = {}
@@ -827,6 +855,9 @@ class _Export:
         returns = ast.unparse(self.node.returns) if self.node.returns is not None else "None"
         return f"{self.name}({ast.unparse(self.node.args)}) -> {returns}"
 
+    def drop_lines(self) -> list[str]:
+        return ["        tpa_lib_drop_keep();"] if self.keeps and self.drop_keep else []
+
     def wrapper_tagged(self, p: str) -> list[str]:
         """The exported function of a function whose int parameters or results the compiled code holds as TAGGED
         values: the same shape as `wrapper`, with the conversions of the boundary (an int parameter arrives as int64;
@@ -897,6 +928,7 @@ class _Export:
                 call_args.append(f"(p_{mangle(name)} != 0)" if t == "bool" else f"p_{mangle(name)}")
         lines.append(f"    rc = {callee}({', '.join(call_args + [f'&r{i}' for i in range(len(self.returns))])});")
         lines.append("    if (rc != 0) {")
+        lines += self.drop_lines()
         lines += failure("        ")
         lines.append("        rc = -1;")
         lines.append("        goto tp_done;")
@@ -976,6 +1008,7 @@ class _Export:
         lines += self.tuple_list_checks(failure())
         lines.append(f"    rc = {callee}({', '.join(call_args + temps)});")
         lines.append("    if (rc != 0) {")
+        lines += self.drop_lines()
         lines += failure()
         lines.append("        return -1;")
         lines.append("    }")
@@ -1858,7 +1891,7 @@ class _Plan:
             if writes:
                 found += writes
                 continue
-            exports.append(_Export(name, node, fn, kinds, g.reps, tuple_lists))
+            exports.append(_Export(name, node, fn, kinds, g.reps, tuple_lists, keeps=bool(g.del_set)))
         if found:
             return None, found
         c_text = _c_text(g, fn_bodies, exports, self.prefix)

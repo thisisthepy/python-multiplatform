@@ -211,6 +211,9 @@ def _config(search_paths: Sequence[Path]) -> str:
     if search_paths:
         quoted = ", ".join(json.dumps(str(Path(p).resolve())) for p in search_paths)
         lines.append(f"search-path = [{quoted}]")
+    # the running Python's version, not the one Pyrefly finds by itself: on the Windows runner it found none for the
+    # free-threaded venv and checked against an older typeshed (`threading.Lock` spelled `_thread.LockType` there)
+    lines.append(f'python-version = "{sys.version_info.major}.{sys.version_info.minor}"')
     lines.append("[errors]")
     lines += [f'{kind} = "error"' for kind in ANY_LEAK_KINDS]
     return "\n".join(lines) + "\n"

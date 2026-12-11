@@ -375,7 +375,7 @@ from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsEx
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
-from .ir import ListSort, ListSortKeyed
+from .ir import ListSort, ListSortKeyed, TupleLock
 from .ir import ListCompare, ListConcat, ListRepeat, ListSlice, ListDelete, ListSetSlice
 from .ir import ForObjList, ObjListDisplay, ObjListIndex, ObjListLen, ObjListStore, StrListStore, TupleIndex
 from .ir import (
@@ -444,6 +444,7 @@ RAISE_KINDS = frozenset(aotexc.RAISABLE)
 _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
+                        TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
@@ -486,8 +487,9 @@ _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY:
             Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.BYTES_LIST: Type.BYTES, **ir.ROW_TYPE}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
+    MathFunc.NAN_PAIR: 2,
 }            # every other MathFunc: 1
-_MATH_BOOL_FUNCS = frozenset({MathFunc.ISNAN, MathFunc.ISINF, MathFunc.ISFINITE})
+_MATH_BOOL_FUNCS = frozenset({MathFunc.ISNAN, MathFunc.ISINF, MathFunc.ISFINITE, MathFunc.NAN_PAIR})
 _MATH_INT_FUNCS = frozenset({MathFunc.FLOOR, MathFunc.CEIL, MathFunc.TRUNC})
 _I64_DEOPT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLOORDIV,
                             BinOpKind.MOD, BinOpKind.TRUEDIV, BinOpKind.LSHIFT, BinOpKind.RSHIFT,
@@ -2760,7 +2762,8 @@ class _Checker:
         if at is not None and at not in _STR_LISTS:
             self.error(TYPE, f"StrListStore into '{s.array}' ({at.value})")
         value = self.expr(s.value, state)
-        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.STR, f"value stored into '{s.array}'")
+        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.BYTES if at is Type.BYTES_LIST else Type.STR,
+                  f"value stored into '{s.array}'")      # (#443 T1d: a bytes item of a list[bytes])
         idx = self.expr(s.index, state)
         self.slot(idx, Type.I64, f"index of a store into '{s.array}'")
         return dataclasses.replace(s, index=idx, value=value), state
@@ -3191,6 +3194,10 @@ class _Checker:
         if at is not None and other is not None and at is not other:
             self.error(TYPE, f"slice of '{s.array}' ({at.value}) assigned from '{s.other}' ({other.value})")
         return dataclasses.replace(s, **self.list_bounds(s, state)), state
+
+    def s_TupleLock(self, s: TupleLock, state: _State):
+        """Tier T1c: a critical section's start or end (tuples.py); it reads and changes no local."""
+        return s, state
 
     def s_ListClear(self, s: ListClear, state: _State):
         self.list_changed(s.array, "clear", state)
@@ -4933,7 +4940,8 @@ def verify(module: Module, *, aot: bool = False) -> tuple[Module, list[Diagnosti
     skipped = dict(module.skipped)
     for name, reason in {**skipped_classes, **reasons}.items():
         skipped.setdefault(name, reason)
-    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants), diags
+    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants,
+                  tuple_groups=module.tuple_groups), diags
 
 
 # Nodes that are an effect or run user code (an impure Call is checked against the callee's signature).

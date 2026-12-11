@@ -2173,21 +2173,26 @@ typedef _Atomic int tpa_int_list_lock_t;
 #if !defined(_WIN32)                    /* <sched.h> comes from tp_aot.h, with the other thread headers */
 #define TPA_INT_LIST__YIELD() ((void)sched_yield())
 #else
-#define TPA_INT_LIST__YIELD() ((void)0)
+#define TPA_INT_LIST__YIELD() ((void)SwitchToThread())   /* <windows.h> comes from tp_aot.h */
 #endif
 #endif
 
 #if defined(TPA_GROW_INT)
 /* Tier S2a: the growable layout (tp_aot.h, "Native lists"): the items in their own block. A library build shares a
  * list between threads (the lock above), and moving its items under a reader needs the library ABI step of S2a. */
-#if defined(TPA_THREADS)
+#if defined(TPA_THREADS) && defined(TPA_LIBRARY)
 #error "a big-capable list that changes length is not in an AOT library build yet (design 4.3.2, library ABI v2)"
 #endif
+/* Tier T1b: an executable with threads shares a growable list under the same flag lock (the growth and every access to the
+ * items of a shared list take it: generated code goes through `tpa_s_int_*`, which wrap one operation each). */
 typedef struct tpa_int_list {
     tpa_rc_t rc;
     int64_t len;
     int64_t cap;
     tpa_int *d;
+#if defined(TPA_THREADS)
+    tpa_int_list_lock_t lock;
+#endif
 } tpa_int_list;
 #else
 typedef struct tpa_int_list {
@@ -2205,6 +2210,11 @@ static inline void tpa_int_list__lock(const tpa_int_list *l)
 {
     tpa_int_list_lock_t *f = &((tpa_int_list *)l)->lock;      /* the lock is not part of the list's value */
     unsigned spins = 0;
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {                 /* T1c: the generated code holds it around the whole operation */
+        return;
+    }
+#endif
     while (!TPA_INT_LIST__LOCK_TRY(f)) {
         TPA_INT_LIST__RELAX();
         if (++spins >= 64u) {
@@ -2216,6 +2226,11 @@ static inline void tpa_int_list__lock(const tpa_int_list *l)
 
 static inline void tpa_int_list__unlock(const tpa_int_list *l)
 {
+#if defined(TPA_SHARED)
+    if (tpa__io_is_held(l)) {
+        return;
+    }
+#endif
     TPA_INT_LIST__LOCK_CLEAR(&((tpa_int_list *)l)->lock);
 }
 #endif
@@ -2645,7 +2660,7 @@ static TPA_UNUSED int tpa_int_list_pop(tpa_int_list *l, int has_index, int64_t i
 
 #define TPA__INT_RET(x) tpa_int_retain(x)
 #define TPA__INT_REL(x) tpa_int_release(x)
-TPA__DEF_LIST_SPLICE(tpa_int_list_, tpa_int_list, tpa_int, TPA__INT_RET, TPA__INT_REL, tpa_int_list__resize)
+TPA__DEF_LIST_SPLICE(tpa_int_list_, tpa_int_list, tpa_int, TPA__INT_RET, TPA__INT_REL, tpa_int_list__resize, TPA__NO_DOWN)
 
 static TPA_UNUSED int tpa_int_list_remove(tpa_int_list *l, tpa_int v)
 {
