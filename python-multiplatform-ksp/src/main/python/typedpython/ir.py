@@ -391,6 +391,10 @@ class MathFunc(Enum):
     FLOOR = "floor"
     CEIL = "ceil"
     TRUNC = "trunc"
+    # #443 T1d, AOT mode only, never a `math` attribute: `_tp_nan_pair(a, b)`, which the tuple pass writes where two
+    # tuples are ordered at a float position. False, or the program stops when both are NaN (CPython's answer then
+    # depends on whether they are one float object, which an AOT program does not track; tuples.py)
+    NAN_PAIR = "_tp_nan_pair"
 
 
 @dataclass(frozen=True)

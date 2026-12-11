@@ -935,17 +935,19 @@ class _Sites(ast.NodeTransformer):
 def _orderable(e: ast.expr) -> bool:
     """Is `e` an element type that `<` compares in the AOT mode (a PriorityQueue's)?"""
     if isinstance(e, ast.Name):
-        return e.id in ("int", "float", "str")
+        return e.id in ("int", "float", "str", "bytes")
     if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == "tuple":
-        # (a tuple with a float element is not compared in the AOT mode: CPython tests each pair by identity first, so a
-        # NaN equals itself there, aot/identity)
+        # (#443 T1d: a float element is ordered as CPython orders it; two NaNs at one position, whose order depends on
+        # whether they are one float object, stop the program: tuples.py `_tp_nan_pair`)
         parts = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
-        return bool(parts) and all(isinstance(p, ast.Name) and p.id in ("int", "str") for p in parts)
+        return bool(parts) and all(isinstance(p, ast.Name) and p.id in ("int", "float", "str") for p in parts)
+    if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == "set":
+        return True             # (#443 T1d: `<` of sets is the proper subset test, CPython's heap makes the same calls)
     return False
 
 
 # element types a queue's list cannot hold in the AOT mode (no `list[...]` field of them: `bytes`, `str | None`, sets)
-_NOT_QUEUE_ELEM = re.compile(r"\b(bytes|bytearray|None|Optional|set|frozenset)\b")
+_NOT_QUEUE_ELEM = re.compile(r"\b(bytearray|frozenset)\b")
 
 
 def _bool(e: ast.expr) -> ast.expr:
@@ -1083,7 +1085,7 @@ class _Desugar:
         elif family == "PriorityQueue" and not _orderable(elem):
             self.refuse(at, "aot/thread-queue-type", f"PriorityQueue[{text}]",
                         f"a `PriorityQueue` of `{text}`: its elements are compared with `<`, which the AOT mode does for `int`, "
-                        "`float`, `str` and tuples of `int` and `str`")
+                        "`float`, `str`, `bytes`, sets and tuples of `int`, `float` and `str`")
         return name
 
     # -- tier T1d: the class of a name or a field, read off the annotations

@@ -269,10 +269,11 @@ _view_match = ir.view_match
 
 
 def _dict_list_kinds(kind: str) -> "ir.DictKinds | None":
-    """AOT mode, tier S2b: the kinds of the dicts of a `list[dict[K, V]]` annotation or inferred type, else None."""
+    """AOT mode, tier S2b: the kinds of the dicts of a `list[dict[K, V]]` annotation or inferred type, else None
+    (#443 T1d: also of a `list[set[T]]`, a list of sets, whose kinds are a set's, `ir.is_set`)."""
     k = _aot_kind(kind).strip()
     m = re.fullmatch(r"(?:typing\.)?(?:list|List)\[(.+)\]", k)
-    return _dict_kinds(m.group(1)) if m is not None else None
+    return _dict_or_set_kinds(m.group(1)) if m is not None else None
 
 
 def _dict_name(kinds: "ir.DictKinds") -> str:
@@ -343,7 +344,7 @@ MATH_ARITY = {
     ir.MathFunc.SINH: 1, ir.MathFunc.COSH: 1, ir.MathFunc.TANH: 1, ir.MathFunc.FABS: 1,
     ir.MathFunc.HYPOT: 2, ir.MathFunc.POW: 2, ir.MathFunc.COPYSIGN: 2, ir.MathFunc.FMOD: 2,
     ir.MathFunc.ISNAN: 1, ir.MathFunc.ISINF: 1, ir.MathFunc.ISFINITE: 1,
-    ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1,
+    ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1, ir.MathFunc.NAN_PAIR: 2,
 }
 _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.SQRT, ir.MathFunc.EXP, ir.MathFunc.LOG, ir.MathFunc.SIN,
@@ -1209,6 +1210,8 @@ def _aot_field_decl(fname: str, ann: ast.expr, known_names: set[str]) -> ir.Fiel
         return ir.FieldDecl(fname, Type.BOOL_ARRAY)     # #443 S2: a list of bool (0 and 1 in an int64 list, as a local)
     if kind.replace(" ", "") in ("list[str]", "List[str]", "typing.List[str]"):
         return ir.FieldDecl(fname, Type.STR_LIST)       # #443 S2: a list of str (acyclic: a str holds nothing)
+    if (sl := AOT_KIND.get(_aot_kind(kind))) in (Type.STR_OPT_LIST, Type.BYTES_LIST):
+        return ir.FieldDecl(fname, sl)                  # #443 T1d: a list of `str | None` or of bytes (acyclic)
     # class or class | None (including string forward references)
     stripped = kind.strip("'\"")
     optional = False
@@ -2553,6 +2556,10 @@ class _Lowerer:
             value = self.value(value_node)
             if self.local_type(array, line) is Type.STR_OPT_LIST:
                 value = self.coerce(value, Type.STR_OPT, value_node, f"the item stored into `{array}`")
+            elif self.local_type(array, line) is Type.BYTES_LIST:
+                if value.type is not Type.BYTES:            # #443 T1d: `xs[i] = b` of a list[bytes]
+                    raise Skip(line, f"`{_src(node)}` stores {TYPE_NAME.get(value.type, value.type.value)} into a list "
+                                     "of bytes")
             elif value.type is not Type.STR:
                 raise Skip(line, f"`{_src(node)}` stores {TYPE_NAME.get(value.type, value.type.value)} into a list of "
                                  "str")
@@ -3186,6 +3193,9 @@ class _Lowerer:
             return self.dict_coerce(self.dict_operand(a, p.kinds), p.kinds, a, f"parameter `{p.name}` of `{callee}`")
         if isinstance(p, ir.Param) and p.type is Type.DICT_LIST and p.kinds is not None:
             return self.dict_list_value(a, p.kinds, f"parameter `{p.name}` of `{callee}`")
+        if self.info.aot and isinstance(p, ir.Param) and p.type is Type.STR_OPT:
+            # #443 T1d: a `str | None` parameter of a method takes None, as one of a module function does (tier S2a)
+            return self.coerce(self.value(a), Type.STR_OPT, a, f"parameter `{p.name}` of `{callee}`")
         return self.value(a)
 
     def is_dict_node(self, node: ast.expr) -> bool:
@@ -3525,6 +3535,9 @@ class _Lowerer:
         """The repr of a dict or a list of dicts (`ir.DictStr`); a set's is refused (its order is its table's)."""
         if e.type is Type.DICT:
             self.not_set(self.kinds_of(e, node), node, f"the repr of a set lists it in its table's order {SET_ORDER}")
+        if e.type is Type.DICT_LIST:                        # #443 T1d: and so does a list of sets
+            self.not_set(self.list_kinds_of(e, node), node,
+                         f"the repr of a set lists it in its table's order {SET_ORDER}")
         return ir.DictStr(Type.STR, e)
 
     def set_display(self, node: ast.Set) -> ir.Expr:
@@ -3954,7 +3967,7 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, Type.STR_LIST, Type.DICT_LIST, *ir.LIST_LISTS):
+        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS):
             return None
         held = self.temp(fg)
         if fg.type is Type.OBJ_LIST:
@@ -5543,6 +5556,9 @@ class _Lowerer:
                     raise Skip(node.lineno, f"`{_src(node)}`: comparing lists of dicts of float tests each pair of "
                                             "values by identity first in CPython (a NaN equals itself there), which an "
                                             "AOT program does not have (aot/identity)")
+                if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)) and ir.is_set(self.name_kinds(a)):
+                    raise Skip(node.lineno, f"`{_src(node)}` orders lists of sets (by their first unequal pair, as "
+                                            "subsets), which an AOT program does not do")      # (#443 T1d)
                 if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                     raise Skip(node.lineno, f"`{_src(node)}` orders lists of dicts, which CPython refuses with a "
                                             "TypeError (dicts have no order)")
@@ -5765,6 +5781,12 @@ class _Lowerer:
                 direct = self.direct_call(name, node)
                 if direct is not None:
                     return direct
+            if self.info.aot and name == ir.MathFunc.NAN_PAIR.value and not self.is_local(name) \
+                    and name not in self.env and len(node.args) == 2 and not node.keywords:
+                # #443 T1d: the tuple pass's test of a float position of two ordered tuples (tuples.py)
+                pair = [self.value(a) for a in node.args]
+                if all(e.type is Type.F64 for e in pair):
+                    return ir.MathCall(Type.BOOL, ir.MathFunc.NAN_PAIR, tuple(pair))
 
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
                 and func.value.id == "math" and self.info.stdlib_math \
@@ -6323,6 +6345,8 @@ class _Lowerer:
             func = ir.MathFunc(attr)
         except ValueError:
             return None
+        if func is ir.MathFunc.NAN_PAIR:
+            return None                         # (#443 T1d: the tuple pass's own, not an attribute of `math`)
         if not self.info.aot and func not in _DEFAULT_MATH_FUNCS:
             return None
         if len(node.args) != MATH_ARITY[func]:

@@ -3741,6 +3741,23 @@ static inline int tpa_math_isnan(double x) { return isnan(x) ? 1 : 0; }
 static inline int tpa_math_isinf(double x) { return isinf(x) ? 1 : 0; }
 static inline int tpa_math_isfinite(double x) { return isfinite(x) ? 1 : 0; }
 
+/* #443 T1d: two tuples ordered with `<`, `<=`, `>` or `>=` hold the floats `a` and `b` at the first position where they
+ * differ (a != b). CPython tests each pair by identity first: two NaNs that are one float object are equal there and the
+ * next position decides, two NaN objects are unequal and the order is False. A compiled program does not know which, so
+ * it stops here with a message rather than give an answer CPython might not give (agent proposal, not owner-confirmed).
+ * Otherwise 0, and the caller compares a and b (a NaN against a number is unequal in CPython too, and orders False). */
+static TPA_UNUSED int tpa_nan_pair(double a, double b)
+{
+    if (isnan(a) && isnan(b)) {
+        fflush(stdout);
+        fputs("aot/identity: two tuples ordered with a NaN at the same position on both sides: CPython's result "
+              "depends on whether the two NaNs are one float object, which a compiled program does not track\n", stderr);
+        fflush(stderr);
+        _Exit(1);
+    }
+    return 0;
+}
+
 /* Portable time helpers */
 static inline double tpa_time_perf_counter(void)
 {

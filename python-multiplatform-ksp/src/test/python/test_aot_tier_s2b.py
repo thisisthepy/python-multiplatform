@@ -986,3 +986,83 @@ ABC = "from collections.abc import ItemsView, KeysView, ValuesView\n\n\n"
 def test_what_a_view_parameter_or_result_cannot_do_is_refused(tmp_path: Path, source: str, reason: str):
     found = _rules(tmp_path, source + "\n\n" + MAIN.replace("f()", "pass"))
     assert any(reason in r or reason in m for r, m in found), found
+
+
+SET_LISTS = """
+def grow(xs: list[set[int]], k: int) -> list[set[int]]:
+    xs.append({k})
+    out: list[set[int]] = [{k, k + 1}]
+    return out
+
+
+class Groups:
+    ss: list[set[int]]
+
+    def __init__(self) -> None:
+        self.ss = []
+
+    def add(self, s: set[int]) -> None:
+        self.ss.append(s)
+
+
+def main() -> None:
+    xs: list[set[int]] = []
+    a: set[int] = {1, 2}
+    xs.append(a)
+    xs.append({3})
+    b: set[int] = xs.pop()
+    xs.append(b)
+    xs[1] = {4, 5}
+    a.add(9)
+    print(len(xs), 9 in xs[0], {4, 5} in xs, xs[1] == {5, 4}, xs.count({4, 5}), xs.index({5, 4}))
+    for s in xs:
+        print(len(s), 9 in s, s == {1, 2, 9})
+    g = Groups()
+    g.add({7})
+    g.add(a)
+    t: set[int] = g.ss[0]
+    ys: list[set[int]] = g.ss
+    print(7 in t, len(g.ss), ys == xs, ys != xs, 2 in g.ss[1])
+    g.ss = [{1}]
+    print(len(g.ss), 1 in g.ss[0])
+    names: list[set[str]] = [{"a"}, set()]
+    names[1].add("z")
+    names.insert(0, {"q", "r"})
+    names.remove({"a"})
+    print("z" in names[1], len(names), len(names[0]))
+    keys: list[set[tuple[int, str]]] = [{(1, "a")}]
+    print((1, "a") in keys[0], (1, "b") in keys[0])
+    p: set[int] = {1}
+    q: set[int] = {1, 2}
+    print(p < q, q < p, p <= q)
+    xs.reverse()
+    xs.extend(ys)
+    print(len(xs), xs.count({7}))
+    zs = grow(xs, 3)
+    print(len(xs), 3 in xs[-1], len(zs[0]))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_sets_local_and_field(tmp_path: Path):
+    """#443 T1d: `list[set[T]]` as a local, a parameter, a return and a class field, held as a list of dicts is (a set is a dict whose
+    values are unused): append, pop, insert, remove, index, count, `in`, `==`, reverse, extend, an element read and stored,
+    a loop. Red before: aot/type (`list[set[int]]` was outside the AOT mode)."""
+    _compare(tmp_path, SET_LISTS, [[]])
+
+
+@pytest.mark.parametrize("body, needle", [
+    ("    xs: list[set[int]] = [{1, 2}]\n    print(xs)\n", "aot/set-order"),
+    ("    xs: list[set[int]] = [{1, 2}]\n    print(f'{xs}')\n", "aot/set-order"),
+    ("    xs: list[set[int]] = [{1, 2}]\n    ys: list[set[int]] = [{1}]\n    print(xs < ys)\n", "orders lists of sets"),
+    ("    xs: list[set[int]] = [{1, 2}]\n    xs.sort()\n", "list of dicts"),
+])
+def test_list_of_sets_refused(tmp_path: Path, body: str, needle: str):
+    """#443 T1d: what depends on the order of a set's table (its repr, inside a list's) or orders a list of sets is
+    refused, never answered differently."""
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(_write(tmp_path, "def main() -> None:\n" + body + "\n\nif __name__ == '__main__':\n    main()\n"))
+    assert needle in str(raised.value)

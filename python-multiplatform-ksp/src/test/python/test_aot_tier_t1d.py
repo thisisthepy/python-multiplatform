@@ -571,17 +571,214 @@ def test_queue_element_kinds(tmp_path: Path):
     """, status=0)
 
 
+def test_queue_bytes_optional_str_and_set_elements(tmp_path: Path):
+    """#443 T1d: a queue of `bytes`, of `str | None` and of sets, in every family, between threads (red before: each was
+    aot/thread-queue-type, the AOT mode had no list field of those kinds). A set put into a queue is shared with the
+    thread that gets it: the consumer's `add` is seen by the producer after `join`."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        def work(q: queue.Queue[bytes], r: queue.Queue[str | None], sets: queue.Queue[set[int]],
+                 counts: queue.SimpleQueue[int]) -> None:
+            while True:
+                b = q.get()
+                if b == b"":
+                    r.put(None)
+                    break
+                r.put(b.decode() + "!")
+            while True:
+                s = sets.get()
+                if len(s) == 0:
+                    break
+                s.add(100)
+                counts.put(len(s))
+
+
+        def main() -> None:
+            q: queue.Queue[bytes] = queue.Queue()
+            r: queue.Queue[str | None] = queue.Queue()
+            sets: queue.Queue[set[int]] = queue.Queue()
+            counts: queue.SimpleQueue[int] = queue.SimpleQueue()
+            t = threading.Thread(target=work, args=(q, r, sets, counts))
+            t.start()
+            for x in [b"a", b"bc", b""]:
+                q.put(x)
+            kept: set[int] = {1, 2}
+            sets.put(kept)
+            sets.put({5})
+            empty: set[int] = set()
+            sets.put(empty)
+            t.join()
+            while not r.empty():
+                print(r.get())
+            print(counts.get(), counts.get(), 100 in kept, len(kept))
+            lq: queue.LifoQueue[bytes] = queue.LifoQueue(3)
+            lq.put(b"x")
+            lq.put(b"")
+            print(lq.get(), lq.get(), lq.empty())
+            sq: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+            sq.put("s")
+            sq.put(None)
+            print(sq.get(), sq.get(), sq.qsize())
+            oq: queue.LifoQueue[str | None] = queue.LifoQueue()
+            oq.put(None)
+            oq.put("x")
+            print(oq.get(), oq.get(), oq.qsize())
+            names: queue.SimpleQueue[set[str]] = queue.SimpleQueue()
+            names.put({"a"})
+            names.put({"b", "c"})
+            g1 = names.get()
+            g2 = names.get()
+            print("a" in g1, len(g2), "c" in g2)
+            bs: queue.Queue[set[bytes]] = queue.Queue()
+            bs.put({b"k"})
+            g3 = bs.get()
+            print(b"k" in g3, bs.qsize())
+    """, status=0)
+
+
+def test_priority_queue_orders_bytes_float_tuples_and_sets(tmp_path: Path):
+    """#443 T1d: a PriorityQueue of bytes (lexicographic), of tuples with float elements (CPython's tuple order: -0.0
+    equals 0.0, so the next element decides; infinities; a NaN against a number orders False either way) and of sets
+    (`<` is the proper subset test; the heap makes CPython's comparisons in CPython's order, so the same items come out).
+    Red before: bytes and sets were aot/thread-queue-type, a tuple with a float was aot/identity."""
+    threaded_diff(tmp_path, """
+        import queue
+
+
+        def main() -> None:
+            pb: queue.PriorityQueue[bytes] = queue.PriorityQueue()
+            for x in [b"b", b"a", b"ab", b"", b"\\xff", b"A"]:
+                pb.put(x)
+            while not pb.empty():
+                print(pb.get())
+            q: queue.PriorityQueue[tuple[float, str]] = queue.PriorityQueue()
+            q.put((2.5, "x"))
+            q.put((1.0, "z"))
+            q.put((1.0, "a"))
+            q.put((-0.0, "m"))
+            q.put((0.0, "b"))
+            q.put((float("inf"), "i"))
+            q.put((-float("inf"), "j"))
+            while not q.empty():
+                p, s = q.get()
+                print(p, s)
+            r: queue.PriorityQueue[tuple[int, float, str]] = queue.PriorityQueue()
+            r.put((1, float("nan"), "a"))
+            r.put((0, 2.0, "b"))
+            r.put((1, 0.5, "c"))
+            r.put((2, float("nan"), "d"))
+            r.put((1, 0.5, "b"))
+            while not r.empty():
+                a, b, c = r.get()
+                print(a, b, c)
+            f: queue.PriorityQueue[float] = queue.PriorityQueue()
+            f.put(3.0)
+            f.put(-1.0)
+            f.put(0.5)
+            print(f.get(), f.get(), f.get())
+            ps: queue.PriorityQueue[set[int]] = queue.PriorityQueue()
+            ps.put({1, 2})
+            ps.put({1})
+            ps.put({3})
+            ps.put({1, 2, 3})
+            ps.put({2})
+            while not ps.empty():
+                g = ps.get()
+                print(len(g), 1 in g, 2 in g, 3 in g)
+    """, status=0)
+
+
+def test_priority_queue_two_nans_at_one_position_stop_the_program(tmp_path: Path):
+    """#443 T1d, measured on CPython 3.15t first: tuples compare each pair by identity first, so two NaNs at one position
+    are equal when they are one float object (the next element decides) and unequal otherwise (the order is False). The
+    heap order of `(nan, i)` items differs between a shared NaN and fresh ones. A compiled program does not track which,
+    so it stops with `aot/identity` on standard error (status 1) at the first such comparison, after the output before
+    it; a NaN against a number is ordered as CPython orders it (the test above)."""
+    from test_aot_tier_t1a import _env, _need_cc, _py, _write, HEAD as T_HEAD, MAIN as T_MAIN
+    import subprocess
+    import textwrap
+    from typedpython import aot
+    _need_cc()
+    src = _write(tmp_path, T_HEAD + textwrap.dedent("""
+        import queue
+
+
+        def main() -> None:
+            nan = float("nan")
+            q: queue.PriorityQueue[tuple[float, int]] = queue.PriorityQueue()
+            q.put((nan, 1))
+            print("one")
+            q.put((nan, 2))
+            print("two")
+            out: list[int] = []
+            while not q.empty():
+                x, i = q.get()
+                out.append(i)
+            print(out)
+    """).lstrip() + T_MAIN)
+    py = _py(src, [])
+    assert py.returncode == 0 and py.stdout.replace(b"\r\n", b"\n") == b"one\ntwo\n[1, 2]\n", py
+    exe = aot.build(src, tmp_path / "prog_bin")
+    nat = subprocess.run([str(exe)], capture_output=True, env=_env(), timeout=60)
+    assert nat.returncode == 1, (nat.returncode, nat.stderr[-800:])
+    assert nat.stdout.replace(b"\r\n", b"\n") == b"one\n", nat.stdout      # (the first put compares nothing)
+    assert b"aot/identity" in nat.stderr and b"NaN" in nat.stderr, nat.stderr[-800:]
+
+
+def test_queue_item_is_shared_with_the_consumer(tmp_path: Path):
+    """#443 T1d: an item `put` into a queue reaches every thread that holds the queue, so a dict or set item is a shared
+    container (R4) and its operations in the consumer take its in-object lock. Red before: the escape analysis did not
+    follow a call of a queue's method into the prelude, so the item stayed local and the consumer's `add` ran unlocked."""
+    from test_aot_tier_t1a import _write, HEAD as T_HEAD, MAIN as T_MAIN
+    import textwrap
+    from typedpython import aot
+    src = _write(tmp_path, T_HEAD + textwrap.dedent("""
+        import queue
+
+
+        def work(q: queue.Queue[set[int]], d: queue.Queue[dict[str, int]]) -> None:
+            s = q.get()
+            s.add(1)
+            m = d.get()
+            m["k"] = 2
+
+
+        def main() -> None:
+            q: queue.Queue[set[int]] = queue.Queue()
+            d: queue.Queue[dict[str, int]] = queue.Queue()
+            t = threading.Thread(target=work, args=(q, d))
+            t.start()
+            kept: set[int] = {0}
+            q.put(kept)
+            dk: dict[str, int] = {}
+            d.put(dk)
+            t.join()
+            print(len(kept), dk)
+    """).lstrip() + T_MAIN)
+    report = aot.explain_shared(src)
+    assert "kept = set -> heap-rc (shared) [R4" in report, report
+    assert "dk = dict -> heap-rc (shared) [R4" in report, report
+    c = aot.generate(src)
+    import re
+    start = re.search(r"static int tpf_work\([^;{]*\)\n\{", c)
+    assert start is not None
+    work = c[start.start():]
+    work = work[:work.index("\n}\n")]
+    assert "tpa_hold_io(TPA_IO(v_s), v_s);" in work and "tpa_hold_io(TPA_IO(v_m), v_m);" in work, work[-3000:]
+
+
 QUEUE_REFUSED = [
-    ("bytes", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[bytes] = queue.Queue()\n"),
-    ("optional_str", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[str | None] = queue.Queue()\n"),
-    ("set", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[set[int]] = queue.Queue()\n"),
     ("untyped", "aot/thread-queue-type", "def main() -> None:\n    q = queue.Queue()\n    q.put(1)\n"),
     ("family_mismatch", "aot/thread-queue-type", "def main() -> None:\n    q: queue.Queue[int] = queue.LifoQueue()\n"),
     ("priority_instance", "aot/thread-queue-type",
      "class P:\n    n: int\n\n    def __init__(self) -> None:\n        self.n = 1\n\n\n"
      "def main() -> None:\n    q: queue.PriorityQueue[P] = queue.PriorityQueue()\n"),
-    ("priority_float_tuple", "aot/thread-queue-type",
-     "def main() -> None:\n    q: queue.PriorityQueue[tuple[float, str]] = queue.PriorityQueue()\n"),
+    ("priority_dict", "aot/thread-queue-type",
+     "def main() -> None:\n    q: queue.PriorityQueue[dict[str, int]] = queue.PriorityQueue()\n"),
+    ("priority_optional_str", "aot/thread-queue-type",
+     "def main() -> None:\n    q: queue.PriorityQueue[str | None] = queue.PriorityQueue()\n"),
     ("subclass", "aot/thread-api",
      "class Q(queue.Queue[int]):\n    pass\n\n\ndef main() -> None:\n    q = Q()\n"),
     ("internals", "aot/thread-api", "def main() -> None:\n    q: queue.Queue[int] = queue.Queue()\n    print(q.mutex)\n"),

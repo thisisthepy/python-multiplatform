@@ -191,3 +191,65 @@ def test_simple_queue_and_timed_event_handoff(tmp_path: Path):
             th.join(30.0)
             print(total, count)
     """, b"4498500 3000\n")
+
+
+def test_shared_set_items_bytes_optional_str_and_float_tuples(tmp_path: Path):
+    """#443 T1d: one set put many times into a queue is got by three consumers at once, each adding to it (the set is
+    shared, its in-object lock guards every `add` and `len`); bytes through a PriorityQueue, `str | None` through a LIFO
+    and float tuples through a PriorityQueue under churn. Every value added is in the set at the end; no item is lost."""
+    run_ok(tmp_path, """
+        import queue
+
+
+        def consumer(q: queue.Queue[set[int]], bq: queue.PriorityQueue[bytes], oq: queue.LifoQueue[str | None],
+                     tq: queue.PriorityQueue[tuple[float, str]], k: int, out: list[int], lk: threading.Lock) -> None:
+            n = 0
+            bad = 0
+            while True:
+                s = q.get()
+                if len(s) == 0:
+                    break
+                s.add(k * 100000 + n)
+                n += 1
+                if n % 2 == 0:
+                    bq.put(b"ab")
+                else:
+                    bq.put(b"a")
+                b = bq.get()
+                if len(b) == 0:
+                    bad += 1
+                oq.put(None if n % 3 == 0 else "s")
+                o = oq.get()
+                if o is not None and o != "s":
+                    bad += 1
+                tq.put((float(n % 5) * 0.5, "t"))
+                f, t = tq.get()
+                if f < 0.0 or t != "t":
+                    bad += 1
+            with lk:
+                out[0] += n
+                out[1] += bad
+
+
+        def main() -> None:
+            q: queue.Queue[set[int]] = queue.Queue(16)
+            bq: queue.PriorityQueue[bytes] = queue.PriorityQueue()
+            oq: queue.LifoQueue[str | None] = queue.LifoQueue()
+            tq: queue.PriorityQueue[tuple[float, str]] = queue.PriorityQueue()
+            shared: set[int] = {-1}
+            out: list[int] = [0, 0]
+            lk = threading.Lock()
+            cs: list[threading.Thread] = []
+            for k in range(3):
+                cs.append(threading.Thread(target=consumer, args=(q, bq, oq, tq, k, out, lk)))
+            for t in cs:
+                t.start()
+            for i in range(3000):
+                q.put(shared)
+            for k in range(3):
+                stop: set[int] = set()
+                q.put(stop)
+            for t in cs:
+                t.join()
+            print(len(shared), out[0], out[1], bq.qsize(), oq.qsize(), tq.qsize())
+    """, b"3001 3000 0 0 0 0\n")

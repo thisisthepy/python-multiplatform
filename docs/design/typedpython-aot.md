@@ -2045,12 +2045,39 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     parameter by name, so two queue classes may not share those names. The type checker's spelling of a queue type
     (`queue.Queue[int]`, `_queue.SimpleQueue[prog.Job]`) maps to its class (`aotthreads.SPELLED`), and the probes of a
     comprehension spell a rewritten call as the program wrote it, so `[q.get() for _ in range(n)]` is typed.
-  - *Element types (differs)*: `bytes`, `str | None` and sets are `aot/thread-queue-type`: the AOT mode has no
-    `list[...]` field of those kinds yet. A `PriorityQueue` of tuples takes tuples of `int` and `str` only: comparing
-    tuples with a float element is `aot/identity` in AOT (CPython tests each pair by identity first). An instance of a
-    `__del__` class is `aot/thread-queue-type` rather than `aot/thread-share`: the FIFO keeps a consumed item until it
-    compacts its list, so the destructor would run later than CPython's. A shared queue whose items may hold it again (a
-    cyclic-capable element class) is `aot/thread-cycle`.
+  - *Element types*: a queue (every family) holds `int`, `float`, `bool`, `str`, `bytes`, `str | None`, sets (every set
+    kind AOT has; the tests take `set[int]`, `set[str]` and `set[bytes]`), instances, `Lock`,
+    `Event`, queues, tuples, lists and dicts. A `PriorityQueue` takes `int`, `float`, `str`, `bytes` (lexicographic, as
+    CPython), sets (`<` is the proper subset test; the heap makes CPython's calls in CPython's order, so the same items
+    come out) and tuples of `int`, `float` and `str`. An instance of a `__del__` class is `aot/thread-queue-type` rather
+    than `aot/thread-share`: the FIFO keeps a consumed item until it compacts its list, so the destructor would run later
+    than CPython's. A shared queue whose items may hold it again (a cyclic-capable element class) is `aot/thread-cycle`.
+    - The new kinds of a queue's list are built in the list machinery, so they also work outside queues: a class field
+      `list[bytes]` or `list[str | None]` is a counted `tpa_str_list` as the `list[str]` field is (kind-1 items, or items
+      that may be NULL), with the same operations and the same limits (`x in o.f`, `o.f.sort()`, `o.f[i] = v` and `==`
+      on a field are not compiled, as for `list[str]`; bind the field to a name). `xs[i] = b` of a `list[bytes]` is
+      compiled. A `str | None` method parameter takes `None`, as a module function's does. `list[set[T]]` is a list of
+      dicts whose kinds are a set's (a local, a parameter, a return, a field); its repr (it would list each set in its
+      table's order, `aot/set-order`) and its ordering (`xs < ys`, `xs.sort()`) are refused.
+    - A set put into a queue is shared with every thread that holds the queue (R4, through the queue's list), so its
+      operations take its in-object lock (T1c). Found on the way (fixed): the escape analysis did not bind a call of a
+      queue's method to the prelude method, so no item of a queue (a dict, a list, an instance) was shared with the
+      consumer and its operations ran unlocked (`test_queue_item_is_shared_with_the_consumer`, red first).
+  - *Tuples with floats ordered (agent proposal, not owner-confirmed)*: `<`, `<=`, `>`, `>=` of tuples with float
+    elements, in and out of a queue, as measured on CPython 3.15t. The tuple pass finds the first position whose pair is
+    unequal (`!=`, so -0.0 equals 0.0 and the next element decides) and orders that pair; an `int` against a `float` is
+    compared exactly, as every scalar comparison is (`(2**53 + 1, "a") < (2.0**53, "b")` is False). A NaN against a
+    number is unequal and orders False either way, as in CPython. Two NaNs at one position have no answer AOT can give:
+    CPython tests each pair by identity first, so one NaN object at both sides is equal there and the next position
+    decides (`nan = float("nan"); (nan, 1) < (nan, 2)` is True), two NaN objects are unequal and the order is False
+    (`(float("nan"), 1) < (float("nan"), 2)` is False), and the heap order of `(nan, i)` items differs between the two.
+    A compiled program does not track float objects, so the pair test `tpa_nan_pair` stops the program there:
+    `aot/identity: two tuples ordered with a NaN at the same position on both sides ...` on standard error, status 1,
+    after the output written before it. This is the one remaining difference from CPython in this area: CPython would go
+    on (with an answer that depends on object identity); AOT stops rather than give a possibly different answer. `==`
+    and `!=` of tuples with a float element, `in` of one, and the comparison of lists of such tuples stay
+    `aot/identity` at compile time. A tuple with a `bytes` element is not an AOT type yet (`aot/type`, the tuple pass
+    splits only `int`, `float`, `bool`, `str` and instances), so a `PriorityQueue` of such tuples is not accepted.
   - *Existing limits that show here*: a `get` of a tuple queue is unpacked or bound (`k, v = q.get()`), as any method
     returning a tuple; a method of a `get` result is called on a bound name (`ev = q.get(); ev.is_set()`). `xs =
     o.method()` of a list now binds the list a method returns (it took only module functions).
@@ -2059,7 +2086,8 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     `acquire(timeout=t)` and `Event.wait(timeout)`; `queue.Queue`, `LifoQueue`, `PriorityQueue`, `SimpleQueue` with
     `put`, `get`, `put_nowait`, `get_nowait`, `qsize`, `empty`, `full`, `task_done`, `join`, `shutdown`, `maxsize`,
     `is_shutdown` and `Empty`, `Full`, `ShutDown`. *Refusals added*: `aot/thread-queue-type` (no element type, a family
-    mismatch between annotation and constructor, the element kinds above, a `PriorityQueue` element AOT does not order),
+    mismatch between annotation and constructor, a `__del__` class element, a `PriorityQueue` element AOT does not
+    order: a dict, a list, `str | None`, an instance),
     `aot/thread-api` (a queue subclass, the internals, `SimpleQueue.maxsize`, a method a family lacks, `acquire(timeout=None)`,
     more arguments or out-of-order keywords with side effects). `join(timeout)`, `acquire(timeout=)` and
     `Event.wait(timeout)` leave the T1c refusal list.
@@ -2068,7 +2096,12 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     element kinds, refusals) and `test_aot_threads_stress_t1d.py` (N producers and M consumers each item once, bounded
     LIFO and priority churn with timed puts and gets, `task_done`/`join` then an immediate shutdown, a SimpleQueue with
     timed Event and Lock waits; plain, `TP_SANITIZE=1`, `TP_SANITIZE=thread`). The T1c lint forbids the timed waits and
-    the monitor under a container lock, and MinGW compiles both.
+    the monitor under a container lock, and MinGW compiles both. The element kinds and the float tuple order:
+    `test_queue_bytes_optional_str_and_set_elements`,
+    `test_priority_queue_orders_bytes_float_tuples_and_sets`, `test_priority_queue_two_nans_at_one_position_stop_the_program`,
+    `test_queue_item_is_shared_with_the_consumer` (t1d), `test_shared_set_items_bytes_optional_str_and_float_tuples`
+    (stress), `test_list_of_optional_str_field` and the float tuple order tests (s2a), `test_list_of_sets_local_and_field`
+    and its refusals (s2b), `test_list_of_bytes_field_and_item_store` (s2c); each red first.
 
 ### 4.5 Provided standard library
 
