@@ -1240,7 +1240,7 @@ class _Sites(ast.NodeTransformer):
                 d.refuse(node, "aot/thread-api", f".{node.attr}",
                          f"`.{node.attr}` of a {fam or 'queue'} is not provided (the internals of CPython's queue classes are "
                          "not part of the threads tier)")
-        return self.generic_visit(node)
+        return self.barrier_property(self.generic_visit(node))      # type: ignore[arg-type]
 
     def acquire(self, node: ast.Call, f: ast.Attribute, recv: str | None) -> ast.AST:
         """`Lock.acquire(blocking)`, `acquire(blocking, timeout)` and the keyword forms. A constant `blocking` with no timeout
@@ -1304,10 +1304,9 @@ class _Sites(ast.NodeTransformer):
                                           args=[got["parties"], ast.Constant(value=number), ast.Constant(value=timed),
                                                 _as_float(t) if timed else ast.Constant(value=0.0)], keywords=[]), node)
 
-    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+    def barrier_property(self, node: ast.AST) -> ast.AST:
         """`barrier.n_waiting` and `barrier.broken` are properties: calls of the generated methods (a receiver whose class
         is not known is taken for a Barrier unless a class of the program has such an attribute)."""
-        node = self.generic_visit(node)                 # type: ignore[assignment]
         if isinstance(node, ast.Attribute) and node.attr in ("n_waiting", "broken") and isinstance(node.ctx, ast.Load) \
                 and "Barrier" in self.d.sync:
             recv = self.kind_of(node.value)

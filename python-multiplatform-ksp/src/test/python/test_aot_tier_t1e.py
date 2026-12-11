@@ -625,11 +625,21 @@ def test_condition_refusals(tmp_path: Path):
         def main() -> None:
             c = threading.Condition(make())
     """)
-    assert refused(tmp_path, """
+    assert "aot/thread-api" in refused(tmp_path, """
         def main() -> None:
             c = threading.Condition()
             with c:
                 c.wait_for(lambda: True)
+    """)
+    assert "aot/thread-api" in refused(tmp_path, """
+        def ready() -> int:
+            return 1
+
+
+        def main() -> None:
+            c = threading.Condition()
+            with c:
+                c.wait_for(ready)
     """)
     assert "aot/thread-api" in refused(tmp_path, """
         def main() -> None:
