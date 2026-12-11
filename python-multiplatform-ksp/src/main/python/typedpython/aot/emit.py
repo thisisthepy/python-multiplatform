@@ -65,7 +65,7 @@ from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.aotthreads import QUEUE_EXC_NAMES
-from typedpython.aotwith import HIDDEN as HIDDEN_WITH
+from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
@@ -292,6 +292,8 @@ class _Gen:
         self.user_exc = any(c.is_exc for c in module.classes)             # tier S3d: the program has user exception classes
         if self.del_set:
             self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
+        # tier S3e: an `__exit__` may read the SystemExit, so its record keeps CPython's `str` of the code, not the status
+        self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
 
     def del_class(self, cls: str | None) -> bool:
@@ -4250,7 +4252,23 @@ class _Fn:
         the cleanup points. The record holds the exit status as decimal text (argk 5) or, for `sys.exit("message")`, the
         message (argk 6); the entry turns it into the status (`tpa_exit_pending`)."""
         self.g.uses_str = True
-        if s.code is None:
+        if self.g.exit_text and s.code is None:
+            # tier S3e: the record keeps CPython's `str` of the instance (`''`, `'None'`, `'True'`, the code's exact decimal);
+            # the status is read from it when the program ends (`tpa_exit_status_of`)
+            self.emit(f'tpa_raise(TPA_SystemExit, "{s.text or ""}");')
+            self.emit("tpa_exc.argk = 5;")
+        elif self.g.exit_text and s.code.type is not Type.STR:
+            if s.text == "bool":
+                v = self.ev(s.code.operand if isinstance(s.code, ir.BoolToInt) else s.code)
+                self.emit(f'tpa_raise(TPA_SystemExit, ({v}) ? "True" : "False");')
+                self.emit("tpa_exc.argk = 5;")
+            elif self.rep(s.code) == TAGGED:
+                t = self.pstr(f"tpa_str_from_int({self.ev(s.code)}, @)")
+                self.emit(f"tpa_raise_str(TPA_SystemExit, {t});")
+                self.emit("tpa_exc.argk = 5;")
+            else:
+                self.emit(f"tpa_raise_exit_i64({self.ev(s.code)});")
+        elif s.code is None:
             self.emit('tpa_raise(TPA_SystemExit, "0");')
             self.emit("tpa_exc.argk = 5;")
         elif s.code.type is Type.STR:

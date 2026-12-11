@@ -6179,21 +6179,25 @@ class _Lowerer:
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
         return self.aot_exit(node.args, node.lineno)
 
-    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
-        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int, raised: bool = False) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`. Tier S3e: `text` is CPython's `str` of the instance where it
+        differs from the status's decimal (`sys.exit()` and `sys.exit(None)` are `SystemExit()`, `''`; `raise
+        SystemExit(None)` keeps the None, `'None'`; a bool is `'True'` / `'False'`), read by an `__exit__`."""
         if not args:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "")]
         if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
         arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "None" if raised else "")]
         val = self.value(arg)
-        if val.type == Type.BOOL:
+        boolean = val.type == Type.BOOL
+        if boolean:
             val = ir.BoolToInt(Type.I64, val)
         if val.type not in (Type.I64, Type.STR):
             raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
-        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+        # (tier S3a: a str is written to standard error, status 1)
+        return self.take() + [ir.SysExit(val, "bool" if boolean else None)]
 
     def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
         """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
@@ -6223,7 +6227,7 @@ class _Lowerer:
                 raise Skip(line, "`raise` of an exception the handler does not hold (aot/exc-use)")
             return [ir.Reraise(*held)]
         if form.cls == "SystemExit":
-            return self.aot_exit(form.args, line)
+            return self.aot_exit(form.args, line, raised=True)
         arg = form.args[0] if form.args else None
         val = None
         raw = False
