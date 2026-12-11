@@ -49,7 +49,7 @@ actual fun installPythonProxies(): String = try {
  *
  * The same shape as desktop's, and Android is the other target that can have it: `androidMain` is
  * Kotlin/JVM, so `java.lang.Thread` is available and the parked lambda needs no decision about
- * which memory model it crosses (which is why `ProxyDemo.ios.kt` declines this one).
+ * which memory model it crosses (which is why `ProxyDemo.native.kt` declines this one).
  *
  * What is different underneath is the whole point of running it here. On desktop the resumption
  * reaches Python through a Panama upcall stub; on ART it reaches C in `jni_onload.def` and comes

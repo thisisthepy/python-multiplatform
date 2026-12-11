@@ -1,0 +1,3 @@
+# The gate's view of `from typedpython import realtime` (#587): the marker is the identity.
+
+def realtime[T](fn: T, /) -> T: ...

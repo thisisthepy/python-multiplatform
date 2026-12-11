@@ -73,21 +73,56 @@ internal class AotFfmRuntime {
 
     private val allocateExact: MethodHandle
     private val addressExact: MethodHandle
+    private val ofArrayExact: MethodHandle
+    private val copyFromExact: MethodHandle
+    private val sliceBytesExact: MethodHandle
 
     /** Native memory that the garbage collector frees once its thread is gone; `keep` holds it reachable. */
     private class Scratch(val keep: Any, val address: Long)
 
+    private class ForeignTypes(
+        val memorySegment: Class<*>,
+        val arena: Class<*>,
+        val linker: Class<*>,
+        val symbolLookup: Class<*>,
+        val functionDescriptor: Class<*>,
+        val valueLayout: Class<*>,
+        val memoryLayout: Class<*>,
+        val option: Class<*>,
+        val ofLong: Class<*>,
+        val ofDouble: Class<*>,
+        val ofByte: Class<*>,
+    )
+
     private val scratchLocal: ThreadLocal<Scratch>
 
     init {
-        val memorySegmentClass = foreign("MemorySegment")
-        val arenaClass = foreign("Arena")
-        val linkerClass = foreign("Linker")
-        val symbolLookupClass = foreign("SymbolLookup")
-        val functionDescriptorClass = foreign("FunctionDescriptor")
-        val valueLayoutClass = foreign("ValueLayout")
-        memoryLayoutClass = foreign("MemoryLayout")
-        val optionClass = foreign("Linker\$Option")
+        val ft = withForeign {
+            ForeignTypes(
+                memorySegment = Class.forName("java.lang.foreign.MemorySegment"),
+                arena = Class.forName("java.lang.foreign.Arena"),
+                linker = Class.forName("java.lang.foreign.Linker"),
+                symbolLookup = Class.forName("java.lang.foreign.SymbolLookup"),
+                functionDescriptor = Class.forName("java.lang.foreign.FunctionDescriptor"),
+                valueLayout = Class.forName("java.lang.foreign.ValueLayout"),
+                memoryLayout = Class.forName("java.lang.foreign.MemoryLayout"),
+                option = Class.forName("java.lang.foreign.Linker\$Option"),
+                ofLong = Class.forName("java.lang.foreign.ValueLayout\$OfLong"),
+                ofDouble = Class.forName("java.lang.foreign.ValueLayout\$OfDouble"),
+                ofByte = Class.forName("java.lang.foreign.ValueLayout\$OfByte"),
+            )
+        }
+        val memorySegmentClass = ft.memorySegment
+        val arenaClass = ft.arena
+        val linkerClass = ft.linker
+        val symbolLookupClass = ft.symbolLookup
+        val functionDescriptorClass = ft.functionDescriptor
+        val valueLayoutClass = ft.valueLayout
+        memoryLayoutClass = ft.memoryLayout
+        val optionClass = ft.option
+        val ofLongClass = ft.ofLong
+        val ofDoubleClass = ft.ofDouble
+        val ofByteClass = ft.ofByte
         val lookup = MethodHandles.lookup()
         val longType = Long::class.javaPrimitiveType!!
 
@@ -111,24 +146,20 @@ internal class AotFfmRuntime {
         // receiver, so that an access is a handle of type (long) -> T or (long, T) -> void.
         val everything = memorySegmentClass.getMethod("reinterpret", longType)
             .invoke(memorySegmentClass.getField("NULL").get(null), Long.MAX_VALUE)
-        fun reader(layout: Any, ofName: String): MethodHandle {
-            val ofClass = foreign("ValueLayout\$" + ofName)
-            return MethodHandles.insertArguments(
+        fun reader(layout: Any, ofClass: Class<*>): MethodHandle =
+            MethodHandles.insertArguments(
                 lookup.unreflect(memorySegmentClass.getMethod("get", ofClass, longType)), 0, everything, layout,
             )
-        }
-        fun writer(layout: Any, ofName: String, valueType: Class<*>): MethodHandle {
-            val ofClass = foreign("ValueLayout\$" + ofName)
-            return MethodHandles.insertArguments(
+        fun writer(layout: Any, ofClass: Class<*>, valueType: Class<*>): MethodHandle =
+            MethodHandles.insertArguments(
                 lookup.unreflect(memorySegmentClass.getMethod("set", ofClass, longType, valueType)), 0, everything, layout,
             )
-        }
-        getLong = reader(layoutLong, "OfLong")
-        getDouble = reader(layoutDouble, "OfDouble")
-        getByte = reader(layoutByte, "OfByte")
-        putLong = writer(layoutLong, "OfLong", longType)
-        putDouble = writer(layoutDouble, "OfDouble", Double::class.javaPrimitiveType!!)
-        putByte = writer(layoutByte, "OfByte", Byte::class.javaPrimitiveType!!)
+        getLong = reader(layoutLong, ofLongClass)
+        getDouble = reader(layoutDouble, ofDoubleClass)
+        getByte = reader(layoutByte, ofByteClass)
+        putLong = writer(layoutLong, ofLongClass, longType)
+        putDouble = writer(layoutDouble, ofDoubleClass, Double::class.javaPrimitiveType!!)
+        putByte = writer(layoutByte, ofByteClass, Byte::class.javaPrimitiveType!!)
 
         val autoArena = arenaClass.getMethod("ofAuto").invoke(null)
         allocateExact = MethodHandles.insertArguments(
@@ -136,14 +167,27 @@ internal class AotFfmRuntime {
         ).asType(MethodType.methodType(Any::class.java, longType, longType))
         addressExact = lookup.unreflect(memorySegmentClass.getMethod("address"))
             .asType(MethodType.methodType(longType, Any::class.java))
+        // ABI version 5: the bytes of a str, copied in and out in one call each
+        ofArrayExact = lookup.unreflect(memorySegmentClass.getMethod("ofArray", ByteArray::class.java))
+            .asType(MethodType.methodType(Any::class.java, ByteArray::class.java))
+        copyFromExact = lookup.unreflect(memorySegmentClass.getMethod("copyFrom", memorySegmentClass))
+            .asType(MethodType.methodType(Any::class.java, Any::class.java, Any::class.java))
+        sliceBytesExact = MethodHandles.filterReturnValue(
+            MethodHandles.insertArguments(
+                lookup.unreflect(memorySegmentClass.getMethod("asSlice", longType, longType)), 0, everything,
+            ),
+            MethodHandles.insertArguments(
+                lookup.unreflect(memorySegmentClass.getMethod("toArray", ofByteClass)), 1, layoutByte,
+            ),
+        ).asType(MethodType.methodType(ByteArray::class.java, longType, longType))
         scratchLocal = ThreadLocal.withInitial {
             val segment = allocateExact.invokeExact(SCRATCH_BYTES, 16L) as Any
             Scratch(segment, addressExact.invokeExact(segment) as Long)
         }
     }
 
-    private fun foreign(simpleName: String): Class<*> = try {
-        Class.forName("java.lang.foreign." + simpleName)
+    private inline fun <T> withForeign(block: () -> T): T = try {
+        block()
     } catch (e: ClassNotFoundException) {
         throw UnsupportedOperationException(
             "java.lang.foreign is not available: the generated wrappers need JDK 21 with --enable-preview, or JDK 22 and later",
@@ -203,6 +247,48 @@ internal class AotFfmRuntime {
      */
     fun scratch(): Long = scratchLocal.get().address
 
+    /** UTF-8 bytes in native memory for one call: [address] and [length] are the two C arguments of a str. */
+    class Utf8(val keep: Any?, val address: Long, val length: Long)
+
+    /**
+     * [text] as the two C arguments of a str (ABI version 5): strict UTF-8, as the library decodes it. A Kotlin string
+     * that holds a lone surrogate has no UTF-8 form, so it throws [TypedPythonAotException] with class
+     * `UnicodeEncodeError` and the message `str.encode()` gives for the same text, before any call. The memory is the
+     * garbage collector's: keep the result reachable until the call returns.
+     */
+    fun utf8(text: String): Utf8 {
+        val bytes = strictUtf8(text)
+        if (bytes.isEmpty()) return Utf8(null, 0L, 0L)
+        val segment = allocateExact.invokeExact(bytes.size.toLong(), 1L) as Any
+        copyFromExact.invokeExact(segment, ofArrayExact.invokeExact(bytes) as Any) as Any
+        return Utf8(segment, addressExact.invokeExact(segment) as Long, bytes.size.toLong())
+    }
+
+    /**
+     * [text] as the two C arguments of a `str | None` (ABI version 6): null is a NULL pointer with length 0, and a
+     * string, also "", a non-NULL pointer (one byte is allocated for "", so it is not taken for None).
+     */
+    fun utf8Opt(text: String?): Utf8 {
+        if (text == null) return Utf8(null, 0L, 0L)
+        if (text.isNotEmpty()) return utf8(text)
+        val segment = allocateExact.invokeExact(1L, 1L) as Any
+        return Utf8(segment, addressExact.invokeExact(segment) as Long, 0L)
+    }
+
+    /** A `str | None` result: null for a NULL [address], else the str (then freed), as [takeUtf8]. */
+    fun takeUtf8Opt(free: MethodHandle, address: Long, length: Long): String? =
+        if (address == 0L) null else takeUtf8(free, address, length)
+
+    /** The str result at [address] ([length] bytes of UTF-8, valid by the library's strict encoder), then freed. */
+    fun takeUtf8(free: MethodHandle, address: Long, length: Long): String {
+        if (address == 0L) return ""
+        try {
+            return String(sliceBytesExact.invokeExact(address, length) as ByteArray, Charsets.UTF_8)
+        } finally {
+            free.invokeExact(address) as Unit
+        }
+    }
+
     /** Reads the calling thread's last failure through the library's `last_error` function (type `(JJ)I`). */
     fun lastError(lastErrorHandle: MethodHandle): TypedPythonAotException {
         val slots = scratch()
@@ -226,5 +312,37 @@ internal class AotFfmRuntime {
     private companion object {
         const val SCRATCH_BYTES = 128L
         const val MAX_C_STRING = 1L shl 20
+
+        /** UTF-8 of [text]; a lone surrogate is CPython's UnicodeEncodeError (positions in code points, as `str` counts). */
+        fun strictUtf8(text: String): ByteArray {
+            var i = 0
+            var position = 0L
+            while (i < text.length) {
+                val c = text[i]
+                if (Character.isHighSurrogate(c) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                    i += 2
+                } else if (Character.isSurrogate(c)) {
+                    var end = i + 1
+                    var last = position
+                    while (end < text.length && Character.isSurrogate(text[end]) &&
+                        !(Character.isHighSurrogate(text[end]) && end + 1 < text.length && Character.isLowSurrogate(text[end + 1]))
+                    ) {
+                        end += 1
+                        last += 1
+                    }
+                    val message = if (last == position) {
+                        "'utf-8' codec can't encode character '\\u" + String.format("%04x", c.code) + "' in position " +
+                            position + ": surrogates not allowed"
+                    } else {
+                        "'utf-8' codec can't encode characters in position " + position + "-" + last + ": surrogates not allowed"
+                    }
+                    throw TypedPythonAotException("UnicodeEncodeError", message)
+                } else {
+                    i += 1
+                }
+                position += 1
+            }
+            return text.toByteArray(Charsets.UTF_8)
+        }
     }
 }

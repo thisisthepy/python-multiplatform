@@ -13,6 +13,7 @@ owner-confirmed) as small-int / big-int values of runtime/tp_aot_int.h; `aot/rep
 """
 from __future__ import annotations
 
+import ast
 import re
 import tempfile
 from dataclasses import dataclass
@@ -38,7 +39,20 @@ def format_finding(f: Finding) -> str:
 _LINE = re.compile(r"\bline (\d+)")
 
 
-def _lower(program, library=None, strict_int: bool = False, explain: list | None = None
+def _tuple_shared(program):
+    """Tier T1c: the question the tuple pass asks of a list of tuples, "may another thread reach it?" (the thread-escape
+    analysis of `aot/escape.py`, the same the emitter runs), or None in a program without threads (nothing changes)."""
+    threads = getattr(program, "threads", None)
+    if not threads:
+        return None
+    from typedpython.aot import escape as escape_mod
+
+    res = escape_mod.analyze(program.tree, threads)
+    return lambda fn, name: res.shared_var(fn, name)
+
+
+def _lower(program, library=None, strict_int: bool = False, explain: list | None = None,
+           explain_alloc_out: list | None = None
            ) -> tuple[str | None, list[Finding]]:
     """Run the front end and the verifier in their AOT mode on the program's file; emit C or return
     the findings. Every line number is the file's own. `explain` (a list, #465): instead of emitting C, the text of
@@ -58,7 +72,7 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         copy = Path(work) / program.path.name
         copy.write_text(program.source, encoding="utf-8")
         try:
-            lowered = frontend.lower(copy, aot=True)
+            lowered = frontend.lower(copy, aot=True, tuple_shared=_tuple_shared(program))
             proved, diagnostics = verify.verify(lowered, aot=True)
         except Exception as e:      # noqa: BLE001 - reported as a finding, not a crash
             first = (str(e).strip().splitlines() or [""])[0]
@@ -66,7 +80,13 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
                                   f"the front end failed on this program ({type(e).__name__}: {first})", None)]
 
     if library is None:
-        expected = [f.name for f in program.functions] + [MAIN]
+        method_names = [
+            f"{c.name}.{st.name}"
+            for c in program.classes
+            for st in c.body
+            if isinstance(st, ast.FunctionDef)
+        ]
+        expected = [f.name for f in program.functions] + method_names + [MAIN]
 
         def emit_fn(proved, program):
             return emit_mod.emit(proved, program, strict_int=strict_int)
@@ -86,6 +106,22 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
                 proved, functions=tuple(f for f in proved.functions if f.name in keep))
             explain.append(rep_mod.infer(module, strict=strict_int).explain(program, exports=shown))
             return "", []
+    elif explain_alloc_out is not None:
+        from typedpython.aot import alloc as alloc_mod
+        from typedpython.aot import classes as classes_mod
+        from typedpython.aot import rep as rep_mod
+        from typedpython.aot.rep import TAGGED
+
+        def emit_fn(proved, program):
+            reps = rep_mod.infer(proved, strict=strict_int)
+            tagged_fields = {k for k, v in reps.field_reps.items() if v == TAGGED}
+            class_lines = {c.name: c.lineno for c in program.classes}
+            cls_analysis = classes_mod.analyze_classes(proved, program.rel, class_lines, tagged_fields)
+            if cls_analysis.findings:
+                return None, cls_analysis.findings
+            plan = alloc_mod.analyze_alloc(proved, cls_analysis)
+            explain_alloc_out.append(plan.explain())
+            return "", []
     proved_names = {f.name for f in proved.functions}
     found: list[Finding] = []
     for name in expected:
@@ -100,7 +136,9 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         why = lowered.skipped.get(name) or proved.skipped.get(name) or "the front end did not lower it"
         m = _LINE.search(why)
         line = int(m.group(1)) if m else program.bodies()[name].lineno if name in program.bodies() else 1
-        found.append(finding(line, "aot/front-end", shown, f"the front end left `{shown}` uncompiled: {why}", shown))
+        tagged = re.search(r"\((aot/exc-[a-z]+|aot/exception)\)", why)                 # tier S3a (design 4.3.3)
+        rule = "aot/optional" if "(aot/optional)" in why else tagged.group(1) if tagged else "aot/front-end"  # tier S2a (design 4.3.2)
+        found.append(finding(line, rule, shown, f"the front end left `{shown}` uncompiled: {why}", shown))
     if found:
         # The functions that did pass are still emitted, to report what the back end finds in them too: a
         # program's findings are all reported at once, not one function's at a time. (A function that calls
@@ -110,15 +148,32 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         seen = {(f.line, f.rule, f.name) for f in found}
         found += [f for f in more if f not in entry_missing and (f.line, f.rule, f.name) not in seen]
         return None, found
+    if getattr(program, "realtime", None):                               # #587: the @realtime call trees
+        from typedpython.aot import alloc as alloc_mod
+        from typedpython.aot import classes as classes_mod
+        from typedpython.aot import realtime as realtime_mod
+        from typedpython.aot import rep as rep_mod
+        from typedpython.aot.rep import TAGGED
+
+        reps = rep_mod.infer(proved, strict=strict_int)
+        tagged_fields = {k for k, v in reps.field_reps.items() if v == TAGGED}
+        cls_analysis = classes_mod.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes},
+                                                   tagged_fields)
+        if not cls_analysis.findings:
+            rt = realtime_mod.check(proved, program, alloc_mod.analyze_alloc(proved, cls_analysis),
+                                   None if library is None else set(library.reachable))
+            if rt:
+                return None, rt
     return emit_fn(proved, program)
 
 
-def generate(entry: Path, *, strict_int: bool = False) -> str:
+def generate(entry: Path, *, strict_int: bool = False, target: str | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
-    operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers)."""
+    operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
+    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
     from typedpython.aot import program as program_mod
 
-    program = program_mod.analyze(Path(entry))
+    program = program_mod.analyze(Path(entry), target=target)
     if program.findings:
         raise AotError(program.findings)
     c_text, findings = _lower(program, strict_int=strict_int)
@@ -148,17 +203,49 @@ def explain_lists(entry: Path, *, exports: list[str] | None = None, prefix: str 
     return out[0]
 
 
-def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False) -> Path:
+def explain_shared(entry: Path) -> str:
+    """The report of the thread-escape analysis (`--report`, tier T1b; agent proposal, not owner-confirmed): every allocation
+    site of a program that starts threads with `heap-rc (shared)` and the root (R1 to R4 of design 4.4.1) that made it
+    shared, `heap-rc (local)` otherwise, and a fresh argument handed to a thread (a transfer). A program without a
+    `Thread` reports `no threads`. Nothing is generated; raises AotError as `generate` does."""
+    from typedpython.aot import escape
+    from typedpython.aot import program as program_mod
+
+    program = program_mod.analyze(Path(entry))
+    if program.findings:
+        raise AotError(program.findings)
+    return escape.analyze(program.tree, program.threads).report()
+
+
+def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
+    """The diagnostic of `--explain-alloc` (SPEC N-17, #493): every class allocation site in the
+    program with its chosen strategy (`virtual`, `region`, `heap-rc` or `heap-gc`) and reason. Nothing is
+    generated; raises AotError as `generate` does."""
+    from typedpython.aot import program as program_mod
+
+    program = program_mod.analyze(Path(entry))
+    if program.findings:
+        raise AotError(program.findings)
+    out: list[str] = []
+    _, findings = _lower(program, strict_int=strict_int, explain_alloc_out=out)
+    if findings or not out:
+        raise AotError(findings)
+    return out[0]
+
+
+def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,
+          defines: tuple[str, ...] = (), target: str | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
-    path. `emit_c` also keeps the generated C there."""
+    path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
+    (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default."""
     from typedpython.aot import cc
 
-    c_text = generate(entry, strict_int=strict_int)
+    c_text = generate(entry, strict_int=strict_int, target=target)
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
         emit_c.write_text(c_text, encoding="utf-8")
-    return cc.compile_executable(c_text, Path(out), keep=emit_c)
+    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines))
 
 
 @dataclass(frozen=True)

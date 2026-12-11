@@ -493,7 +493,7 @@ def _all_exprs(f: ir.Function):
 def _traced_call(k: int) -> str:
     """tp_traced for the function whose interpreted original is `names[k]` (SPEC N-14). The code
     object is a strong reference in the module state, filled at module exec."""
-    return (f"tp_traced(tp_module, tp_ts, (PyCodeObject *)((tp_state *)PyModule_GetState(tp_module))->orig_code[{k}])")
+    return (f"tp_traced(tp_module, tp_ts, tp_t, (PyCodeObject *)((tp_state *)PyModule_GetState(tp_module))->orig_code[{k}])")
 
 
 def _can_deopt(e: ir.Expr, functions: dict[str, ir.Function]) -> bool:
@@ -720,6 +720,8 @@ class _ModGen:
         # kind of each field ("i64", "f64", "bool", "ref"), read off the producers' `New`s.
         self.rvariants: set[str] = set()
         self.rfield: dict[str, tuple[str, ...]] = {}
+        # SPEC N-12c step 3: per region class (node bytes, node alignment, byte offset of each field)
+        self.rlayout: dict[str, tuple[int, int, tuple[int, ...]]] = {}
         self._init_regions()
 
     def _init_regions(self) -> None:
@@ -747,6 +749,7 @@ class _ModGen:
                                   else "ref" for a in e.args)
                     if None in kinds or self.rfield.setdefault(e.cls, kinds) != kinds:
                         raise CGenError(f"{n}: New {e.cls} has no single region layout")
+        self.rlayout = {c: _region_layout(k) for c, k in self.rfield.items()}
 
     def cls(self, fname: str, name: str) -> ir.ClassDecl:
         cd = self.classes.get(name)
@@ -1375,6 +1378,48 @@ def _impl_call_args(f: ir.Function, fd: str | None = None) -> str:
     return ", ".join(args)
 
 
+_RWIDTH = {"i64": 8, "f64": 8, "ref": 4, "bool": 1}
+_RCT = {"i64": "int64_t", "f64": "double", "bool": "uint8_t"}
+
+
+def _region_layout(kinds: tuple[str, ...]) -> tuple[int, int, tuple[int, ...]]:
+    """SPEC N-12c step 3: the compact node layout of a region class. Fields are placed widest first (8-byte
+    scalars, 4-byte links, 1-byte bools), so each is naturally aligned with no padding between them; the
+    node is aligned to its widest field and to 4 at least (a link counts in 4-byte units) and padded to a
+    multiple of that, and is never empty (two nodes never share an address)."""
+    order = sorted(range(len(kinds)), key=lambda i: -_RWIDTH[kinds[i]])
+    offs = [0] * len(kinds)
+    pos = 0
+    for i in order:
+        offs[i] = pos
+        pos += _RWIDTH[kinds[i]]
+    align = max([4] + [_RWIDTH[k] for k in kinds])
+    size = max(align, (pos + align - 1) // align * align)
+    return size, align, tuple(offs)
+
+
+def _rdest(node: str, off: int) -> str:
+    """The link field at byte offset `off` of region node `node`: where a child's link is stored (SPEC
+    N-12c steps 2 and 3). One helper so the tests can mutate it."""
+    return f"(tp_rlink *)({node} + {off})"
+
+
+def _rlink_store(dst: str, v: str) -> str:
+    """C expression: store node `v` (or NULL) into link field `dst`; 0 when the offset leaves the extent
+    (the caller deopts). One helper so the tests can mutate it."""
+    return f"tp_rlink_set({dst}, {v})"
+
+
+def _rlink_load(p: str, off: int) -> str:
+    """C expression: the node (or NULL) that the link at byte offset `off` of node `p` holds."""
+    return f"tp_rlink_get((const tp_rlink *)({p} + {off}))"
+
+
+def _rscalar(p: str, off: int, kind: str) -> str:
+    """C lvalue: the scalar field of kind `kind` at byte offset `off` of node `p`."""
+    return f"*({_RCT[kind]} *)({p} + {off})"
+
+
 def _region_signature(f: ir.Function) -> str:
     """The internal entry of a region producer (takes the region, returns a region pointer) or consumer
     (takes region pointers): no Python name, no wrapper, reachable only from compiled pure code
@@ -1418,6 +1463,23 @@ def _region_stats_functions() -> str:
         "",
         "static PyMethodDef tp_region_stats_def = {\"__typedpython_region_stats__\", tp_region_stats_fn, METH_NOARGS, NULL};",
         "static PyMethodDef tp_region_chunks_def = {\"__typedpython_region_chunks__\", tp_region_chunks_fn, METH_NOARGS, NULL};",
+        "static PyObject *tp_region_bytes_fn(PyObject *tp_module, PyObject *tp_unused)",
+        "{",
+        "    (void)tp_module; (void)tp_unused;",
+        "    return PyLong_FromUnsignedLongLong((unsigned long long)tp_region_bytes());",
+        "}",
+        "",
+        "static PyObject *tp_region_extent_fn(PyObject *tp_module, PyObject *tp_n)",
+        "{",
+        "    long long tp_v = PyLong_AsLongLong(tp_n);",
+        "    (void)tp_module;",
+        "    if (tp_v == -1 && PyErr_Occurred()) return NULL;",
+        "    tp_region_set_extent((int64_t)tp_v);",
+        "    Py_RETURN_NONE;",
+        "}",
+        "",
+        "static PyMethodDef tp_region_bytes_def = {\"__typedpython_region_bytes__\", tp_region_bytes_fn, METH_NOARGS, NULL};",
+        "static PyMethodDef tp_region_extent_def = {\"__typedpython_region_extent__\", tp_region_extent_fn, METH_O, NULL};",
         "static PyMethodDef tp_region_fail_def = {\"__typedpython_region_fail_after__\", tp_region_fail_fn, METH_O, NULL};",
         "",
     ])
@@ -1482,6 +1544,17 @@ class _FnGen:
         self.osr_sites: dict[int, ir.Resume] = {}
         self.osr_ctx: list[tuple[int, str, str, int]] = []   # enclosing ForRange: (site, var, stop, step)
         self.osr = self._osr_plan()
+        # SPEC N-12c step 1 (#440): a host's OBJ locals are region locals (`t = make(d); ... check(t)`),
+        # proved by the verifier: each holds a region pointer, owns one region variable (reset at each
+        # assignment, freed on every exit by tp_exit) and is read only as a consumer's region argument
+        self.rlocals: dict[str, str] = {}
+        if self.host:
+            for name, t in f.locals.items():
+                if t is Type.OBJ and name not in self.virtual:
+                    self.rlocals[name] = f"tp_rgl{len(self.rlocals)}"
+            if self.rlocals and (self.osr or f.entry_globals or f.resumes):
+                raise CGenError(f"{f.name}: a region local in a function with a snapshot or continuation")
+            self.rgs.extend(self.rlocals.values())
         # #414: a call that runs under the epoch is not a snapshot holder for its entry globals (`snapshot`):
         # its polls run the eval breaker (leader decision 2026-11-15) and a moved epoch deopts the whole
         # call there (it is pure), so it needs no OSR-style exit
@@ -1551,7 +1624,7 @@ class _FnGen:
     def _own_release_all(self) -> list[str]:
         if self.rmode:                       # region pointers are not counted references
             return []
-        objs = [_ident("l", n) for n, t in self.types.items() if t is Type.OBJ]
+        objs = [_ident("l", n) for n, t in self.types.items() if t is Type.OBJ and n not in self.rlocals]
         objs += [n for ct, n in self.temps if ct == "PyObject *"]
         out = [f"    tp_release(&{n});" for n in objs]
         ints = [_ident("l", n) for n, t in self.types.items() if t is Type.INT]
@@ -1841,7 +1914,7 @@ class _FnGen:
             p = self._r_ptr_name(op.obj)
             self._rguard(op.cls)
             t = self.tmp(_CT[e.type])
-            self.emit(f"{t} = {p}[{idx}].{'f' if e.type is Type.F64 else 'i'};")
+            self.emit(f"{t} = {_rscalar(p, self.mg.rlayout[op.cls][2][idx], kind[0])};")
             return t
         if e.operand.type is not Type.OBJ or e.type not in _UNBOX:
             raise CGenError(f"{self.f.name}: Unbox {e.operand.type} -> {e.type}")
@@ -1883,8 +1956,8 @@ class _FnGen:
             if self.rmode:
                 return self._rcall(e)
             if self.host and callee.returns is not Type.OBJ and any(
-                    isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ
-                    for a in e.args):
+                    (isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ)
+                    or (isinstance(a, ir.Local) and a.name in self.rlocals) for a in e.args):
                 return self._host_call(e)
         if len(e.args) != len(callee.params):
             raise CGenError(f"{self.f.name}: Call of {e.function} with {len(e.args)} args")
@@ -2372,13 +2445,17 @@ class _FnGen:
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % self._class(cls))
 
-    def _rev(self, e: ir.Expr) -> str:
-        """An OBJ-typed expression of a region variant: a region pointer (never a counted reference)."""
+    def _rev(self, e: ir.Expr, dest: str | None = None) -> str:
+        """An OBJ-typed expression of a region variant: a region pointer (never a counted reference).
+        With `dest` (a C lvalue of type tp_rptr), a New or a producer call writes its pointer there."""
         if isinstance(e, ir.New):
-            return self._rnew(e)
+            return self._rnew(e, dest)
         if isinstance(e, ir.Call):
-            return self._rcall(e)
-        return self._r_ptr_name(e)
+            return self._rcall(e, dest)
+        v = self._r_ptr_name(e)
+        if dest is not None:
+            self.emit(f"{dest} = {v};")
+        return v
 
     def _r_ptr_name(self, e: ir.Expr) -> str:
         if isinstance(e, ir.Local) and self.types.get(e.name) is Type.OBJ:
@@ -2395,12 +2472,20 @@ class _FnGen:
                 raise CGenError(f"{self.f.name}: region field {e.cls}.{e.field} is not a pointer")
             p = self._r_ptr_name(e.obj)
             self._rguard(e.cls)
-            return f"{p}[{idx}].p"
+            return _rlink_load(p, self.mg.rlayout[e.cls][2][idx])
         raise CGenError(f"{self.f.name}: {type(e).__name__} is not a region pointer expression")
 
-    def _rnew(self, e: ir.New) -> str:
+    def _rnew(self, e: ir.New, dest: str | None = None) -> str:
         """`New(C, args)` of a producer's region variant: the same class guards and argument order as
-        `_assign_virtual`, then the node comes from the region. A failed allocation is a deopt."""
+        `_assign_virtual`, then the node comes from the region. A failed allocation is a deopt.
+
+        Destination passing (SPEC N-12c step 2): the node is allocated before its arguments are
+        evaluated (an allocation is not Python-visible), its pointer is written to `dest` (the slot the
+        caller holds the result in) at once, and each pointer argument is stored into its link field
+        `_rdest(node, off)` right after it is built (SPEC N-12c step 3: a link is a 4-byte self-relative
+        offset, so the parent encodes it; a link that leaves the extent is a deopt). Arguments are still
+        evaluated left to right; the class guard after them stays where it was. A node is never read
+        before the producer returned 0: any other exit frees the region and the host deopts."""
         kinds = self.mg.rfield.get(e.cls)
         if self.rmode != "p" or kinds is None or len(e.args) != len(kinds):
             raise CGenError(f"{self.f.name}: New {e.cls} is not a region New")
@@ -2408,26 +2493,39 @@ class _FnGen:
         self.emit(f"tp_s = {self._global_ok(e.cls)};")
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
-        vals = [self._rev(a) if kind == "ref" else self.ev(a.operand) for a, kind in zip(e.args, kinds)]
+        size, align, offs = self.mg.rlayout[e.cls]
+        t = self.tmp("tp_rptr")
+        self.emit(f"{t} = tp_region_alloc(tp_r, {size}, {align});")
+        self.emit(f"if ({t} == NULL) {{ tp_rc = 1; goto tp_exit; }}")        # allocation failure: deopt
+        if dest is not None:
+            self.emit(f"{dest} = {t};")
+        for i, (a, kind) in enumerate(zip(e.args, kinds)):
+            if kind == "ref":
+                v = self._rev(a)
+                self.emit(f"if (!{_rlink_store(_rdest(t, offs[i]), v)}) {{ tp_rc = 1; goto tp_exit; }}")
+            elif kind == "bool":
+                self.emit(f"{_rscalar(t, offs[i], kind)} = (uint8_t)({self.ev(a.operand)} != 0);")
+            else:
+                self.emit(f"{_rscalar(t, offs[i], kind)} = {self.ev(a.operand)};")
         self.emit(f"tp_s = {self._current('NULL', e.cls)};")
         self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
         self.emit("if (!tp_s) { tp_class_note_slow(&tp_st->cls_rt[%d]); tp_rc = 1; goto tp_exit; }" % k)
-        t = self.tmp("tp_rptr")
-        self.emit(f"{t} = tp_region_alloc(tp_r, {len(kinds)});")
-        self.emit(f"if ({t} == NULL) {{ tp_rc = 1; goto tp_exit; }}")        # allocation failure: deopt
-        for i, (v, kind) in enumerate(zip(vals, kinds)):
-            self.emit(f"{t}[{i}].{'p' if kind == 'ref' else 'f' if kind == 'f64' else 'i'} = {v};")
         return t
 
-    def _rcall(self, e: ir.Call) -> str:
-        """A Call of a region variant from a region variant: producers share the caller's region."""
+    def _rcall(self, e: ir.Call, dest: str | None = None) -> str:
+        """A Call of a region variant from a region variant: producers share the caller's region. With
+        `dest`, a producer writes its root pointer into that slot itself (destination passing)."""
         callee = self.mg.functions[e.function]
         args = ["tp_r"] if callee.returns is Type.OBJ else []
         for p, a in zip(callee.params, e.args):
             args.append(self._r_ptr_name(a) if p.type is Type.OBJ else self.ev(a))
-        t = self.tmp("tp_rptr" if callee.returns is Type.OBJ else _CT[callee.returns])
+        if dest is not None and callee.returns is Type.OBJ:
+            t, out = dest, (dest[1:] if dest.startswith("*") else f"&{dest}")
+        else:
+            t = self.tmp("tp_rptr" if callee.returns is Type.OBJ else _CT[callee.returns])
+            out = f"&{t}"
         self.emit(f"tp_s = {_ident('tp_rimpl', e.function)}(tp_module, tp_ts, tp_t"
-                  f"{''.join(', ' + x for x in args)}, &{t});")
+                  f"{''.join(', ' + x for x in args)}, {out});")
         self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
         return t
 
@@ -2441,6 +2539,9 @@ class _FnGen:
         for p, a in zip(callee.params, e.args):
             if p.type is not Type.OBJ:
                 args.append(self.ev(a))
+                continue
+            if isinstance(a, ir.Local) and a.name in self.rlocals:
+                args.append(_ident("l", a.name))         # a region local: its region stays open
                 continue
             if not (isinstance(a, ir.Call) and a.function in self.mg.rvariants):
                 raise CGenError(f"{self.f.name}: region argument of {e.function} is not a producer call")
@@ -2461,6 +2562,24 @@ class _FnGen:
             self.emit(f"tp_region_end(&{rg});")
         self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
         return out
+
+    def _assign_rlocal(self, s: ir.Assign) -> None:
+        """`t = make(...)` of a region local (SPEC N-12c step 1): the producer's arguments are evaluated
+        first (they may read the old tree through a consumer), then the local's region is ended (counted)
+        and reopened, which rewinds its chunks, and the producer builds the new tree in it. The old
+        pointer is never read again: every read of `t` is after this assignment (verifier)."""
+        a = s.value
+        if not (isinstance(a, ir.Call) and a.function in self.mg.rvariants and a.type is Type.OBJ):
+            raise CGenError(f"{self.f.name}: region local {s.target} is not assigned a producer call")
+        rg = self.rlocals[s.target]
+        pargs = [self.ev(x) for x in a.args]
+        lt = _ident("l", s.target)
+        self.emit(f"tp_region_end(&{rg});")
+        self.emit(f"tp_region_open(&{rg});")
+        self.emit(f"{lt} = NULL;")
+        self.emit(f"tp_s = {_ident('tp_rimpl', a.function)}(tp_module, tp_ts, tp_t, &{rg}"
+                  f"{''.join(', ' + x for x in pargs)}, &{lt});")
+        self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
 
     def _class(self, name: str) -> int:
         self.mg.cls(self.f.name, name)
@@ -2650,6 +2769,8 @@ class _FnGen:
         if isinstance(v, ir.NewArray):
             if v.length.type is not Type.I64:
                 raise CGenError(f"{self.f.name}: NewArray length of type {v.length.type}")
+            if v.iota and v.start is not None:
+                raise CGenError(f"{self.f.name}: a NewArray of a range's items is AOT only")
             if v.iota:
                 if at is not Type.I64_ARRAY or v.fill is not None:
                     raise CGenError(f"{self.f.name}: iota NewArray must be I64_ARRAY with no fill")
@@ -2722,6 +2843,9 @@ class _FnGen:
             return
         if s.target in self.virtual:
             self._assign_virtual(s)
+            return
+        if s.target in self.rlocals:
+            self._assign_rlocal(s)
             return
         t = self.types.get(s.target)
         if t is None:
@@ -3469,6 +3593,11 @@ class _FnGen:
                 wlists.append(st.array)
         twice = len(set(wlists)) != len(wlists)
         gate = "!TP_LIST_WRITE_THROUGH && " if twice else ""
+        if wlists:
+            # #278 (b): a region that writes back into a Python list is off unless
+            # TP_PAR_LIST_WRITEBACK (tp_runtime.h): copy-in and write-back dominate, so it runs
+            # sequentially and the tp_par counters stay untouched. Constant-folded away by the compiler.
+            gate = "TP_PAR_LIST_WRITEBACK && " + gate
         self.emit(f"if ({gate}{tn} >= (uint64_t)((TP_PAR_MIN_WORK + {w - 1}) / {w}) && tp_par_threads() > 1) {{")
         self.depth += 1
         self.emit(f"{ctx_t} tp_pr;")
@@ -3529,6 +3658,10 @@ class _FnGen:
             return
         if s.value is None or s.value.type is not rt:
             raise CGenError(f"{self.f.name}: Return type mismatch (function returns {rt})")
+        if rt is Type.OBJ and self.rmode:             # destination passing: built into the caller's slot
+            self._rev(s.value, "*tp_out")
+            self.emit("tp_rc = 0; goto tp_exit;")
+            return
         v = self.ev(s.value)
         if rt is Type.OBJ and self.rmode:
             self.emit(f"*tp_out = {v};")
@@ -3581,7 +3714,7 @@ class _FnGen:
             if name in params and (t is not Type.OBJ or self.rmode):
                 continue
             init = "NULL" if t is Type.OBJ else "{0, NULL}" if t is Type.INT else "0"
-            ct = "tp_rptr" if self.rmode and t is Type.OBJ else _CT[t]
+            ct = "tp_rptr" if (self.rmode or name in self.rlocals) and t is Type.OBJ else _CT[t]
             out.append(f"    {ct}{'' if ct.endswith('*') else ' '}{_ident('l', name)} = {init};")
         for ct, n in self.temps:
             init = ("NULL" if ct in ("PyObject *", "tp_rptr") else "{0}" if ct in _CT_ARRAY_REV
@@ -4397,6 +4530,12 @@ def _exec_function(mg: _ModGen) -> str:
             "    tp_release(&tp_cf);",
             "    tp_cf = PyCFunction_NewEx(&tp_region_fail_def, tp_module, NULL);",
             "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_fail_after__\", tp_cf) < 0) goto tp_done;",
+            "    tp_release(&tp_cf);",
+            "    tp_cf = PyCFunction_NewEx(&tp_region_bytes_def, tp_module, NULL);",
+            "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_bytes__\", tp_cf) < 0) goto tp_done;",
+            "    tp_release(&tp_cf);",
+            "    tp_cf = PyCFunction_NewEx(&tp_region_extent_def, tp_module, NULL);",
+            "    if (tp_cf == NULL || PyDict_SetItemString(tp_dict, \"__typedpython_region_extent__\", tp_cf) < 0) goto tp_done;",
             "    tp_release(&tp_cf);",
         ]
     if mg.has_par:
