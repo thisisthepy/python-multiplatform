@@ -71,7 +71,7 @@ class GCSchedulingMeasurementTest {
     /**
      * Asserts that whatever the checkpoint did **not** reclaim is still ordinary cyclic garbage
      * that an explicit collection takes: after [forceCollect] the tracked-object count is back
-     * where it started, to within [residueTolerance].
+     * where it started, or below it, to within [residueTolerance] above.
      *
      * This is the part of the behaviour that is stable enough to pin. Measured on both builds
      * across every scope shape and checkpoint count tried (60+ repetitions, `perCall` /
@@ -89,8 +89,13 @@ class GCSchedulingMeasurementTest {
         forceCollect(gc)
         val residueAfter = countTrackedObjects(gc) - initial
         println("$label: residue before forced collect=$residueBefore, after=$residueAfter")
+        // One-sided. What this guards is something still holding the dropped cycles, and that
+        // shows as a count *above* the start. A count below it means objects that were already
+        // tracked when `initial` was read were freed during the measurement, which is not this
+        // test's business: Windows CI landed at -205 out of ~5,900 (run 48615938913) while the
+        // dropped cycles were all reclaimed.
         assertTrue(
-            residueAfter in -residueTolerance..residueTolerance,
+            residueAfter <= residueTolerance,
             "$label: an explicit gc.collect() should have reclaimed the whole residue, but " +
                 "$residueAfter net objects remain (before the collection: $residueBefore). " +
                 "Every cycle this test drops is plain cyclic garbage, so anything the collector " +

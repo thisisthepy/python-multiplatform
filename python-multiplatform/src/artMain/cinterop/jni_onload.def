@@ -1808,6 +1808,26 @@ static jint upcall_publish(JNIEnv *e, jclass c, jlong ns) {
     return 1;
 }
 
+/*
+ * #606: the device's API level, from the system property every Android version carries.
+ * android_get_device_api_level() is API 29+, and minSdk is 24. A missing or unreadable property
+ * reads as a current device, which keeps the @CriticalNative registrations as they are.
+ */
+extern int __system_property_get(const char *name, char *value);
+
+static int pmp_device_api_level(void) {
+    char value[92] = {0}; /* PROP_VALUE_MAX */
+    if (__system_property_get("ro.build.version.sdk", value) <= 0) return 1 << 30;
+    int level = 0;
+    for (const char *c = value; *c >= '0' && *c <= '9'; c++) level = level * 10 + (*c - '0');
+    return level > 0 ? level : 1 << 30;
+}
+
+static int pmp_same_name(const char *a, const char *b) {
+    while (*a != 0 && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
 int CustomJNI_OnLoad(JavaVM *vm, void *reserved) {
     JNIEnv *env;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
@@ -2268,6 +2288,47 @@ int CustomJNI_OnLoad(JavaVM *vm, void *reserved) {
         {"testThreadCreateFloor", "(J)J", (void *)&test_thread_create_floor},
         {"testAttachWithoutDetach", "(J)J", (void *)&test_attach_without_detach}
     };
+
+    /*
+     * #606: ART honours @CriticalNative from API 26 (Android 8.0). On API 24 and 25 the annotation
+     * is ignored and every native method gets the ordinary JNI prologue, JNIEnv* and jclass ahead
+     * of its arguments. The entries above that point straight at a CPython symbol (or at a
+     * critical_* body) would then read JNIEnv* as their first argument: PyUnicode_AsUTF8 crashed
+     * with SIGSEGV on the first test of an API 24 emulator. Below 26 each @CriticalNative
+     * registration is swapped for its JNI-prologue twin here, with the same name and descriptor.
+     * JniCallConventionClassificationTest checks that every @CriticalNative declaration has one.
+     */
+    JNINativeMethod preApi26Twins[] = {
+        {"Py_Initialize", "()V", (void *)&f_Py_Initialize},
+        {"Py_IsInitialized", "()I", (void *)&f_Py_IsInitialized},
+        {"Py_Finalize", "()V", (void *)&f_Py_Finalize},
+        {"PyErr_Clear", "()V", (void *)&f_PyErr_Clear},
+        {"PyLong_FromLongLong", "(J)J", (void *)&f_PyLong_FromLongLong},
+        {"PyList_Size", "(J)J", (void *)&f_PyList_Size},
+        {"PyRun_SimpleString", "(J)I", (void *)&f_PyRun_SimpleString},
+        {"Py_GetVersion", "()J", (void *)&f_Py_GetVersion},
+        {"PyImport_ImportModule", "(J)J", (void *)&f_PyImport_ImportModule},
+        {"PyObject_GetAttrString", "(JJ)J", (void *)&f_PyObject_GetAttrString},
+        {"PyErr_Occurred", "()J", (void *)&f_PyErr_Occurred},
+        {"PyList_GetItemRaw", "(JJ)J", (void *)&f_PyList_GetItemRaw},
+        {"PyUnicode_AsUTF8", "(J)J", (void *)&f_PyUnicode_AsUTF8},
+        {"PyUnicode_FromString", "(J)J", (void *)&f_PyUnicode_FromString},
+        {"echo0", "(J)J", (void *)&normal_echo},
+        {"echo1", "(J)J", (void *)&normal_echo},
+        {"echo2", "(J)J", (void *)&normal_echo}
+    };
+    if (pmp_device_api_level() < 26) {
+        size_t count = sizeof(methods) / sizeof(methods[0]);
+        size_t twins = sizeof(preApi26Twins) / sizeof(preApi26Twins[0]);
+        for (size_t i = 0; i < count; i++) {
+            for (size_t t = 0; t < twins; t++) {
+                if (pmp_same_name(methods[i].name, preApi26Twins[t].name)) {
+                    methods[i].fnPtr = preApi26Twins[t].fnPtr;
+                    break;
+                }
+            }
+        }
+    }
     (*env)->RegisterNatives(env, clazz, methods, sizeof(methods) / sizeof(methods[0]));
     return JNI_VERSION_1_6;
 }

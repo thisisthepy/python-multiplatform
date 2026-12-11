@@ -352,6 +352,36 @@ class JniCallConventionClassificationTest {
     }
 
     /**
+     * #606: ART honours `@CriticalNative` only from API 26, and minSdk is 24. Below 26 every native
+     * method gets the ordinary JNI prologue, so `CustomJNI_OnLoad` swaps each `@CriticalNative`
+     * registration for the twin in `preApi26Twins`. A `@CriticalNative` declaration with no twin
+     * is bound to a function that reads `JNIEnv*` as its first argument on an API 24 or 25 device,
+     * which is how `PyUnicode_AsUTF8` crashed the first test on an API 24 emulator.
+     */
+    @Test
+    fun everyCriticalNativeRegistrationHasAJniPrologueTwinBelowApi26() {
+        val twins = nativeMethodTable("JNINativeMethod preApi26Twins[] = {").associateBy { it.jniName }
+        val wrong = registrations.mapNotNull { reg ->
+            val critical = declarations[reg.jniName] == Convention.CRITICAL_NATIVE
+            val twin = twins[reg.jniName]
+            when {
+                critical && twin == null -> "${reg.jniName} is @CriticalNative and has no pre-API-26 twin"
+                !critical && twin != null -> "${reg.jniName} is not @CriticalNative but has a pre-API-26 twin"
+                twin == null -> null
+                twin.descriptor != reg.descriptor ->
+                    "${reg.jniName}: twin descriptor ${twin.descriptor} differs from ${reg.descriptor}"
+                wrappers[twin.symbol]?.parameters?.contains("JNIEnv") != true ->
+                    "${reg.jniName}: twin ${twin.symbol} has no JNIEnv prologue"
+                else -> null
+            }
+        }
+        val stale = twins.keys.filter { name -> registrations.none { it.jniName == name } }
+        assertTrue(twins.isNotEmpty(), "no preApi26Twins table in jni_onload.def")
+        assertTrue(wrong.isEmpty() && stale.isEmpty(),
+            "pre-API-26 twins:\n  ${(wrong + stale.map { "$it is a twin of nothing registered" }).joinToString("\n  ")}")
+    }
+
+    /**
      * The honest half of the classification. A header prototype can prove a function re-entrant; it
      * can never prove one a leaf, and this test exists so that nobody reports "unresolved: none"
      * again -- the original audit did, and three of the eight functions on its safe-to-promote list
@@ -574,15 +604,17 @@ class JniCallConventionClassificationTest {
         }
 
         /** The `JNINativeMethod` table: the JNI name, its descriptor, and the C symbol it binds. */
-        val registrations: List<Registration> by lazy {
+        val registrations: List<Registration> by lazy { nativeMethodTable("JNINativeMethod methods[] = {") }
+
+        /** A `JNINativeMethod` table in `jni_onload.def`, found by the line that opens it. */
+        private fun nativeMethodTable(marker: String): List<Registration> {
             // Comment stripping also removes string literals, and the table *is* string literals, so
             // this one is read from the raw text.
-            val marker = "JNINativeMethod methods[] = {"
             val start = jniOnLoadSourceText.indexOf(marker)
-            assertTrue(start >= 0, "no JNINativeMethod table in jni_onload.def")
+            assertTrue(start >= 0, "no table '$marker' in jni_onload.def")
             val end = matchingBracket(jniOnLoadSourceText, jniOnLoadSourceText.indexOf('{', start), '{', '}')
             assertTrue(end > start, "the JNINativeMethod table is not closed")
-            Regex("""\{\s*"([A-Za-z0-9_]+)"\s*,\s*"([^"]*)"\s*,\s*\(void \*\)&([A-Za-z0-9_]+)\s*}""")
+            return Regex("""\{\s*"([A-Za-z0-9_]+)"\s*,\s*"([^"]*)"\s*,\s*\(void \*\)&([A-Za-z0-9_]+)\s*}""")
                 .findAll(jniOnLoadSourceText.substring(start, end))
                 .map { Registration(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
                 .toList()
