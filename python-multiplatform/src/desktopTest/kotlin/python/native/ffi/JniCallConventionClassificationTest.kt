@@ -25,7 +25,7 @@ import kotlin.test.fail
  *
  * ## What is derived and what is enumerated
  *
- * Derived from the CPython headers bundled in `src/nativeInterop/cinterop/include`, per
+ * Derived from the downloaded CPython headers ([CPythonHeaders]), per
  * registration, by following the `JNINativeMethod` table into the C wrapper in `jni_onload.def` and
  * out to the CPython entry points that wrapper calls:
  *
@@ -188,7 +188,7 @@ class JniCallConventionClassificationTest {
         )
         assertTrue(
             prototypes.size > 900,
-            "only ${prototypes.size} PyAPI_FUNC prototypes indexed from the bundled CPython headers"
+            "only ${prototypes.size} PyAPI_FUNC prototypes indexed from the downloaded CPython headers"
         )
 
         // Canaries for the comment bug in each direction. Both names appear in bindings.kt, both
@@ -656,10 +656,10 @@ class JniCallConventionClassificationTest {
         }
 
         /**
-         * `PyAPI_FUNC` prototypes from the bundled CPython headers -- the evidence base.
+         * `PyAPI_FUNC` prototypes from the downloaded CPython headers -- the evidence base.
          *
-         * That the bundled headers are the version the build ships is asserted by
-         * [VendoredHeaderVersionTest], not assumed here: this tree read 3.13 while `pythonVersion`
+         * That the downloaded headers are the version the build ships is asserted by
+         * [CPythonHeaderVersionTest], not assumed here: this tree read 3.13 while `pythonVersion`
          * was 3.14.7, which would have classified a re-signatured function from the wrong text
          * while this suite went on agreeing with itself. The refresh to 3.14.7 took this map from
          * 1129 prototypes to 1207 and left every classification below unchanged -- none of the six
@@ -667,8 +667,8 @@ class JniCallConventionClassificationTest {
          * the 319 that this file's wrappers call.
          */
         val prototypes: Map<String, Prototype> by lazy {
-            val includeRoot = File(moduleDirectory, "src/nativeInterop/cinterop/include")
-            assertTrue(includeRoot.isDirectory, "no bundled CPython headers at $includeRoot")
+            val includeRoot = CPythonHeaders.includeRoot
+            assertTrue(includeRoot.isDirectory, "no CPython headers at $includeRoot")
             val result = LinkedHashMap<String, Prototype>()
             includeRoot.walkTopDown()
                 // `internal/` is CPython's private API; nothing here binds it, and it duplicates

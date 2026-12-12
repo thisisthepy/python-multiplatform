@@ -291,7 +291,7 @@ expect inline fun Py_GetBuildInfo(): String?
  * body has been empty. A Kotlin no-op is not an approximation of it, it is the same behaviour with
  * one fewer FFI crossing, so nothing is lost by taking it out of the `expect`/`actual` surface,
  * and callers written against older embeddings still compile. `EmbedApiSurfaceTest` derives the
- * `Py_DEPRECATED` set from the bundled headers and fails if this name reappears in the surface.
+ * `Py_DEPRECATED` set from the downloaded CPython headers and fails if this name reappears in the surface.
  */
 @Deprecated(
     "Does nothing since CPython 3.9, where it also became Py_DEPRECATED. Py_Initialize has " +
