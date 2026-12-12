@@ -34,6 +34,23 @@ plugins {
     id("org.thisisthepy.python.multiplatform.bindings")
 }
 
+/**
+ * #191: which desktop path `compose.desktop.application` builds. Unset is the default JVM app
+ * (`desktopMain/.../main.kt`, upstream-style AWT window). `-Psample.desktopOutput=NativeImage` builds the
+ * same `App()` as an extended GraalVM native image in the fork's AWT-free window
+ * (`src/desktopAwtFreeMain/.../AwtFreeMain.kt`); the fork's plugin selects the path (#191 decision 5),
+ * so only `windowing`, `mainClass`, one source directory and the window dependencies change here.
+ */
+val sampleDesktopOutput = providers.gradleProperty("sample.desktopOutput").orNull
+val awtFreeImage = when (sampleDesktopOutput) {
+    null, "Jvm" -> false
+    "NativeImage" -> true
+    else -> throw GradleException("sample.desktopOutput must be Jvm or NativeImage, not '$sampleDesktopOutput'")
+}
+if (awtFreeImage && !System.getProperty("os.name").startsWith("Mac")) {
+    throw GradleException("sample.desktopOutput=NativeImage is macOS only so far (graalvm-macos); Linux follows")
+}
+
 kotlin {
     // Re-enabled: the comment above this used to say "currently not supported by Python
     // Multiplatform", which was true when it was written (the library had no wasmJs target at
@@ -118,7 +135,19 @@ kotlin {
         }
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
-            implementation(libs.kotlinx.coroutines.swing)
+            // Not in the AWT-free image: its MainDispatcherFactory makes Dispatchers.Main Swing's,
+            // which native-image rejects there (java.awt.EventQueue is a forbidden type).
+            if (!awtFreeImage) implementation(libs.kotlinx.coroutines.swing)
+        }
+        if (awtFreeImage) {
+            desktopMain.kotlin.srcDir("src/desktopAwtFreeMain/kotlin")
+            desktopMain.dependencies {
+                implementation(libs.compose.window.common)
+                implementation(libs.compose.window.scene)
+                implementation(libs.compose.window.graalvm.macos)
+                implementation(libs.compose.skiko.awt)
+                compileOnly(libs.graalvm.nativeimage.sdk)
+            }
         }
         val macosArm64Main by getting
         macosArm64Main.dependencies {
@@ -314,12 +343,35 @@ pythonBindings {
 
 compose.desktop {
     application {
-        mainClass = "org.thisisthepy.python.multiplatform.demo.MainKt"
+        mainClass = if (awtFreeImage) "org.thisisthepy.python.multiplatform.demo.AwtFreeMainKt" else "org.thisisthepy.python.multiplatform.demo.MainKt"
+        if (awtFreeImage) {
+            output = org.jetbrains.compose.desktop.application.dsl.ApplicationOutput.NativeImage
+            windowing = org.jetbrains.compose.desktop.application.dsl.ApplicationWindowing.AwtFree
+            // As in the fork's hello-awtfree. CORE_EXTENDED: a compose-multiplatform-core-extended
+            // checkout, whose extended/window C and Objective-C sources the image links. SKIKO_STATIC:
+            // the output of its extended/skiko/build-skiko-static-jvm.sh --no-jawt for this platform,
+            // since a single executable cannot load Skia from a file.
+            nativeImage {
+                providers.environmentVariable("CORE_EXTENDED").orNull?.let { windowSourcesDirectory.set(file(it)) }
+                providers.environmentVariable("SKIKO_STATIC").orNull?.let { skikoStaticDirectory.set(file(it)) }
+            }
+        }
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "io.github.thisisthepy.python.multiplatform.demo"
             packageVersion = "1.0.0"
+        }
+    }
+}
+
+// As in the fork's hello-awtfree: the fork's skiko-awt replaces upstream's under the same capability.
+if (awtFreeImage) {
+    configurations.configureEach {
+        // Nothing else may bring it back transitively, for the reason given at desktopMain.
+        exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-swing")
+        resolutionStrategy.capabilitiesResolution.withCapability("org.jetbrains.skiko:skiko-awt") {
+            select("org.thisisthepy.compose.skiko:skiko-awt:${libs.versions.compose.libraries.get()}")
         }
     }
 }
@@ -428,7 +480,15 @@ val nativeImageJavaLauncher = javaToolchains.launcherFor {
 val nativeImageOutputDir = layout.buildDirectory.dir("native/nativeCompile")
 
 pythonBindings {
-    nativeImageDirectory.set(nativeImageOutputDir)
+    // The AWT-free image is the fork plugin's packageNativeImage output (build/compose/native-image/main),
+    // and the CPython prefix goes beside it there; otherwise beside nativeCompile's image.
+    nativeImageDirectory.set(if (awtFreeImage) layout.buildDirectory.dir("compose/native-image/main") else nativeImageOutputDir)
+}
+
+// packageNativeImage empties its output directory first, so the prefix is staged after it.
+if (awtFreeImage) {
+    tasks.matching { it.name == "packageNativeImage" }.configureEach { finalizedBy("stageNativeImagePythonHome") }
+    tasks.matching { it.name == "stageNativeImagePythonHome" }.configureEach { mustRunAfter("packageNativeImage") }
 }
 
 val nativeCompile by tasks.registering(Exec::class) {
