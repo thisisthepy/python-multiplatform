@@ -7,7 +7,7 @@ import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeHostTest
  * The same scenarios, the same application module (`notebook-e2e/src/desktopTest/python/main.py`) and
  * the same pythonx-compose **wheel** input, run in a Kotlin/Native test executable:
  *
- * - the fork's Compose klibs are walked by `KlibScanner` into the shared `nativeMain`, and every composable
+ * - the fork's Compose klibs are walked by `KlibScanner` into each target's own source set, and every composable
  *   past B1's 6 defaults (`Text`, `Button`, `Card`, `Icon`, `TextField`) is the B3 compiler plugin's
  *   rewrite (`docs/design/klib-composable-and-defaults.md`);
  * - the screens are drawn offscreen (`ImageComposeScene`) and compared pixel for pixel with the same
@@ -85,11 +85,13 @@ pythonBindings {
     role.set("app")
     processor.set(projects.pythonMultiplatformKsp)
 
-    // One walked configuration per module (ROADMAP §16f #1), as in compose-native: linuxX64's klibs,
-    // generated into the shared `nativeMain`, which macosArm64 compiles too (the fork publishes the same
-    // API for both).
-    artifactConfiguration.set("linuxX64CompileKlibraries")
-    artifactSourceSet.set("nativeMain")
+    // Each target walks its own klibs into its own source set. One walk into a shared `nativeMain` does
+    // not compile here: the fork's ui 1.13 klib for linuxX64 has declarations macosArm64's does not
+    // (`LinuxCursor`, a clipboard that is not `NSPasteboard`), and this module's include list reaches
+    // them.
+    artifactConfiguration.set("macosArm64CompileKlibraries")
+    artifactSourceSet.set("macosArm64Main")
+    artifactTargets.put("linuxX64CompileKlibraries", "linuxX64Main")
     // notebook-e2e's list (its build file says what each entry is for), with one difference: a klib has
     // no JVM file facade, so the walker matches a top-level function by its own dotted name
     // (KlibKnmScanner.matchesInclude). notebook-e2e's `SnapshotStateKt`, `TextFieldStateKt` and
