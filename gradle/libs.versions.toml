@@ -14,9 +14,6 @@ androidx-lifecycle = "2.11.0"
 androidx-test-junit = "1.2.1"
 compose-plugin = "1.13.0-rc01-ext.2"
 compose-libraries = "1.13.0-rc01-ext.2"
-# JetBrains stopped publishing material-icons with Compose after 1.7.3 (Maven Central: newest is 1.7.3);
-# it is the version Compose Multiplatform 1.11.x points to, resolved against 1.11.1's ui/ui-graphics.
-compose-material-icons = "1.7.3"
 graalvm-buildtools = "0.10.6"
 junit = "4.13.2"
 kotlin = "2.4.20"
@@ -25,7 +22,9 @@ kotlinx-coroutines = "1.8.1"
 ksp = "2.3.11"
 
 [libraries]
-compose-material-icons-core = { module = "org.jetbrains.compose.material:material-icons-core", version.ref = "compose-material-icons" }
+# The fork publishes material-icons-core with the rest of Compose, for every target (JetBrains stopped at
+# 1.7.3, without linuxX64 or mingwX64, built against upstream ui).
+compose-material-icons-core = { module = "org.thisisthepy.compose.material:material-icons-core", version.ref = "compose-libraries" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 kotlin-test-junit = { module = "org.jetbrains.kotlin:kotlin-test-junit", version.ref = "kotlin" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
