@@ -27,7 +27,7 @@ fail, then implement.
 |---|---|---|---|---|
 | Desktop JVM (macOS; Linux/Windows wired, unverified) | `jvm("desktop")` | Panama FFM, `invokeExact` | FFM upcall stub | `desktopTest → jvmTest → commonTest` |
 | Desktop native (macOS Arm64, Linux x86_64, Windows x86_64) | `macosArm64`, `linuxX64`, `mingwX64` | cinterop | `@CName` symbol | `{macosArm64Test, linuxX64Test, mingwX64Test} → desktopNativeTest → nativeTest → commonTest` |
-| Android (ART) | `androidTarget` | JNI via `RegisterNatives` | JNI upcall | `androidInstrumentedTest → jvmTest → commonTest` (device) |
+| Android (ART) | `androidTarget` | JNI via `RegisterNatives` | JNI upcall | `androidDeviceTest → jvmTest → commonTest` (device) |
 | iOS | `iosArm64`, `iosSimulatorArm64`, `iosX64` | cinterop | `@CName` symbol | `iosSimulatorArm64Test → nativeTest → commonTest` |
 | Android native | `androidNativeArm64`, `androidNativeX64` | cinterop | `@CName` symbol | `androidNativeArm64Test → artTest → nativeTest → commonTest` (device, via adb) |
 | Web (experimental) | `wasmJs` (Node, browser) | JS / Emscripten CPython | `@WasmExport` | `wasmJsTest` (Node suite; browser subset) |
@@ -101,7 +101,7 @@ fail, then implement.
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
   upgrades), sets `PYTHONHOME` and starts the interpreter. `Status: implemented` (needs a device),
-  `PM/androidInstrumentedTest/.../env/PythonBootstrapTest.kt`, `PythonPayloadStagingTest.kt`.
+  `PM/androidDeviceTest/.../env/PythonBootstrapTest.kt`, `PythonPayloadStagingTest.kt`.
 - **L-5b** Android: `PythonBootstrap.initialize(context)` gives `ssl` the device's CA certificates, so
   `ssl.create_default_context()` verifies HTTPS servers. The embedded CPython has no CA store of its own,
   and every HTTPS request failed with `CERTIFICATE_VERIFY_FAILED` (torchnative on a Galaxy Z Flip4,
@@ -255,7 +255,7 @@ fail, then implement.
   `Status: implemented`, `PM/desktopTest/.../ffi/ReachabilityMetadataTest.kt`.
 - **C-3** Android binds through `RegisterNatives` with the calling convention chosen per function;
   re-entrant functions are never `@CriticalNative`. `Status: implemented`,
-  `PM/desktopTest/.../ffi/JniCallConventionClassificationTest.kt`, `PM/androidInstrumentedTest/.../JniWiringTest.kt`.
+  `PM/desktopTest/.../ffi/JniCallConventionClassificationTest.kt`, `PM/androidDeviceTest/.../JniWiringTest.kt`.
 - **C-4** Every C API call holds the GIL. `Status: partial`, enforced by convention and README rules.
   On a free-threaded build (desktop since #158, see T-2) there is no global lock, and "holds the GIL"
   means the calling thread has an attached thread state (`PyGILState_Ensure`); the rule and `withGIL`
@@ -267,7 +267,7 @@ fail, then implement.
   second thread runs Python while the first waits in Kotlin, with bounded waits. The "every call holds
   the GIL" half has only `PM/commonTest/.../GilParkingTest.kt` (asserts "does not crash").
 - **C-5** A thread CPython creates can upcall into ART: it is attached once per thread and detached when
-  it dies. `Status: implemented` on Android, `PM/androidInstrumentedTest/.../UpcallThreadAttachTest.kt`.
+  it dies. `Status: implemented` on Android, `PM/androidDeviceTest/.../UpcallThreadAttachTest.kt`.
 - **C-6** wasm: `Py_ssize_t` boundaries and the `-1` error return are handled at the 32-bit ABI.
   `Status: implemented`, `PM/wasmJsTest/.../WasmPySsizeTBoundaryTest.kt`.
 
@@ -359,13 +359,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `OwnershipLeakTest.kt`, `DoubleReleaseTest.kt`, `EvalCheckpointTest.kt`.
 - **M-2** On Android below API 33 (no `java.lang.ref.Cleaner`), a `PhantomReference` path does the same.
   `Status: implemented`, `PM/jvmTest/.../PhantomCleanerRegistryTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidCleanerPathTest.kt`.
+  `PM/androidDeviceTest/.../AndroidCleanerPathTest.kt`.
 - **M-3** Reference cycles that cross the boundary (Python → Kotlin proxy → Python) are collected by
   Python's cyclic GC, including on threads CPython created and for Python subclasses of proxies.
   `Status: implemented` on desktop (`PM/desktopTest/.../ref/CycleCollectionTest.kt`,
   `python-multiplatform-ksp/fixtures/app/.../RefHolderCycleCollectionTest.kt`); `partial` elsewhere, tests exist for
   native, Android and wasm (`PM/nativeTest/.../CycleCollectionTest.kt`,
-  `PM/androidInstrumentedTest/.../CycleCollectionTest.kt`, `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`)
+  `PM/androidDeviceTest/.../CycleCollectionTest.kt`, `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`)
   but `docs/roadmap/ROADMAP.md` §7 records remaining per-target gaps.
 - **M-4** Handles given to Python never alias a reused slot; owned results release when Python drops
   them. `Status: implemented`, `PM/commonTest/.../reflection/HandleTableTest.kt`,
@@ -1331,7 +1331,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `partial` on androidNative (compiled against 3.15t, its `artTest` not run on a device or emulator),
   `PM/desktopTest/.../DesktopFreeThreadedBuildTest.kt` (ABI flags, `Py_GIL_DISABLED` of the loaded
   interpreter, checkpoint default), `PM/desktopNativeTest/.../DesktopNativeFreeThreadedBuildTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidFreeThreadedBuildTest.kt` (ABI flags, stdlib path, the AAR's
+  `PM/androidDeviceTest/.../AndroidFreeThreadedBuildTest.kt` (ABI flags, stdlib path, the AAR's
   `python.properties`, `Py_GIL_DISABLED` of the loaded interpreter, checkpoint default),
   `PM/artTest/.../AndroidNativeFreeThreadedBuildTest.kt`, `PM/iosSimulatorArm64Test/.../IosFreeThreadedBuildTest.kt`,
   `PM/wasmJsTest/.../WasmFreeThreadedBuildTest.kt` (ABI flags, `Py_GIL_DISABLED` of the loaded
@@ -1409,7 +1409,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   carries the free-threaded value (the metadata and extension rules are agent proposals, not
   confirmed). `Status: partial`, `GP/EmbeddedPythonVersionTest.kt`
   (`freeThreadedIsDecidedPerVariant`), `PM/desktopTest/.../PublishedPythonVersionResourceTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidFreeThreadedBuildTest.kt` (`theAarSaysItIsFreeThreaded`, run on
+  `PM/androidDeviceTest/.../AndroidFreeThreadedBuildTest.kt` (`theAarSaysItIsFreeThreaded`, run on
   the x86_64 emulator in CI run 44889681538 and batch run 45973628546).
 - **T-5** Every acquired CPython reports the pinned version: `PY_VERSION` in each target's `patchlevel.h`
   equals `pythonVersion`, and a `downloadPython_*` task fails the build, naming the target and both
@@ -1472,7 +1472,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   proxies per platform; `docs/investigations/cost-table.md` is rendered from them.
   `Status: implemented` as instrumentation (`PM/commonTest/.../BenchmarkTest.kt`,
   `UpcallOverheadTest.kt`, `GeneratedProxyCostTest.kt`, `PM/desktopTest/.../DesktopOverheadBenchmark.kt`,
-  `PM/androidInstrumentedTest/.../JniOverheadBenchmark.kt`, `PM/wasmJsTest/.../WasmMarshallingOverheadTest.kt`).
+  `PM/androidDeviceTest/.../JniOverheadBenchmark.kt`, `PM/wasmJsTest/.../WasmMarshallingOverheadTest.kt`).
   These record numbers; they assert no thresholds. One is `@Ignore`d
   (`DesktopOverheadBenchmark.stringMarshallingShareOfARealisticCall`, aborts after 200k calls).
 

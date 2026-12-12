@@ -77,7 +77,7 @@ object TraverseThreadProbe {
  * establishes, beyond the collection itself, is that a JNI upcall issued from inside a running
  * CPython collection works at all.
  *
- * Instrumented, not a unit test: `androidUnitTest` runs on a host JVM that cannot load the
+ * Instrumented, not a unit test: `androidHostTest` runs on a host JVM that cannot load the
  * arm64/x86_64 `.so`, so the interpreter -- and with it `JNI_OnLoad`, and with it the
  * registration of `proxyCreateType` -- is unreachable there.
  */

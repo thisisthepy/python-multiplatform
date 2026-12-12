@@ -12,16 +12,22 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
  */
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
     alias(libs.plugins.jetpack.compose)
     alias(libs.plugins.compose.compiler)
     id("maven-publish")
 }
 
 kotlin {
-    androidTarget {
-        // Without a named variant KMP creates no Android publication (ROADMAP 15d, same as the library).
-        publishLibraryVariants("release")
+    // AGP 9's Android target of a Kotlin Multiplatform library (#631): one variant, published as
+    // `python-multiplatform-compose-android` without naming it.
+    android {
+        namespace = "python.multiplatform.compose"
+        // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+        }
+        minSdk = libs.versions.android.minSdk.get().toInt()
 
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
@@ -60,21 +66,6 @@ kotlin {
         getByName("macosArm64Main").dependsOn(desktopNativeMain)
         getByName("linuxX64Main").dependsOn(desktopNativeMain)
         getByName("mingwX64Main").dependsOn(desktopNativeMain)
-    }
-}
-
-android {
-    namespace = "python.multiplatform.compose"
-    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
-    compileSdk {
-        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
-    }
-    defaultConfig {
-        minSdk = libs.versions.android.minSdk.get().toInt()
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 

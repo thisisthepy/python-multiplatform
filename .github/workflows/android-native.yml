@@ -82,7 +82,7 @@ jobs:
 
       - name: Build the test APK before the emulator starts
         # verifyAarStdlib: every staged stdlib file must reach the release AAR (#546).
-        run: ./gradlew :python-multiplatform:assembleDebugAndroidTest :python-multiplatform:verifyAarStdlib --console=plain
+        run: ./gradlew :python-multiplatform:assembleAndroidDeviceTest :python-multiplatform:verifyAarStdlib --console=plain
 
       - name: Instrumented tests on the emulator
         uses: reactivecircus/android-emulator-runner@v2
@@ -94,7 +94,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           script: >-
             rm -rf python-multiplatform/build/outputs/androidTest-results &&
-            ./gradlew :python-multiplatform:connectedDebugAndroidTest --console=plain
+            ./gradlew :python-multiplatform:connectedAndroidDeviceTest --console=plain
             -Pandroid.testInstrumentationRunnerArguments.notClass=python.native.ffi.CompositionBenchmark,python.native.ffi.JniOverheadBenchmark,python.native.ffi.UpcallOverheadTest
 
       - name: Count the tests

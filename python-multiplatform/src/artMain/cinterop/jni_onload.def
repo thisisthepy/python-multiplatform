@@ -1636,7 +1636,7 @@ static jlong pmp_upcall_invoke_free_meth(jlong self, jlong args) {
  *
  * Both spellings are accepted because both are forced on real callers, exactly as nativeMain's
  * pmResolveMethod records. A PyMethodDef host writes `_pm_resolve('pkg.fn')`, which is what `str`
- * is for -- androidInstrumentedTest's bindUpcallOrNull does. But the one piece of Python that has
+ * is for -- androidDeviceTest's bindUpcallOrNull does. But the one piece of Python that has
  * to work against every host, PythonProxySource's `_pm_lookup`, sends `bytes`: desktop reaches its
  * resolver through `ctypes.CFUNCTYPE(c_long, c_char_p)` and `c_char_p` refuses a `str` outright.
  *
