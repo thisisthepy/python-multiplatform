@@ -151,7 +151,7 @@ static inline int tpa_int__in_small_range(int64_t v) { return v >= TPA_INT_SMALL
 static inline tpa_big *tpa_int__big(tpa_int a) { return (tpa_big *)(uintptr_t)a; }
 static inline tpa_int tpa_int__word(tpa_big *b) { return (tpa_int)(uintptr_t)b; }
 
-static inline void tpa_int_retain(tpa_int a)
+TPA_INLINE void tpa_int_retain(tpa_int a)
 {
     if (!(a & 1u)) {
         tpa_big *b = tpa_int__big(a);
@@ -159,7 +159,7 @@ static inline void tpa_int_retain(tpa_int a)
     }
 }
 
-static inline void tpa_int_release(tpa_int a)
+TPA_INLINE void tpa_int_release(tpa_int a)
 {
     if (!(a & 1u)) {
         tpa_big *b = tpa_int__big(a);
@@ -215,7 +215,7 @@ static inline uint64_t tpa_int__mag_u64(const uint32_t *d, size_t n)
 }
 
 /* The word for the magnitude `mag` (it fits 64 bits) with sign `neg`: a small if it fits, else a new big. */
-static TPA_UNUSED int tpa_int__from_mag64(uint64_t mag, int neg, tpa_int *out)
+TPA_COLD int tpa_int__from_mag64(uint64_t mag, int neg, tpa_int *out)
 {
     tpa_big *b;
     if (neg ? mag <= 0x4000000000000000ULL : mag <= 0x3FFFFFFFFFFFFFFFULL) {
@@ -281,7 +281,7 @@ static inline int tpa_int_fits_i64(tpa_int a)
 }
 
 /* 0 and the value in *out, or 1 (no exception recorded) when it does not fit an int64_t. */
-static inline int tpa_int_to_i64(tpa_int a, int64_t *out)
+TPA_INLINE int tpa_int_to_i64(tpa_int a, int64_t *out)
 {
     if (a & 1u) {
         *out = tpa_int_small_value(a);
@@ -545,7 +545,7 @@ static TPA_UNUSED int tpa_int__mag_low_nonzero(const uint32_t *d, size_t n, uint
  * ------------------------------------------------------------------------------------------ */
 
 /* a + b, or a - b with `sub` set; the general case (sign and magnitude). */
-static TPA_UNUSED int tpa_int__addsub(tpa_int a, tpa_int b, int sub, tpa_int *out)
+TPA_COLD int tpa_int__addsub(tpa_int a, tpa_int b, int sub, tpa_int *out)
 {
     tpa_int__view x, y;
     tpa_big *r;
@@ -591,7 +591,7 @@ static TPA_UNUSED int tpa_int__addsub(tpa_int a, tpa_int b, int sub, tpa_int *ou
 
 /* Two smalls: the sum of two values in [-2**62, 2**62 - 1] lies in [-2**63, 2**63 - 2], so it cannot
  * overflow an int64_t; it is small when it is back inside the small range. */
-static inline int tpa_int_add(tpa_int a, tpa_int b, tpa_int *out)
+TPA_INLINE int tpa_int_add(tpa_int a, tpa_int b, tpa_int *out)
 {
     if (a & b & 1u) {
         int64_t s = (int64_t)((uint64_t)tpa_int_small_value(a) + (uint64_t)tpa_int_small_value(b));
@@ -603,7 +603,7 @@ static inline int tpa_int_add(tpa_int a, tpa_int b, tpa_int *out)
     return tpa_int__addsub(a, b, 0, out);
 }
 
-static inline int tpa_int_sub(tpa_int a, tpa_int b, tpa_int *out)
+TPA_INLINE int tpa_int_sub(tpa_int a, tpa_int b, tpa_int *out)
 {
     if (a & b & 1u) {
         int64_t s = (int64_t)((uint64_t)tpa_int_small_value(a) - (uint64_t)tpa_int_small_value(b));
@@ -615,7 +615,7 @@ static inline int tpa_int_sub(tpa_int a, tpa_int b, tpa_int *out)
     return tpa_int__addsub(a, b, 1, out);
 }
 
-static TPA_UNUSED int tpa_int__mul_slow(tpa_int a, tpa_int b, tpa_int *out)
+TPA_COLD int tpa_int__mul_slow(tpa_int a, tpa_int b, tpa_int *out)
 {
     tpa_int__view x, y;
     tpa_big *r;
@@ -640,7 +640,7 @@ static TPA_UNUSED int tpa_int__mul_slow(tpa_int a, tpa_int b, tpa_int *out)
 
 /* Two smalls whose values both lie in [-2**31, 2**31 - 1]: the product has magnitude at most 2**62, so
  * the int64_t product cannot overflow; every other pair takes the general path. */
-static inline int tpa_int_mul(tpa_int a, tpa_int b, tpa_int *out)
+TPA_INLINE int tpa_int_mul(tpa_int a, tpa_int b, tpa_int *out)
 {
     if (a & b & 1u) {
         int64_t x = tpa_int_small_value(a), y = tpa_int_small_value(b);
@@ -703,7 +703,7 @@ static inline int tpa_int_abs(tpa_int a, tpa_int *out)
 
 /* q and r each may be NULL (not wanted). Truncated division of the magnitudes, then the floor correction:
  * when the signs differ and the remainder is not zero, q = -(|q| + 1) and r = |b| - |r| with b's sign. */
-static TPA_UNUSED int tpa_int__divmod(tpa_int a, tpa_int b, tpa_int *q, tpa_int *r)
+TPA_COLD int tpa_int__divmod(tpa_int a, tpa_int b, tpa_int *q, tpa_int *r)
 {
     tpa_int__view x, y;
     tpa_big *qb, *rb;
@@ -780,7 +780,7 @@ static TPA_UNUSED int tpa_int__divmod(tpa_int a, tpa_int b, tpa_int *q, tpa_int 
 
 /* Two smalls: a // b and a % b in int64_t (|a| <= 2**62, so no INT64_MIN / -1); only -2**62 // -1 = 2**62
  * is not small. `ok` is 0 when the general path has to answer (b is zero). */
-static inline int tpa_int__small_divmod(tpa_int a, tpa_int b, int64_t *q, int64_t *r)
+TPA_INLINE int tpa_int__small_divmod(tpa_int a, tpa_int b, int64_t *q, int64_t *r)
 {
     int64_t x = tpa_int_small_value(a), y = tpa_int_small_value(b), qq, rr;
     if (y == 0) {
@@ -797,7 +797,7 @@ static inline int tpa_int__small_divmod(tpa_int a, tpa_int b, int64_t *q, int64_
     return 1;
 }
 
-static inline int tpa_int_floordiv(tpa_int a, tpa_int b, tpa_int *out)
+TPA_INLINE int tpa_int_floordiv(tpa_int a, tpa_int b, tpa_int *out)
 {
     int64_t q, r;
     if ((a & b & 1u) && tpa_int__small_divmod(a, b, &q, &r)) {
@@ -806,7 +806,7 @@ static inline int tpa_int_floordiv(tpa_int a, tpa_int b, tpa_int *out)
     return tpa_int__divmod(a, b, out, NULL);
 }
 
-static inline int tpa_int_mod(tpa_int a, tpa_int b, tpa_int *out)
+TPA_INLINE int tpa_int_mod(tpa_int a, tpa_int b, tpa_int *out)
 {
     int64_t q, r;
     if ((a & b & 1u) && tpa_int__small_divmod(a, b, &q, &r)) {
@@ -835,7 +835,7 @@ static inline int tpa_int_divmod(tpa_int a, tpa_int b, tpa_int *q, tpa_int *r)
 /* ------------------------------------------------------------------------------------------
  * Comparison
  * ------------------------------------------------------------------------------------------ */
-static TPA_UNUSED int tpa_int__cmp_slow(tpa_int a, tpa_int b)
+TPA_COLD int tpa_int__cmp_slow(tpa_int a, tpa_int b)
 {
     tpa_int__view x, y;
     int c;
@@ -850,7 +850,7 @@ static TPA_UNUSED int tpa_int__cmp_slow(tpa_int a, tpa_int b)
 
 /* -1, 0 or 1. Two smalls: the signed comparison of the values. A small and a big: the big is outside the
  * small range, so its sign decides (the general path compares sign, then magnitude). */
-static inline int tpa_int_cmp(tpa_int a, tpa_int b)
+TPA_INLINE int tpa_int_cmp(tpa_int a, tpa_int b)
 {
     if (a & b & 1u) {
         int64_t x = tpa_int_small_value(a), y = tpa_int_small_value(b);
@@ -860,7 +860,7 @@ static inline int tpa_int_cmp(tpa_int a, tpa_int b)
 }
 
 /* Equal values have one representation (I1): equal when the words are equal, unless both are bigs. */
-static inline int tpa_int_eq(tpa_int a, tpa_int b)
+TPA_INLINE int tpa_int_eq(tpa_int a, tpa_int b)
 {
     if ((a | b) & 1u) {
         return a == b;
@@ -949,7 +949,7 @@ static TPA_UNUSED int tpa_int_cmp_f64(tpa_int a, double x)
  * it is finite when that power is at most 971 (the largest finite double is (2**53 - 1) * 2**971). A larger
  * value raises OverflowError (also the value exactly halfway between the largest double and 2**1024, which
  * rounds to even, that is up). Modelled first in a script that uses only integer operations, against float(int) (#460). */
-static TPA_UNUSED int tpa_int__to_f64_slow(tpa_int a, double *out)
+TPA_COLD int tpa_int__to_f64_slow(tpa_int a, double *out)
 {
     tpa_int__view x;
     uint64_t nb, shift, mant;
@@ -980,7 +980,7 @@ static TPA_UNUSED int tpa_int__to_f64_slow(tpa_int a, double *out)
     return 0;
 }
 
-static inline int tpa_int_to_f64(tpa_int a, double *out)
+TPA_INLINE int tpa_int_to_f64(tpa_int a, double *out)
 {
     if (a & 1u) {
         int64_t v = tpa_int_small_value(a);
@@ -1510,14 +1510,14 @@ static TPA_UNUSED int tpa_int_from_str(const char *bytes, size_t n, tpa_int *out
 
 /* Release what the slot holds and leave it empty (a generated operation writes only on success, so a slot is
  * cleared before the operation: a failing one leaves nothing dangling for the cleanup point to release twice). */
-static inline void tpa_int_clear(tpa_int *p)
+TPA_INLINE void tpa_int_clear(tpa_int *p)
 {
     tpa_int_release(*p);
     *p = TPA_INT_ZERO;
 }
 
 /* The slot takes a new reference to `src` and gives up the one it held (the order keeps `src == *dst` safe). */
-static inline void tpa_int_set(tpa_int *dst, tpa_int src)
+TPA_INLINE void tpa_int_set(tpa_int *dst, tpa_int src)
 {
     tpa_int_retain(src);
     tpa_int_release(*dst);
@@ -1588,7 +1588,7 @@ static TPA_UNUSED int tpa_truediv_i64(int64_t a, int64_t b, double *out)
 #define TPA_MSG_INT_TO_INDEX "cannot fit 'int' into an index-sized integer"
 #define TPA_MSG_INT_TO_SSIZE "Python int too large to convert to C ssize_t"
 
-static inline int tpa_int_to_index(tpa_int a, int64_t *out)
+TPA_INLINE int tpa_int_to_index(tpa_int a, int64_t *out)
 {
     if (tpa_int_to_i64(a, out) == 0) {
         return 0;
@@ -1627,7 +1627,7 @@ static inline int tpa_int_to_range_len(tpa_int a, int64_t *out)
 }
 
 /* tpa_slot (tp_aot.h) for a TAGGED index. */
-static inline int tpa_slot_int(int64_t len, tpa_int i, int store, int64_t *slot)
+TPA_INLINE int tpa_slot_int(int64_t len, tpa_int i, int store, int64_t *slot)
 {
     int64_t k;
     if (tpa_int_to_index(i, &k) != 0) {

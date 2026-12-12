@@ -3511,6 +3511,47 @@ parent Python process's own resident set inherited across `fork` before `exec` u
 `os.wait4(..., ru_maxrss)`. A follow-up should measure child RSS via `/usr/bin/time -f %M` or
 `posix_spawn` so the child's own RSS is isolated from the harness process.
 
+### 9.2 Measurements with the child's own RSS (shared CI runner, 2026-12-13)
+
+Recorded from CI run `49032781844` (artifact `typedpython-aot-measure-ubuntu`), after the harness measured each
+child's own peak RSS (#488, the follow-up 9.1 asks for). Shared GitHub Actions runner: ratios to Rust only.
+
+- **Commit**: `4c53577e04bdc4472d282b10733302f1ce26346c`
+- **Runner image**: `ubuntu26 20261129.15.1`
+- **CPU**: `AMD EPYC 9V45 96-Core Processor`
+- **Toolchains**: `Python 3.15.3`, `rustc 1.100.1 (20ddd0171 2026-11-25)` (`--release`, LTO, stripped), `repeat=3`
+
+| Benchmark | Size | AOT stripped | Rust stripped | Size ratio (AOT/Rust) | AOT RSS | Rust RSS | CPython RSS | RSS ratio (AOT/Rust) | Wall ratio (AOT/Rust) |
+|---|---|---|---|---|---|---|---|---|---|
+| `empty` | - | 14,464 B | 287,648 B | 0.050x | 1,416 KiB | 1,872 KiB | 19,312 KiB | 0.756x | 0.789x |
+| `hello` | - | 14,464 B | 290,928 B | 0.050x | 1,412 KiB | 1,892 KiB | 19,196 KiB | 0.746x | 0.859x |
+| `nbody` | 200000 | 47,304 B | 317,800 B | 0.149x | 1,444 KiB | 2,004 KiB | 20,244 KiB | 0.721x | 3.222x |
+| `spectral-norm` | 400 | 55,496 B | 317,384 B | 0.175x | 1,820 KiB | 2,044 KiB | 19,936 KiB | 0.890x | 10.782x |
+| `fannkuch-redux` | 9 | 39,112 B | 295,848 B | 0.132x | 1,440 KiB | 1,916 KiB | 19,464 KiB | 0.752x | 2.684x |
+
+The three programs print the same text in all three columns. Size and baseline memory, the owner's aim, are below
+Rust's on every row. The CPU column is left out: the runs are tens of milliseconds and the harness reads CPU time in
+10 ms steps, so only the wall ratio says anything, and on a shared runner not much.
+
+**Why spectral-norm is 10 times Rust's time, and what was done.** `n = int(sys.argv[1])` is any integer, so `n`, the
+two loop variables and everything `eval_a` computes are TAGGED (`aot/rep.py`): every `+`, `*` and `//` is a
+small-int test with a big-integer path behind it, where Rust computes in `usize`. That part is the price of exact
+ints and stays. The other part was not: at `-O2` Clang inlined the big-integer code into `tpa_int_add`,
+`tpa_int_floordiv` and their like, found them too large to inline, and called them from the inner loop (a profile of
+the run shows `tpa_int_add` on top). The slow paths are now `TPA_COLD` (out of line) and the fast paths `TPA_INLINE`
+(`runtime/tp_aot.h`). Measured on the Mac mini (macOS arm64, Apple clang 21, user time, one run each, the machine
+not quiet, load about 3.5, so these are not a recorded measurement in the sense of AGENTS.md):
+
+| Benchmark | Argument | Before | After | Rust | Stripped size before | after |
+|---|---|---|---|---|---|---|
+| `spectral-norm` | 2000 | 3.65 s | 1.38 s | 0.15 s | 84,064 B | 84,080 B |
+| `fannkuch-redux` | 10 | 0.61 s | 0.34 s | not run | 67,352 B | 67,368 B |
+| `nbody` | 2000000 | 0.26 s | 0.24 s | not run | 83,944 B | 67,448 B |
+
+What is left of the gap on spectral-norm (about 9 times) is the TAGGED arithmetic itself and that Rust vectorises
+the division. Closing it needs a representation that proves `i` and `j` inside 64 bits when `n` came from the command
+line (for example a version of the loop guarded by a test of `n` at run time); it is not designed here.
+
 ## 10. Decisions
 
 The first draft of this note listed ten choices as options. They were answered on 2026-11-16 (relayed
