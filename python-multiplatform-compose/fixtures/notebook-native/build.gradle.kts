@@ -39,9 +39,9 @@ kotlin {
     linuxX64 {
         // Skiko's linuxX64 klib uses Fontconfig but declares no linker option for it; as in
         // compose-native, the host's libfontconfig, whose own newer glibc references are left to the
-        // dynamic loader.
+        // dynamic loader, and libGL for Skia's GLX interface.
         binaries.all {
-            linkerOpts("-L/usr/lib/x86_64-linux-gnu", "-l:libfontconfig.so.1", "--allow-shlib-undefined")
+            linkerOpts("-L/usr/lib/x86_64-linux-gnu", "-l:libfontconfig.so.1", "-l:libGL.so.1", "--allow-shlib-undefined")
         }
     }
 

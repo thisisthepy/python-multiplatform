@@ -546,6 +546,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-konan-
 
+      # Fontconfig and libGL, which notebook-native's linuxX64 test binary links from the host.
+      - name: Fontconfig and libGL
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1 libgl1
+
       - name: Run the notebook scenarios on Kotlin/Native (linuxX64)
         run: >
           ./gradlew :python-multiplatform-compose:fixtures:notebook-native:linuxX64Test --rerun
