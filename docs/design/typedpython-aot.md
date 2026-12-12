@@ -2502,6 +2502,67 @@ so an AOT program always runs with 4300. A program that calls `sys.set_int_max_s
 error, and a program that relies on the option or the environment variable computes something else
 under CPython than as an AOT binary: that is a stated limit of the mode, not an accepted difference.
 
+### 5.1 Proposal: parameter intervals and narrow versions (#443; agent proposal, not owner-confirmed, not implemented)
+
+**What it is for.** Section 9.2 records spectral-norm at about 9 times Rust's time after the runtime's fast paths
+were inlined. The rest is arithmetic that is TAGGED although every value in it is small. Three builds of the same
+program on the Mac mini (macOS arm64, Apple clang 21, n = 2000, user time, one run each, the machine not quiet):
+
+| Build | What the representation inference sees | Time |
+|---|---|---|
+| as written, `n = int(sys.argv[1])` | `n`, `i`, `j` and `eval_a`'s parameters TAGGED | 1.38 s |
+| `n = 2000` in the source | `i`, `j` and `eval_a`'s parameters RAW, `eval_a`'s arithmetic TAGGED: every operand is converted with `tpa_int_from_i64` first | 2.16 s |
+| `n = 2000`, `eval_a` written into the two loops by hand | the same, but the C compiler sees the whole expression | 0.46 s |
+| Rust | `usize` | 0.15 s |
+
+The second row is slower than the first: a RAW parameter is "any int64" to the sound re-proof (`verify.sound_proofs`),
+so `i + j` is not proved and the body is TAGGED arithmetic on values converted from RAW at every use. Two things are
+missing, and they are independent.
+
+**(1) Parameter intervals from the call sites.** Today the re-proof gives a RAW parameter the interval of int64. The
+proposal: the interval of a parameter is the join of the intervals of the arguments at every call site of the
+program (an export of a library keeps int64, since a caller outside is not seen). It is one more component of the
+fixpoint `aot/rep.py` already runs: intervals start empty (no call seen), a call site widens the callee's parameter
+interval, and the re-proof of the callee runs again when an interval changed. Termination needs a widening, because
+an interval can grow for ever through recursion (`f(n + 1)`): after a fixed number of growths of one parameter (3 is
+enough for the usual patterns) the bound that grew goes to the int64 bound, which is what it is today. Soundness is
+by the same induction as the RAW names: every value that reaches the parameter at run time is the value of an
+argument expression whose interval was proved to hold of unbounded ints. Function returns get the same treatment
+(the join of the intervals of the `return` expressions). With this alone the second row becomes fully RAW:
+`i` and `j` are in `[0, 2000)`, so `(i + j) * (i + j + 1) // 2 + i + 1` is proved.
+
+**(2) Narrow versions for values the program reads.** `int(sys.argv[1])` has no interval, and no analysis gives it
+one. The proposal: a function with at least one TAGGED int parameter gets a second version, the narrow version, in
+which those parameters are RAW with the interval `[-2**30, 2**30]`. At a call site with TAGGED arguments the generated
+code tests each of them against that interval (one comparison of the word for a small int) and calls the narrow
+version when all are inside, the general version otherwise. Inside a narrow version a call whose arguments are proved
+inside the interval calls the callee's narrow version directly. For spectral-norm, `main` tests `n` once per call of
+`mul_atav`; inside, `i` and `j` are in `[0, 2**30)`, and with (1) `eval_a`'s narrow version proves its expression,
+whose largest intermediate value is below `2**62`.
+
+- *Why `2**30`.* The bound decides only which version runs, never what is computed. `2**30` is the largest power
+  of two for which the product of two sums of two such values stays inside int64, the commonest shape of index
+  arithmetic. A program whose values are larger runs the general version, as today.
+- *What a narrow version may differ in.* Nothing that can be observed: both versions are compiled from the same IR
+  by the same rules, and the narrow one only has more operations proved. Its returns are converted to the
+  representation the call site expects (a RAW return of the narrow version and a TAGGED one of the general version
+  are the same int).
+- *Size.* A narrow version is emitted only when it has at least one operation RAW that the general version has
+  TAGGED, and never for a function the `@realtime` rules or a library export name. The size ratio of section 9 is
+  measured before and after; the aim there is the owner's, so a program that grows by more than the measured gain
+  justifies is a reason to restrict the rule (for example to functions that contain a loop).
+- *Lists.* An index is still checked where the list's length is not related to the bound (`v[j]` with `j < n`: the
+  length of `v` is `n` only in `main`). That check is one comparison and is left as it is.
+
+**Order.** (1) first, on its own: it changes no generated function's shape, only which operations are RAW, and the
+existing differential tests (`test_aot_int.py` and the tier tests, which compare every program with CPython) cover
+it. (2) after it, with tests that run each program on both sides of the bound and at the bound itself
+(`2**30`, `2**30 + 1`, `-2**30`, `-2**30 - 1`, a value beyond int64) and compare with CPython.
+
+**Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
+interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
+name (`aot/rep.py` "What this cannot find").
+
 ## 6. Objects and memory (N-17 items 2 and 4)
 
 ### 6.1 What can be observed
