@@ -78,6 +78,8 @@ SETARGS = "_tp_setargs"          # marker statement: `_tp_setargs(self, "Class",
 EXC_TAKE = "_tp_exc_take"        # marker expression: `_tp_exc_take("Class")`, the pending exception object
 TEXT_FIELD, ARGK_FIELD = "_tp_text", "_tp_argk"
 PSEUDO = "_TpExc"                # the class of a handler's object slot when the handler names no user class
+# tier S3e (aotwith.py): marker calls in a generated handler
+WITH_MARKS = {"_tp_exc_cls": "cls", "_tp_exc_text": "text", "_tp_exc_repr": "repr", "_tp_exc_name": "name"}
 
 
 @dataclass
@@ -251,6 +253,8 @@ def classify_except(h: ast.ExceptHandler, is_builtin) -> HandlerForm | Refusal:
     """The form of an `except` clause, or why it is refused (tier S3b). The classes a clause may name are the table's:
     what AOT never raises (`KeyboardInterrupt`) or cannot show faithfully (`SystemExit`, `RecursionError`) is refused, and
     so is a clause that would catch them (a bare `except:`, `BaseException`)."""
+    if getattr(h, "tp_with_all", False):               # tier S3e: the handler a `with` statement is lowered to (aotwith.py)
+        return HandlerForm(("BaseException",), h.name)
     t = h.type
     if t is None:
         return Refusal("aot/exc-base", "except", "a bare `except:` also catches KeyboardInterrupt, which the AOT mode "
@@ -444,6 +448,10 @@ class _Rewrite(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in WITH_MARKS and len(node.args) == 1:
+            f = self.var_arg(node.args[0])                  # tier S3e: the class id / text of a `with`'s caught exception
+            if f is not None:
+                return self.load(f, WITH_MARKS[fn.id], node)
         if isinstance(fn, ast.Name) and not node.keywords and self.is_builtin(fn.id):
             if fn.id in ("str", "repr") and len(node.args) == 1:
                 f = self.var_arg(node.args[0])

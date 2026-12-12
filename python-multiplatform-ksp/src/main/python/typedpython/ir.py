@@ -1144,6 +1144,9 @@ class SysExit(Stmt):
     written to standard error, status 1) or None."""
 
     code: Expr | None = None
+    # tier S3e: CPython's `str` of the SystemExit where the code does not give it: `""` (no argument), `"None"` (`raise
+    # SystemExit(None)`), `"bool"` (a bool code, `'True'` / `'False'`); None: the code's own text
+    text: str | None = None
 
 
 @dataclass(frozen=True)

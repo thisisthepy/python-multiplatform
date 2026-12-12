@@ -65,17 +65,18 @@ from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.aotthreads import QUEUE_EXC_NAMES
+from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 # tier T1d: the methods of a queue class the emitter writes (aotthreads.py `_Q_NATIVES`)
 _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wait_s", "_tp_notify", "_tp_notify_all", "_tp_now",
-                   "_tp_sq_timeout"})
+                   "_tp_sq_timeout", "_tp_notify_n"})
 # a native list type -> (the runtime's name for it, its element's C type, its element type)
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event", "queue")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+_NAT = ("lock", "thread", "event", "queue", "cond")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
 #                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
@@ -288,8 +289,11 @@ class _Gen:
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
         self.del_set: frozenset[str] = self.cls_analysis.del_set        # PR-D1a: empty for most programs, C unchanged then
+        self.user_exc = any(c.is_exc for c in module.classes)             # tier S3d: the program has user exception classes
         if self.del_set:
             self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
+        # tier S3e: an `__exit__` may read the SystemExit, so its record keeps CPython's `str` of the code, not the status
+        self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
 
     def del_class(self, cls: str | None) -> bool:
@@ -322,16 +326,24 @@ class _Gen:
         n = f.name
         sig = self.signature(f)
         lock = "tpa_lock *l = (tpa_lock *)v_self->nat;"
+        rec = n.startswith("_tp_RLock.")                 # tier T1e: an RLock is the Lock's block made recursive
+        if rec:
+            n = "_tp_Lock." + n.split(".", 1)[1]
+        cond = "((tpa_cond *)v_self->nat)"
+        if n.startswith("_tp_Condition."):               # tier T1e: a Condition's lock methods are its lock's
+            m = n.split(".", 1)[1]
+            if m in ("acquire", "try_acquire", "release", "locked", "_tp_acquire_t"):
+                n = "_tp_Lock." + m
+                lock = f"tpa_lock *l = {cond}->lk;"
         if n == "_tp_Lock.__init__":
-            body = ["v_self->nat = tpa_lock_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
-                    "return 0;"]
+            body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
         elif n == "_tp_Lock.acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 1);", "return 0;"]
         elif n == "_tp_Lock.try_acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 0);", "return 0;"]
         elif n == "_tp_Lock.release":
-            body = [lock, 'if (tpa_lock_release(l) != 0) { return tpa_raise(TPA_RuntimeError, "release unlocked lock"); }',
-                    "return 0;"]
+            body = [lock, "return tpa_lock_release_raise(l);"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
         elif n == "_tp_Lock._tp_acquire_t":          # tier T1d: acquire(blocking, timeout), CPython's checks in the runtime
@@ -345,6 +357,25 @@ class _Gen:
                     'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
                     'if (r == -2) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }',
                     "if (r != 0) { return tpa_timeout_raise(-2 - r); }", "return 0;"]
+        elif n == "_tp_Condition._tp_bind_new":        # tier T1e: Condition() makes its own RLock
+            body = ["v_self->nat = tpa_cond_new(NULL);", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    "return 0;"]
+        elif n in ("_tp_Condition._tp_bind_lock", "_tp_Condition._tp_bind_rlock"):
+            body = ["v_self->nat = tpa_cond_new((tpa_lock *)v_lk->nat);",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
+        elif n == "_tp_Condition.wait":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 0, 0.0, &got) != 0) {{ return -1; }}", "*out = got;", "return 0;"]
+        elif n == "_tp_Condition._tp_wait_t":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 1, v_timeout, &got) != 0) {{ return -1; }}", "*out = got;",
+                    "return 0;"]
+        elif n == "_tp_Condition.notify":
+            body = [f"return tpa_cond_notify({cond}, 1);"]
+        elif n == "_tp_Condition._tp_notify_n":
+            body = [f"return tpa_cond_notify({cond}, v_n);"]
+        elif n == "_tp_Condition.notify_all":
+            body = [f"return tpa_cond_notify({cond}, INT64_MAX);"]
+        elif n == "_tp_Condition._tp_now":
+            body = ["*out = tpa_mono_s();", "return 0;"]
         elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
             body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     "return 0;"]
@@ -376,6 +407,7 @@ class _Gen:
                 "_tp_wait_s": [f"return tpa_qmon_wait_s({q}, v_c, v_s, v_check ? 1 : 0);"],
                 "_tp_notify": [f"tpa_qmon_notify({q}, v_c);", "return 0;"],
                 "_tp_notify_all": [f"tpa_qmon_notify_all({q}, v_c);", "return 0;"],
+                "_tp_notify_n": [f"tpa_qmon_notify_n({q}, v_c, v_n);", "return 0;"],      # tier T1e
                 "_tp_now": ["*out = tpa_mono_s();", "return 0;"],
                 "_tp_sq_timeout": ["int nz = 0;", "if (tpa_sq_timeout(v_timeout, &nz) != 0) { return -1; }", "*out = nz;",
                                    "return 0;"],
@@ -729,6 +761,8 @@ class _Gen:
                     out.append("    tpa_event_free(p->nat);")
                 elif decl.native == "queue":
                     out.append("    tpa_qmon_free(p->nat);")
+                elif decl.native == "cond":
+                    out.append("    tpa_cond_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:
@@ -1206,6 +1240,7 @@ class _Fin:
     needs: set[str] = dataclasses.field(default_factory=set)
     kp: str = ""            # PR-D1b: the pending exception's keep record while the `finally` block runs, and the handled pointer saved
     saved: str = ""
+    obj: str = ""           # tier S3d: the pending exception's object (a user exception class instance) while the block runs
 
     @property
     def catch(self) -> str:
@@ -1265,6 +1300,7 @@ class _Fn:
         self.obj_slots: list[tuple[str, str]] = []   # (cls, slot_name) class temporaries: released at cleanup
         self.list_slots: list[tuple[str, str]] = []  # (kind, slot_name) retained mutable list field reads
         self.pystr_slots: list[str] = []         # tier S1: `tpa_str *` temporaries, each owns its value; released at cleanup
+        self.excobj_slots: list[str] = []        # tier S3d: exception objects a `finally` holds; released at cleanup
         self.objlist_slots: list[str] = []       # tier S2a: `tpa_obj_list *` temporaries, released at cleanup
         self.strlist_slots: list[str] = []       # tier S1b: `tpa_str_list *` temporaries, the same
         self.dict_slots: list[str] = []          # tier S2b: `tpa_dict *` temporaries, the same
@@ -4068,6 +4104,9 @@ class _Fn:
         if self.g.del_set:
             fin.kp = self.tmp("tpa_keep *", "NULL")
             fin.saved = self.tmp("tpa_keep *", "NULL")
+        if self.g.user_exc:             # tier S3d: the object goes with the class and text (no user class: the C is as it was)
+            fin.obj = self.tmp("void *", "NULL")
+            self.excobj_slots.append(fin.obj)
         self.emit(f"{fin.pend} = 0;")
         self.push_scope("fin", fin)
         self.push_catch(fin.catch)
@@ -4084,6 +4123,8 @@ class _Fn:
             if fin.kp:
                 self.emit(f"{fin.kp} = tpa_keep_take();")           # PR-D1b: the exception, and its frames, pass the block
             self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
+            if fin.obj:
+                self.emit(f"tpa_exc_obj_release({fin.obj}); {fin.obj} = tpa_exc_take_obj();")
         self.emit(f"{fin.fin}:;")
         if fin.kp:
             self.emit(f"{fin.saved} = tpa_handled; if ({fin.pend} == {PEND_EXC}) {{ tpa_handled = {fin.kp}; }}")
@@ -4109,6 +4150,8 @@ class _Fn:
             self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
             self.depth += 1
             self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            if fin.obj:
+                self.emit(f"tpa_exc_set_obj({fin.obj}); tpa_exc_obj_release({fin.obj}); {fin.obj} = NULL;")
             if fin.kp:
                 self.emit(f"tpa_keep_put({fin.kp}); {fin.kp} = NULL;")
             self.emit(self.fail())
@@ -4239,7 +4282,23 @@ class _Fn:
         the cleanup points. The record holds the exit status as decimal text (argk 5) or, for `sys.exit("message")`, the
         message (argk 6); the entry turns it into the status (`tpa_exit_pending`)."""
         self.g.uses_str = True
-        if s.code is None:
+        if self.g.exit_text and s.code is None:
+            # tier S3e: the record keeps CPython's `str` of the instance (`''`, `'None'`, `'True'`, the code's exact decimal);
+            # the status is read from it when the program ends (`tpa_exit_status_of`)
+            self.emit(f'tpa_raise(TPA_SystemExit, "{s.text or ""}");')
+            self.emit("tpa_exc.argk = 5;")
+        elif self.g.exit_text and s.code.type is not Type.STR:
+            if s.text == "bool":
+                v = self.ev(s.code.operand if isinstance(s.code, ir.BoolToInt) else s.code)
+                self.emit(f'tpa_raise(TPA_SystemExit, ({v}) ? "True" : "False");')
+                self.emit("tpa_exc.argk = 5;")
+            elif self.rep(s.code) == TAGGED:
+                t = self.pstr(f"tpa_str_from_int({self.ev(s.code)}, @)")
+                self.emit(f"tpa_raise_str(TPA_SystemExit, {t});")
+                self.emit("tpa_exc.argk = 5;")
+            else:
+                self.emit(f"tpa_raise_exit_i64({self.ev(s.code)});")
+        elif s.code is None:
             self.emit('tpa_raise(TPA_SystemExit, "0");')
             self.emit("tpa_exc.argk = 5;")
         elif s.code.type is Type.STR:
@@ -4401,6 +4460,15 @@ class _Fn:
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
+        if s.unbind and s.target.startswith(HIDDEN_WITH):
+            # tier S3e: the hidden manager of a `with` is let go right after `__exit__` (CPython pops it from its stack);
+            # nothing is read from it later, so the place (a `finally`, a loop) needs no check; a value with no finalizer
+            # in it needs no release before the function's end, and its C is as it was
+            if self.g.del_class(self.target_class(s.target)):
+                self.assign_del(s)
+            elif self.dlist_name(s.target):
+                self.assign_del_list(s)
+            return
         if s.unbind:
             self.check_unbind(s)
             if self.found:
@@ -5870,6 +5938,17 @@ class _Fn:
                      "bool, None, list[float], list[int], compiled class and a tuple of ints, floats and bools)")
         for p in f.entry_globals:
             self.bad("aot/global", p.name, f"the module global `{p.name}` is read at entry, which has no AOT form")
+        if self.g.del_set:
+            # tier S3e: a manager (or `as` value) a `with` holds in a hidden local is emptied right after `__exit__`, where
+            # CPython pops it from its stack (the `del` aotwith.py writes); a hidden value with no such point is refused
+            dropped = {n.target for st in f.body for n, _ in rep_mod.walk_stmts(st) if isinstance(n, ir.Assign) and n.unbind}
+            held = [(name, c) for name, (c, _) in f.local_classes.items() if c in self.g.del_set]
+            held += [(name, c) for name, c in f.list_classes.items() if c in self.g.del_set]
+            for name, c in held:
+                if name.startswith(HIDDEN_WITH) and name not in dropped:
+                    self.bad("aot/with-del", c, f"the `as` value of class `{c}` (which has or holds an object with "
+                             "`__del__`) held for a target that is not a name would be released at the end of the function, "
+                             "not at its store as in CPython")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
@@ -6003,6 +6082,8 @@ class _Fn:
             releases.append(f"    free({n});")
         for n in self.pystr_slots:
             releases.append(f"    tpa_str_release({n});")
+        for n in self.excobj_slots:
+            releases.append(f"    tpa_exc_obj_release({n});")
         for n in self.strlist_slots:
             releases.append(f"    tpa_str_list_release({n});")
         for n in self.objlist_slots:
@@ -6079,7 +6160,8 @@ class _Fn:
         if not names:
             return []
         if f.name == MAIN:
-            if not self.main_globals_unbound([n for n, _ in names]):
+            # (a hidden `with` local is no global of CPython's: it is emptied right after `__exit__`)
+            if not self.main_globals_unbound([n for n, _ in names if not n.startswith(HIDDEN_WITH)]):
                 return []
             order = [n for n, _ in names]        # (at most one is bound where the entry can fail: the order is moot)
         else:

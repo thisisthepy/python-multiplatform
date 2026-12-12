@@ -7,6 +7,16 @@ pluginManagement {
     includeBuild("python-multiplatform-gradle-plugin")
 
     repositories {
+        // The fork's Compose Gradle plugins (1.13.0-rc01-ext.2) come from mavenLocal: Maven Central does not
+        // carry them, because the organization's monthly file limit stopped publishing until 2027-01-01
+        // (owner). CI puts them there with .github/actions/compose-plugins-local; locally, run
+        // publishToMavenLocal in compose-multiplatform-extended's gradle-plugins at the same commit (#349).
+        mavenLocal {
+            content {
+                includeGroupAndSubgroups("org.thisisthepy.compose")
+                includeGroupAndSubgroups("org.thisisthepy.kotlin")
+            }
+        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")

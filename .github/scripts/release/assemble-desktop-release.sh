@@ -17,6 +17,16 @@ repo="$out/maven-repo"
 rm -rf "$repo"
 mkdir -p "$repo"
 
+# The fork's Compose Gradle plugins are not on Maven Central (#349): settings.gradle.kts resolves them from
+# mavenLocal, which -Dmaven.repo.local turns into this directory. Copy them in from ~/.m2 for the build
+# (the compose-plugins-local action put them there) and take them out again before zipping.
+plugin_groups="compose kotlin"
+for g in $plugin_groups; do
+    if [ -d "$HOME/.m2/repository/org/thisisthepy/$g" ]; then
+        mkdir -p "$repo/org/thisisthepy" && cp -R "$HOME/.m2/repository/org/thisisthepy/$g" "$repo/org/thisisthepy/"
+    fi
+done
+
 # The desktop variant and the KMP root metadata of the library, the KSP processor, and the Gradle plugin
 # (an included build: its own invocation), all into one repository directory, never ~/.m2.
 ./gradlew --console=plain -Dmaven.repo.local="$repo" \
@@ -31,6 +41,7 @@ test -d "$repo/org/thisisthepy/python/multiplatform/bindings/org.thisisthepy.pyt
 if find "$repo" -path '*io/github/thisisthepy*' | grep -q .; then
     echo "error: an io.github.thisisthepy coordinate was published (#95)" >&2; exit 1
 fi
+for g in $plugin_groups; do rm -rf "${repo:?}/org/thisisthepy/$g"; done
 (cd "$out" && rm -f "python-multiplatform-maven-repo-$version.zip" && zip -qr "python-multiplatform-maven-repo-$version.zip" maven-repo)
 cp "$repo/org/thisisthepy/python-multiplatform-ksp/$version/python-multiplatform-ksp-$version-typedpython-gate.zip" "$out/"
 

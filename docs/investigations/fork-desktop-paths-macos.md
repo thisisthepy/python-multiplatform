@@ -19,6 +19,9 @@ The fork publishes its Compose libraries, window modules and Gradle plugins to M
   `graalvm-macos`, `graalvm-linux`, `native-macos`, `native-linux`.
 - **Gradle plugins (`1.11.1-ext.3`)**: `org.thisisthepy.compose` and
   `org.thisisthepy.kotlin.native.desktop` (`compose-gradle-plugin:1.11.1-ext.3` on Maven Central).
+- **From `1.13.0-rc01-ext.2` (#349, #355)**: libraries, window modules and both plugins move to that
+  version, Kotlin 2.4.20. Lifecycle, SavedState, NavigationEvent, WindowManager, annotation and
+  collection are no longer forked: they are the original `androidx.*` coordinates (Lifecycle 2.11.0).
 - **Path selection in the fork's plugin**: `compose.desktop.application { output.set(ApplicationOutput.NativeImage) }`
   (with `windowing.set(ApplicationWindowing.Awt)` or `AwtFree`, and `nativeImage { ... }` registering
   `packageNativeImage`, `runNativeImageAgent`, `checkNativeImageNoAwt` and `packageApplication`), or

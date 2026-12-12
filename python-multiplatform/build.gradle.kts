@@ -2922,7 +2922,10 @@ val verifyAarStdlib by tasks.registering {
 
 android {
     namespace = "python.multiplatform"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+    compileSdk {
+        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+    }
 
     // AGP's default ignoreAssetsPattern minus `<dir>_*`, which dropped every stdlib directory whose
     // name starts with `_` (`zipfile/_path`, `_pyrepl`, ...) from the AAR (#546; checked by
@@ -2931,18 +2934,28 @@ android {
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
 
-    sourceSets["main"].assets.srcDirs("src/androidMain/assets", "$androidBuildDir/assets")
+    // AGP 9's source sets are `com.android.build.api.dsl.AndroidSourceSet` only: the container this
+    // extension declares still says the removed `com.android.build.gradle.api.AndroidLibrarySourceSet`,
+    // and `sourceSets["main"]` fails with a ClassCastException while configuring. Read untyped (#349).
+    fun androidSourceSet(name: String) =
+        (sourceSets as NamedDomainObjectContainer<*>).getByName(name) as com.android.build.api.dsl.AndroidSourceSet
+
+    androidSourceSet("main").assets.srcDirs("src/androidMain/assets", "$androidBuildDir/assets")
     // KMP androidMain resources do not reach the AAR's classes.jar; AGP's main resources do.
-    sourceSets["main"].resources.srcDir(generateAndroidPythonProperties)
+    // The directory itself, not the task's provider: AGP 9 refuses a Provider in the source set API,
+    // and the dependency on the task is declared below in any case.
+    androidSourceSet("main").resources.srcDir(
+        layout.buildDirectory.dir("generated/python-properties/generateAndroidPythonProperties").get().asFile,
+    )
     // AGP's legacy source-set API resolves that provider to files and drops the task dependency
     // (issue #72: `processReleaseJavaRes` read the output with no declared dependency), so it is
     // declared on every AGP java-resources task explicitly.
     tasks.matching { Regex("""process\w*JavaRes""").matches(it.name) }
         .configureEach { dependsOn(generateAndroidPythonProperties) }
-    sourceSets["androidTest"].assets.srcDirs("$androidBuildDir/assets")
-    sourceSets["debug"].jniLibs.srcDirs("src/androidMain/jniLibs",
+    androidSourceSet("androidTest").assets.srcDirs("$androidBuildDir/assets")
+    androidSourceSet("debug").jniLibs.srcDirs("src/androidMain/jniLibs",
         "$androidBuildDir/jniLibs", "$androidBuildDir/debug/jniLibs")
-    sourceSets["release"].jniLibs.srcDirs("src/androidMain/jniLibs",
+    androidSourceSet("release").jniLibs.srcDirs("src/androidMain/jniLibs",
         "$androidBuildDir/jniLibs", "$androidBuildDir/release/jniLibs")
 
     defaultConfig {

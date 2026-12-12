@@ -26,9 +26,11 @@ kotlin {
         // Skiko's linuxX64 klib uses Fontconfig but declares no linker option for it (its own native
         // samples add these), so a test binary missed every Fc* symbol (batch run 44973431716). The
         // host's libfontconfig is newer than Kotlin/Native's sysroot glibc, so its own undefined
-        // versioned references are left to the dynamic loader.
+        // versioned references are left to the dynamic loader. Skiko 1.13's Skia also brings its GLX
+        // interface (`GrGLMakeGLXInterface`: glXGetCurrentContext, glXGetProcAddress), hence libGL
+        // (batch run 48929968051).
         binaries.all {
-            linkerOpts("-L/usr/lib/x86_64-linux-gnu", "-l:libfontconfig.so.1", "--allow-shlib-undefined")
+            linkerOpts("-L/usr/lib/x86_64-linux-gnu", "-l:libfontconfig.so.1", "-l:libGL.so.1", "--allow-shlib-undefined")
         }
     }
     mingwX64 {
