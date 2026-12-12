@@ -1,6 +1,6 @@
 [versions]
-agp = "8.10.1"
-android-compileSdk = "36"
+agp = "9.2.0"
+android-compileSdk = "37"
 android-minSdk = "24"
 android-targetSdk = "34"
 androidx-activityCompose = "1.12.4"

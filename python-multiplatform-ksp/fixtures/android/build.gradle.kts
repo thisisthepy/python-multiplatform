@@ -64,7 +64,10 @@ kotlin {
 
 android {
     namespace = "fixture.android"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+    compileSdk {
+        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         minSdk = libs.versions.android.minSdk.get().toInt()

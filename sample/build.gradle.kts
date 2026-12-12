@@ -111,8 +111,18 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(compose.ui)
-            implementation(compose.components.resources)
-            implementation(compose.components.uiToolingPreview)
+            // JetBrains' `components-*` modules (not published under `org.thisisthepy.compose`) name
+            // JetBrains' Compose modules, a second Compose next to the fork's: on Android the manifest
+            // merger stops on the namespaces the two share. Left out by hand, because the plugin at
+            // 1.13.0-rc01-ext.2 does not replace them yet (compose-multiplatform-extended#78 does).
+            for (components in listOf(compose.components.resources, compose.components.uiToolingPreview)) {
+                implementation(components) {
+                    exclude(group = "org.jetbrains.compose.runtime")
+                    exclude(group = "org.jetbrains.compose.foundation")
+                    exclude(group = "org.jetbrains.compose.animation")
+                    exclude(group = "org.jetbrains.compose.ui")
+                }
+            }
             implementation(libs.androidx.lifecycle.viewmodel)
             implementation(libs.androidx.lifecycle.runtime.compose)
         }
@@ -264,7 +274,10 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpack>().c
 
 android {
     namespace = "io.github.thisisthepy.python.multiplatform.demo"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+    compileSdk {
+        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "io.github.thisisthepy.python.multiplatform.demo"
