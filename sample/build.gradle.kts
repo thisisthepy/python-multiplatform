@@ -10,7 +10,7 @@ import org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpackConfig
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.application)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
     alias(libs.plugins.jetpack.compose)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.graalvm.native)
@@ -60,7 +60,20 @@ kotlin {
         binaries.executable()
     }
 
-    androidTarget {
+    // The Android half of the demo as a library: AGP 9 does not apply `com.android.application`
+    // beside the Kotlin Multiplatform plugin, so the application itself is `:sample:androidApp` (#631).
+    android {
+        namespace = "org.thisisthepy.python.multiplatform.demo"
+        // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+        }
+        minSdk = libs.versions.android.minSdk.get().toInt()
+        // Compose resources reach the application through this library's Android resources.
+        androidResources {
+            enable = true
+        }
+
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -272,46 +285,11 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpack>().c
     }
 }
 
-android {
-    namespace = "io.github.thisisthepy.python.multiplatform.demo"
-    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
-    compileSdk {
-        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
-    }
-
-    defaultConfig {
-        applicationId = "io.github.thisisthepy.python.multiplatform.demo"
-        minSdk = libs.versions.android.minSdk.get().toInt()
-        targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0"
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-        }
-    }
-    packaging {
-        resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        }
-    }
-    buildTypes {
-        getByName("release") {
-            isMinifyEnabled = false
-        }
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
-dependencies {
-    debugImplementation(compose.uiTooling)
-}
-
 pythonBindings {
-    // `role` is not stated: `com.android.application` is applied, so the plugin infers `app` and
-    // this module aggregates. That inference is half the reason the plugin exists.
+    // Stated since #631: the inference reads `com.android.application`, which is applied by
+    // `:sample:androidApp` now. This module still aggregates, and the application takes the
+    // generated table from it as a dependency.
+    role.set("app")
 
     // In-repo consumer: the processor is a project here rather than published coordinates.
     processor.set(projects.pythonMultiplatformKsp)
