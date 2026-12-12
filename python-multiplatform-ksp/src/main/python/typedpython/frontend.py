@@ -1382,7 +1382,13 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
 _THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
                    "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
                    "LockType": "_tp_Lock", "_thread.LockType": "_tp_Lock",      # (the spelling before Python 3.13)
-                   "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
+                   "Event": "_tp_Event", "threading.Event": "_tp_Event",      # (tier T1c: Event)
+                   # tier T1e: how the type checker spells the other primitives
+                   "RLock": "_tp_RLock", "threading.RLock": "_tp_RLock", "_thread.RLock": "_tp_RLock",
+                   "Condition": "_tp_Condition", "threading.Condition": "_tp_Condition",
+                   "Semaphore": "_tp_Semaphore", "threading.Semaphore": "_tp_Semaphore",
+                   "BoundedSemaphore": "_tp_BoundedSemaphore", "threading.BoundedSemaphore": "_tp_BoundedSemaphore",
+                   "Barrier": "_tp_Barrier", "threading.Barrier": "_tp_Barrier"}
 
 
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:

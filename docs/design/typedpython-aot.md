@@ -2168,6 +2168,207 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     (stress), `test_list_of_optional_str_field` and the float tuple order tests (s2a), `test_list_of_sets_local_and_field`
     and its refusals (s2b), `test_list_of_bytes_field_and_item_store` (s2c); each red first.
 
+#### 4.4.3 Design for PR-T1e: RLock, Condition, Semaphore, BoundedSemaphore, Barrier
+
+Design for T1e (agent proposal, written 2026-12-11; **not owner-confirmed**, leader review pending). T1 decision 2 (section
+4.4.1) asked which synchronisation primitives beyond `Lock`, `Event` and (T1d) `queue` are in 1.0. T1e adds the five that
+are left in `threading` and that a program with threads reaches for next. Facts below were measured on CPython 3.15.2
+free-threaded (the release the CI runs) and checked against 3.15.0rc1t (macOS arm64); where the two differ the text says so.
+
+**CPython facts the output must match.**
+
+- *Types and names.* `RLock` is `_thread.RLock`; `Condition`, `Semaphore`, `BoundedSemaphore` and `Barrier` are classes of
+  `threading`, written in Python. `threading.BrokenBarrierError` derives from `RuntimeError`; an uncaught one prints the
+  final line `threading.BrokenBarrierError` (its `str` is empty), and `type(e).__name__` is `BrokenBarrierError`.
+- *RLock.* `acquire(blocking=True, timeout=-1)` is `Lock.acquire` with the owner's re-entry: the same thread acquires again
+  without waiting and must release once for each acquire. The conversions and their errors are those of `Lock.acquire`
+  (T1d): `ValueError("can't specify a timeout for a non-blocking call")`, `ValueError('timeout value must be a
+  non-negative number')` for a negative timeout other than -1, `ValueError('Invalid value NaN (not a number)')`,
+  `OverflowError('timestamp out of range for C PyTime_t')`, and `acquire(timeout=None)` is a `TypeError`. `release()` of a
+  lock that is free, or held by another thread, is `RuntimeError('cannot release un-acquired lock')` (a plain `Lock`
+  says `release unlocked lock` and may be released by any thread). `locked()` is True while any thread holds it.
+- *Condition(lock=None).* With no lock it makes an `RLock`; the lock given must be a `Lock` or an `RLock`. Its `acquire`,
+  `release` and `locked` are the lock's, and `with cond:` is `with lock:` (the `as` target is True).
+  - `wait(timeout=None)` first checks the lock is owned: for an RLock, by the calling thread; for a Lock, by anybody
+    (`_is_owned` tries `acquire(False)`). Else `RuntimeError('cannot wait on un-acquired lock')`. `notify` and `notify_all`
+    say `cannot notify on un-acquired lock`. `wait_for` calls its predicate first, so it raises the `wait` error only when
+    the predicate is false.
+  - `wait` releases the lock completely (an RLock at any recursion depth) and takes it back with the depth restored,
+    also when it raises. It returns True when it was notified, False on a timeout. A timeout <= 0 does not block and
+    gives False; a NaN is `ValueError('Invalid value NaN (not a number)')` and +inf or 1e300 is `OverflowError('timestamp
+    out of range for C PyTime_t')` (**3.15.2**: 3.15.0rc1 gives False for NaN and, in the loops below, spins), after the
+    lock was released and taken again.
+  - `notify(n=1)` wakes at most n waiters in the order they began to wait and is a no-op for n <= 0 or no waiter;
+    `notify_all()` wakes all. A notified waiter is not guaranteed to run before another thread takes the lock.
+  - `wait_for(predicate, timeout=None)` is the loop `result = predicate(); while not result: (timeout: endtime on the first
+    pass, waittime = endtime - monotonic() later, break when <= 0); wait(waittime); result = predicate()` and returns the
+    last result.
+- *Semaphore(value=1) and BoundedSemaphore(value=1).* A negative value is `ValueError('semaphore initial value must be >=
+  0')`. `acquire(blocking=True, timeout=None)`: `blocking=False` with a timeout (even 0) is `ValueError("can't specify
+  timeout for non-blocking acquire")`; it returns True after taking one unit, False when the value is 0 and it is not
+  blocking or the timeout has passed. A negative timeout is a timeout of 0. The waits are `Condition.wait`'s, so NaN and
+  huge timeouts raise as above, only when it would wait. `release(n=1)`: n < 1 is `ValueError('n must be one or more')`;
+  it adds n and wakes n waiters. `BoundedSemaphore.release` of more than the initial value is `ValueError('Semaphore
+  released too many times')` (checked before the value is changed, after the n check). `with sem:` acquires and releases
+  (the `as` target is True). No `Semaphore` has a maximum other than the bounded one.
+- *Barrier(parties, action=None, timeout=None).* `parties < 1` is `ValueError('parties must be >= 1')`. `wait(timeout=None)`
+  (None: the barrier's timeout) returns the arrival index 0..parties-1 (the thread that trips the barrier gets
+  parties-1); the thread that trips it first runs `action()` while holding the barrier's lock; an exception of the action
+  breaks the barrier and propagates from that thread's `wait`. A timeout (<= 0 included, also the barrier's own) breaks
+  the barrier and raises `BrokenBarrierError` in the waiter; every other waiter of that generation gets
+  `BrokenBarrierError` too, and so does every later `wait` until `reset()`. `abort()` breaks it; `reset()` makes waiting
+  threads raise and returns it to the initial state. `parties`, `n_waiting` (0 unless filling) and `broken` are read
+  without a lock. A NaN is the `ValueError` above (the barrier is not broken by it).
+
+**Accepted subset.**
+
+1. `import threading` with `threading.RLock`, `Condition`, `Semaphore`, `BoundedSemaphore`, `Barrier`,
+   `BrokenBarrierError`, and the same names from `from threading import ...`, also as annotations (`threading.RLock`,
+   `threading.Condition`, ...).
+2. Constructors: `RLock()`; `Condition()` and `Condition(lock)`, where `lock` is an expression of known class `Lock` or
+   `RLock` (a name, parameter, field or call whose annotation or constructor says it; the class is read the way T1d reads a
+   queue's); `Semaphore()`, `Semaphore(v)`, `BoundedSemaphore(...)` with an `int` `v`; `Barrier(parties)`,
+   `Barrier(parties, action, timeout)` and keywords, with `action` the name of a module-level function of no parameters and
+   `timeout` a number or None. Each is a value like a `Lock`: a local, a parameter, a field, a list element, a module slot, a
+   `Thread` argument.
+3. Methods:
+   - RLock: `acquire()`, `acquire(blocking)`, `acquire(blocking, timeout)` and keywords (as `Lock`), `release()`, `locked()`,
+     `with`.
+   - Condition: `acquire`/`release`/`locked`/`with` as its lock; `wait()`, `wait(timeout)`; `wait_for(pred)`,
+     `wait_for(pred, timeout)` where `pred` is the name of a module-level function of no parameters returning a bool (it
+     reads module slots, T1b); `notify()`, `notify(n)`, `notify_all()`.
+   - Semaphore, BoundedSemaphore: `acquire()`, `acquire(blocking)`, `acquire(blocking, timeout)` with a `float`, `int` or
+     None timeout and keywords; `release()`, `release(n)`; `with`.
+   - Barrier: `wait()`, `wait(timeout)`; `abort()`; `reset()`; `parties`, `n_waiting`, `broken`.
+4. `except threading.BrokenBarrierError`, the bare name, and `except RuntimeError` (it is one); `except Exception`.
+
+**How it is built.**
+
+- *RLock* shares `tpa_lock` (tp_aot_thread.h) with `Lock`: the block gains `owner` (a per-thread address, the thread-local
+  `tpa_tid`) and `count`, used only when it was made recursive. `_tp_RLock` is a compiled native class like `_tp_Lock`;
+  the acquire path is the T1d one with the predicate "free, or owned by me".
+- *Condition* is a native class over `tpa_cond`: a mutex, a FIFO list of waiter records (each its own condition variable,
+  on the waiter's stack), and a counted reference to the lock's `tpa_lock` (the block is reference-counted, so a
+  `Condition(lock)` keeps it alive without the compiled object). `wait` appends its record, releases the lock completely
+  (saving the depth), waits for its record to be notified or the deadline (T1d's monotonic deadline), takes itself off the
+  list if it timed out, and takes the lock back with the depth restored, also on an error. `notify(n)` marks and signals
+  the first n records. The timeout conversion and its errors are `Condition.wait`'s of 3.15.2 (`tpa_timeout_ns`,
+  `tpa_timeout_max_ok`).
+  - `wait_for(pred, t)` is desugared to a generated module function that holds the CPython loop and calls `pred`; the
+    module slots `pred` reads travel as its extra parameters, exactly as T1b does for a thread target.
+- *Semaphore, BoundedSemaphore, Barrier* are compiled prelude classes over `tpa_qmon`, as the queue classes are, whose
+  methods follow threading.py line by line. A wait is `tpa_qmon_wait_s` (the same conversions as `Condition.wait`); a
+  `release(n)` signals n times (the waiters re-check their predicate). `BrokenBarrierError` is a prelude exception class of S3d
+  with the qualified name `threading.BrokenBarrierError` and the base `RuntimeError`. A Barrier's `action` is held as the
+  number of the function in a generated dispatcher method (a program has no function values).
+- *Sharing and escape.* A new kind of site, `Sync`, stands for all five: shared by every thread that holds it (R3), a Thread
+  argument or element like a `Lock`. Their own state is guarded by their own mutex, not by stripe locks.
+- *Lock rules.* No container lock is held across a wait of these classes; a Barrier's action runs with the barrier's mutex
+  held (as CPython holds the condition lock), the order being the barrier's mutex, then a container lock if the action
+  uses one, as a queue's monitor and its list. The T1c lint scans the new runtime functions.
+
+**Refusals.**
+
+- `aot/thread-api`:
+  - A subclass of one of the five, `notifyAll`, `Condition.wait_for` with anything but a module-level function name
+    (a lambda makes a closure, which the AOT mode does not have), `Condition(x)` where `x` is not known to be a `Lock`
+    or `RLock`, `acquire(timeout=None)` of an RLock.
+  - The internals `_lock`, `_cond`, `_value`, `_waiters`, `_is_owned`, `_release_save`, `_acquire_restore`, `_state`,
+    `_count`, `_parties`, `_initial_value`.
+  - A Barrier `action` that is not the name of a module-level function of no parameters, or that reads a module slot (a
+    method cannot take a slot as a parameter).
+- `aot/thread-args`: the wrong number of arguments of a constructor or a method.
+- `aot/library-thread`, `aot/thread-platform`: as every other threads class.
+- Everything T1a to T1d refuses stays refused.
+
+**Tests.**
+
+- `test_aot_tier_t1e.py`: differential (`threaded_diff`) for each primitive: errors and messages, re-entry and depth of an
+  RLock across `wait`, producer/consumer on a Condition with `wait`, `wait_for`, `notify(n)`, `notify_all`, semaphores as
+  a bounded pool and as a gate, a Barrier with and without an action, abort, reset, a timeout breaking the barrier, every
+  uncaught line, the refusals, and the lint of the new runtime functions. Timeouts and NaN behaviour by outcome predicates
+  checked against 3.15.2 (NaN tests skipped on a CPython without the 3.15.2 check, as T1d).
+- `test_aot_threads_stress_t1e.py`: outcome-set predicates for a counter under an RLock with re-entry, a Condition-based
+  bounded buffer, a semaphore pool never above its size, a barrier over many generations, and a `notify_all` storm. It runs
+  plain, with `TP_SANITIZE=1` and `TP_SANITIZE=thread`, as T1d's does.
+- MinGW compiles the new runtime (`test_threaded_c_compiles_for_windows_with_mingw`).
+
+**Decisions this step needs (agent proposal).**
+
+1. Are the five classes in 1.0? Proposed yes: they need one native block (`tpa_lock` extended), one new native object
+   (`tpa_cond`) and prelude classes over the existing monitor.
+2. A `wait_for` predicate is the name of a module-level function (no lambda: the AOT mode has no closures). Proposed yes.
+3. A Barrier `action` the same, and it may not read a module slot. Proposed yes; lifting needs slots for methods.
+4. Wake order of several waiters: FIFO for `Condition` as CPython; none promised for the rest. Proposed yes.
+5. One PR (T1e) on top of S3e and T1d.
+
+- **T1e as built (agent proposal, not owner-confirmed; `test_aot_tier_t1e.py`, `test_aot_threads_stress_t1e.py`).** What
+  landed, and where it differs from the design above. (The stress file is named after the existing ones, `threads_stress`,
+  not `tier_stress`.)
+  - *Lock block*: `tpa_lock` is now counted (`rc`) and holds `rec`, `owner` and `count`; `_tp_RLock` is a native class with
+    the Lock's methods over the same block (`tpa_lock_new(1)`), `release` of a block that is free or owned by another thread
+    says `cannot release un-acquired lock` for an RLock and `release unlocked lock` for a Lock (`tpa_lock_release_raise`).
+    The owner is the address of a thread-local byte (`tpa_tid`). `locked()` is True while any thread holds it, as CPython's.
+  - *Condition*: `tpa_cond` (mutex, FIFO of stack-allocated waiter records with their own condition variables, a counted
+    reference to the lock block). `Condition()` makes its own RLock block; `Condition(lock)` (and `lock=`, `None`) binds the
+    block of a Lock or an RLock whose class the desugar reads off the annotations (`_tp_cond_new`, `_tp_cond_lock`,
+    `_tp_cond_rlock` of the prelude; the native class has one body for both). Its `acquire`, `release`, `locked` and `with`
+    are the lock's. `wait` follows threading.py, including the NaN, +inf and 1e300 errors only after the lock was released and
+    taken back. `notify(n)` and `notify_all` check ownership first (`cannot notify on un-acquired lock`).
+  - *wait_for*: a generated module function per (predicate, timed) holds the loop and calls the predicate inline; the module
+    slots the predicate reads are its extra parameters and the call site passes them (`slots()` counts a `wait_for(pred)` as a
+    call of `pred`, so the caller gets the slot parameters too). The predicate is a module-level function of no parameters that
+    returns `bool` (annotated), else `aot/thread-api`; a lambda is refused (with `aot/expression`, as everywhere).
+  - *Semaphore, BoundedSemaphore, Barrier*: compiled prelude classes over `tpa_qmon` as designed (`Semaphore` and
+    `BoundedSemaphore` are two classes, not a subclass). `release(n)` signals n times, or broadcasts for n > 64
+    (`tpa_qmon_notify_n`). `BrokenBarrierError` is `_tp_BrokenBarrierError(RuntimeError)` with the qualified name
+    `threading.BrokenBarrierError`; `Barrier._release` has CPython's bare `except:` (it is also taken for `SystemExit`), which
+    the compiler accepts only for the generated handler of a `with` and for this one (`tp_with_all`). The `action` is a
+    number held in the barrier and a generated dispatcher method calls the function.
+  - *Receivers*: the class of the receiver of `acquire(...)`, `release(n)`, `wait(...)`, `notify(n)` is read off the
+    annotations as T1d reads a queue's. This step extends that reading to `p = C(...)` for a class of the program, a function
+    annotated `-> C`, and `sem = p.sem` through a field. A semaphore's arguments mean something else than a lock's
+    (`timeout=None` is allowed, a negative timeout is 0), so in a program that has a semaphore a receiver of unknown class is
+    `aot/thread-api` (a list element `ss[0].acquire(False)` is one); without a semaphore, a receiver of unknown class is
+    treated as a lock as before.
+  - *Differences from CPython that no program can see*: a `Condition.wait` takes itself off the waiter list before it takes
+    the lock back (CPython after), so a `notify` that races a timeout is not lost to a waiter that is about to return False;
+    a notified waiter always returns True. `Condition.wait` returns whether it was notified, as CPython.
+  - *Barrier reads*: `n_waiting` and `broken` take the barrier's mutex (CPython reads them without a lock). The action runs
+    with the mutex held, as CPython runs it holding the condition's lock, so a read of either that the action can reach (a
+    function it calls, a method of a class it calls) would wait for ever here and answer there: `aot/thread-api` (checked by
+    name over the calls of the program). A store to `parties`, `n_waiting` or `broken` is `aot/thread-api` (CPython:
+    AttributeError). An `action` that reads a module slot is `aot/thread-args` (a method cannot take a slot).
+  - *Refusals added*: `notifyAll` (it warns), the internals of the five (`_lock`, `_cond`, `_value`, `_waiters`, `_is_owned`,
+    `_release_save`, `_acquire_restore`, `_state`, `_count`, `_parties`, `_initial_value`, `_action`, `_timeout`, ...) unless a
+    class of the program defines the name, a `Condition(x)` of an `x` whose class is not known, `wait_for` of anything but a
+    `-> bool` module function, `acquire(timeout=None)` of an RLock, a `Barrier` action that is not a no-parameter module
+    function.
+  - *Found on the way*: an unannotated local bound to a prelude class in a prelude function (`c = _tp_Condition()`) left the
+    front end unable to type the sibling locals of every function that also used a Lock (`x = lk.acquire()` became `obj`,
+    `aot/type`): the prelude functions annotate their local (`test_condition_unowned_errors_and_timeouts`, red first).
+  - *NaN*: as T1d, CPython 3.15.0rc1 spins on a NaN timeout of a `Condition` wait (a Semaphore, Condition or Barrier test with
+    it would not return), 3.15.2 raises `ValueError`; the NaN tests carry `needs_nan_check` (skipped before 3.15.2).
+  - *Tests*: `test_aot_tier_t1e.py` (34 tests: 30 on 3.15.0rc1t with the four NaN tests skipped, 34 on 3.15.2t; the errors,
+    messages and uncaught lines of each primitive differential against CPython, RLock depth across `wait`, `wait_for` of a
+    module function over a module slot, `notify(n)`, a barrier with and without an action, its timeout, abort and reset,
+    the primitives as fields, list elements and slots, the refusals, the MinGW compile, the lint of the new runtime
+    functions, and a program naming none of the five generating none of their C) and `test_aot_threads_stress_t1e.py` (six
+    invariant programs: RLock re-entry, a Condition buffer, timed waits racing notifies, a semaphore pool, 400 barrier
+    generations, a `notify_all` storm; plain, `TP_SANITIZE=1` and `TP_SANITIZE=thread` all pass). The T1a refusal list moved
+    its `RLock` and `Condition` rows to `Timer` and `local`.
+  - *Not done*: `Condition.wait_for` of a lambda or of a function with parameters, `Timer`, `local`, `current_thread`,
+    `get_ident`, `Semaphore` subclasses; `repr` of the five.
+
+**Open decisions for the leader (T1e).**
+
+1. A `wait_for` predicate and a Barrier `action` are module-level functions (no lambda: the AOT mode has no closures). An
+   `action` cannot read a module slot, because it is called from a method. Lifting that means passing the slots to the
+   Barrier's constructor and keeping them in it: not done, proposed later if a program needs it.
+2. In a program with a semaphore, an `acquire(...)` or `release(n)` on a receiver of unknown class is refused (the same text
+   means two things). The alternative is to give every receiver a class from Pyrefly's inference, as S3e does for `with`.
+3. `n_waiting` and `broken` take the mutex (above). A lock-free read would need atomic fields in the barrier.
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes
