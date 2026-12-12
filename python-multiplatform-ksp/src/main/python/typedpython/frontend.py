@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -469,10 +469,12 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
+        aotwith.finish(tree)                    # tier S3e: the class tests of `__exit__`
         aot_exceptions(tree)
         for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
             if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
@@ -1380,7 +1382,13 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
 _THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
                    "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
                    "LockType": "_tp_Lock", "_thread.LockType": "_tp_Lock",      # (the spelling before Python 3.13)
-                   "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
+                   "Event": "_tp_Event", "threading.Event": "_tp_Event",      # (tier T1c: Event)
+                   # tier T1e: how the type checker spells the other primitives
+                   "RLock": "_tp_RLock", "threading.RLock": "_tp_RLock", "_thread.RLock": "_tp_RLock",
+                   "Condition": "_tp_Condition", "threading.Condition": "_tp_Condition",
+                   "Semaphore": "_tp_Semaphore", "threading.Semaphore": "_tp_Semaphore",
+                   "BoundedSemaphore": "_tp_BoundedSemaphore", "threading.BoundedSemaphore": "_tp_BoundedSemaphore",
+                   "Barrier": "_tp_Barrier", "threading.Barrier": "_tp_Barrier"}
 
 
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:
@@ -6177,21 +6185,25 @@ class _Lowerer:
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
         return self.aot_exit(node.args, node.lineno)
 
-    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
-        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int, raised: bool = False) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`. Tier S3e: `text` is CPython's `str` of the instance where it
+        differs from the status's decimal (`sys.exit()` and `sys.exit(None)` are `SystemExit()`, `''`; `raise
+        SystemExit(None)` keeps the None, `'None'`; a bool is `'True'` / `'False'`), read by an `__exit__`."""
         if not args:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "")]
         if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
         arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "None" if raised else "")]
         val = self.value(arg)
-        if val.type == Type.BOOL:
+        boolean = val.type == Type.BOOL
+        if boolean:
             val = ir.BoolToInt(Type.I64, val)
         if val.type not in (Type.I64, Type.STR):
             raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
-        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+        # (tier S3a: a str is written to standard error, status 1)
+        return self.take() + [ir.SysExit(val, "bool" if boolean else None)]
 
     def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
         """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
@@ -6221,7 +6233,7 @@ class _Lowerer:
                 raise Skip(line, "`raise` of an exception the handler does not hold (aot/exc-use)")
             return [ir.Reraise(*held)]
         if form.cls == "SystemExit":
-            return self.aot_exit(form.args, line)
+            return self.aot_exit(form.args, line, raised=True)
         arg = form.args[0] if form.args else None
         val = None
         raw = False

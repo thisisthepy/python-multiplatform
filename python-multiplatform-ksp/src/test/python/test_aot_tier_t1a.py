@@ -772,9 +772,10 @@ def test_lock_only_program_does_not_define_threads(tmp_path: Path):
 # --- refusals --------------------------------------------------------------------------------------------------------
 
 THREAD_API = [
-    ("rlock", "def main() -> None:\n    lk = threading.RLock()\n"),
+    # (tier T1e accepts RLock, Condition, Semaphore, BoundedSemaphore and Barrier; test_aot_tier_t1e.py)
+    ("timer", "def main() -> None:\n    lk = threading.Timer(1.0, print)\n"),
     ("current_thread", "def main() -> None:\n    t = threading.current_thread()\n"),
-    ("from_condition", "def main() -> None:\n    pass\n", "from threading import Condition\n"),
+    ("from_local", "def main() -> None:\n    pass\n", "from threading import local\n"),
     ("enumerate", "def main() -> None:\n    print(threading.enumerate())\n"),
     ("subclass", "class W(threading.Thread):\n    pass\n\n\ndef main() -> None:\n    pass\n"),
     ("daemon_store", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n"
