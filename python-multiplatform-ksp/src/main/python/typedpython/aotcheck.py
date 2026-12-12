@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, comprehensions, frontend, ir, resume, verify
+from typedpython import aotexc, aotwith, comprehensions, frontend, ir, resume, verify
 
 PROVIDED_MODULES = frozenset({"math", "sys", "time"})
 _UNPLACED = ("a {} comprehension is compiled as the value of an assignment to a name or of a `return` (tier S2c); "
@@ -334,7 +334,11 @@ class _Pass(ast.NodeVisitor):
         self.findings: list[Finding] = []
         assert module.tree is not None
         # tier S3d: user exception classes become plain classes (`aotexc.desugar`); the refusals are reported by `run`
+        # tier S3e: `with` on a context manager class of the program (`aotwith.desugar`, before S3d as in the build)
+        self.with_refusals = aotwith.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
         self.exc_refusals = aotexc.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
+        if isinstance(module.tree, ast.Module):
+            aotwith.finish(module.tree)
         self.bound = _module_bound(module.tree)
         self.finalizers = finalizer_classes(module.tree.body) if isinstance(module.tree, ast.Module) else set()
         self.func: str | None = None
@@ -388,7 +392,7 @@ class _Pass(ast.NodeVisitor):
     def run(self) -> list[Finding]:
         tree = self.m.tree
         assert tree is not None
-        for line, rule, name, message in self.exc_refusals:
+        for line, rule, name, message in [*self.with_refusals, *self.exc_refusals]:
             self.findings.append(Finding(self.m.rel, line, "error", None, rule, name, message, None))
         for s in tree.body:
             self.module_statement(s)
@@ -537,7 +541,8 @@ class _Pass(ast.NodeVisitor):
         self.error("aot/closure", "nonlocal", node, "`nonlocal` needs a closure, which is outside the AOT subset")
 
     def visit_With(self, node: ast.With) -> None:
-        self.error("aot/with", "with", node, "`with` runs a context manager's methods, which is outside the AOT subset")
+        self.error("aot/with", "with", node, "`with` takes an instance of a context manager class of the program whose class "
+                   "is known from the program text (tier S3e); this context expression is not one")
         self.generic_visit(node)
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:

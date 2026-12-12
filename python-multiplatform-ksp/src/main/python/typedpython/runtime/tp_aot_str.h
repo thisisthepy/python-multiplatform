@@ -1066,6 +1066,27 @@ static TPA_UNUSED int tpa_raise_obj(int kind, void *obj)
     return -1;
 }
 
+/* The exit status of a SystemExit record of argk 5: its text is the decimal of the status, or (tier S3e) CPython's `str`
+ * of the code: `''` / `'None'` / `'False'` 0, `'True'` 1, an int the low 32 bits of its value, past 64 bits -1 (CPython's
+ * PyLong_AsLong overflow). */
+static TPA_UNUSED int tpa_exit_status_of(const char *m)
+{
+    long long v;
+    char *end = NULL;
+    if (strcmp(m, "True") == 0) {
+        return 1;
+    }
+    if (m[0] == '\0' || strcmp(m, "None") == 0 || strcmp(m, "False") == 0) {
+        return 0;
+    }
+    errno = 0;
+    v = strtoll(m, &end, 10);
+    if (errno == ERANGE) {
+        return -1;
+    }
+    return (int)(uint32_t)(uint64_t)v;
+}
+
 #if !defined(TPA_LIBRARY)
 /* `sys.exit("message")` (and `raise SystemExit("message")`): the text and a newline to standard error, status 1. */
 static TPA_UNUSED void tpa_exit_str(tpa_str *s)
@@ -1087,6 +1108,16 @@ static TPA_UNUSED int tpa_raise_exit(int status)
     return -1;
 }
 
+/* Tier S3e: `sys.exit(n)` whose record keeps CPython's `str` of the code, the exact decimal (an `__exit__` reads it). */
+static TPA_UNUSED int tpa_raise_exit_i64(int64_t code)
+{
+    char b[24];
+    snprintf(b, sizeof b, "%lld", (long long)code);
+    tpa_raise(TPA_SystemExit, b);
+    tpa_exc.argk = 5;
+    return -1;
+}
+
 static TPA_UNUSED void tpa_exit_pending(void)
 {
     int status;
@@ -1096,7 +1127,7 @@ static TPA_UNUSED void tpa_exit_pending(void)
         status = 1;
     }
     else {
-        status = atoi(tpa_exc.msg);
+        status = tpa_exit_status_of(tpa_exc.msg);
     }
     {                                   /* PR-D1b: the frames SystemExit kept are released (their `__del__` runs) first */
         tpa_keep *k = tpa_exc.keep;
@@ -3235,7 +3266,7 @@ static TPA_UNUSED int tpa_exc_repr(int64_t cls, int64_t argk, tpa_str *text, tpa
     if (tpa_str_from_ascii("(", 1, &lp) || tpa_str_from_ascii(")", 1, &rp)) {
         goto done;
     }
-    if (argk == 1) {
+    if (argk == 1 || argk == 6) {        /* (6: `SystemExit('message')`, tier S3e) */
         if (tpa_str_repr(text, &arg)) {
             goto done;
         }

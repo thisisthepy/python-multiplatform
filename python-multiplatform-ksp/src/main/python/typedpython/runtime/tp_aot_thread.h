@@ -873,7 +873,7 @@ static TPA_UNUSED int tpa_thread_exit_status(void)
         status = 1;
     }
     else {
-        status = atoi(tpa_exc.msg);
+        status = tpa_exit_status_of(tpa_exc.msg);
     }
     tpa_exc_clear();
     return status;

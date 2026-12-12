@@ -763,7 +763,7 @@ Design for PR-S3 (agent proposal, written 2026-12-05; **not owner-confirmed**, l
   `with_traceback`, `add_note` / `__notes__`, `e.__class__` assignment, `sys.exc_info`, `traceback`, `warnings`.
 - `with`: refused (`aot/with`, as the other statements of section 4.3). There are no context managers in the provided
   library, and a user one needs `__enter__` / `__exit__` plus the suppression rule; a later step may add them on top
-  of this design.
+  of this design (it did: PR-S3e, section 4.3.4).
 - Refused because the program could observe what AOT does not do (principle 1): a bare `except:` and `except
   BaseException` (they also catch `KeyboardInterrupt`, which AOT never raises, D4 and section 7: `aot/exc-base`),
   `except RecursionError` (recursion runs to the C stack limit, D4: `aot/exc-recursion`), `except SystemExit` (v1,
@@ -1096,6 +1096,229 @@ under ASan on every program; the failure-injection run above.
 8. `RecursionError`: proposed refused as an `except` target (D4(4)); an uncaught deep recursion stays a crash.
 9. Order of the 1.0 work: S3a to S3d before `__del__` and T1 (leader's order), and whether the library boundary needs
    `SystemExit` support at all (proposed no).
+#### 4.3.4 Design for PR-S3e: user context managers
+
+Design (agent proposal, written 2026-12-11; **not owner-confirmed**). Decision 4 of section 4.3.3 left `with` and user
+context managers to "a separate later step"; this is that step. Today the AOT mode accepts only `with lock:` of a
+`threading.Lock` (tier T1b, a desugaring in `aotthreads.py`) and refuses every other `with` (`aot/statement` in the build,
+`aot/with` in `aot-check`).
+
+**What CPython does (measured on 3.15.0rc1t, macOS arm64).**
+
+1. *Lookup on the type.* `with m:` evaluates `m`, then looks up `__exit__` and `__enter__` on `type(m)` (an instance
+   attribute is not used). A missing method is `TypeError: 'C' object does not support the context manager protocol
+   (missed __exit__ method)` (or `__enter__`); with both missing the message names `__exit__`. The context expression has
+   already been evaluated; nothing is called.
+2. *`as`.* The target is bound to the result of `__enter__()`. The store happens inside the protected region: a failing
+   store (`as (a, b)` of a 3-tuple) is an exception the manager's `__exit__` sees and may suppress. Without `as`, the
+   result is dropped at once (a `__del__` of it runs before the body).
+3. *Several items.* `with A() as a, B() as b:` and the parenthesised form are `with A() as a: with B() as b:`: the second
+   expression is evaluated after the first `__enter__`, the exits run in reverse order, and a failure of the second item
+   (its expression, a missing method, its `__enter__`) is an exception inside the first, so the first `__exit__` sees it.
+4. *`__exit__`'s arguments.* `(type(e), e, e.__traceback__)` for an exception `e` raised in the body, `(None, None, None)`
+   on every other way out: the end of the body, `return` (after the return value is computed), `break`, `continue`.
+5. *Suppression.* The result of `__exit__` is tested for truth (`1`, `[0]` suppress, `0`, `0.0`, `''`, `[]`, `None` do
+   not). A suppressed exception ends the `with` statement normally; execution goes on after it.
+6. *An exception in `__exit__`* replaces the one being handled (it becomes the new one's `__context__`). Uncaught, the last
+   stderr line is the new exception's (`RuntimeError: from exit`), status 1. With no exception pending it simply propagates.
+7. *`sys.exit` inside the body* raises `SystemExit`, which `__exit__` receives (`SystemExit(3)`, `str` `'3'`; `sys.exit()`
+   gives `SystemExit()`, `str` `''`), and which a truthy result suppresses (the program goes on and ends with status 0).
+8. *`finally`.* A `finally` around the `with` runs after `__exit__`; a `try/finally` inside the body runs before it.
+9. *Lifetimes (D1).* The manager is held on the value stack, not in a slot: after `__exit__` returns, the manager's last
+   reference goes at once (a `__del__` of the manager runs right after `__exit__`, before the next statement, also on a
+   `return` through the `with`). The `__enter__` result bound with `as` lives in its slot like any local.
+10. `issubclass(None, C)` is `TypeError: issubclass() arg 1 must be a class`; `isinstance(None, C)` is False.
+
+**The subset (accepted).**
+
+- `with E:`, `with E as t:`, several items and the parenthesised form, in any function, method, the entry block and an
+  `aot-lib` export, any nesting with `try` / `except` / `finally`, loops, `return`, `break`, `continue`, `raise` and
+  `sys.exit` inside the body.
+- `E` is an instance of a compiled class `C` of the program that defines `__enter__` and `__exit__` in its own body (a
+  context manager class). The class of `E` is read from the program text where it gives it (`C(...)`, a name annotated
+  `C` (parameter or local) or assigned only `C(...)` or calls annotated `-> C`, `self.f` / `x.f` of a field annotated `C`,
+  a call of a function or method annotated `-> C`), and otherwise inferred by Pyrefly (a loop variable over a list of
+  managers, a list item `ms[i]`, an unannotated local assigned from such a value). An expression whose class is neither
+  is `aot/with` (in a program that imports `threading` the statement is left to T1b, so a context expression that is not
+  a `Lock` stays the type error it is today).
+- A compiled class `C` that lacks `__enter__` or `__exit__`: the expression is evaluated and CPython's `TypeError` above is
+  raised, with the same text.
+- `def __enter__(self) -> T:` with no other parameter, any body; `T` is the type of the `as` target.
+- `def __exit__(self, exc_type, exc, tb) -> bool:` or `-> None:` (any parameter names, any annotations, which are not
+  read; or `def __exit__(self, *args)` whose tuple is not used). The three parameters are not values of the AOT mode;
+  inside the body each may only be used as follows, and the rest is `aot/with-exit`:
+  - `exc_type is None`, `exc_type is not None`, the same for `exc` and `tb` (and `None is x`);
+  - `exc_type is C` / `is not C` / `== C` / `!= C` for a built-in exception class of the table or a user exception class;
+  - `issubclass(exc_type, C)` and `issubclass(exc_type, (C1, C2))` (a `TypeError` as CPython when `exc_type` is None);
+  - `isinstance(exc, C)` and `isinstance(exc, (C1, C2))` (False when `exc` is None);
+  - `str(exc)`, `f"{exc}"` (no format spec, `!s` allowed), `exc` as an argument of `print` (`'None'` when there is no
+    exception), also of a `SystemExit` (`''` for `sys.exit()`, the code's decimal, `'True'`, the message);
+  - `repr(exc)` and `f"{exc!r}"` (`'None'` when there is no exception), `type(exc).__name__` and
+    `type(exc).__qualname__` (`'NoneType'` when there is none);
+  - `exc_type.__name__` and `exc_type.__qualname__` where an exception is known to be present: inside `if X is not None:`
+    (or the `else` of `if X is None:`), after `if X is None: return ...` (or `raise`, `break`, `continue`), after
+    `X is not None and` in a condition, or under a class test that holds only for an exception, for `X` any of the three
+    parameters. Elsewhere `exc_type` may be None, for which CPython raises `AttributeError`, a class outside the AOT
+    exception table: `aot/with-exit`.
+  `exc.args`, fields of `exc`, other attributes (`exc_type.__doc__`), `raise exc`, storing or passing any of the three,
+  and assigning to them are `aot/with-exit`. A return annotation other than `bool` or `None` is `aot/with-exit` (the
+  result is tested for truth: a `bool` directly, `None` never suppresses).
+- A direct call of `x.__enter__()` or `x.__exit__(...)` by the program is `aot/with-exit` (the methods are renamed).
+
+**How it is compiled (a desugaring, `typedpython/aotwith.py`, like T1b's).** It runs on the parsed module before the T1b
+and S3d desugarings, in the program check, `aot-check` and the front end. `__enter__` becomes the plain method
+`_tp_cm_enter`; `__exit__` becomes `_tp_cm_exit(self, _tp_xk: int, _tp_xs: str)`, where `_tp_xk` is the class id of the
+exception (0 for none) and `_tp_xs` its `str` text, and the uses above are rewritten to tests on them (the class tests
+become id range tests after the S3d ids are assigned, as `isinstance(e, C)` of a handler does). In a program whose
+`__exit__` reads them, every `_tp_cm_exit` also takes `_tp_xr: str` (the repr, `'None'` for no exception) and `_tp_xn:
+str` (the class name), which the handler computes as an `except ... as e` handler does for `repr(e)` and
+`type(e).__name__`. One item becomes
+
+```python
+_tp_wm1: C = E
+t = _tp_wm1._tp_cm_enter()          # a target that is not a plain name: held, then stored inside the try
+_tp_wh1: bool = False
+try:
+    try:
+        BODY
+    except BaseException as _tp_wx1:  # internal only: also SystemExit
+        _tp_wh1 = True
+        if not _tp_wm1._tp_cm_exit(<class id of _tp_wx1>, <text of _tp_wx1>):
+            raise
+finally:
+    if not _tp_wh1:
+        _tp_wm1._tp_cm_exit(0, "")
+```
+
+which is CPython's own lowering of `with` (PEP 343) in the S3 subset: the handler and the `finally` are the S3b and S3c
+machinery, so `return`, `break`, `continue`, a pending return value, the unwinding `SystemExit` (a program with a
+`with` has a `finally`, so `sys.exit` unwinds as in S3c), a re-raise keeping the class, text and object of the exception,
+an exception from `__exit__` replacing the pending one, and the D1b frame groups and context chain all come from code that
+is already tested. The handler that catches every class is generated only here (`except BaseException` stays refused in
+programs). A `-> None` `__exit__` is called as a statement and the handler always re-raises.
+
+**`__del__` (D1).** CPython holds the manager on the value stack, so its last reference goes right after `__exit__`
+returns (fact 9). In a program that defines `__del__` anywhere, the desugaring empties the hidden local at that point:
+the statements above (from `__enter__` on) go inside one more `try` whose `finally` is `del _tp_wm1`, so the manager is
+released after `__exit__` on every way out (the end of the body, an exception passed on or suppressed, `return`,
+`break`, `continue`, `sys.exit`, an exception from `__exit__`), and also when `__enter__` raises; a class without the
+protocol is `_tp_wm1: C = E`, `del _tp_wm1`, then the `TypeError`. An `as` target that is not a plain name goes through
+the hidden `_tp_wv1`, whose store is `try: t = _tp_wv1` / `finally: del _tp_wv1` (CPython's store consumes the value even
+when it fails, before `__exit__` runs). The `del` of a hidden name is not the program's `del x` (PR-D1a): the emitter
+releases the value if its class is in `DelSet` and writes nothing otherwise, so it is allowed in a `try` and a loop and
+the name is never read again. What keeps the manager alive in CPython keeps it here too: an `as` name bound to it
+(`__enter__` returning `self`), another name or a field, and the frame of `__enter__` or `__exit__` in the traceback of an
+exception they raise (D1b's frame groups hold their `self` until the handler ends). Everything else (an object with
+`__del__` bound by `as` to a name, created in the body, kept by the frames an exception through the `with` passes) follows
+from the desugaring, whose release points are CPython's. A program without `__del__` gets no `del` (no `DelSet`, nothing to
+observe), so its C is as before.
+
+**Threads.** `with lock:` of T1b is unchanged and so is its generated C: the S3e desugaring takes only the statements
+whose context expression is a context manager class of the program, and leaves the others to T1b. A program with no
+`with` of a user class generates the C it generated before.
+
+**Refusals.** `aot/with` (the class of the context expression is neither known from the program text nor inferred as a
+compiled context manager class: `with 5:`, `with xs:`, `with open(...)`), `aot/with-exit` (the rules of `__exit__` above,
+a direct call of the renamed methods, an `__enter__` with parameters), `aot/with-del` (only an `as` target that is not a
+name whose `__enter__` returns something other than a class instance, such as a list, holding objects with `__del__`: that
+hidden value has no release point at its store), `aot/with-contextlib` (`contextlib`, `@contextmanager`: a generator
+context manager needs generators, which the AOT mode does not have), `aot/async` (`async with`, unchanged: no event loop).
+
+**Tests (`test_aot_tier_s3e.py`).** Differential against CPython 3.15t (status, stdout bytes, last stderr line), red first
+(every program refused before S3e): enter and exit order, `as` binding, several items and the parenthesised form with a
+failing second item, each `__exit__` argument form, suppression by `True` and `False`, `-> None`, an exception in
+`__exit__` (caught and uncaught), `return` with a value, `break`, `continue` through a `with`, `sys.exit` inside the body
+(propagated and suppressed), `finally` inside and around, nesting with `try`, a failing `as` store, missing
+`__enter__` / `__exit__`, `issubclass` / `isinstance` / `is` / `str` of the exception for built-in and user exception
+classes, a `__del__` object bound by `as` and one kept by an exception that passes through, `with lock:` and a user
+manager in one threaded program, an `aot-lib` export; each refusal with its rule and line; ASan (`TP_SANITIZE=1`) on the
+corpus; the generated C of the T1b corpus and of a program without `with` unchanged.
+
+**Decisions this step needs (agent proposal).**
+
+1. The manager lives to the end of the function (refused with `__del__`, fact 9) rather than dying right after
+   `__exit__`. Proposed: accept, refusal for `DelSet` managers; a later step may release it at CPython's point.
+   *Lifted on 2026-12-11* under the team rule "never cut scope out of 1.0" (leader's instruction): the manager is released
+   at CPython's point (`__del__` (D1) above).
+2. `str(exc)` inside `__exit__` only in programs that never raise `SystemExit` (the exit status record cannot give
+   CPython's `str` of `sys.exit()`'s argument). Proposed: accept as written. *Lifted on 2026-12-11* (same rule): the
+   record keeps CPython's text (S3e as built).
+3. The class of the context expression is resolved from the program text (annotations), not from inferred types.
+   Proposed: accept; an unannotated local assigned from something else needs an annotation. *Lifted on 2026-12-11* (same
+   rule): Pyrefly's inference is read where the text does not give the class.
+4. `contextlib.contextmanager` stays refused (no generators in the AOT mode).
+
+**S3e as built (agent proposal, not owner-confirmed; `typedpython/aotwith.py`, `test_aot_tier_s3e.py`).** What landed, and where
+it differs from the text above (each difference keeps CPython's behaviour or refuses):
+
+- *Desugaring.* As designed, in two phases: `aotwith.desugar` (before T1b and S3d, in the program check, `aot-check` and the
+  front end) rewrites the statements and the two methods; `aotwith.finish` (after S3d assigned the user exception ids) turns the
+  class test markers of `_tp_cm_exit` into id range tests. The generated handler is marked `tp_with_all`, which
+  `aotexc.classify_except` reads as `BaseException` (the only place that class is caught); the marker calls `_tp_exc_cls(e)` and
+  `_tp_exc_text(e)` become the handler's hidden class id and text locals (`aotexc._Rewrite`).
+- *`issubclass(exc_type, C)`* is `_tp_wtype(k) != 0 and <range test>`, where the generated module function `_tp_wtype` raises
+  CPython's `TypeError: issubclass() arg 1 must be a class` for no exception (a chained comparison around a call is not
+  lowered, so the check is its own operand). `str(exc)` is `"None" if k == 0 else text`.
+- *`as` targets.* A name, a fixed tuple of names or a field is stored right after `__enter__`, outside the protected region:
+  in the AOT mode that store cannot fail (the tuple shape and the field are checked when the program is built), so this is
+  CPython's order. A target with a subscript (whose store can raise) goes through the hidden local `_tp_wvN` annotated with
+  `__enter__`'s return type and is stored inside the region, so `__exit__` sees its failure; it needs that annotation
+  (`aot/with-exit` otherwise). A name target takes `__enter__`'s return annotation (it is not probed for inference).
+- *Inferred classes.* Where the text does not give the class of a context expression, `aotwith._infer` asks Pyrefly, the
+  source of the local kinds the rest of the AOT mode reads: on a copy of the module each such expression becomes
+  `with (_tp_wpN := E):` with a load of `_tp_wpN` first in the body, and the type Pyrefly reports at that load counts when
+  it is a compiled context manager class of the program (`_tp_with_probe.C`; a union such as `C | None` does not). One run
+  per program text (cached in the process, so the program check, `aot-check` and the front end share it), only in a
+  program that has a context manager class and a `with` the text does not resolve; without Pyrefly nothing is inferred
+  and the statement is refused as before. Tested: a loop variable over a list of managers, `ms[i]`, `ms[len(ms) - 1]`, a
+  local assigned a list item, an unannotated local assigned a call, a tuple unpacked from a call, and a loop variable
+  beside `with lock:` in a threaded program (which `aot-check` still reports as pending tier T, as every `threading`
+  program).
+- *Several items.* `with a, b:` is split into nested statements only when one of its items is a manager of the program; a
+  statement with only locks is left whole for T1b, so its C is unchanged (tested against the C with S3e switched off).
+- *Function ends.* A function whose last statement is a `with` whose body returns still needs a `return` after it: the front
+  end sees the path where `__exit__` suppresses, on which CPython returns None.
+- *`__del__`.* The hidden manager is released right after `__exit__` as described in `__del__` (D1) above (the `del` is
+  written only in a program that defines `__del__`; the emitter releases a hidden name of a `DelSet` class, or a list of
+  them, and writes nothing for any other). In the entry block the hidden names are not module globals for PR-D1d's
+  shutdown rule, and a failing frame keeps them in its frame group only while they are bound. Measured on CPython 3.15t and
+  tested: the end of the body, suppression (the exception and the frames it kept go first, then the manager), an exception
+  passed on (the manager goes before the outer handler runs, the frames of the body after it), `return`, `break`,
+  `continue`, nested items, `sys.exit` suppressed and passed on, the entry block, an `as` name bound to the manager, a
+  manager held by a name or a field, `__enter__` and `__exit__` raising (their frame keeps `self` until the handler ends),
+  a class without `__exit__`, and a failing `as xs[n]` store (the value goes before `__exit__`). `aot/with-del` remains only
+  for a hidden `as` value that is not a class instance (a list, say) holding such objects. The body's finalizers, an `as`
+  value with `__del__` and the frames kept by an exception that `__exit__` suppresses come out in CPython's order (tested).
+- *The text of a SystemExit.* In a program with a context manager class (`emit.exit_text`), `sys.exit` and `raise
+  SystemExit` keep CPython's `str` of the instance in the record (argk 5): `''` for `sys.exit()`, `sys.exit(None)`, `raise
+  SystemExit` and `SystemExit()`, `'None'` for `raise SystemExit(None)`, `'True'` / `'False'` for a bool, the exact decimal
+  of an int (`tpa_raise_exit_i64`, a big int through `tpa_str_from_int`); a message is argk 6 as before. The status is
+  read from that text when the program ends (`tpa_exit_status_of` in the runtime, which replaces `atoi` for every
+  program: `''`, `'None'`, `'False'` 0, `'True'` 1, an int its low 32 bits, past 64 bits -1, as CPython's
+  `PyLong_AsLong`), so the old decimal-status records give the same status as before. `repr` of a SystemExit is
+  `SystemExit()`, `SystemExit(3)`, `SystemExit('message')` (`tpa_exc_repr` quotes argk 6 as argk 1). Programs without a
+  context manager class keep their C.
+- *`repr` and the class name.* `repr(exc)` and `f"{exc!r}"` read `_tp_xr`; `type(exc).__name__` / `__qualname__` is
+  `"NoneType" if k == 0 else _tp_xn`; `exc_type.__name__` / `__qualname__` is `_tp_xn` where `_ExitRewrite` knows an
+  exception is present (the guards in the subset) and `aot/with-exit` elsewhere. The texts are those of a handler's
+  `repr(e)` and `type(e).__name__` (`tpa_exc_repr`, `tpa_exc_type_name`): built-in classes, user exception classes (bare
+  names, their qualified names are the same at module level, the only place a class is defined) and SystemExit, tested
+  against CPython for raised and runtime errors.
+- *Refusal codes.* `aot/with` in the build (was `aot/statement` "with") and in `aot-check` for a statement S3e does not take,
+  `aot/with-exit`, `aot/with-del`, `aot/with-contextlib` (an `import contextlib` / `from contextlib import ...` also keeps its
+  `aot/import`). An exception class used as a manager stays `aot/with` (its dunders are S3d's `aot/exc-override`).
+- *Fix found on the way.* A user exception object (S3d) passing a `finally` block (S3c) was raised again with its class and
+  text only, so an outer handler read its fields through NULL. The `finally` path now keeps the object in a `void *` local
+  (released at cleanup) and puts it back; a program without user exception classes generates the C it did before. Red test
+  `test_a_user_exception_keeps_its_object_through_a_finally` in `test_aot_tier_s3d.py`.
+- *Sanitizers.* `test_aot_tier_s3e.py` runs under ASan and UBSan (`TP_SANITIZE=1`) except the library test, which needs the
+  ASan runtime preloaded into the interpreter (Linux CI only).
+- *Not done (refused, with the reason).* `contextlib` (`aot/with-contextlib`: a generator context manager needs generators,
+  which the AOT mode does not have), `async with` (`aot/async`: no event loop), `exc_type.__name__` where `__exit__` may
+  run with no exception (`aot/with-exit`: CPython's `AttributeError` is not in the AOT exception table), a hidden `as`
+  value that is not a class instance holding objects with `__del__` (`aot/with-del`), a context expression whose class
+  Pyrefly does not infer as a context manager class of the program (`aot/with`).
+
 ### 4.4 Tier T, threads
 
 Sections 4.4.1 (the design of PR-T1) and 7 (the model).
