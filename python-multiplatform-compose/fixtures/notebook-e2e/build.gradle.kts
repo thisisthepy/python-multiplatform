@@ -57,10 +57,7 @@ kotlin {
                 implementation(compose.foundation)
                 implementation(compose.material3)
                 implementation(compose.ui)
-                implementation(libs.compose.material.icons.core.get().toString()) {
-                    exclude(group = "org.jetbrains.compose.runtime")
-                    exclude(group = "org.jetbrains.compose.ui")
-                }
+                implementation(libs.compose.material.icons.core)
                 // The fork's design systems (issue #408): `pythonx.compose.material3` puts
                 // `org.thisisthepy.compose.material3` in front of `androidx.compose.material3`, and
                 // `pythonx.compose.<name>` is each of these (pythonx-compose `pythonx-map.toml`).
