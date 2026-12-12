@@ -167,7 +167,6 @@ println("-----------------------------------------------------------------------
 println()
 
 val licensePath = "src/nativeInterop/cinterop/license"
-val libPath = "src/nativeInterop/cinterop/lib"
 
 val downloadDir = layout.buildDirectory.dir("python-standalone").get().asFile
 
@@ -3054,5 +3053,11 @@ tasks.named<Test>("desktopTest") {
     
     val pythonHome = File(extractedDir, "$platform$desktopFlavourSuffix/python").absolutePath
     environment("PYTHONHOME", pythonHome)
+    // The C headers of that same downloaded CPython, which three suites read as their evidence about the C API
+    // (`CPythonHeaders`). A copy used to be checked in under src/nativeInterop/cinterop/include (#634).
+    systemProperty(
+        "python.multiplatform.cpythonInclude",
+        if (platform == "windows-x86_64") "$pythonHome/include" else "$pythonHome/include/python$libVersion$desktopAbiSuffix",
+    )
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }

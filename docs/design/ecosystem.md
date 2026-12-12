@@ -315,8 +315,8 @@ none appears among the 319 CPython prototypes `jni_onload.def` calls.** Every on
 private (`_Py`/`_PyUnstable`) symbol this project's abi3 self-rule already forbids. So the
 3.13-vs-3.14 evidence gap was real but benign, and it is now closed rather than argued about.
 
-The guard that keeps it closed is `VendoredHeaderVersionTest` (`src/desktopTest/.../
-VendoredHeaderVersionTest.kt`): it compares `patchlevel.h`'s `PY_MAJOR/MINOR/MICRO_VERSION` against
+The guard that keeps it closed is `CPythonHeaderVersionTest` (`src/desktopTest/.../
+CPythonHeaderVersionTest.kt`, `VendoredHeaderVersionTest` until #634): it compares `patchlevel.h`'s `PY_MAJOR/MINOR/MICRO_VERSION` against
 `gradle.properties`'s `pythonVersion` and fails if they diverge, with a canary test so that a
 regex that stops matching fails loudly instead of making the comparison vacuous. It was watched
 failing on the pre-refresh tree (`expected:<3.1[4.7]> but was:<3.1[3.0]>`, sole failure in a
@@ -330,6 +330,16 @@ under `src/nativeInterop/cinterop` (679 MB in `lib/`, 2.6 MB in `include/`), and
 library trees under `lib/android/<abi>/python3.13/` are referenced by no build file, no Kotlin source
 and no test; the runtime stdlib comes from the version-keyed extraction instead. Whether to remove
 them is a repository-size decision, not a correctness one, and is left open.
+
+**Removed (#634, owner 2026-12-13).** `src/nativeInterop/cinterop/lib` and `src/nativeInterop/cinterop/include`
+are gone from the repository; the paragraphs above describe the tree as it was. Nothing is checked in in
+their place. The build already downloads every target's CPython at a pinned version, verified against
+`python-checksums.properties`, into the git-ignored `build/python-standalone`: python-build-standalone
+archives for the desktop targets, and this project's own free-threaded builds (the `cpython-<version>t-mobile`
+release of this repository) for Android and iOS. The two suites and the version guard read the headers of
+the host's downloaded tree, named by the `desktopTest` task in `-Dpython.multiplatform.cpythonInclude`
+(`CPythonHeaders`). `src/nativeInterop/cinterop/license` stays: it is the license texts every jar carries
+as `META-INF/LICENSE`, notices for the CPython binaries the jars redistribute.
 
 **`Py_LIMITED_API` status, checked directly:** `grep -rn "Py_LIMITED_API"` across `.kts`/`.def` build
 files finds it only inside vendored CPython header guards (`#if defined(Py_LIMITED_API) ...`), it is
