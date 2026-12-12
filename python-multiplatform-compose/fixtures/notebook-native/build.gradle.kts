@@ -1,9 +1,4 @@
-import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
-import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeHostTest
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
-import java.util.zip.ZipOutputStream
 
 /**
  * #191: pythonx-compose's `UI.ipynb` scenarios end to end on Kotlin/Native desktop, the counterpart of
@@ -12,7 +7,7 @@ import java.util.zip.ZipOutputStream
  * The same scenarios, the same application module (`notebook-e2e/src/desktopTest/python/main.py`) and
  * the same pythonx-compose **wheel** input, run in a Kotlin/Native test executable:
  *
- * - the fork's Compose klibs are walked by `KlibScanner` into `macosArm64Main`, and every composable
+ * - the fork's Compose klibs are walked by `KlibScanner` into the shared `nativeMain`, and every composable
  *   past B1's 6 defaults (`Text`, `Button`, `Card`, `Icon`, `TextField`) is the B3 compiler plugin's
  *   rewrite (`docs/design/klib-composable-and-defaults.md`);
  * - the screens are drawn offscreen (`ImageComposeScene`) and compared pixel for pixel with the same
@@ -27,10 +22,8 @@ import java.util.zip.ZipOutputStream
  *
  * No wheel is a failure, not a skip, as in notebook-e2e.
  *
- * macosArm64 only for now. linuxX64 is blocked: every scenario runs cell 5, which imports
- * `DefaultIcons` (`Icons.Default`), and `material-icons-core` has no linuxX64 klib (JetBrains' last one,
- * 1.7.3, stops at macOS / iOS / JS / wasm, and the fork publishes none). It is added here once the fork
- * publishes `material-icons-core` for linuxX64.
+ * macosArm64 and linuxX64. mingwX64 is not here yet: its test executable is not run in CI (the
+ * Windows K/N path still waits on the fork's window:native-windows, core-extended#343).
  */
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -39,55 +32,18 @@ plugins {
     id("org.thisisthepy.python.multiplatform.bindings")
 }
 
-/** JetBrains' material-icons-core klib for macosArm64, exactly as published. */
-val publishedIconsKlib: Configuration = configurations.detachedConfiguration(
-    libs.compose.material.icons.core.get().let { icons ->
-        dependencies.create("${icons.module.group}:${icons.module.name}-macosarm64:${icons.version}")
-    },
-).apply {
-    isTransitive = false
-    attributes {
-        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, "kotlin-api"))
-        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category::class.java, Category.LIBRARY))
-        attribute(KotlinPlatformType.attribute, KotlinPlatformType.native)
-        attribute(KotlinNativeTarget.konanTargetAttribute, "macos_arm64")
-    }
-}
-
-/** [publishedIconsKlib] with its manifest naming the fork's Compose klibs (see the note further down). */
-val renameIconsKlibDependencies by tasks.registering {
-    val source = publishedIconsKlib
-    val renamed = layout.buildDirectory.file("material-icons-core/material-icons-core.klib")
-    inputs.files(source)
-    outputs.file(renamed)
-    doLast {
-        val target = renamed.get().asFile.apply { parentFile.mkdirs() }
-        ZipFile(source.singleFile).use { zip ->
-            ZipOutputStream(target.outputStream().buffered()).use { out ->
-                for (entry in zip.entries()) {
-                    out.putNextEntry(ZipEntry(entry.name))
-                    if (!entry.isDirectory) {
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                        if (entry.name.endsWith("/manifest")) {
-                            val text = bytes.toString(Charsets.UTF_8)
-                                .replace("org.jetbrains.compose.runtime\\:", "org.thisisthepy.compose.runtime\\:")
-                                .replace("org.jetbrains.compose.ui\\:", "org.thisisthepy.compose.ui\\:")
-                            out.write(text.toByteArray(Charsets.UTF_8))
-                        } else {
-                            out.write(bytes)
-                        }
-                    }
-                    out.closeEntry()
-                }
-            }
-        }
-    }
-}
-
 kotlin {
     applyDefaultHierarchyTemplate()
 
     macosArm64()
+    linuxX64 {
+        // Skiko's linuxX64 klib uses Fontconfig but declares no linker option for it; as in
+        // compose-native, the host's libfontconfig, whose own newer glibc references are left to the
+        // dynamic loader.
+        binaries.all {
+            linkerOpts("-L/usr/lib/x86_64-linux-gnu", "-l:libfontconfig.so.1", "--allow-shlib-undefined")
+        }
+    }
 
     sourceSets {
         val commonMain by getting {
@@ -106,14 +62,9 @@ kotlin {
                 implementation(libs.designsystem.fluent)
                 implementation(libs.designsystem.gnome)
                 implementation(libs.designsystem.liquid.glass)
-            }
-        }
-        val macosArm64Main by getting {
-            dependencies {
-                // As in notebook-e2e: the icons were built against upstream Compose 1.7.3, whose ui
-                // modules the fork's replace. Taken as the klib `renameIconsKlibDependencies` writes
-                // (below), not as the published module.
-                implementation(files(renameIconsKlibDependencies))
+                // `Icons.Default` (cell 5 of every scenario): the fork's material-icons-core, built
+                // against its own ui, for every target.
+                implementation(libs.compose.material.icons.core)
             }
         }
         val commonTest by getting {
@@ -134,8 +85,11 @@ pythonBindings {
     role.set("app")
     processor.set(projects.pythonMultiplatformKsp)
 
-    artifactConfiguration.set("macosArm64CompileKlibraries")
-    artifactSourceSet.set("macosArm64Main")
+    // One walked configuration per module (ROADMAP §16f #1), as in compose-native: linuxX64's klibs,
+    // generated into the shared `nativeMain`, which macosArm64 compiles too (the fork publishes the same
+    // API for both).
+    artifactConfiguration.set("linuxX64CompileKlibraries")
+    artifactSourceSet.set("nativeMain")
     // notebook-e2e's list (its build file says what each entry is for), with one difference: a klib has
     // no JVM file facade, so the walker matches a top-level function by its own dotted name
     // (KlibKnmScanner.matchesInclude). notebook-e2e's `SnapshotStateKt`, `TextFieldStateKt` and
@@ -190,22 +144,6 @@ pythonBindings {
     )
     compilerPlugin.set(project(":python-multiplatform-compiler-plugin"))
 }
-
-// ---- material-icons-core against the fork's klibs ------------------------------------------------
-//
-// The only material-icons-core klib is JetBrains' 1.7.3. Its manifest names the libraries it was built
-// against by their unique names (`depends=... org.jetbrains.compose.ui\:ui ...`), and the fork's klibs
-// that replace them are named `org.thisisthepy.compose.ui:ui` and so on. Compiling reads the klibs
-// given on the command line, so it works; linking resolves each library's `depends` by unique name,
-// cannot place the icons library, and leaves every icon getter undefined (batch run 44989836640,
-// `linkDebugTestMacosArm64`). The same klib links on iOS in `sample/`, which uses upstream Compose.
-//
-// `renameIconsKlibDependencies` rewrites only those names in the icons klib's manifest; its IR and
-// metadata are left as they are, and the module takes that file instead of the published klib. A
-// task and a file dependency rather than an artifact transform: the bindings plugin resolves
-// `macosArm64CompileKlibraries` while configuring, and a transform keyed on every klib also received
-// the project klibs, which do not exist yet on a clean checkout (batch run 45012671392). It goes away
-// when the fork publishes material-icons-core itself.
 
 // ---- The pythonx-compose wheel (notebook-e2e's rules) -------------------------------------------
 

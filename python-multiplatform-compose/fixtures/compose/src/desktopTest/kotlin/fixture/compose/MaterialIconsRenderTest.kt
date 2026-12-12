@@ -23,9 +23,8 @@ import kotlin.test.assertTrue
  * is an object constant, and the icons themselves are extension properties on `Icons.Filled`, bound
  * as getters since issue #38 ([iconsDefaultAddDrawsFromPythonExactlyAsFromKotlin]).
  *
- * The artifact is `org.jetbrains.compose.material:material-icons-core:1.7.3` -- the newest JetBrains
- * published (Maven Central), and the one Compose Multiplatform 1.11.x points to; its `ui`
- * dependencies resolve up to 1.11.1.
+ * The artifact is the fork's `org.thisisthepy.compose.material:material-icons-core`, at the version of
+ * the rest of its Compose (JetBrains' last, 1.7.3, was built against upstream `ui`).
  */
 class MaterialIconsRenderTest {
 
