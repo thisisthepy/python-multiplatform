@@ -244,6 +244,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-konan-
 
+      # What the Compose fixtures' linuxX64 executables link from the host: Fontconfig and libGL
+      # (compose-native/build.gradle.kts). Usually on the image already; installed so it is not assumed.
+      - name: Fontconfig and libGL
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1 libgl1
+
       - name: Run Linux x86_64 Kotlin/Native Tests
         run: ./gradlew :python-multiplatform:linuxX64Test --rerun --console=plain
 
