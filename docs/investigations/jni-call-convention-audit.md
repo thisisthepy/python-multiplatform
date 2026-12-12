@@ -34,7 +34,7 @@ be Kotlin.
 - Decision procedure for a new call site: `androidMain/README.md`, "Choosing a convention for a new
   call site" (five steps, enforced by the test above).
 - `PyList_GetItemRawF`: `androidMain/.../bindings.kt`; branch in `EmbedAPI.android.kt`
-  (`preferFastNative`); device check `androidInstrumentedTest/.../JniWiringTest.kt`
+  (`preferFastNative`); device check `androidDeviceTest/.../JniWiringTest.kt`
   `bothListGetItemConventionsAgree`. SPEC C-3 is the contract.
 - The `PyList_GetItemRawF` change was compile-verified only when written; whether
   `bothListGetItemConventionsAgree` has been run on a device since is not recorded here.
@@ -127,7 +127,7 @@ Classification (desktop, source-level, no device):
     --console=plain > .tmp/jni-classification.log 2>&1; echo "EXIT=$?"
 ```
 
-Per-convention costs: `androidInstrumentedTest/.../native/ffi/JniOverheadBenchmark.kt` on
+Per-convention costs: `androidDeviceTest/.../native/ffi/JniOverheadBenchmark.kt` on
 `pmp_api26` and `pmp_api36` (harness: `./benchmarks/cost-table.sh`, see
 [`cost-table.md`](cost-table.md)).
 

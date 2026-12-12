@@ -710,7 +710,7 @@ class JniCallConventionClassificationTest {
          */
         val callSites: Map<String, Set<String>> by lazy {
             val result = LinkedHashMap<String, MutableSet<String>>()
-            for (sourceSet in listOf("androidMain", "androidInstrumentedTest", "androidUnitTest")) {
+            for (sourceSet in listOf("androidMain", "androidDeviceTest", "androidHostTest")) {
                 val root = File(moduleDirectory, "src/$sourceSet")
                 if (!root.isDirectory) continue
                 root.walkTopDown()

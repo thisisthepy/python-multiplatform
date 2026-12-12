@@ -46,7 +46,7 @@ change with every binding; the test above re-derives them. The ROADMAP §2 pass 
 ```
 
 (Desktop is enough: the test is a source-level parse, not a device run. Device-side registration is
-exercised by `androidInstrumentedTest/.../native/ffi/JniWiringTest.kt`.)
+exercised by `androidDeviceTest/.../native/ffi/JniWiringTest.kt`.)
 
 ## What stays useful
 

@@ -53,7 +53,7 @@ fun deleteWithoutFollowingLinks(path: File) {
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
     id("org.thisisthepy.python.multiplatform.bindings") apply false
     id("com.codingfeline.buildkonfig").version("0.15.2")
     //id("org.jetbrains.dokka")
@@ -1092,17 +1092,59 @@ kotlin {
         }
     }
 
-    androidTarget {
-        // ROADMAP §15d: without this line the Android target gets no Maven publication at all --
-        // Kotlin Multiplatform only creates one when a variant is named here -- so an Android app
-        // consumer could not resolve this library by coordinates no matter where it was published.
-        // Every other target had a `publish<Target>PublicationToMavenLocal`; `androidTarget` had
-        // none, and `./gradlew tasks --all` was the only place that showed it.
-        //
-        // Release only. A debug variant would double the artefact for a build type nobody consumes
-        // by coordinates, and the AAR's payload (see `copyAndroidPythonAssets` below) is the
-        // expensive part, not the classes.
-        publishLibraryVariants("release")
+    // AGP 9's Android target of a Kotlin Multiplatform library (`com.android.kotlin.multiplatform.library`,
+    // #631). It has one variant where `com.android.library` had debug and release, and it publishes
+    // that variant as `python-multiplatform-android` without being told to: what ROADMAP §15d needed
+    // `publishLibraryVariants("release")` for. The one variant carries the release link of
+    // `libmultiplatform_python`, which is what the published AAR always carried; the device tests
+    // now load it too, where they loaded the debug link.
+    //
+    // Configured by type on the `kotlin` extension, not through the `android { }` accessor: in this
+    // script the accessor's members do not resolve (the two smaller modules use the accessor).
+    (this as ExtensionAware).extensions.configure<com.android.build.api.dsl.KotlinMultiplatformAndroidLibraryTarget> {
+        namespace = "python.multiplatform"
+        // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+        }
+        minSdk = libs.versions.android.minSdk.get().toInt()
+
+        // AGP's default ignoreAssetsPattern minus `<dir>_*`, which dropped every stdlib directory whose
+        // name starts with `_` (`zipfile/_path`, `_pyrepl`, ...) from the AAR (#546; checked by
+        // verifyAarStdlib). An app merging this AAR applies its own pattern too (toolchain #166).
+        androidResources {
+            // Off by default in this plugin, and assets are part of it: without it the AAR carried
+            // no stdlib at all (verifyAarStdlib: "lacks 1784 of 1784").
+            enable = true
+            ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
+        }
+        packaging {
+            resources {
+                excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            }
+        }
+
+        // The two test compilations: `androidHostTest` on the host JVM (`androidUnitTest` under
+        // `com.android.library`) and `androidDeviceTest` on a device (`androidInstrumentedTest`).
+        // The plugin fixes those names. `androidHostTest` is put in the `test` tree, which is what
+        // puts `commonTest` in it; the device test reaches `commonTest` through `jvmTest` below.
+        withHostTestBuilder {
+            sourceSetTreeName = "test"
+        }
+        withDeviceTestBuilder {
+            sourceSetTreeName = "instrumentedTest"
+        }.configure {
+            // Instrumented tests are the only way to exercise the Android JNI path at all: the JVM
+            // unit-test JVM cannot load the arm64 .so, and every other verification target only
+            // compiles rather than runs.
+            //
+            // The runner is a subclass rather than the stock one because `commonTest` knows nothing
+            // about Android: its fixture just calls `Python3.initialize()`, which aborts the *process*
+            // ("Failed to import encodings module") unless the stdlib has been unpacked out of the
+            // APK assets and PYTHONHOME points at it first. The subclass does that once, before any
+            // test class is loaded.
+            instrumentationRunner = "python.multiplatform.PythonInstrumentationRunner"
+        }
 
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
@@ -1146,7 +1188,7 @@ kotlin {
             //
             // - `include/python$mobileTag` is CPython's C headers. cinterop reads them from the
             //   extraction tree (`targetIncludePath`), never from assets, and no Kotlin source in
-            //   `androidMain`, `artMain`, `androidInstrumentedTest` or `sample` opens an asset
+            //   `androidMain`, `artMain`, `androidDeviceTest` or `sample` opens an asset
             //   under `include/`. They were being shipped to every device for nothing.
             // - `test` is CPython's own regression suite -- 32 MB raw per ABI, 38% of the AAR --
             //   and nothing in this repository imports it.
@@ -1380,9 +1422,14 @@ kotlin {
                                 }
                             }
                         }
-                        afterEvaluate {
-                            val preBuild by tasks.getting
-                            preBuild.dependsOn(linkTaskProvider)
+                        // The Android variant packages the release link only (see `android { }`).
+                        // The Kotlin Multiplatform library plugin has no `preBuild`; the tasks that
+                        // read the staged directory depend on the link directly.
+                        if (buildType == NativeBuildType.RELEASE) {
+                            tasks.matching {
+                                it.name.startsWith("merge") &&
+                                    (it.name.endsWith("JniLibFolders") || it.name.endsWith("NativeLibs"))
+                            }.configureEach { dependsOn(linkTaskProvider) }
                         }
                     }
                     getTest(NativeBuildType.DEBUG).linkerOpts.addAll(listOf(
@@ -1481,11 +1528,11 @@ kotlin {
 
         // `commonTest` holds the entire object-model suite, and it used to run only on desktop and
         // the iOS simulator -- yet Android is the platform where that model was most recently
-        // found broken. It runs here as an *instrumented* test: `androidUnitTest` executes on a
+        // found broken. It runs here as an *instrumented* test: `androidHostTest` executes on a
         // host JVM that cannot load the arm64/x86_64 `.so`, so the interpreter is unreachable
         // there. `jvmTest` (not `commonTest` directly) keeps the test hierarchy the mirror of the
-        // main one -- desktopTest -> jvmTest -> commonTest, androidInstrumentedTest -> jvmTest.
-        val androidInstrumentedTest by getting {
+        // main one -- desktopTest -> jvmTest -> commonTest, androidDeviceTest -> jvmTest.
+        val androidDeviceTest by getting {
             dependencies {
                 implementation(libs.androidx.test.junit)
                 implementation("androidx.test:runner:1.6.2")
@@ -1499,13 +1546,13 @@ kotlin {
             }
         }
         // KGP warns here ("Source Set groups can't depend on 'jvmTest' together as they belong to
-        // different Kotlin Source Set Trees") because androidInstrumentedTest lives in the
+        // different Kotlin Source Set Trees") because androidDeviceTest lives in the
         // `instrumentedTest` tree while desktopTest lives in `test`. There is no way to share
         // commonTest with an instrumented compilation without crossing that line, and the warning
         // is exactly that: both compilations build the shared sources independently, which is what
-        // we want. It is why `forceGC()` needs an `actual` in androidInstrumentedTest as well as
-        // in androidUnitTest -- they are two separate compilations of the same target.
-        androidInstrumentedTest.dependsOn(jvmTest)
+        // we want. It is why `forceGC()` needs an `actual` in androidDeviceTest as well as
+        // in androidHostTest -- they are two separate compilations of the same target.
+        androidDeviceTest.dependsOn(jvmTest)
 
         val nativeMain by creating
         nativeMain.dependsOn(commonMain)
@@ -1982,7 +2029,9 @@ listOf("Arm64" to "arm64-v8a", "X64" to "x86_64").forEach { (targetSuffix, abi) 
         val requestedSerial = (project.findProperty("androidNativeTestSerial")?.toString()
             ?: System.getenv("ANDROID_SERIAL"))
         val testFilter = project.findProperty("androidNativeTestFilter")?.toString()
-        val sdkDir = android.sdkDirectory
+        val sdkDir = project.extensions
+            .getByType<com.android.build.api.variant.KotlinMultiplatformAndroidComponentsExtension>()
+            .sdkComponents.sdkDirectory.get().asFile
 
         doLast {
             val adb = File(sdkDir, "platform-tools/adb")
@@ -2900,10 +2949,10 @@ fun resolveChromiumFamilyBrowser(): String? {
 // This compares the staged tree with the AAR's entries, so a filter that drops anything fails here.
 val verifyAarStdlib by tasks.registering {
     group = "verification"
-    description = "Fails when the release AAR lacks a file staged under build/android/assets (#546)."
-    dependsOn("bundleReleaseAar")
+    description = "Fails when the AAR lacks a file staged under build/android/assets (#546)."
+    dependsOn("bundleAndroidMainAar")
     val stagedRoot = file("$androidBuildDir/assets")
-    val aar = layout.buildDirectory.file("outputs/aar/${project.name}-release.aar")
+    val aar = layout.buildDirectory.file("outputs/aar/${project.name}.aar")
     doLast {
         val staged = stagedRoot.walkTopDown().filter { it.isFile }
             .map { "assets/" + it.relativeTo(stagedRoot).invariantSeparatorsPath }.toSet()
@@ -2920,75 +2969,30 @@ val verifyAarStdlib by tasks.registering {
     }
 }
 
-android {
-    namespace = "python.multiplatform"
-    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
-    compileSdk {
-        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
-    }
-
-    // AGP's default ignoreAssetsPattern minus `<dir>_*`, which dropped every stdlib directory whose
-    // name starts with `_` (`zipfile/_path`, `_pyrepl`, ...) from the AAR (#546; checked by
-    // verifyAarStdlib). An app merging this AAR applies its own pattern too (toolchain #166).
-    androidResources {
-        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
-    }
-
-    // AGP 9's source sets are `com.android.build.api.dsl.AndroidSourceSet` only: the container this
-    // extension declares still says the removed `com.android.build.gradle.api.AndroidLibrarySourceSet`,
-    // and `sourceSets["main"]` fails with a ClassCastException while configuring. Read untyped (#349).
-    fun androidSourceSet(name: String) =
-        (sourceSets as NamedDomainObjectContainer<*>).getByName(name) as com.android.build.api.dsl.AndroidSourceSet
-
-    androidSourceSet("main").assets.srcDirs("src/androidMain/assets", "$androidBuildDir/assets")
-    // KMP androidMain resources do not reach the AAR's classes.jar; AGP's main resources do.
-    // The directory itself, not the task's provider: AGP 9 refuses a Provider in the source set API,
-    // and the dependency on the task is declared below in any case.
-    androidSourceSet("main").resources.srcDir(
-        layout.buildDirectory.dir("generated/python-properties/generateAndroidPythonProperties").get().asFile,
+// What the Android variant packages beside its classes. The variant API, because the Kotlin
+// Multiplatform library plugin has no `android { sourceSets { } }` (#631).
+extensions.configure<com.android.build.api.variant.KotlinMultiplatformAndroidComponentsExtension> {
+    // `addStaticSourceDirectory` wants a directory that exists; these are filled by
+    // copyAndroidPythonAssets, copyAndroidPythonBinaries, the release link and
+    // generateAndroidPythonProperties, which the merge and process tasks depend on.
+    fun staged(path: String): String = file(path).apply { mkdirs() }.absolutePath
+    val assets = staged("$androidBuildDir/assets")
+    val jniLibs = listOf(staged("$androidBuildDir/jniLibs"), staged("$androidBuildDir/release/jniLibs"))
+    // KMP androidMain resources do not reach the AAR's classes.jar; the variant's resources do.
+    val properties = staged(
+        layout.buildDirectory.dir("generated/python-properties/generateAndroidPythonProperties").get().asFile.path,
     )
-    // AGP's legacy source-set API resolves that provider to files and drops the task dependency
-    // (issue #72: `processReleaseJavaRes` read the output with no declared dependency), so it is
-    // declared on every AGP java-resources task explicitly.
-    tasks.matching { Regex("""process\w*JavaRes""").matches(it.name) }
-        .configureEach { dependsOn(generateAndroidPythonProperties) }
-    androidSourceSet("androidTest").assets.srcDirs("$androidBuildDir/assets")
-    androidSourceSet("debug").jniLibs.srcDirs("src/androidMain/jniLibs",
-        "$androidBuildDir/jniLibs", "$androidBuildDir/debug/jniLibs")
-    androidSourceSet("release").jniLibs.srcDirs("src/androidMain/jniLibs",
-        "$androidBuildDir/jniLibs", "$androidBuildDir/release/jniLibs")
-
-    defaultConfig {
-        minSdk = libs.versions.android.minSdk.get().toInt()
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-        }
-        // Instrumented tests are the only way to exercise the Android JNI path at all: the JVM
-        // unit-test JVM cannot load the arm64 .so, and every other verification target only
-        // compiles rather than runs.
-        //
-        // The runner is a subclass rather than the stock one because `commonTest` knows nothing
-        // about Android: its fixture just calls `Python3.initialize()`, which aborts the *process*
-        // ("Failed to import encodings module") unless the stdlib has been unpacked out of the
-        // APK assets and PYTHONHOME points at it first. The subclass does that once, before any
-        // test class is loaded.
-        testInstrumentationRunner = "python.multiplatform.PythonInstrumentationRunner"
-    }
-    packaging {
-        resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        }
-    }
-    buildTypes {
-        getByName("release") {
-            isMinifyEnabled = false
-        }
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+    onVariants { variant ->
+        variant.sources.assets?.addStaticSourceDirectory(assets)
+        jniLibs.forEach { variant.sources.jniLibs?.addStaticSourceDirectory(it) }
+        variant.sources.resources?.addStaticSourceDirectory(properties)
+        variant.deviceTests.values.forEach { it.sources.assets?.addStaticSourceDirectory(assets) }
     }
 }
+// A static directory carries no task dependency (issue #72: `processReleaseJavaRes` read the output
+// with no declared dependency), so it is declared on every AGP java-resources task explicitly.
+tasks.matching { Regex("""process\w*JavaRes""").matches(it.name) }
+    .configureEach { dependsOn(generateAndroidPythonProperties) }
 
 publishing {
     publications {

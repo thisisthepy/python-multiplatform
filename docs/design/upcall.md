@@ -499,7 +499,7 @@ Only the address-publishing step differs; the marshalling is shared.
 | **wasmJs** | one `@WasmExport("pmp_invoke")` placed in CPython's `__indirect_function_table` with `Table.set`, five `PyCFunction`s over it told apart by an op code in `self` (§3.10) | all five |
 
 Tests: `UpcallEntryTest` (`commonTest`, runs on every target through the per-platform `bindUpcallOrNull`),
-`nativeTest/.../UpcallRawEntryPointTest.kt`, `androidInstrumentedTest/.../UpcallThreadAttachTest.kt`.
+`nativeTest/.../UpcallRawEntryPointTest.kt`, `androidDeviceTest/.../UpcallThreadAttachTest.kt`.
 
 The `str`/`bytes` contract of `_pm_resolve`: the generated support code sends **bytes**, because desktop's
 `ctypes.CFUNCTYPE(c_long, c_char_p)` refuses a `str`; every `PyMethodDef` bootstrap accepts both
@@ -1061,7 +1061,7 @@ How to reproduce: the cost table is cut by `./benchmarks/cost-table.sh --runs 3`
 |---|---|---|
 | `UpcallBoundaryCostTest` | `commonTest` (`python/native/ffi/`) | one upcall vs. downcall of the same shape vs. trampoline, with controls |
 | `GeneratedProxyCostTest` | `commonTest` (`ffi/upcall/`) | proxy layer over the raw call; install cost |
-| `UpcallOverheadTest` | `androidInstrumentedTest` | worker vs. instrumentation thread, first upcall on a fresh worker |
+| `UpcallOverheadTest` | `androidDeviceTest` | worker vs. instrumentation thread, first upcall on a fresh worker |
 | `UpcallOverheadTest` | `commonTest` (`reflection/`) | name resolution vs. cached handle, inside Kotlin |
 | `WasmUpcallRouteOverheadTest` | `wasmJsTest` | `Table.set` route vs. `addFunction` around a JS closure |
 
@@ -1338,7 +1338,7 @@ ms, less than `Py_Initialize`).
 
 ### 7.6 Android: the attach, priced
 
-All figures below were taken by `UpcallOverheadTest` (`androidInstrumentedTest`) at its old 3 000-call warmup,
+All figures below were taken by `UpcallOverheadTest` (`androidDeviceTest`) at its old 3 000-call warmup,
 two runs per emulator unless stated; they are kept as the record of how the per-call attach was found and
 removed. **The within-run differences and ratios are quotable; the absolute ns are not** (they were read before
 tier-up and are expected to fall at 100 000).

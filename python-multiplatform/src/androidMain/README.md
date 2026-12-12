@@ -234,7 +234,7 @@ they do.
 ## `System.gc()` does not collect on Android
 
 Measured on both emulators, reproduced on three consecutive runs (`GCProbe` in
-`androidInstrumentedTest/.../GCLeakTest.androidInstrumented.kt` logs it every run):
+`androidDeviceTest/.../GCLeakTest.androidInstrumented.kt` logs it every run):
 
 ```
 bare System.gc():                     canary cleared = false after 20 attempts
