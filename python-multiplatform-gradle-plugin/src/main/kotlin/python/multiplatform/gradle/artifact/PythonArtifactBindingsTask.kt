@@ -130,11 +130,11 @@ abstract class PythonArtifactBindingsTask : DefaultTask() {
         val resolvedJars = artifacts.files.filter { it.isFile && it.name.endsWith(".jar") }
         val resolvedKlibs = artifacts.files.filter { isKlibArtifact(it) }
 
-        artifacts.files
+        val walked = artifacts.files
             .filter { (it.isFile && it.name.endsWith(".jar")) || isKlibArtifact(it) }
             .sortedBy { it.name }
-            .forEach { file ->
-                val entries = if (file.isFile && file.name.endsWith(".jar")) {
+        val scanned = walked.map { file ->
+                if (file.isFile && file.name.endsWith(".jar")) {
                     ArtifactScanner.scanJar(file, includes, classpath = resolvedJars, excludePackages = excludes)
                 } else {
                     // Not a direct `KlibScanner.scanKlib` call: see this class's KDoc, "The klib
@@ -148,6 +148,20 @@ abstract class PythonArtifactBindingsTask : DefaultTask() {
                         klibClasspath = resolvedKlibs + klibTypeClasspath.files.filter { isKlibArtifact(it) },
                     ).callables
                 }
+            }
+        // A name two artefacts both claim is settled across them before any fragment is written
+        // (`settleNamesAcrossArtifacts`); `PythonStubsTask` applies the same rule to its declarations.
+        val settled = settleNamesAcrossArtifacts(
+            scanned,
+            bindingName = { callable -> callable.name.takeIf { callable.kind == "FUNCTION" } },
+            receiverTypeName = { it.receiverTypeName },
+            rename = { callable, name -> callable.copy(name = name) },
+            decline = { callable, reason ->
+                logger.warn("python-multiplatform: ${callable.name} is not bound: $reason")
+                null
+            },
+        )
+        walked.zip(settled).forEach { (file, entries) ->
                 // An artefact that contributed nothing gets no fragment: a fragment with no entries
                 // would still take a `moduleName` in `UpcallTable`'s installed set, which is the one
                 // thing that set is read for.
