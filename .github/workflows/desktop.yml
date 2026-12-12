@@ -39,6 +39,10 @@ jobs:
           # This automatically caches ~/.gradle/caches and ~/.gradle/wrapper
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Cache Konan
         uses: actions/cache@v6
         with:
@@ -92,6 +96,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       - name: Run the artifact fixture's desktop tests
         # --rerun and a deleted result directory: never read an earlier result as this run's (AGENTS.md rule 8).
@@ -175,6 +183,10 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Run the plugin's unit tests
         # --rerun: never read an earlier result as this run's (AGENTS.md rule 8).
         run: ./gradlew :python-multiplatform-gradle-plugin:test --rerun --console=plain
@@ -219,6 +231,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       - name: Cache Konan
         uses: actions/cache@v6
@@ -278,6 +294,10 @@ jobs:
             21
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       - name: Cache Konan
         uses: actions/cache@v6
@@ -403,6 +423,10 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Cache Konan
         uses: actions/cache@v6
         with:
@@ -503,6 +527,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       # The JDK 25 toolchain native-image comes from, found by Gradle's toolchain resolution.
       - name: Setup Liberica NIK 25
