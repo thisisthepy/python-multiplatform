@@ -112,6 +112,16 @@ class WiringTest {
     }
 
     @Test
+    fun aKotlinMultiplatformAndroidLibrarysTestConfigurationsAreLeftOut() {
+        // `com.android.kotlin.multiplatform.library` (AGP 9's layout, #631) has one variant and names
+        // its test compilations `androidHostTest` and `androidDeviceTest`. Observed on
+        // `:python-multiplatform-ksp:fixtures:android`.
+        assertTrue(isBindingKspConfiguration("kspAndroid", isMultiplatform = true))
+        assertFalse(isBindingKspConfiguration("kspAndroidHostTest", isMultiplatform = true))
+        assertFalse(isBindingKspConfiguration("kspAndroidDeviceTest", isMultiplatform = true))
+    }
+
+    @Test
     fun onlyTheAndroidMainSourceSetsConfigurationsKeepTheProcessor() {
         assertEquals(
             listOf("kspAndroid", "kspAndroidDebug", "kspAndroidRelease", "kspDebug", "kspRelease"),
