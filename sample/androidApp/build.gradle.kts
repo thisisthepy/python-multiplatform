@@ -28,6 +28,12 @@ android {
             abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
         }
     }
+    // AGP's default ignoreAssetsPattern minus `<dir>_*`: an application applies its own pattern when
+    // it merges the library's assets, and the default dropped 110 of the 1784 stdlib files
+    // (`zipfile/_path`, `_pyrepl`, ...) from this APK (#546, toolchain #166).
+    androidResources {
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
+    }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
