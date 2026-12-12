@@ -275,7 +275,20 @@ if (composeExtendedVersion != null && (composeExtendedMavenLocal || composeExten
         }
     }
 }
-val e2eNativeRuntime: Configuration = configurations.getByName("desktopTestRuntimeClasspath").copyRecursive().apply {
+// A configuration of its own that extends desktopTestRuntimeClasspath and repeats its attributes,
+// not `copyRecursive()`: on Gradle 9.5.0 the copy ends evaluating this project in a StackOverflowError
+// inside Gradle's composite dependency sets (#349).
+val e2eNativeRuntime: Configuration = configurations.create("e2eNativeRuntime").apply {
+    val source = configurations.getByName("desktopTestRuntimeClasspath")
+    extendsFrom(source)
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    attributes {
+        for (key in source.attributes.keySet()) {
+            @Suppress("UNCHECKED_CAST")
+            attribute(key as Attribute<Any>, source.attributes.getAttribute(key)!!)
+        }
+    }
     resolutionStrategy.eachDependency {
         if (composeExtendedVersion != null && "${requested.group}:${requested.name}" in composeExtendedModules) {
             val targetGroup = requested.group
