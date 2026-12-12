@@ -40,6 +40,6 @@ rule that a missing wheel is a failure, not a skip, are notebook-e2e's. Linking 
 
 | Target | State |
 |---|---|
-| `macosArm64` | runs every scenario. JetBrains' `material-icons-core` 1.7.3 klib names upstream Compose (`org.jetbrains.compose.ui:ui`, ...) as its dependencies, which the fork's klibs replace under other unique names, so this module rewrites those names in the icons klib's manifest before linking (`build.gradle.kts`, batch run 44989836640). |
-| `linuxX64` | **blocked**: every scenario runs cell 5, which imports `DefaultIcons` (`Icons.Default`), and `material-icons-core` has no linuxX64 klib. JetBrains' last release (1.7.3) stops at macOS, iOS, JS and wasm, and the Compose fork publishes none. The target is added here once the fork publishes `material-icons-core` for linuxX64. |
-| `mingwX64` | blocked on the same klib (the scenes are offscreen, so the missing Windows window layer does not matter here); it also needs #521's mingwX64 library target |
+| `macosArm64` | runs every scenario, plus the AppKit window test (`NotebookWindowTest`, the fork's `window:native-macos`). |
+| `linuxX64` | runs every scenario (CI job `notebook-native-linux`). Cell 5 imports `DefaultIcons` (`Icons.Default`): the fork publishes `material-icons-core` for linuxX64 since 1.13.0-rc01-ext.2, built against its own `ui`. JetBrains' 1.7.3 had no linuxX64 klib and named upstream Compose, so macOS used to link a copy with its manifest rewritten; that is gone. |
+| `mingwX64` | not yet: the klibs exist, but the Windows Kotlin/Native test executable is not run in CI, and the window layer waits on the fork's `window:native-windows` (core-extended#343). |

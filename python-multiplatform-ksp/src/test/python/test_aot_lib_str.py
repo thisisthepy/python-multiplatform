@@ -231,7 +231,7 @@ def slib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_str_kinds(slib):
     d, h = slib.description, slib.header
-    assert d["abi_version"] == 6 == library.ABI_VERSION
+    assert d["abi_version"] == 7 == library.ABI_VERSION
     assert {"str", "str_list"} <= set(library.VOCABULARY)
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
     assert types["greet"] == (["str"], ["str"]) and types["upper_all"] == (["str_list"], ["str_list"])
@@ -254,7 +254,7 @@ def f(x: int) -> int:
     return x + 1
 ''')
     c, h, d = aot.generate_library(src, exports=["f"], prefix="nn")
-    assert d["abi_version"] == 6 and "free" not in d["runtime"] and "str_list" not in d["lists"]
+    assert d["abi_version"] == 7 and "free" not in d["runtime"] and "str_list" not in d["lists"]
     assert "nn_free" not in h and "str_list" not in h and "nn_free" not in c
 
 

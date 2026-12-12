@@ -278,7 +278,7 @@ def sdlib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_str_dict_kinds(sdlib):
     d, h, c = sdlib.description, sdlib.header, sdlib.c
-    assert d["abi_version"] == 6 and library.ABI_VERSION == 6
+    assert d["abi_version"] == 7 and library.ABI_VERSION == 7
     for kind in KINDS:
         assert kind in library.VOCABULARY
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
@@ -315,7 +315,7 @@ def test_the_int_keyed_kinds_keep_their_names(tmp_path):
             return len(d)
         ''')
     _c, h, d = aot.generate_library(src, exports=["f"], prefix="ik")
-    assert d["abi_version"] == 6 and set(d["dicts"]) == {"dict_i64_i64"}
+    assert d["abi_version"] == 7 and set(d["dicts"]) == {"dict_i64_i64"}
     assert "IK_API int ik_dict_i64_i64_set(ik_dict_i64_i64 *d, int64_t key, int64_t value);" in h
 
 
@@ -545,7 +545,6 @@ def f(d: dict[int, str], k: int) -> None:
 
 
 OUTSIDE = {
-    "str_str": "d: dict[str, str]) -> int:\n    return len(d)",
     "str_opt_value": "d: dict[int, str | None]) -> int:\n    return len(d)",
     "str_list_value": "d: dict[str, list[int]]) -> int:\n    return len(d)",
     "bool_key": "d: dict[bool, str]) -> int:\n    return len(d)",

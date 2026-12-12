@@ -24,7 +24,7 @@ import kotlin.test.assertTrue
  * so running it on a desktop JVM exercises the same class an API 26 device would.
  *
  * **It runs on both runtimes, and that immediately paid for itself.** This class sits in `jvmTest`,
- * which `desktopTest` and `androidInstrumentedTest` both depend on, so every case here executes on
+ * which `desktopTest` and `androidDeviceTest` both depend on, so every case here executes on
  * HotSpot *and* on ART. The first six-target run after it landed was green on desktop and red on
  * both emulators, API 36 with two failures, API 26 with three, for two distinct reasons. One is
  * the test's own (`System.gc()` is not a collection on ART; see [awaitCount]) and one is real
@@ -101,7 +101,7 @@ class PhantomCleanerRegistryTest {
      * Bounded wait for the collector plus the drain thread; both are asynchronous.
      *
      * **[forceGC], not `System.gc()`, and that is not a stylistic preference.** This class runs on
-     * two runtimes -- `desktopTest` on HotSpot and `androidInstrumentedTest` on ART -- and
+     * two runtimes -- `desktopTest` on HotSpot and `androidDeviceTest` on ART -- and
      * `System.gc()` does not mean the same thing on both. libcore's `System.gc()` does not collect
      * when you call it: it records a request and defers the collection to the next
      * `System.runFinalization()`. A loop of bare `System.gc()` calls therefore runs no collection at

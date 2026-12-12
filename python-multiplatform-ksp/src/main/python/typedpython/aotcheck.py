@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import comprehensions, frontend, ir, resume, verify
+from typedpython import aotexc, aotwith, comprehensions, frontend, ir, resume, verify
 
 PROVIDED_MODULES = frozenset({"math", "sys", "time"})
 _UNPLACED = ("a {} comprehension is compiled as the value of an assignment to a name or of a `return` (tier S2c); "
@@ -216,6 +216,49 @@ def _is_main_guard(node: ast.stmt) -> bool:
             and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value == "__main__")
 
 
+def annotation_names(node: ast.AST | None) -> set[str]:
+    """The names an annotation mentions, a string annotation (`"D | None"`) parsed."""
+    out: set[str] = set()
+    if node is None:
+        return out
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            try:
+                out |= annotation_names(ast.parse(n.value, mode="eval"))
+            except (SyntaxError, ValueError):
+                pass
+    return out
+
+
+def finalizer_classes(body: list[ast.stmt]) -> set[str]:
+    """PR-D1d: the classes of a module that define `__del__`, and the classes whose field annotations name one of them (the
+    share of DelSet a check can see before the analysis: an instance of one holds, or may hold, an object with a finalizer)."""
+    classes = [s for s in body if isinstance(s, ast.ClassDef)]
+    out = {c.name for c in classes if any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)}
+    grew = True
+    while grew:
+        grew = False
+        for c in classes:
+            if c.name in out:
+                continue
+            anns = set()
+            for x in c.body:
+                if isinstance(x, ast.AnnAssign):
+                    anns |= annotation_names(x.annotation)
+            if anns & out:
+                out.add(c.name)
+                grew = True
+    return out
+
+
+def makes_finalizable(expr: ast.AST | None, classes: set[str]) -> bool:
+    """PR-D1d: whether `expr` constructs an instance of one of `classes` (`finalizer_classes`)."""
+    return expr is not None and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in classes
+                                    for n in ast.walk(expr))
+
+
 def _targets_names(node: ast.expr) -> list[str]:
     if isinstance(node, ast.Name):
         return [node.id]
@@ -287,9 +330,17 @@ class _Pass(ast.NodeVisitor):
         self.m = module
         self.root = root
         self.program_classes = program_classes
+        self.exc_names: list[str | None] = []     # tier S3b: the name each enclosing `except` handler binds
         self.findings: list[Finding] = []
         assert module.tree is not None
+        # tier S3d: user exception classes become plain classes (`aotexc.desugar`); the refusals are reported by `run`
+        # tier S3e: `with` on a context manager class of the program (`aotwith.desugar`, before S3d as in the build)
+        self.with_refusals = aotwith.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
+        self.exc_refusals = aotexc.desugar(module.tree) if isinstance(module.tree, ast.Module) else []
+        if isinstance(module.tree, ast.Module):
+            aotwith.finish(module.tree)
         self.bound = _module_bound(module.tree)
+        self.finalizers = finalizer_classes(module.tree.body) if isinstance(module.tree, ast.Module) else set()
         self.func: str | None = None
         self.depth = 0                      # enclosing defs
         self.locals: set[str] = set()
@@ -341,11 +392,25 @@ class _Pass(ast.NodeVisitor):
     def run(self) -> list[Finding]:
         tree = self.m.tree
         assert tree is not None
+        for line, rule, name, message in [*self.with_refusals, *self.exc_refusals]:
+            self.findings.append(Finding(self.m.rel, line, "error", None, rule, name, message, None))
         for s in tree.body:
             self.module_statement(s)
         return self.findings
 
+    def del_global(self, name: str, node: ast.AST, what: str) -> None:
+        """PR-D1d: CPython releases a module global, a default value or a class attribute at interpreter shutdown, in no
+        defined order, so one that holds an instance of a class with a finalizer has no defined `__del__` point."""
+        self.error("aot/del-global", name, node, f"{what} holds an instance of a class with `__del__`: CPython finalises "
+                   "it at interpreter shutdown in no defined order")
+
     def module_statement(self, s: ast.stmt) -> None:
+        if (isinstance(s, (ast.Assign, ast.AnnAssign)) and makes_finalizable(s.value, self.finalizers)
+                and all(isinstance(t, ast.Name) for t in (s.targets if isinstance(s, ast.Assign) else [s.target]))):
+            for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                assert isinstance(t, ast.Name)
+                self.del_global(t.id, s, f"the module global `{t.id}`")
+            return
         if isinstance(s, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self.visit(s)
         elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
@@ -433,6 +498,8 @@ class _Pass(ast.NodeVisitor):
         self.locals = self.locals | _scope_names(node)
         self.depth += 1
         for d in a.defaults + [d for d in a.kw_defaults if d is not None]:
+            if makes_finalizable(d, self.finalizers):
+                self.del_global(node.name, d, f"a default value of `{node.name}`")
             self.visit(d)
         for s in node.body:
             self.visit(s)
@@ -460,6 +527,8 @@ class _Pass(ast.NodeVisitor):
             self.func = node.name
             self.kinds = {}
         for s in node.body:
+            if isinstance(s, (ast.Assign, ast.AnnAssign)) and makes_finalizable(s.value, self.finalizers):
+                self.del_global(node.name, s, f"a class attribute of `{node.name}`")
             self.visit(s)
         self.func, self.locals, self.kinds = saved
 
@@ -472,7 +541,8 @@ class _Pass(ast.NodeVisitor):
         self.error("aot/closure", "nonlocal", node, "`nonlocal` needs a closure, which is outside the AOT subset")
 
     def visit_With(self, node: ast.With) -> None:
-        self.error("aot/with", "with", node, "`with` runs a context manager's methods, which is outside the AOT subset")
+        self.error("aot/with", "with", node, "`with` takes an instance of a context manager class of the program whose class "
+                   "is known from the program text (tier S3e); this context expression is not one")
         self.generic_visit(node)
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
@@ -490,26 +560,54 @@ class _Pass(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Raise(self, node: ast.Raise) -> None:
-        self.pending("S", "aot/exception", "raise", node, "`raise` is tier S (exceptions), not compiled yet")
+        # tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class compile;
+        # tier S3b: a bare `raise`, `raise e` in a handler, `raise X from Y`
+        form = aotexc.classify_raise(node, self.builtin, frozenset(n for n in self.exc_names if n) if self.exc_names else None)
+        if isinstance(form, aotexc.Refusal):
+            if form.rule == "aot/exception" or (form.rule == "aot/exc-type" and form.name in self.program_classes):
+                self.pending("S", "aot/exception", "raise", node, form.message)
+            else:
+                self.error(form.rule, form.name, node, form.message)
         self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
-        self.pending("S", "aot/exception", "try", node, "`try` is tier S (exceptions), not compiled yet")
-        self.generic_visit(node)
+        # tiers S3b and S3c: `try` / `except` / `else` / `finally` compile; user exception classes (S3d) are pending
+        for s in node.body:
+            self.visit(s)
+        for h in node.handlers:
+            self.visit_ExceptHandler(h)
+        for s in node.orelse:
+            self.visit(s)
+        for s in node.finalbody:
+            self.visit(s)
 
-    visit_TryStar = visit_Try
+    def visit_TryStar(self, node: ast.TryStar) -> None:
+        self.error("aot/exc-group", "except*", node, "`except*` and exception groups are outside the AOT subset")
+        self.generic_visit(node)
 
     def visit_Assert(self, node: ast.Assert) -> None:
-        self.pending("S", "aot/exception", "assert", node, "`assert` is tier S (exceptions), not compiled yet")
-        self.generic_visit(node)
+        self.generic_visit(node)                # tier S3a: `if not test: raise AssertionError(str(msg))`
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         t = node.type
+        signal = False
         for n in (t.elts if isinstance(t, ast.Tuple) else [t]):
             if isinstance(n, ast.Name) and n.id in _SIGNAL_EXCEPTIONS:
+                signal = True
                 self.error("aot/signal", n.id, n, f"`except {n.id}` observes a CPython runtime condition "
                                                    "(owner decision D4: Ctrl-C and the recursion limit differ)")
-        self.generic_visit(node)
+        if not signal:
+            form = aotexc.classify_except(node, self.builtin)
+            if isinstance(form, aotexc.Refusal):
+                if form.rule == "aot/exc-type" and any(isinstance(n, ast.Name) and n.id in self.program_classes
+                                                       for n in (t.elts if isinstance(t, ast.Tuple) else [t])):
+                    self.pending("S", "aot/exception", "except", node, form.message)
+                else:
+                    self.error(form.rule, form.name, node, form.message)
+        self.exc_names.append(node.name)
+        for s in node.body:
+            self.visit(s)
+        self.exc_names.pop()
 
     def class_attribute_store(self, target: ast.expr) -> None:
         if (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)

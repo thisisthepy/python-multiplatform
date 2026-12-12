@@ -120,9 +120,9 @@ androidNative 를 API 레벨별로 나눠 기록하기 때문이고, `--targets`
 | `reflection/UpcallOverheadTest.kt` | `commonTest` | 이름 조회 vs 캐시된 핸들, 인자 배열 비용 | `--- Benchmark Report ---` 표 |
 | `desktopTest/DesktopOverheadBenchmark.kt` | `desktopTest` | Panama 전환 비용 | desktop 에서만 |
 | `wasmJsTest/WasmMarshallingOverheadTest.kt` | `wasmJsTest` | `internedUtf8` vs `scratchUtf8` vs malloc/copy/free | wasmJs 에서만 |
-| `androidInstrumentedTest/JniOverheadBenchmark.kt` | `androidInstrumentedTest` | JNI 호출 규약별 전환 비용 | ART 에서만 |
-| `androidInstrumentedTest/CompositionBenchmark.kt` | `androidInstrumentedTest` | 호출당 크로싱 vs 조합된 `artMain` 호출 1건 | ART 에서만 |
-| `androidInstrumentedTest/UpcallOverheadTest.kt` | `androidInstrumentedTest` | Android 업콜의 attach 비용 | ART 에서만 |
+| `androidDeviceTest/JniOverheadBenchmark.kt` | `androidDeviceTest` | JNI 호출 규약별 전환 비용 | ART 에서만 |
+| `androidDeviceTest/CompositionBenchmark.kt` | `androidDeviceTest` | 호출당 크로싱 vs 조합된 `artMain` 호출 1건 | ART 에서만 |
+| `androidDeviceTest/UpcallOverheadTest.kt` | `androidDeviceTest` | Android 업콜의 attach 비용 | ART 에서만 |
 
 **다운콜은** `BenchmarkTest` 와 `UpcallBoundaryCostTest.measureDowncalls()` 에서,
 **업콜은** `UpcallBoundaryCostTest` 와 `reflection/UpcallOverheadTest` 에서 나온다.

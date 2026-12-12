@@ -553,3 +553,15 @@ agy -p "<prompt>" --model <model> --print-timeout 40m \
 - Deleting the worktree itself is the next step and is safe once its branch is merged.
 - Gradle and Konan caches (`~/.gradle`, `~/.konan`) are managed by the user. Do not move them or
   re-point their symlinks (rule 2).
+
+## 20. No upstream code in the repository
+
+(Owner directive, 2026-12-12.)
+
+- Do not copy another project's source into this repository. No vendoring.
+- The one exception is code we have to patch. Keep only the part that is patched, never a whole
+  tree, and record the reason beside it: the owner's instruction, quoted, or why the patch is needed.
+- Outside code is used as a package or a binary dependency: pip, Maven or Gradle, crates.io, or a
+  prebuilt distribution.
+- When vendoring looks necessary, raise it with the team leader as "Decision needed" before
+  implementing anything.

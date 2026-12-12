@@ -39,6 +39,10 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Setup Python (for mypy)
         uses: actions/setup-python@v7
         with:
@@ -115,6 +119,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       - name: Setup Python (for mypy)
         uses: actions/setup-python@v7

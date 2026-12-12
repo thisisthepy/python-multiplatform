@@ -27,7 +27,7 @@ fail, then implement.
 |---|---|---|---|---|
 | Desktop JVM (macOS; Linux/Windows wired, unverified) | `jvm("desktop")` | Panama FFM, `invokeExact` | FFM upcall stub | `desktopTest → jvmTest → commonTest` |
 | Desktop native (macOS Arm64, Linux x86_64, Windows x86_64) | `macosArm64`, `linuxX64`, `mingwX64` | cinterop | `@CName` symbol | `{macosArm64Test, linuxX64Test, mingwX64Test} → desktopNativeTest → nativeTest → commonTest` |
-| Android (ART) | `androidTarget` | JNI via `RegisterNatives` | JNI upcall | `androidInstrumentedTest → jvmTest → commonTest` (device) |
+| Android (ART) | `androidTarget` | JNI via `RegisterNatives` | JNI upcall | `androidDeviceTest → jvmTest → commonTest` (device) |
 | iOS | `iosArm64`, `iosSimulatorArm64`, `iosX64` | cinterop | `@CName` symbol | `iosSimulatorArm64Test → nativeTest → commonTest` |
 | Android native | `androidNativeArm64`, `androidNativeX64` | cinterop | `@CName` symbol | `androidNativeArm64Test → artTest → nativeTest → commonTest` (device, via adb) |
 | Web (experimental) | `wasmJs` (Node, browser) | JS / Emscripten CPython | `@WasmExport` | `wasmJsTest` (Node suite; browser subset) |
@@ -101,7 +101,7 @@ fail, then implement.
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
   upgrades), sets `PYTHONHOME` and starts the interpreter. `Status: implemented` (needs a device),
-  `PM/androidInstrumentedTest/.../env/PythonBootstrapTest.kt`, `PythonPayloadStagingTest.kt`.
+  `PM/androidDeviceTest/.../env/PythonBootstrapTest.kt`, `PythonPayloadStagingTest.kt`.
 - **L-5b** Android: `PythonBootstrap.initialize(context)` gives `ssl` the device's CA certificates, so
   `ssl.create_default_context()` verifies HTTPS servers. The embedded CPython has no CA store of its own,
   and every HTTPS request failed with `CERTIFICATE_VERIFY_FAILED` (torchnative on a Galaxy Z Flip4,
@@ -255,7 +255,7 @@ fail, then implement.
   `Status: implemented`, `PM/desktopTest/.../ffi/ReachabilityMetadataTest.kt`.
 - **C-3** Android binds through `RegisterNatives` with the calling convention chosen per function;
   re-entrant functions are never `@CriticalNative`. `Status: implemented`,
-  `PM/desktopTest/.../ffi/JniCallConventionClassificationTest.kt`, `PM/androidInstrumentedTest/.../JniWiringTest.kt`.
+  `PM/desktopTest/.../ffi/JniCallConventionClassificationTest.kt`, `PM/androidDeviceTest/.../JniWiringTest.kt`.
 - **C-4** Every C API call holds the GIL. `Status: partial`, enforced by convention and README rules.
   On a free-threaded build (desktop since #158, see T-2) there is no global lock, and "holds the GIL"
   means the calling thread has an attached thread state (`PyGILState_Ensure`); the rule and `withGIL`
@@ -267,7 +267,7 @@ fail, then implement.
   second thread runs Python while the first waits in Kotlin, with bounded waits. The "every call holds
   the GIL" half has only `PM/commonTest/.../GilParkingTest.kt` (asserts "does not crash").
 - **C-5** A thread CPython creates can upcall into ART: it is attached once per thread and detached when
-  it dies. `Status: implemented` on Android, `PM/androidInstrumentedTest/.../UpcallThreadAttachTest.kt`.
+  it dies. `Status: implemented` on Android, `PM/androidDeviceTest/.../UpcallThreadAttachTest.kt`.
 - **C-6** wasm: `Py_ssize_t` boundaries and the `-1` error return are handled at the 32-bit ABI.
   `Status: implemented`, `PM/wasmJsTest/.../WasmPySsizeTBoundaryTest.kt`.
 
@@ -292,7 +292,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   proposal), or `RuntimeError(message)`, built once and the same object on every later call. `PyException.kotlinThrowable` is the original Kotlin
   `Throwable` when the Python exception is a `python_multiplatform.KotlinThrowable` proxy (U-2), the same
   instance, and `null` otherwise.
-  `Status: implemented`, `PyExceptionTest.kt`; `toPyObject`: `draft`, `PyExceptionTest.kt`; `kotlinThrowable`: `draft`, `PM/commonTest/.../KotlinThrowableProxyTest.kt`.
+  `Status: implemented`, `PyExceptionTest.kt`; `toPyObject`: `implemented`, `PyExceptionTest.kt`; `kotlinThrowable`: `implemented`, `PM/commonTest/.../KotlinThrowableProxyTest.kt`.
 - **O-3a** (#524, owner 2026-11-22: restore the pre-agent object model and implement its skeleton
   types) A raised Python exception is the Kotlin class of its built-in Python class: every built-in
   exception of CPython 3.15 has a `Py<Name>` class under `ffi.exceptions.errors` whose Kotlin superclass
@@ -303,7 +303,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `PySystemExit.code`, `PyOSError.errno` / `strerror` / `filename`, `PySyntaxError.filename` /
   `lineNumber` / `offset` / `text`, `PyImportError.moduleName` / `path`, `PyNameError.name` and
   `PyAttributeError.name` read the instance's attributes.
-  `Status: draft` (until its CI run), `BuiltinExceptionsTest.kt`.
+  `Status: implemented`, `BuiltinExceptionsTest.kt`, `BuiltinExceptionChainTest.kt`.
 - **O-4** Basic types `PyInt`, `PyFloat`, `PyBool`, `PyString`, `PyNone`, bytes round-trip with Kotlin
   values. `Status: implemented`, `PyBasicTypesTest.kt`, `PyValueBytesConversionTest.kt`.
 - **O-5** Collections implement the Kotlin collection interfaces: `PyList` (`MutableList`, `fromList`,
@@ -345,7 +345,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   setter, deleter, `of`, `withSetter`) and `PyPackage` (`path`, `submodule`, `subpackage`). A
   generator's or coroutine's end is `PyStopIteration` with its return value. With no Stable ABI
   accessors for these types, each member reads the documented Python attribute or calls the Python
-  method. `Status: draft` (until its CI run), `PyGeneratorTest.kt`, `PyCodeTest.kt`, `PyWeakRefTest.kt`,
+  method. `Status: implemented`, `PyGeneratorTest.kt`, `PyCodeTest.kt`, `PyWeakRefTest.kt`,
   `PyDescriptorsTest.kt`, `PyPackageTest.kt`.
 - **O-7** Conversion: `PyValue` with selectable conversion strategies (`withContext`), lazily cached
   snapshots invalidated on demand; buffer-view types and types with no Kotlin counterpart are refused.
@@ -359,13 +359,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `OwnershipLeakTest.kt`, `DoubleReleaseTest.kt`, `EvalCheckpointTest.kt`.
 - **M-2** On Android below API 33 (no `java.lang.ref.Cleaner`), a `PhantomReference` path does the same.
   `Status: implemented`, `PM/jvmTest/.../PhantomCleanerRegistryTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidCleanerPathTest.kt`.
+  `PM/androidDeviceTest/.../AndroidCleanerPathTest.kt`.
 - **M-3** Reference cycles that cross the boundary (Python → Kotlin proxy → Python) are collected by
   Python's cyclic GC, including on threads CPython created and for Python subclasses of proxies.
   `Status: implemented` on desktop (`PM/desktopTest/.../ref/CycleCollectionTest.kt`,
   `python-multiplatform-ksp/fixtures/app/.../RefHolderCycleCollectionTest.kt`); `partial` elsewhere, tests exist for
   native, Android and wasm (`PM/nativeTest/.../CycleCollectionTest.kt`,
-  `PM/androidInstrumentedTest/.../CycleCollectionTest.kt`, `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`)
+  `PM/androidDeviceTest/.../CycleCollectionTest.kt`, `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`)
   but `docs/roadmap/ROADMAP.md` §7 records remaining per-target gaps.
 - **M-4** Handles given to Python never alias a reused slot; owned results release when Python drops
   them. `Status: implemented`, `PM/commonTest/.../reflection/HandleTableTest.kt`,
@@ -1331,7 +1331,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `partial` on androidNative (compiled against 3.15t, its `artTest` not run on a device or emulator),
   `PM/desktopTest/.../DesktopFreeThreadedBuildTest.kt` (ABI flags, `Py_GIL_DISABLED` of the loaded
   interpreter, checkpoint default), `PM/desktopNativeTest/.../DesktopNativeFreeThreadedBuildTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidFreeThreadedBuildTest.kt` (ABI flags, stdlib path, the AAR's
+  `PM/androidDeviceTest/.../AndroidFreeThreadedBuildTest.kt` (ABI flags, stdlib path, the AAR's
   `python.properties`, `Py_GIL_DISABLED` of the loaded interpreter, checkpoint default),
   `PM/artTest/.../AndroidNativeFreeThreadedBuildTest.kt`, `PM/iosSimulatorArm64Test/.../IosFreeThreadedBuildTest.kt`,
   `PM/wasmJsTest/.../WasmFreeThreadedBuildTest.kt` (ABI flags, `Py_GIL_DISABLED` of the loaded
@@ -1409,7 +1409,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   carries the free-threaded value (the metadata and extension rules are agent proposals, not
   confirmed). `Status: partial`, `GP/EmbeddedPythonVersionTest.kt`
   (`freeThreadedIsDecidedPerVariant`), `PM/desktopTest/.../PublishedPythonVersionResourceTest.kt`,
-  `PM/androidInstrumentedTest/.../AndroidFreeThreadedBuildTest.kt` (`theAarSaysItIsFreeThreaded`, run on
+  `PM/androidDeviceTest/.../AndroidFreeThreadedBuildTest.kt` (`theAarSaysItIsFreeThreaded`, run on
   the x86_64 emulator in CI run 44889681538 and batch run 45973628546).
 - **T-5** Every acquired CPython reports the pinned version: `PY_VERSION` in each target's `patchlevel.h`
   equals `pythonVersion`, and a `downloadPython_*` task fails the build, naming the target and both
@@ -1421,7 +1421,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   plugin (#70): `$pythonVersion-$libraryVersionSuffix`, or `$pythonVersion` alone when the suffix is
   empty. The version names the CPython the library embeds. Owner decision (2026-11-21, asked through
   the leader, answer "3.15.0 (추천)"): the stable release is plain `3.15.0`; the path is `3.15.0-alpha03`
-  (first Maven Central upload, #377), then `3.15.0-rc1`, then `3.15.0`; a library-only follow-up on the
+  (first Maven Central upload, #377), then `3.15.0`; the planned `3.15.0-rc1` step was skipped
+  (leader, 2026-12-11); a library-only follow-up on the
   same CPython is `3.15.0-1`, `3.15.0-2` (Maven orders them after `3.15.0`); a CPython patch release
   is `3.15.1`. The release tag is `v` plus that version. `Status: implemented` for the derivation
   (root `build.gradle.kts`, the plugin build, `python-multiplatform/build.gradle.kts`, and the sed
@@ -1471,7 +1472,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   proxies per platform; `docs/investigations/cost-table.md` is rendered from them.
   `Status: implemented` as instrumentation (`PM/commonTest/.../BenchmarkTest.kt`,
   `UpcallOverheadTest.kt`, `GeneratedProxyCostTest.kt`, `PM/desktopTest/.../DesktopOverheadBenchmark.kt`,
-  `PM/androidInstrumentedTest/.../JniOverheadBenchmark.kt`, `PM/wasmJsTest/.../WasmMarshallingOverheadTest.kt`).
+  `PM/androidDeviceTest/.../JniOverheadBenchmark.kt`, `PM/wasmJsTest/.../WasmMarshallingOverheadTest.kt`).
   These record numbers; they assert no thresholds. One is `@Ignore`d
   (`DesktopOverheadBenchmark.stringMarshallingShareOfARealisticCall`, aborts after 200k calls).
 
@@ -1730,7 +1731,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     compiled function and `Return`, no unknown code);
   - a **host** is a pure function (only pure functions host a region) in which a producer `Call` result is used only as the region argument
     of consumer `Call`s in the same statement (`check(make(d))`; the local form
-    `t = make(d); ... check(t)` is a later step), and the statement's value is a scalar. The region is
+    `t = make(d); ... check(t)` is N-12c step 1), and the statement's value is a scalar. The region is
     opened at the producer call and freed when the statement ends, on every exit (return, exception, deopt).
   A producer and a consumer get a second, internal entry that takes the region (producer) or a region
   pointer (consumer); their Python-visible entry is unchanged, so an interpreted caller always gets real
@@ -1757,7 +1758,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     reference is stored in a region node, so no refcount changes. `tracemalloc`: current memory returns to
     the start; the peak is the known difference above. `MemoryError` during construction: injected
     allocation failure equals the interpreter. Results equal the interpreter for every depth.
-  **N-12c (#440): compile-time placement inside proven regions.** `Status: planned, not implemented`
+  **N-12c (#440): compile-time placement inside proven regions.** `Status: step 1 implemented: scope-bump
+  regions (agent proposal, not owner-confirmed; design: docs/design/typedpython-regions.md section 11;
+  tests: test_regions_scope.py); destination-passing returns and compact layout planned, not implemented`
   (maintainer, 2026-11-16: "스펙으로만 넣어놔줘", after reviewing the Goose language, which has no heap
   and places dynamic data on compiler-managed stacks). Goose's restrictions (no closures, no dynamic
   dispatch, no shared memory between threads, nested lifetimes only) cannot be imposed on Python, so these
@@ -1765,12 +1768,31 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   object stays a CPython object and nothing in this item changes what CPython would compute:
   - **Scope-bump regions.** A region is owned by a scope of the host (a statement, a block, the host body)
     rather than only one statement; allocation bumps a pointer and the whole region is reset when that
-    scope ends, on every exit. This widens N-12b's host form (for example `t = make(d); ... check(t)`).
+    scope ends, on every exit. This widens N-12b's host form (for example `t = make(d); ... check(t)`). Step 1 (implemented): a host's OBJ
+    local is a region local when every assignment to it is a producer call (one class), every read is the
+    region argument of a consumer call after a definite assignment, and the host holds no snapshot,
+    continuation or virtual object; the region is owned by the host body, reset at each assignment of the
+    local and freed by the common exit on every edge (return, break/continue, exception, deopt). Anything
+    else keeps real objects. A deopt redoes the whole host call interpreted, as in N-12b.
   - **Destination-passing returns.** A producer called by a host writes its result directly where the
     host will hold it, so a returned region value is neither copied nor separately allocated.
+    Status: step 2 implemented: destination-passing returns (agent proposal, not owner-confirmed). A
+    producer's `tp_out` is the destination; a returned New is allocated before its arguments are
+    evaluated (still left to right) and each child New or producer call is built straight into
+    `&parent[i].p`. Design: docs/design/typedpython-regions.md section 11; tests:
+    `test_regions_dest.py`.
   - **Compact layout.** Region nodes carry no PyObject header; fields are laid out contiguously, and
     links between nodes of one region may be 1-, 2- or 4-byte offsets checked against the region's extent
     instead of 8-byte pointers.
+    Status: step 3 implemented: compact layout (agent proposal, not owner-confirmed). Fields are packed
+    widest first with natural alignment (i64 / f64 8 bytes, a link 4 bytes, a bool 1 byte), so the
+    binary-trees node is 8 bytes instead of 16. A link is a self-relative int32 in 4-byte units (0 is
+    None); every store is checked against the extent and a link that does not fit is a deopt, like an
+    allocation failure. On 64-bit POSIX and Windows a region is one contiguous reserved arena (every
+    distance fits); elsewhere it stays a chunk list. Since step 3 a child is built into a pointer
+    temporary and linked right after (step 2's in-place child destination became a checked link store);
+    `tp_out` destinations are unchanged. 1- and 2-byte links are not implemented (documented
+    extension). Design: docs/design/typedpython-regions.md section 12; tests: `test_regions_compact.py`.
   Measurement target when implemented: binary-trees and an object-heavy benchmark against the best safe
   Rust, beside the interpreter, with the N-12b differential tests unchanged.
 - **N-13** TypedPython native ints in impure functions (#232; INTENT §1.4: compiled code computes what

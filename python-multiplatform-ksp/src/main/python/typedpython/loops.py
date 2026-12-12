@@ -85,7 +85,8 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[ast.expr]:
 
 
 def row_loops(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> dict[str, str]:
-    """Tier S2c: `for row in m` of a list[list[int]] name (a parameter so annotated, or a local Pyrefly types so):
+    """Tier S2c: `for row in m` of a list[list[int]] name (a parameter or a local so annotated, or a local Pyrefly types
+    so):
     the loop CPython's list iterator makes, reading the length at every step,
 
         k__w1: int = 0
@@ -106,6 +107,12 @@ def row_loops(functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds) -> dic
             rows = {_row_of_spelling(k) for _, k in v}
             if v and len(rows) == 1 and None not in rows:
                 nested[n] = rows.pop()                                  # type: ignore[assignment]
+        # #443 T1c: a local so annotated (`rows: list[list[int]] = []`; Pyrefly's kinds leave annotated names out)
+        for st in ast.walk(fn):
+            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) \
+                    and (row := _row_of_spelling(ast.unparse(st.annotation))) is not None \
+                    and nested.setdefault(st.target.id, row) != row:
+                nested.pop(st.target.id)        # (two spellings: left to the lowering, which refuses it)
         if not nested:
             continue
         taken = comprehensions._names(fn)
@@ -144,6 +151,9 @@ def _row_of_spelling(spelled: str) -> str | None:
     for t in ("int", "float", "str"):
         if s == f"list[list[{t}]]":
             return f"list[{t}]"
+    for o in ("str|None", "None|str", "Optional[str]", "typing.Optional[str]"):    # #443: rows of `str | None`
+        if s == f"list[list[{o}]]":
+            return "list[str | None]"
     return None
 
 

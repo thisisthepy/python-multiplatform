@@ -6,11 +6,14 @@ import androidx.compose.ui.draganddrop.DragAndDropTransferData
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
 import androidx.compose.ui.platform.PlatformDragAndDropManager
 import androidx.compose.ui.platform.PlatformDragAndDropSource
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
@@ -159,16 +162,26 @@ class DragAndDropSourceRenderTest {
         val platformContext = object : PlatformContext by PlatformContext.Empty() {
             override val dragAndDropManager: PlatformDragAndDropManager get() = manager
         }
+        // Compose 1.13 takes the recomposer from outside the scene and splits `render(canvas, nanoTime)`
+        // into `performFrame`, `measureAndLayout` and `draw` (as InputMethodScene in notebook-e2e does).
+        val frameRecomposer = FrameRecomposer(Dispatchers.Unconfined)
         val scene = CanvasLayersComposeScene(
-            density = Density(1f),
-            size = IntSize(SCENE, SCENE),
-            platformContext = platformContext,
+            frameRecomposer,
+            Density(1f),
+            LayoutDirection.Ltr,
+            IntSize(SCENE, SCENE),
+            platformContext,
         )
         val surface = Surface.makeRasterN32Premul(SCENE, SCENE)
         try {
             scene.setContent { PythonComposition(BODY) }
             var nanos = 0L
-            fun frame() { scene.render(surface.canvas.asComposeCanvas(), nanos); nanos += FRAME_NANOS }
+            fun frame() {
+                frameRecomposer.performFrame(nanos)
+                scene.measureAndLayout()
+                scene.draw(surface.canvas.asComposeCanvas())
+                nanos += FRAME_NANOS
+            }
             // Let the modifier's pointer-input coroutines start and reach their first awaitPointerEvent
             // before the press.
             repeat(SETTLE_FRAMES) { frame() }
@@ -186,6 +199,7 @@ class DragAndDropSourceRenderTest {
             frame()
         } finally {
             scene.close()
+            frameRecomposer.close()
             surface.close()
         }
     }

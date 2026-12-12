@@ -115,6 +115,11 @@ RAW = "raw"
 TAGGED = "tagged"
 BIG = "big-capable"        # the class of a list group that is not RAW (RAW is also the name of the other class)
 UNSET = -1                 # the statement of a local that no statement has assigned yet
+def RETURNED(i: int) -> str:
+    """#443 S2: the name of element `i` of a returned tuple when it is a list (an element list of a list of tuples)."""
+    return f"<return {i}>"
+
+
 RETURN = "<return>"        # the name of a function's returned list in a group (not an identifier, so no clash)
 
 
@@ -197,6 +202,9 @@ class Representation:
         self.fns = {f.name: f for f in module.functions}
         self.reps = {f.name: FunctionReps(name=f.name) for f in module.functions}
         self.field_reps: dict[tuple[str, str], str] = {}
+        # tier S3d: an exception class shares the layout of its fields with its base class (a pointer of the base class reads
+        # a subclass object), so a field name is TAGGED in every exception class once it is in one
+        self.exc_classes = tuple(c.name for c in module.classes if c.is_exc)
         # the sound re-proof (module docstring): id of a node of `module` -> proved under intervals of unbounded ints
         self.proofs: dict[int, bool] = {}
         # the groups of `list[int]` names (module docstring "Lists of ints")
@@ -222,6 +230,11 @@ class Representation:
     def field(self, cls: str, fname: str) -> str:
         if self.strict:
             return RAW
+        return self._freps(cls, fname)
+
+    def _freps(self, cls: str, fname: str) -> str:
+        if cls in self.exc_classes:
+            return TAGGED if any(self.field_reps.get((c, fname)) == TAGGED for c in self.exc_classes) else RAW
         return self.field_reps.get((cls, fname), RAW)
 
     def field_list_big(self, cls: str, fname: str) -> bool:
@@ -336,6 +349,9 @@ class Representation:
                     self.node((f.name, name), UNSET)
             if f.returns is Type.I64_ARRAY:
                 self.node((f.name, RETURN))
+            for i, k in enumerate(ir.aot_tuple_kinds(f) or ()):
+                if k is Type.I64_ARRAY:
+                    self.node((f.name, RETURNED(i)))
         for c in self.module.classes:
             for fd in c.field_decls:
                 if fd.type is Type.I64_ARRAY:
@@ -349,6 +365,22 @@ class Representation:
                         self.bind((f"<class:{n.cls}>", n.field), n.value, f, cur, "field assignment")
                     elif isinstance(n, ir.Return) and f.returns is Type.I64_ARRAY and n.value is not None:
                         self.bind((f.name, RETURN), n.value, f, cur, "return")
+                    elif isinstance(n, ir.ReturnTuple):
+                        for i, v in enumerate(n.values):        # #443 S2: an element list of a list of tuples
+                            if (f.name, RETURNED(i)) in self._parent:
+                                self.bind((f.name, RETURNED(i)), v, f, cur, "return")
+                    elif isinstance(n, ir.Unpack):
+                        callee = self.fns.get(n.call.function)
+                        for i, t in enumerate(n.targets):
+                            if (f.name, t) not in self._parent:
+                                continue
+                            if callee is not None and (callee.name, RETURNED(i)) in self._parent:
+                                if self._first[(f.name, t)][1] == UNSET:
+                                    self._first[(f.name, t)] = (f.name, cur)
+                                self.union((f.name, t), (callee.name, RETURNED(i)), f.name, cur,
+                                           f"element {i} of the call result of `{n.call.function}` and the list it returns")
+                            else:
+                                self.mark_big((f.name, t), f.name, cur, f"element {i} of `{n.call.function}`")
                     elif isinstance(n, ir.Call):
                         self.bind_call(n, f, cur)
                     elif isinstance(n, ir.ListListDisplay):
@@ -547,7 +579,7 @@ class Representation:
         if isinstance(e, ir.RangeIndex):                   # (tier S2c) a position below the range's length
             return RAW if self._of(r, e.length) == RAW else TAGGED
         if isinstance(e, ir.FieldGet):
-            return self.field_reps.get((e.cls, e.field), RAW)
+            return self._freps(e.cls, e.field)
         if isinstance(e, (ir.ArgvInt, ir.FloatToInt, ir.StrToInt, ir.MathCall, ir.StrParseInt)):
             return TAGGED
         if isinstance(e, ir.Call):
@@ -653,7 +685,7 @@ class Representation:
                         changed |= self.creation((f.name, n.target), n.value, r, cur)
                 elif isinstance(n, ir.FieldSet):
                     if n.value.type is Type.I64 and self._of(r, n.value) == TAGGED:
-                        if self.field_reps.get((n.cls, n.field), RAW) != TAGGED:
+                        if self._freps(n.cls, n.field) != TAGGED or self.field_reps.get((n.cls, n.field)) != TAGGED:
                             self.field_reps[(n.cls, n.field)] = TAGGED
                             changed = True
                 elif isinstance(n, (ir.StoreIndex, ir.ListAppend, ir.ListInsert)):     # (tier S2a: append, insert)

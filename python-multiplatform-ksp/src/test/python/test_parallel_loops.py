@@ -108,7 +108,14 @@ def local_dyn(n: int, a: float) -> float:
 '''
 
 
-def build(tmp: Path, source: str = SOURCE, flags: tuple[str, ...] = cbuild.DEFAULT_FLAGS, name: str = "parmod"):
+# #278 option (b): a loop that writes back into a Python list runs sequentially by default (copy-in
+# and PyFloat write-back on the calling thread dominate, Flip4 2026-12-04). The tests below that
+# exercise the thread machinery (counters, thread counts, creation failure, signals, TSan) through
+# list write-back loops opt back in with -DTP_PAR_LIST_WRITEBACK=1; the default is tested further down.
+WB_ON = ("-DTP_PAR_LIST_WRITEBACK=1",)
+
+
+def build(tmp: Path, source: str = SOURCE, flags: tuple[str, ...] = cbuild.DEFAULT_FLAGS + WB_ON, name: str = "parmod"):
     path = tmp / f"{name}.py"
     path.write_text(source)
     lowered = frontend.lower(path)
@@ -325,6 +332,41 @@ def test_list_untouched_when_the_call_raises_before_the_loop(mod):
         mod.scale([1.0] * 100000, 2.0)              # wrong arity deopts to the interpreter's TypeError
 
 
+# --- #278 (b): list write-back loops run sequentially by default ------------------------------------
+
+@pytest.fixture(scope="module")
+def wb_default(tmp_path_factory):
+    return build(tmp_path_factory.mktemp("parwb"), flags=cbuild.DEFAULT_FLAGS, name="parwbmod")
+
+
+def test_list_writeback_region_is_gated_off_by_default(wb_default):
+    c_text = wb_default[1]
+    assert "TP_PAR_LIST_WRITEBACK && " in c_text    # the write-back regions carry the compile-time gate
+    assert "#define TP_PAR_LIST_WRITEBACK 0" in (Path(cgen.__file__).parent / "runtime" / "tp_runtime.h").read_text()
+
+
+def test_list_writeback_loops_never_start_threads_by_default(wb_default):
+    m = cbuild.load("parwbmod", wb_default[2])
+    r0 = m.__typedpython_parallel__()
+    for f, args in ((m.scale, (2.0, 1.0)), (m.ramp, (0.5,))):
+        xs = data(1048576)
+        ys = list(xs)
+        f(xs, *args)
+        m.__typedpython_interpreted__[f.__name__](ys, *args)
+        assert bits(xs) == bits(ys)
+    xs = [1.0] * 1048576
+    m.two_stores(xs, [], 0.5)
+    assert m.__typedpython_parallel__() == r0       # no region, no worker, no failure, no rerun
+
+
+def test_local_array_loops_keep_the_threshold_by_default(wb_default):
+    m = cbuild.load("parwbmod", wb_default[2])
+    r0 = regions(m)
+    assert m.local_fill(0.5) == m.__typedpython_interpreted__["local_fill"](0.5)
+    if (os.cpu_count() or 1) > 1:
+        assert regions(m) == r0 + 1                 # a buffer loop above the threshold still runs parallel
+
+
 # --- child processes: thread counts, creation failure, concurrency -----------------------------------
 
 CHILD = COMPILED_SHIM + """\
@@ -368,7 +410,7 @@ def test_identical_bytes_for_every_thread_count(built):
 
 def test_thread_creation_failure_falls_back_to_sequential(tmp_path):
     """Every pthread_create fails (test hook): the call still completes, correctly, on the caller."""
-    _, _, so, _ = build(tmp_path, flags=cbuild.DEFAULT_FLAGS + ("-DTP_PAR_TEST_FAIL_CREATE=1",), name="parfail")
+    _, _, so, _ = build(tmp_path, flags=cbuild.DEFAULT_FLAGS + WB_ON + ("-DTP_PAR_TEST_FAIL_CREATE=1",), name="parfail")
     r = run_child(so, THREAD_BODY, {"TYPEDPYTHON_THREADS": "4"})
     ok = run_child(built_so_for_compare(tmp_path), THREAD_BODY, {"TYPEDPYTHON_THREADS": "1"})
     assert r["hex"] == ok["hex"]
@@ -1916,7 +1958,7 @@ def _par_tsan_reports(tmp: Path, launcher: Path, runtime_dir: Path | None, tag: 
     path = d / "tsanpar.py"
     path.write_text(TSOURCE)
     proved, _ = verify.verify(frontend.lower(path))
-    flags = list(cbuild.DEFAULT_FLAGS) + ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=thread"]
+    flags = list(cbuild.DEFAULT_FLAGS + WB_ON) + ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=thread"]
     so = cbuild.build(cgen.generate(proved, path), "tsanpar", d / "out", runtime_dir=runtime_dir, flags=flags)
     loader = CHILD + "import time\n"
     body = loader + textwrap.dedent("""

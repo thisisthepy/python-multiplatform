@@ -67,6 +67,9 @@ def main(argv: list[str]) -> int:
                            help="build nothing; print the groups of list[int] names, their class and why")
     aot_build.add_argument("--explain-alloc", action="store_true",
                            help="build nothing; print every class allocation site, its strategy (virtual/heap-rc) and why")
+    aot_build.add_argument("--report", action="store_true",
+                           help="build nothing; print every allocation site of a threaded program and why it is shared "
+                                "(roots R1 to R4 of design 4.4.1) or local")
     aot_build.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_build.add_argument("--strict-int", action="store_true",
                            help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
@@ -86,13 +89,15 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     if args.command in ("aot-lib", "aot-build") and args.output is None and not args.explain_lists \
-            and not getattr(args, "explain_alloc", False):
+            and not getattr(args, "explain_alloc", False) and not getattr(args, "report", False):
         parser.error("the following arguments are required: -o/--output")
     if args.command == "aot-lib" and args.explain_lists:
         return _aot_explain(args.module, [n.strip() for n in args.export.split(",") if n.strip()], args.prefix,
                             args.strict_int)
     if args.command == "aot-build" and args.explain_lists:
         return _aot_explain(args.entry, None, None, args.strict_int)
+    if args.command == "aot-build" and args.report:
+        return _aot_report(args.entry)
     if args.command == "aot-build" and args.explain_alloc:
         return _aot_explain_alloc(args.entry, args.strict_int)
     if args.command == "aot-lib":
@@ -157,6 +162,23 @@ def _aot_explain(module: Path, exports: list[str] | None, prefix: str | None, st
     except PyreflyError as e:
         print(f"typedpython: {e}", file=sys.stderr)
         return EXIT_FAILURE
+    sys.stdout.write(text)
+    return EXIT_CLEAN
+
+
+def _aot_report(entry: Path) -> int:
+    """`--report` (tier T1b): the thread-escape report on standard output, nothing built."""
+    from typedpython import aot
+
+    if not entry.is_file():
+        print(f"typedpython: {entry} is not a file", file=sys.stderr)
+        return EXIT_FAILURE
+    try:
+        text = aot.explain_shared(entry)
+    except aot.AotError as e:
+        for f in e.findings:
+            print(aot.format_finding(f), file=sys.stderr)
+        return EXIT_ERRORS
     sys.stdout.write(text)
     return EXIT_CLEAN
 

@@ -112,13 +112,13 @@ TARGETS: list[Target] = [
         notes="pushes the test binary to the device; the task writes the JUnit XML itself",
     ),
     Target(
-        "artApi26", ":python-multiplatform:connectedDebugAndroidTest", "agp-logcat",
-        "python-multiplatform/build/outputs/androidTest-results/connected/debug",
+        "artApi26", ":python-multiplatform:connectedAndroidDeviceTest", "agp-logcat",
+        "python-multiplatform/build/outputs/androidTest-results/connected",
         avd="pmp_api26",
     ),
     Target(
-        "artApi36", ":python-multiplatform:connectedDebugAndroidTest", "agp-logcat",
-        "python-multiplatform/build/outputs/androidTest-results/connected/debug",
+        "artApi36", ":python-multiplatform:connectedAndroidDeviceTest", "agp-logcat",
+        "python-multiplatform/build/outputs/androidTest-results/connected",
         avd="pmp_api36",
     ),
     # Not in the default six, but the docs' upcall table has an androidNative row per API level, so
@@ -578,7 +578,7 @@ def run_target(target: Target, run_index: int, args: argparse.Namespace) -> dict
     record.update(harvest(target))
     suite = record.get("suite", {})
 
-    # `ANDROID_SERIAL` is what pins `connectedDebugAndroidTest` to one emulator, and if AGP ever
+    # `ANDROID_SERIAL` is what pins `connectedAndroidDeviceTest` to one emulator, and if AGP ever
     # stops honouring it the failure is silent: a second device's directory appears and half this
     # target's rows come from the wrong API level. Checked rather than trusted.
     if target.kind == "agp-logcat":

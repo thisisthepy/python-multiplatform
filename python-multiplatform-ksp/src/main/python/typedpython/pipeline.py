@@ -46,6 +46,16 @@ def _gate_or_raise(path: Path) -> None:
         raise CompileError(f"{path.name} does not pass the gate in compiled mode:\n{listing}")
 
 
+def _realtime_or_raise(module: ir.Module, path: Path, root: Path) -> None:
+    """#587: a module with `@realtime` functions whose call tree may pause (a CPython object, a heap allocation, an
+    interpreter call, or the marked function left interpreted) is not compiled at all."""
+    import ast
+    from typedpython.aot import realtime
+    errors = realtime.check_default(module, ast.parse(path.read_text(), filename=str(path)), _relative(path, root))
+    if errors:
+        raise CompileError(f"{path.name} has @realtime functions that may pause:\n" + "\n".join(errors))
+
+
 def compile_module(
     path: Path,
     out_dir: Path,
@@ -68,6 +78,7 @@ def compile_module(
     proved, diagnostics = verify.verify(lowered)
     if cost_rule:
         proved, diagnostics = cost.apply(proved, diagnostics)   # policy after proof, see cost.py
+    _realtime_or_raise(proved, path, root)
     skipped = dict(proved.skipped)
     if not proved.functions:
         return Result(path, proved, None, skipped, diagnostics)
@@ -183,6 +194,7 @@ def _project(sources: list[Path], project_root: Path, cache_dir: Path, *, cost_r
         proved, diagnostics = verify.verify(frontend.lower(path))
         if cost_rule:
             proved, diagnostics = cost.apply(proved, diagnostics)
+        _realtime_or_raise(proved, path, root)
         verified_module_skipped[path] = dict(proved.skipped)
         verified[path] = skipped_items(proved.skipped, diagnostics, _relative(path, root))         # the VERIFIED module: its signatures are what gets compiled
         return proved

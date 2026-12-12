@@ -59,9 +59,13 @@ class NotebookWindowTest {
         assertTrue(platform.open(WindowConfig(TITLE, 520, 360), listener), "the fork's AppKit window did not open")
         application.activateIgnoringOtherApps(true)
         try {
-            val firstFrames = turnsUntil(platform) { (platform.resizeStats?.presented ?: 0L) >= 10L }
-            val presented = platform.resizeStats?.presented ?: 0L
-            assertTrue(presented >= 10L, "the window presented $presented frame(s) in $firstFrames turns")
+            // The fork's window draws on its display clock only (its docs/frame-clock.md, Compose
+            // 1.13): a turn asks for a frame and the display's tick draws it, and each such frame is
+            // recorded in the platform's present log. `resizeStats` counts only the frames AppKit
+            // asks for itself (a live resize, a change of scale), so it stays at zero here.
+            val firstFrames = turnsUntil(platform) { platform.presentLog.frames >= 10 }
+            val presented = platform.presentLog.frames
+            assertTrue(presented >= 10, "the window presented $presented frame(s) in $firstFrames turns")
 
             // Asking is what tells the window a reader is listening; it describes itself from the
             // next frame on.
@@ -90,12 +94,12 @@ class NotebookWindowTest {
             assertTrue(NEW_UI_TEXT in afterRedeclare, "cell 15's root is not in the window after $redeclareTurns turns; a reader found $afterRedeclare")
             assertFalse(CHANGED_MESSAGE in afterRedeclare, "the replaced root's text is still in the window")
 
-            val stats = platform.resizeStats
+            val log = platform.presentLog
             println(
-                "notebook window: ${stats?.presented} frames presented, ${stats?.stale} at another size; " +
+                "notebook window: ${log.frames} frames presented, ${log.mismatched} at another size; " +
                     "turns: first frames $firstFrames, initial $initialTurns, write $writeTurns, redeclare $redeclareTurns",
             )
-            assertEquals(0L, stats?.stale ?: -1L, "a frame was presented at a size other than the window's")
+            assertEquals(0, log.mismatched, "a frame was presented at a size other than the window's")
         } finally {
             platform.close()
         }

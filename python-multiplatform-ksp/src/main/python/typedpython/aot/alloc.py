@@ -87,6 +87,7 @@ class AllocPlan:
     sites: list[AllocSite] = field(default_factory=list)
     regions: dict[tuple[str, str], RegionInfo] = field(default_factory=dict)
     region_reasons: dict[tuple[str, str], str] = field(default_factory=dict)
+    shared_classes: frozenset[str] = frozenset()      # tier T1b: a class with a site shared between threads: heap-rc only
 
     def is_virtual(self, fn_name: str, local_name: str) -> bool:
         return (fn_name, local_name) in self.virtual_locals
@@ -327,7 +328,16 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
             if res is not None:
                 return res
         elif isinstance(stmt, ir.Raise):
-            pass                                        # (no expression)
+            if stmt.value is not None:
+                res = _check_expr(stmt.value)
+                if res is not None:
+                    return res
+            if stmt.obj is not None:                    # tier S3d: the record keeps a reference to the exception object
+                if isinstance(stmt.obj, ir.Local) and stmt.obj.name == var_name:
+                    return "escapes via raise"
+                res = _check_expr(stmt.obj)
+                if res is not None:
+                    return res
         elif isinstance(stmt, ir.SysExit):
             if stmt.code is not None:
                 res = _check_expr(stmt.code)
@@ -350,9 +360,11 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
     return None
 
 
-def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan:
-    """Analyze every `ir.New` site in `module` and return an `AllocPlan`."""
-    plan = AllocPlan()
+def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
+                  shared_classes: frozenset[str] = frozenset()) -> AllocPlan:
+    """Analyze every `ir.New` site in `module` and return an `AllocPlan`. `shared_classes` (tier T1b, design 4.4.1): classes
+    with an object shared between threads: such a site is `heap-rc`, never virtual or region."""
+    plan = AllocPlan(shared_classes=shared_classes)
     if not class_analysis.classes:
         return plan
 
@@ -360,8 +372,8 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
 
     # Precompute simple __init__ maps for every class
     for cname in class_analysis.classes:
-        if f"{cname}.__del__" in funcs_by_name:
-            continue
+        if f"{cname}.__del__" in funcs_by_name or cname in class_analysis.del_set:
+            continue                                     # (PR-D1a: a class in DelSet is never virtual nor region)
         init_fn = funcs_by_name.get(f"{cname}.__init__")
         imap = _simple_init_map(cname, init_fn)
         if imap is not None:
@@ -402,7 +414,9 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                             ))
                 # Evaluate promotion criteria for `v = ir.New(cls_name, args)`
                 reason: str | None = None
-                if v in param_names:
+                if any(isinstance(x, ir.Try) for x in all_stmts):
+                    reason = "function with try/except"          # tier S3b
+                elif v in param_names:
                     reason = "reassigned or branch-merged"
                 elif v not in fn.local_classes:
                     reason = "not a typed class local"
@@ -410,8 +424,14 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis) -> AllocPlan
                     reason = "reassigned or branch-merged"
                 elif cls_name not in class_analysis.classes:
                     reason = f"unknown class: {cls_name}"
-                elif f"{cls_name}.__del__" in funcs_by_name:
-                    reason = "class defines __del__"
+                elif class_analysis.classes[cls_name].is_exc:
+                    reason = "exception object"                 # tier S3d: counted, released through its own destructor
+                elif cls_name in shared_classes:
+                    reason = "shared between threads (T1b)"
+                elif class_analysis.classes[cls_name].native:
+                    reason = "thread object"                    # tier T1a: the runtime holds it (a Lock, a Thread, a carrier)
+                elif f"{cls_name}.__del__" in funcs_by_name or cls_name in class_analysis.del_set:
+                    reason = "class defines __del__" if f"{cls_name}.__del__" in funcs_by_name else "heap-rc (del)"
                 elif _has_list_field(class_analysis, cls_name):
                     reason = "class holds a list (tier S2a: its fields stay counted references of a heap object)"
                 elif cls_name not in plan.init_maps:
@@ -493,7 +513,8 @@ def _has_list_field(ca: ClassAnalysis, cls: str) -> bool:
     """Tier S2a: `cls` has a list[C] field, or (tier S2b) a dict field: such an object is always a heap object, not
     virtual, not region (the container changes without a field store)."""
     decl = ca.classes.get(cls)
-    return decl is not None and any(fd.type in (ir.Type.OBJ_LIST, ir.Type.DICT) for fd in decl.field_decls)
+    return decl is not None and any(fd.type in (ir.Type.OBJ_LIST, ir.Type.DICT, *ir.LIST_LISTS)     # (#443 T1c: rows)
+                                    for fd in decl.field_decls)
 
 
 def _stmt_exprs(s: ir.Stmt) -> list[ir.Expr]:
@@ -522,6 +543,12 @@ def _walk_scoped(stmts: tuple[ir.Stmt, ...], stack: tuple[ir.Stmt, ...] = ()):
         if isinstance(s, ir.If):
             yield from _walk_scoped(s.then, stack)
             yield from _walk_scoped(s.orelse, stack)
+        elif isinstance(s, ir.Try):                     # tier S3b
+            yield from _walk_scoped(s.body, stack)
+            yield from _walk_scoped(s.orelse, stack)
+            for h in s.handlers:
+                yield from _walk_scoped(h.body, stack)
+            yield from _walk_scoped(s.final, stack)
         elif _is_loop(s):
             yield from _walk_scoped(s.body, stack + (s,))
 
@@ -603,6 +630,10 @@ class _RegionAnalysis:
             return f"unknown class: {cls}"
         if f"{cls}.__del__" in self.funcs:
             return "class defines __del__"
+        if cls in self.plan.shared_classes:
+            return "shared between threads (T1b)"
+        if cls in self.ca.del_set:
+            return "heap-rc (del)"
         if _has_list_field(self.ca, cls):
             return "class holds a list (tier S2a)"
         if cls not in self.plan.init_maps:
@@ -860,6 +891,15 @@ class _RegionAnalysis:
 
     def run(self) -> None:
         sites: set[str] = set()
+        if any(isinstance(s, ir.Try) for s in self.stmts):
+            # tier S3b: a failure may leave a loop iteration or the body of a `try` anywhere, which the scope analysis
+            # does not follow: every object of the function is an ordinary counted heap object
+            for s in self.stmts:
+                for e in _stmt_exprs(s):
+                    for sub in _walk_exprs_in_expr(e):
+                        if isinstance(sub, ir.New):
+                            self.plan.region_reasons[(self.fn.name, sub.cls)] = "function with try/except"
+            return
         for s in self.stmts:
             if isinstance(s, ir.Assign) and isinstance(s.value, ir.New) and s.target in self.virtual:
                 for a in s.value.args:                       # the arguments of a virtual site may hold sites
@@ -869,6 +909,11 @@ class _RegionAnalysis:
                 sites.update(sub.cls for sub in _walk_exprs_in_expr(e) if isinstance(sub, ir.New))
         for c in sorted(sites):
             why = self.candidate_reason(c)
+            decl = self.ca.classes.get(c)
+            if why is None and decl is not None and decl.is_exc:
+                why = "exception object"                       # tier S3d: the record outlives the function
+            if why is None and decl is not None and decl.native:
+                why = "thread object"                          # tier T1a: the runtime holds it past the function
             if why is not None:
                 self.plan.region_reasons[(self.fn.name, c)] = why
             else:
