@@ -18,7 +18,7 @@ import kotlin.test.assertTrue
 /**
  * What one upcall costs on **this** platform, priced against three things measured in the same run.
  *
- * `androidInstrumentedTest`'s `UpcallOverheadTest` did this for Android and answered the question
+ * `androidDeviceTest`'s `UpcallOverheadTest` did this for Android and answered the question
  * that target had -- whether the `AttachCurrentThreadAsDaemon` a Python worker needs is paid once
  * per thread or once per call. That question does not exist anywhere else: desktop, iOS,
  * androidNative and wasmJs all reach Kotlin without a second runtime to attach to. What *is* missing

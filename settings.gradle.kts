@@ -65,6 +65,8 @@ dependencyResolutionManagement {
 rootProject.name = "PythonMultiplatformMobile"
 
 include(":sample")
+// The demo's Android application; `:sample` is the Kotlin Multiplatform library it depends on (#631).
+include(":sample:androidApp")
 include(":python-multiplatform")
 include(":python-multiplatform-ksp")
 // The Compose host: the `@Composable` that draws a Python-declared root. Its own module so that

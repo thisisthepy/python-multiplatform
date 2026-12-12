@@ -23,12 +23,26 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
  */
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
     id("org.thisisthepy.python.multiplatform.bindings")
 }
 
 kotlin {
-    androidTarget {
+    // AGP 9's Android target of a Kotlin Multiplatform library (#631): one variant, and the two test
+    // compilations are asked for by name (`androidHostTest` on the JVM, `androidDeviceTest` on a device).
+    android {
+        namespace = "fixture.android"
+        // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+        }
+        minSdk = libs.versions.android.minSdk.get().toInt()
+
+        withHostTest {}
+        withDeviceTest {
+            instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        }
+
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -45,13 +59,13 @@ kotlin {
                 implementation(projects.pythonMultiplatform)
             }
         }
-        val androidUnitTest by getting {
+        val androidHostTest by getting {
             dependencies {
                 implementation(libs.kotlin.test)
                 implementation(libs.kotlin.test.junit)
             }
         }
-        val androidInstrumentedTest by getting {
+        val androidDeviceTest by getting {
             dependencies {
                 implementation(libs.kotlin.test)
                 implementation(libs.kotlin.test.junit)
@@ -59,24 +73,6 @@ kotlin {
                 implementation("androidx.test:runner:1.6.2")
             }
         }
-    }
-}
-
-android {
-    namespace = "fixture.android"
-    // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
-    compileSdk {
-        version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
-    }
-
-    defaultConfig {
-        minSdk = libs.versions.android.minSdk.get().toInt()
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 

@@ -39,7 +39,7 @@ private val gcProbe: Unit = run {
 
 /**
  * `actual` for `commonTest`'s `expect fun forceGC()`, for the instrumented (on-device)
- * compilation. `androidUnitTest` has its own copy: the two are separate compilations of the same
+ * compilation. `androidHostTest` has its own copy: the two are separate compilations of the same
  * target, so each needs its own actual, and only this one ever runs against a live interpreter.
  *
  * Two things here differ from the obvious implementation, and both were paid for:

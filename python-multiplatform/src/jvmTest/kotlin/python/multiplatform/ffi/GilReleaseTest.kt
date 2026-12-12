@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
  * SPEC C-4 / T-1: the GIL is released once [Python3.initialize] returns (it saves the main thread
  * state), so a second Kotlin thread can run Python while the first waits in Kotlin.
  *
- * `jvmTest` is shared by `desktopTest` and `androidInstrumentedTest`, so one file covers both.
+ * `jvmTest` is shared by `desktopTest` and `androidDeviceTest`, so one file covers both.
  * Modelled on `PyTypeCacheConcurrencyTest` (desktopTest) for the thread and latch shape and on
  * `PythonTestFixture.withInterpreter` for the interpreter set-up.
  *
