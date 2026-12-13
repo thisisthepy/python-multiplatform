@@ -41,6 +41,8 @@ SIZES = {
     "fannkuch-redux": ("fannkuch.py", "7"),
     "binary-trees": ("binary_trees.py", "10"),
     "wordfreq": ("wordfreq.py", "100000"),
+    # nbody over array.array("d") (benchmarks/typedpython/variants, #41): same statements, a buffer per array
+    "nbody-array": ("../variants/nbody_array.py", "5000"),
 }
 # name -> the hot functions #41 requires to compile on every build, free-threaded included ("nbody,
 # spectral-norm and fannkuch actually compile their hot functions"; nbody's three loops take three or
@@ -50,6 +52,7 @@ HOT = {
     "nbody": {"advance", "energy", "offset_momentum"},
     "spectral-norm": {"eval_a", "mul_av", "mul_atv"},
     "fannkuch-redux": {"fannkuch"},
+    "nbody-array": {"advance", "energy", "offset_momentum"},
 }
 
 
@@ -76,14 +79,14 @@ def load_plain(path: Path, name: str):
 def test_compiled_benchmark_output_equals_the_interpreter(tmp_path, name):
     py, size = SIZES[name]
     source = (BENCH / py).read_text()
-    stem = py.removesuffix(".py")
+    stem = Path(py).stem
 
     plain_path = tmp_path / f"{stem}_ref.py"
     plain_path.write_text(source)
     expected = run_main(load_plain(plain_path, f"{stem}_ref"), name, size)
     assert expected.strip(), f"{name}: the interpreted run printed nothing"
 
-    path = tmp_path / py
+    path = tmp_path / Path(py).name
     path.write_text(decorate_compiled(source))
     result = pipeline.compile_module(path, tmp_path / "out")
     compiled = sorted(f.name for f in result.module.functions)
@@ -100,3 +103,13 @@ def test_compiled_benchmark_output_equals_the_interpreter(tmp_path, name):
     before = getattr(module, "__typedpython_deopts__", None)
     assert run_main(module, name, size) == expected
     print(f"{name}: output identical, deopts {before} -> {getattr(module, '__typedpython_deopts__', None)}")
+
+
+def test_the_array_variant_of_nbody_prints_what_nbody_prints(tmp_path):
+    """The two rows of the benchmark table are the same computation: list and buffer agree digit for digit."""
+    outs = []
+    for py in ("nbody.py", "../variants/nbody_array.py"):
+        path = tmp_path / f"{Path(py).stem}_plain.py"
+        path.write_text((BENCH / py).read_text())
+        outs.append(run_main(load_plain(path, path.stem), "nbody", "5000"))
+    assert outs[0].strip() and outs[0] == outs[1]
