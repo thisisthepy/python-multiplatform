@@ -1208,8 +1208,11 @@ release store(`Python/structmember.c:326`). 그래서 인터프리터에서 다�
   원소가 제자리의 double 이라 위 단계가 없다. 같은 nbody 를 문장 그대로 두고 컨테이너만 바꾼
   `benchmarks/typedpython/variants/nbody_array.py` 가 벤치마크 표에 nbody 와 나란히 실린다. 참고 측정(2026-12-13, 부하
   1.1, 3회, 조용한 구간 아님): 컴파일된 array 변형 0.116초, CPython 의 리스트 nbody 4.98초(43배), CPython 의 array 변형
-  8.39초(72배), 컴파일된 리스트 nbody 1.83초. 출력은 넷 다 같다. 조용한 구간의 수치는 `quiet_window.py` 의 항목 1b 로
-  다음 단독 측정에서 기록한다.
+  8.39초(72배), 컴파일된 리스트 nbody 1.83초. 출력은 넷 다 같다(이 수치는 프로세스 안에서 `main()` 만 잰 것이다).
+- **조용한 구간 측정 (항목 1b, 2026-12-13 18:01~18:08, Mac mini 단독, 시작 부하 0.94, 11쌍 교대, 커밋 678caee1,
+  `benchmarks/typedpython/results/2026-12-13-irackui-Macmini.local-m41-quiet-window-run2.json`)**: 컴파일된 array 변형은
+  CPython 의 리스트 nbody 대비 **34.19배**(8.77~34.49), CPython 의 array 변형 대비 57.78배(57.28~58.22). 프로세스 시작을
+  포함한 전체 실행 시간의 비다. 같은 실행에서 리스트 nbody 는 2.66배로 첫 측정과 같았다.
 
 ### 4.4 Kotlin 경계의 직접 호출
 
