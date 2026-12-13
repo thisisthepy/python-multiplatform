@@ -649,6 +649,37 @@ in o.nums` and `print(o.nums)` were refused, and `self.nums = []` or `[key]` rep
   list fields of one object report no ThreadSanitizer warning (one run).
 - *Tests.* `test_aot_number_list_fields.py`.
 
+**Defaults and keyword arguments (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 a `def` with a
+default was `aot/parameters` and every keyword argument of a program function `aot/keyword`. The compiled call is a
+direct call with every argument in its parameter's position, so the source is made to say that before any other pass
+reads it (`typedpython/aotargs.py`, called where `aotwith.desugar` is: the program check, the front end, the
+readiness check): each call of a program function, a constructor or a method is rewritten to positional arguments,
+a missing argument filled with the default, and the defaults are removed from the `def`. The program check, the
+front end, the verifier and the emitter are unchanged.
+
+- *A default is a constant*: an int, a float, a str, a bytes, a bool, None, or a negative number. CPython evaluates a
+  default once, when the `def` runs, and every call that omits the argument gets that one object; for a constant that
+  is the same as writing it at the call. `[]`, `{}`, a name or a call is `aot/parameters`: one list shared by every
+  call is what writing `[]` at each call would not be.
+- *Order.* CPython evaluates positional arguments left to right, then keyword values in the order they are written;
+  the rewritten call evaluates in parameter order. They agree when the keywords are written in parameter order, or
+  when of every two values that change places one is a constant. Otherwise `aot/keyword`, with the order to write.
+- *A method call needs the receiver's class.* `self.m(...)` inside the class is rewritten by the pass. Any other
+  receiver is rewritten where its class is known: the program check and the front end call `aotargs.method_args`
+  with the class they inferred. So a class may define `get(self, key, default=7)` beside a real `dict.get(k)`: the
+  dict call gains nothing.
+- *Calls another pass writes* take the defaults too: the tuple of `Thread(target=f, args=(...))` is completed, and
+  the `key(item)` call of `sorted(xs, key=f)` is filled when the front end lowers it.
+- *Refused when compiled, where CPython raises TypeError when the call runs*: an unknown keyword, an argument given
+  twice, a missing argument. One finding per call.
+- *Not built*: keyword-only and positional-only parameters, `*args`, `**kwargs` (the program check refuses them as
+  before); keyword arguments of built-in methods beyond the ones each tier lists; a default on a lambda.
+- *A library* (`aot-lib`): an exported function's C signature has every parameter; a default is a property of the
+  Python calls inside the library. Not run for this step.
+- *Checked (2026-12-13, macOS arm64).* Four programs (every form with the order printed, an ordinary inventory
+  program, a thread target, a key function) print what CPython prints, the first two also with ASan and UBSan.
+- *Tests.* `test_aot_defaults_keywords.py`.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`

@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -485,6 +485,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
@@ -6100,6 +6101,7 @@ class _Lowerer:
                 k.arg is None for k in node.keywords):
             raise Skip(line, f"`*`/`**` arguments in `{_src(node)}` are not supported")
         func = node.func
+        self.fill_method_args(node)
         plain = not node.keywords
 
         if isinstance(func, ast.Name):
@@ -6525,6 +6527,7 @@ class _Lowerer:
         (`CallObject(GetAttr(obj, m), args)`, CPython's own lookup, which finds the descriptor the
         module installed) lowers the call, decided before any argument is lowered. A callee with
         entry globals is left to the generic path too (its guard reads would need the caller's)."""
+        self.fill_method_args(node)
         if self.info.aot and not isinstance(func.value, ast.Name):
             return self.method_call_through(func, node)
         if (self.impure_mode and not self.info.aot) \
@@ -6568,6 +6571,31 @@ class _Lowerer:
         typed = tuple(self.boxed(e, a) if p.type == Type.OBJ else e
                       for p, e, a in zip(callee.params, args, [func] + list(node.args)))
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
+
+    def fill_method_args(self, node: ast.Call) -> None:
+        """AOT mode (#443): a call of a method of a class of the program that omits an argument with a default or
+        names its arguments is rewritten to positional arguments (aotargs.method_args), now that the receiver's class
+        is known. `self.m(...)`, functions and constructors were rewritten before any pass."""
+        func = node.func
+        if self.info.aot and isinstance(func, ast.Name) and func.id in aotargs.SIGS and not self.is_local(func.id):
+            # (a call a later pass wrote, `key(item)` of `sorted(xs, key=f)`: the calls in the source were rewritten)
+            why = aotargs.method_args(node, func.id)
+            if why is not None:
+                raise Skip(node.lineno, f"{why} (aot/keyword)")
+            return
+        if not (self.info.aot and isinstance(func, ast.Attribute) and aotargs.SIGS):
+            return
+        if not any(owner.endswith("." + func.attr) for owner in aotargs.SIGS):
+            return
+        if isinstance(func.value, ast.Name):
+            cls = self.cls_of_name(func.value.id)[0] if self.is_local(func.value.id) else None
+        else:
+            cls = self.obj_node_cls(func.value)
+        if cls is None:
+            return
+        why = aotargs.method_args(node, f"{cls}.{func.attr}")
+        if why is not None:
+            raise Skip(node.lineno, f"{why} (aot/keyword)")
 
     def method_call_through(self, func: ast.Attribute, node: ast.Call) -> ir.Expr | None:
         """AOT mode (#443): `<expr>.m(args)` where the receiver is an instance that is not a name (`xs[i].m()`,
