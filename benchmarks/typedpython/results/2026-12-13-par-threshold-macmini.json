@@ -1,0 +1,2834 @@
+{
+  "date": "2026-12-13T14:22:53",
+  "host": "irackui-Macmini.local",
+  "machine": "arm64",
+  "cores": 8,
+  "commit": "5b0ac55857105a9363b7a572e3751a1e24efe0c8",
+  "load": [
+    0.82861328125,
+    3.587890625
+  ],
+  "forced": false,
+  "flags": [
+    "-DTP_PAR_MIN_WORK=0",
+    "-DTP_PAR_MIN_CHUNK=1u",
+    "-DTP_PAR_LIST_WRITEBACK=1"
+  ],
+  "weights": {
+    "compute": 35,
+    "stream": 5,
+    "local": 39,
+    "rsum": 3,
+    "rmul": 5
+  },
+  "rows": [
+    {
+      "kernel": "compute",
+      "n": 16,
+      "threads": "1",
+      "seconds": 5.558115532267038e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "stream",
+      "n": 16,
+      "threads": "1",
+      "seconds": 3.224970406279226e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "local",
+      "n": 16,
+      "threads": "1",
+      "seconds": 1.1566066682178189e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 16,
+      "threads": "1",
+      "seconds": 1.4453252372703673e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "rmul",
+      "n": 16,
+      "threads": "1",
+      "seconds": 1.462386434170071e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "compute",
+      "n": 32,
+      "threads": "1",
+      "seconds": 9.997813137374578e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "stream",
+      "n": 32,
+      "threads": "1",
+      "seconds": 5.294996938687291e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "local",
+      "n": 32,
+      "threads": "1",
+      "seconds": 1.3068819093575712e-07,
+      "load": 1.00244140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 32,
+      "threads": "1",
+      "seconds": 2.000954886227646e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 32,
+      "threads": "1",
+      "seconds": 2.0258235977621553e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "compute",
+      "n": 64,
+      "threads": "1",
+      "seconds": 1.870582579499569e-06,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "stream",
+      "n": 64,
+      "threads": "1",
+      "seconds": 9.426587155303423e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "local",
+      "n": 64,
+      "threads": "1",
+      "seconds": 1.7568079435648087e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "rsum",
+      "n": 64,
+      "threads": "1",
+      "seconds": 3.090464169019924e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 64,
+      "threads": "1",
+      "seconds": 3.1061299310408685e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "compute",
+      "n": 128,
+      "threads": "1",
+      "seconds": 3.6281026609685796e-06,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "stream",
+      "n": 128,
+      "threads": "1",
+      "seconds": 1.7748286040841776e-06,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "local",
+      "n": 128,
+      "threads": "1",
+      "seconds": 2.446209652617881e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "rsum",
+      "n": 128,
+      "threads": "1",
+      "seconds": 4.893735372490937e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 128,
+      "threads": "1",
+      "seconds": 5.252882679940285e-07,
+      "load": 1.001953125
+    },
+    {
+      "kernel": "compute",
+      "n": 256,
+      "threads": "1",
+      "seconds": 7.154327420266782e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "stream",
+      "n": 256,
+      "threads": "1",
+      "seconds": 3.4112649984763266e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "local",
+      "n": 256,
+      "threads": "1",
+      "seconds": 3.6865106167738304e-07,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "rsum",
+      "n": 256,
+      "threads": "1",
+      "seconds": 8.536160578387353e-07,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "rmul",
+      "n": 256,
+      "threads": "1",
+      "seconds": 9.056155079179007e-07,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "compute",
+      "n": 512,
+      "threads": "1",
+      "seconds": 1.4442830092775694e-05,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "stream",
+      "n": 512,
+      "threads": "1",
+      "seconds": 6.643625965807587e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "local",
+      "n": 512,
+      "threads": "1",
+      "seconds": 6.125767981757235e-07,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "rsum",
+      "n": 512,
+      "threads": "1",
+      "seconds": 1.5403925175405675e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "rmul",
+      "n": 512,
+      "threads": "1",
+      "seconds": 1.6791534562798915e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "compute",
+      "n": 1024,
+      "threads": "1",
+      "seconds": 2.7662393449645606e-05,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "stream",
+      "n": 1024,
+      "threads": "1",
+      "seconds": 1.3206176731728192e-05,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "local",
+      "n": 1024,
+      "threads": "1",
+      "seconds": 1.1130371078138523e-06,
+      "load": 1.16162109375
+    },
+    {
+      "kernel": "rsum",
+      "n": 1024,
+      "threads": "1",
+      "seconds": 2.981358903753062e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "rmul",
+      "n": 1024,
+      "threads": "1",
+      "seconds": 3.2230478552719433e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "compute",
+      "n": 2048,
+      "threads": "1",
+      "seconds": 5.680867616320029e-05,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "stream",
+      "n": 2048,
+      "threads": "1",
+      "seconds": 2.9434407224471215e-05,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "local",
+      "n": 2048,
+      "threads": "1",
+      "seconds": 2.090011591349139e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "rsum",
+      "n": 2048,
+      "threads": "1",
+      "seconds": 5.863576177489449e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "rmul",
+      "n": 2048,
+      "threads": "1",
+      "seconds": 6.257171605739131e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "compute",
+      "n": 4096,
+      "threads": "1",
+      "seconds": 0.00011748258566512959,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "stream",
+      "n": 4096,
+      "threads": "1",
+      "seconds": 6.0621745888056466e-05,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "local",
+      "n": 4096,
+      "threads": "1",
+      "seconds": 4.050760850304869e-06,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "rsum",
+      "n": 4096,
+      "threads": "1",
+      "seconds": 1.1578999419725733e-05,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "rmul",
+      "n": 4096,
+      "threads": "1",
+      "seconds": 1.2567097655846737e-05,
+      "load": 1.30859375
+    },
+    {
+      "kernel": "compute",
+      "n": 8192,
+      "threads": "1",
+      "seconds": 0.00023382031213259324,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "stream",
+      "n": 8192,
+      "threads": "1",
+      "seconds": 0.0001147018238043529,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "local",
+      "n": 8192,
+      "threads": "1",
+      "seconds": 8.306742415697954e-06,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 8192,
+      "threads": "1",
+      "seconds": 2.310314926035062e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "rmul",
+      "n": 8192,
+      "threads": "1",
+      "seconds": 2.4795898298179964e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "compute",
+      "n": 16384,
+      "threads": "1",
+      "seconds": 0.00046605664101662114,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "stream",
+      "n": 16384,
+      "threads": "1",
+      "seconds": 0.00022772590637032408,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "local",
+      "n": 16384,
+      "threads": "1",
+      "seconds": 2.0772216657860554e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 16384,
+      "threads": "1",
+      "seconds": 4.559537910608924e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "rmul",
+      "n": 16384,
+      "threads": "1",
+      "seconds": 4.9646890602161875e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "compute",
+      "n": 32768,
+      "threads": "1",
+      "seconds": 0.0009309453089372255,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "stream",
+      "n": 32768,
+      "threads": "1",
+      "seconds": 0.0004535488296824042,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "local",
+      "n": 32768,
+      "threads": "1",
+      "seconds": 3.262491895839048e-05,
+      "load": 1.28369140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 32768,
+      "threads": "1",
+      "seconds": 9.098226109927054e-05,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "rmul",
+      "n": 32768,
+      "threads": "1",
+      "seconds": 9.896142546494957e-05,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "compute",
+      "n": 65536,
+      "threads": "1",
+      "seconds": 0.0018850259948521852,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "stream",
+      "n": 65536,
+      "threads": "1",
+      "seconds": 0.0009163828144664876,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "local",
+      "n": 65536,
+      "threads": "1",
+      "seconds": 6.560449219250586e-05,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "rsum",
+      "n": 65536,
+      "threads": "1",
+      "seconds": 0.00018216406169813126,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "rmul",
+      "n": 65536,
+      "threads": "1",
+      "seconds": 0.00019837467880279291,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "compute",
+      "n": 131072,
+      "threads": "1",
+      "seconds": 0.0037611614970955998,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "stream",
+      "n": 131072,
+      "threads": "1",
+      "seconds": 0.0018471301882527769,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "local",
+      "n": 131072,
+      "threads": "1",
+      "seconds": 0.00012870637965534115,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "rsum",
+      "n": 131072,
+      "threads": "1",
+      "seconds": 0.00036381771860760637,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "rmul",
+      "n": 131072,
+      "threads": "1",
+      "seconds": 0.0003971458281739615,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "compute",
+      "n": 262144,
+      "threads": "1",
+      "seconds": 0.007555250020232052,
+      "load": 1.3408203125
+    },
+    {
+      "kernel": "stream",
+      "n": 262144,
+      "threads": "1",
+      "seconds": 0.0037882240139879286,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "local",
+      "n": 262144,
+      "threads": "1",
+      "seconds": 0.00025861327958409674,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rsum",
+      "n": 262144,
+      "threads": "1",
+      "seconds": 0.0007461744971806183,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rmul",
+      "n": 262144,
+      "threads": "1",
+      "seconds": 0.0008160364741343074,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "compute",
+      "n": 524288,
+      "threads": "1",
+      "seconds": 0.01541602099314332,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "stream",
+      "n": 524288,
+      "threads": "1",
+      "seconds": 0.008399187470786273,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "local",
+      "n": 524288,
+      "threads": "1",
+      "seconds": 0.0005351849067665171,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rsum",
+      "n": 524288,
+      "threads": "1",
+      "seconds": 0.0015277239290298894,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rmul",
+      "n": 524288,
+      "threads": "1",
+      "seconds": 0.0016592994361417368,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "compute",
+      "n": 1048576,
+      "threads": "1",
+      "seconds": 0.03046275000087917,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "stream",
+      "n": 1048576,
+      "threads": "1",
+      "seconds": 0.016061771078966558,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "local",
+      "n": 1048576,
+      "threads": "1",
+      "seconds": 0.0010746783736976795,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rsum",
+      "n": 1048576,
+      "threads": "1",
+      "seconds": 0.003174125013174489,
+      "load": 1.3935546875
+    },
+    {
+      "kernel": "rmul",
+      "n": 1048576,
+      "threads": "1",
+      "seconds": 0.0034389792708680034,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "compute",
+      "n": 2097152,
+      "threads": "1",
+      "seconds": 0.06280454085208476,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "stream",
+      "n": 2097152,
+      "threads": "1",
+      "seconds": 0.03212229209020734,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "local",
+      "n": 2097152,
+      "threads": "1",
+      "seconds": 0.002156502567231655,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "rsum",
+      "n": 2097152,
+      "threads": "1",
+      "seconds": 0.006362697982694954,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "rmul",
+      "n": 2097152,
+      "threads": "1",
+      "seconds": 0.006898500025272369,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "compute",
+      "n": 4194304,
+      "threads": "1",
+      "seconds": 0.12642099987715483,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "stream",
+      "n": 4194304,
+      "threads": "1",
+      "seconds": 0.0738038329873234,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "local",
+      "n": 4194304,
+      "threads": "1",
+      "seconds": 0.0043827447516378015,
+      "load": 1.36181640625
+    },
+    {
+      "kernel": "rsum",
+      "n": 4194304,
+      "threads": "1",
+      "seconds": 0.012740458478219807,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 4194304,
+      "threads": "1",
+      "seconds": 0.013764083501882851,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "compute",
+      "n": 16,
+      "threads": "2",
+      "seconds": 1.4846618682895496e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "stream",
+      "n": 16,
+      "threads": "2",
+      "seconds": 1.4736836988049618e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "local",
+      "n": 16,
+      "threads": "2",
+      "seconds": 1.4336140566229005e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "rsum",
+      "n": 16,
+      "threads": "2",
+      "seconds": 1.4567688026545511e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 16,
+      "threads": "2",
+      "seconds": 1.4363626974045474e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "compute",
+      "n": 32,
+      "threads": "2",
+      "seconds": 1.5405415524583077e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "stream",
+      "n": 32,
+      "threads": "2",
+      "seconds": 1.517899613645568e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "local",
+      "n": 32,
+      "threads": "2",
+      "seconds": 1.431007910923654e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "rsum",
+      "n": 32,
+      "threads": "2",
+      "seconds": 1.4468383710664057e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "rmul",
+      "n": 32,
+      "threads": "2",
+      "seconds": 1.450585943985061e-05,
+      "load": 1.33251953125
+    },
+    {
+      "kernel": "compute",
+      "n": 64,
+      "threads": "2",
+      "seconds": 1.6142293475240876e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "stream",
+      "n": 64,
+      "threads": "2",
+      "seconds": 1.589624025655212e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "local",
+      "n": 64,
+      "threads": "2",
+      "seconds": 1.4385925396709354e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "rsum",
+      "n": 64,
+      "threads": "2",
+      "seconds": 1.4628743201683392e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "rmul",
+      "n": 64,
+      "threads": "2",
+      "seconds": 1.4831787098046334e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "compute",
+      "n": 128,
+      "threads": "2",
+      "seconds": 1.6808553255032166e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "stream",
+      "n": 128,
+      "threads": "2",
+      "seconds": 1.6789835399322328e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "local",
+      "n": 128,
+      "threads": "2",
+      "seconds": 1.459521479318937e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "rsum",
+      "n": 128,
+      "threads": "2",
+      "seconds": 1.5047098600007303e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "rmul",
+      "n": 128,
+      "threads": "2",
+      "seconds": 1.5131327245399007e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "compute",
+      "n": 256,
+      "threads": "2",
+      "seconds": 1.9187947259524663e-05,
+      "load": 1.3857421875
+    },
+    {
+      "kernel": "stream",
+      "n": 256,
+      "threads": "2",
+      "seconds": 1.881508399037557e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "local",
+      "n": 256,
+      "threads": "2",
+      "seconds": 1.4741169934495701e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "rsum",
+      "n": 256,
+      "threads": "2",
+      "seconds": 1.5701253346378508e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "rmul",
+      "n": 256,
+      "threads": "2",
+      "seconds": 1.5830993675081118e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "compute",
+      "n": 512,
+      "threads": "2",
+      "seconds": 2.358654774070601e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "stream",
+      "n": 512,
+      "threads": "2",
+      "seconds": 2.321858778486785e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "local",
+      "n": 512,
+      "threads": "2",
+      "seconds": 1.5015645089988539e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "rsum",
+      "n": 512,
+      "threads": "2",
+      "seconds": 1.6556884702367825e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "rmul",
+      "n": 512,
+      "threads": "2",
+      "seconds": 1.6684346633155656e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "compute",
+      "n": 1024,
+      "threads": "2",
+      "seconds": 3.368518082424998e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "stream",
+      "n": 1024,
+      "threads": "2",
+      "seconds": 3.2128092698258115e-05,
+      "load": 1.6748046875
+    },
+    {
+      "kernel": "local",
+      "n": 1024,
+      "threads": "2",
+      "seconds": 1.6095174260044587e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rsum",
+      "n": 1024,
+      "threads": "2",
+      "seconds": 1.818296289002319e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rmul",
+      "n": 1024,
+      "threads": "2",
+      "seconds": 1.8373352077105665e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "compute",
+      "n": 2048,
+      "threads": "2",
+      "seconds": 5.059440036347951e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "stream",
+      "n": 2048,
+      "threads": "2",
+      "seconds": 4.674234969570534e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "local",
+      "n": 2048,
+      "threads": "2",
+      "seconds": 1.727986671085091e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rsum",
+      "n": 2048,
+      "threads": "2",
+      "seconds": 2.1100870981172193e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rmul",
+      "n": 2048,
+      "threads": "2",
+      "seconds": 2.1673298988389433e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "compute",
+      "n": 4096,
+      "threads": "2",
+      "seconds": 8.843766408972442e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "stream",
+      "n": 4096,
+      "threads": "2",
+      "seconds": 7.759993559375289e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "local",
+      "n": 4096,
+      "threads": "2",
+      "seconds": 2.0877888573522796e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rsum",
+      "n": 4096,
+      "threads": "2",
+      "seconds": 2.7068318331657792e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "rmul",
+      "n": 4096,
+      "threads": "2",
+      "seconds": 2.8449259843910113e-05,
+      "load": 1.70068359375
+    },
+    {
+      "kernel": "compute",
+      "n": 8192,
+      "threads": "2",
+      "seconds": 0.000145269370477763,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "stream",
+      "n": 8192,
+      "threads": "2",
+      "seconds": 0.00013681738346349448,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "local",
+      "n": 8192,
+      "threads": "2",
+      "seconds": 2.5427978471270762e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "rsum",
+      "n": 8192,
+      "threads": "2",
+      "seconds": 3.8571371078433e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "rmul",
+      "n": 8192,
+      "threads": "2",
+      "seconds": 4.059782031617942e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "compute",
+      "n": 16384,
+      "threads": "2",
+      "seconds": 0.0002763889933703467,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "stream",
+      "n": 16384,
+      "threads": "2",
+      "seconds": 0.00026455924125912134,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "local",
+      "n": 16384,
+      "threads": "2",
+      "seconds": 3.3764241152312024e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "rsum",
+      "n": 16384,
+      "threads": "2",
+      "seconds": 6.119474210208864e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "rmul",
+      "n": 16384,
+      "threads": "2",
+      "seconds": 6.532023053296143e-05,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "compute",
+      "n": 32768,
+      "threads": "2",
+      "seconds": 0.0005353678425308317,
+      "load": 1.724609375
+    },
+    {
+      "kernel": "stream",
+      "n": 32768,
+      "threads": "2",
+      "seconds": 0.0005028613268223125,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "local",
+      "n": 32768,
+      "threads": "2",
+      "seconds": 4.8995849283528514e-05,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "rsum",
+      "n": 32768,
+      "threads": "2",
+      "seconds": 0.00010725162883318262,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "rmul",
+      "n": 32768,
+      "threads": "2",
+      "seconds": 0.00011584619096538518,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "compute",
+      "n": 65536,
+      "threads": "2",
+      "seconds": 0.0010378997176303528,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "stream",
+      "n": 65536,
+      "threads": "2",
+      "seconds": 0.0009827135290834121,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "local",
+      "n": 65536,
+      "threads": "2",
+      "seconds": 6.945955465198494e-05,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "rsum",
+      "n": 65536,
+      "threads": "2",
+      "seconds": 0.00020085905453015584,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "rmul",
+      "n": 65536,
+      "threads": "2",
+      "seconds": 0.0002162633518310031,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "compute",
+      "n": 131072,
+      "threads": "2",
+      "seconds": 0.002047479196335189,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "stream",
+      "n": 131072,
+      "threads": "2",
+      "seconds": 0.0019592187454691157,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "local",
+      "n": 131072,
+      "threads": "2",
+      "seconds": 0.00010367057075200137,
+      "load": 1.74658203125
+    },
+    {
+      "kernel": "rsum",
+      "n": 131072,
+      "threads": "2",
+      "seconds": 0.00038515690903295763,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 131072,
+      "threads": "2",
+      "seconds": 0.00041085937482421286,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "compute",
+      "n": 262144,
+      "threads": "2",
+      "seconds": 0.004123260383494198,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "stream",
+      "n": 262144,
+      "threads": "2",
+      "seconds": 0.003967645752709359,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "local",
+      "n": 262144,
+      "threads": "2",
+      "seconds": 0.0002016272828768706,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 262144,
+      "threads": "2",
+      "seconds": 0.0007625221260241233,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 262144,
+      "threads": "2",
+      "seconds": 0.0007997578140930273,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "compute",
+      "n": 524288,
+      "threads": "2",
+      "seconds": 0.008411010261625051,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "stream",
+      "n": 524288,
+      "threads": "2",
+      "seconds": 0.008327000017743558,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "local",
+      "n": 524288,
+      "threads": "2",
+      "seconds": 0.0003589934858609922,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 524288,
+      "threads": "2",
+      "seconds": 0.0015285208792192861,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 524288,
+      "threads": "2",
+      "seconds": 0.0015965755010256544,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "compute",
+      "n": 1048576,
+      "threads": "2",
+      "seconds": 0.016651500016450882,
+      "load": 1.7666015625
+    },
+    {
+      "kernel": "stream",
+      "n": 1048576,
+      "threads": "2",
+      "seconds": 0.01663181243930012,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "local",
+      "n": 1048576,
+      "threads": "2",
+      "seconds": 0.0006820715934736654,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "rsum",
+      "n": 1048576,
+      "threads": "2",
+      "seconds": 0.003099510504398495,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "rmul",
+      "n": 1048576,
+      "threads": "2",
+      "seconds": 0.0032451041333843023,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "compute",
+      "n": 2097152,
+      "threads": "2",
+      "seconds": 0.03298124996945262,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "stream",
+      "n": 2097152,
+      "threads": "2",
+      "seconds": 0.033160666935145855,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "local",
+      "n": 2097152,
+      "threads": "2",
+      "seconds": 0.0013445156218949705,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "rsum",
+      "n": 2097152,
+      "threads": "2",
+      "seconds": 0.006153208261821419,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "rmul",
+      "n": 2097152,
+      "threads": "2",
+      "seconds": 0.006422124977689236,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "compute",
+      "n": 4194304,
+      "threads": "2",
+      "seconds": 0.06573716714046896,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "stream",
+      "n": 4194304,
+      "threads": "2",
+      "seconds": 0.06644324981607497,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "local",
+      "n": 4194304,
+      "threads": "2",
+      "seconds": 0.002830760378856212,
+      "load": 1.78515625
+    },
+    {
+      "kernel": "rsum",
+      "n": 4194304,
+      "threads": "2",
+      "seconds": 0.012212750036269426,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "rmul",
+      "n": 4194304,
+      "threads": "2",
+      "seconds": 0.01272177102509886,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "compute",
+      "n": 16,
+      "threads": "4",
+      "seconds": 1.4735147942701587e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "stream",
+      "n": 16,
+      "threads": "4",
+      "seconds": 1.4508219237541198e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "local",
+      "n": 16,
+      "threads": "4",
+      "seconds": 1.4393351648323005e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "rsum",
+      "n": 16,
+      "threads": "4",
+      "seconds": 1.4392842217603175e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "rmul",
+      "n": 16,
+      "threads": "4",
+      "seconds": 1.4282348615779483e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "compute",
+      "n": 32,
+      "threads": "4",
+      "seconds": 4.31151543125452e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "stream",
+      "n": 32,
+      "threads": "4",
+      "seconds": 4.29785955020634e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "local",
+      "n": 32,
+      "threads": "4",
+      "seconds": 3.4748413099805475e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "rsum",
+      "n": 32,
+      "threads": "4",
+      "seconds": 4.481616224438767e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "rmul",
+      "n": 32,
+      "threads": "4",
+      "seconds": 4.395174255478196e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "compute",
+      "n": 64,
+      "threads": "4",
+      "seconds": 4.7375406211358495e-05,
+      "load": 1.72216796875
+    },
+    {
+      "kernel": "stream",
+      "n": 64,
+      "threads": "4",
+      "seconds": 4.719889466286986e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "local",
+      "n": 64,
+      "threads": "4",
+      "seconds": 3.520483414831688e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 64,
+      "threads": "4",
+      "seconds": 4.280541998014087e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 64,
+      "threads": "4",
+      "seconds": 4.285831619199598e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "compute",
+      "n": 128,
+      "threads": "4",
+      "seconds": 4.593839457811555e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "stream",
+      "n": 128,
+      "threads": "4",
+      "seconds": 4.5812417738488875e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "local",
+      "n": 128,
+      "threads": "4",
+      "seconds": 4.1858560962282354e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 128,
+      "threads": "4",
+      "seconds": 4.2438558466528775e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 128,
+      "threads": "4",
+      "seconds": 4.26606443397759e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "compute",
+      "n": 256,
+      "threads": "4",
+      "seconds": 4.906705680696177e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "stream",
+      "n": 256,
+      "threads": "4",
+      "seconds": 4.8610840167384595e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "local",
+      "n": 256,
+      "threads": "4",
+      "seconds": 4.16762691202166e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 256,
+      "threads": "4",
+      "seconds": 4.687605814979179e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 256,
+      "threads": "4",
+      "seconds": 4.3441161778901005e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "compute",
+      "n": 512,
+      "threads": "4",
+      "seconds": 5.135432820679853e-05,
+      "load": 1.984375
+    },
+    {
+      "kernel": "stream",
+      "n": 512,
+      "threads": "4",
+      "seconds": 5.1136798902007286e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "local",
+      "n": 512,
+      "threads": "4",
+      "seconds": 4.26488454650098e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rsum",
+      "n": 512,
+      "threads": "4",
+      "seconds": 4.48411865363596e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rmul",
+      "n": 512,
+      "threads": "4",
+      "seconds": 4.545361343843979e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "compute",
+      "n": 1024,
+      "threads": "4",
+      "seconds": 6.296533183558495e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "stream",
+      "n": 1024,
+      "threads": "4",
+      "seconds": 6.169767175379093e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "local",
+      "n": 1024,
+      "threads": "4",
+      "seconds": 4.437060533746262e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rsum",
+      "n": 1024,
+      "threads": "4",
+      "seconds": 4.7602214635844575e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rmul",
+      "n": 1024,
+      "threads": "4",
+      "seconds": 4.802229886990972e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "compute",
+      "n": 2048,
+      "threads": "4",
+      "seconds": 7.716886557318503e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "stream",
+      "n": 2048,
+      "threads": "4",
+      "seconds": 7.605419887113385e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "local",
+      "n": 2048,
+      "threads": "4",
+      "seconds": 4.539615792964469e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rsum",
+      "n": 2048,
+      "threads": "4",
+      "seconds": 4.892806055067922e-05,
+      "load": 2.1455078125
+    },
+    {
+      "kernel": "rmul",
+      "n": 2048,
+      "threads": "4",
+      "seconds": 4.876904267803184e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "compute",
+      "n": 4096,
+      "threads": "4",
+      "seconds": 0.00011121891475340817,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "stream",
+      "n": 4096,
+      "threads": "4",
+      "seconds": 0.00010918131647486007,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "local",
+      "n": 4096,
+      "threads": "4",
+      "seconds": 4.6954507524787914e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "rsum",
+      "n": 4096,
+      "threads": "4",
+      "seconds": 5.45371094631264e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "rmul",
+      "n": 4096,
+      "threads": "4",
+      "seconds": 5.510001801667386e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "compute",
+      "n": 8192,
+      "threads": "4",
+      "seconds": 0.00018161946172767784,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "stream",
+      "n": 8192,
+      "threads": "4",
+      "seconds": 0.0001618515634618234,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "local",
+      "n": 8192,
+      "threads": "4",
+      "seconds": 4.76622735732235e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "rsum",
+      "n": 8192,
+      "threads": "4",
+      "seconds": 6.111263110142318e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "rmul",
+      "n": 8192,
+      "threads": "4",
+      "seconds": 6.311629294941667e-05,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "compute",
+      "n": 16384,
+      "threads": "4",
+      "seconds": 0.00028918554744450375,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "stream",
+      "n": 16384,
+      "threads": "4",
+      "seconds": 0.0002985768278449541,
+      "load": 2.2138671875
+    },
+    {
+      "kernel": "local",
+      "n": 16384,
+      "threads": "4",
+      "seconds": 5.0630697387532564e-05,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rsum",
+      "n": 16384,
+      "threads": "4",
+      "seconds": 8.391097253479529e-05,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rmul",
+      "n": 16384,
+      "threads": "4",
+      "seconds": 8.814127340883715e-05,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "compute",
+      "n": 32768,
+      "threads": "4",
+      "seconds": 0.0005383743446145672,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "stream",
+      "n": 32768,
+      "threads": "4",
+      "seconds": 0.0005234791569819208,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "local",
+      "n": 32768,
+      "threads": "4",
+      "seconds": 5.3866537200519815e-05,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rsum",
+      "n": 32768,
+      "threads": "4",
+      "seconds": 0.00012959863215655787,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rmul",
+      "n": 32768,
+      "threads": "4",
+      "seconds": 0.00013196761392464396,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "compute",
+      "n": 65536,
+      "threads": "4",
+      "seconds": 0.0010317695268895477,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "stream",
+      "n": 65536,
+      "threads": "4",
+      "seconds": 0.0009905846600304358,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "local",
+      "n": 65536,
+      "threads": "4",
+      "seconds": 6.583496133316658e-05,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rsum",
+      "n": 65536,
+      "threads": "4",
+      "seconds": 0.00021367741283029318,
+      "load": 2.2763671875
+    },
+    {
+      "kernel": "rmul",
+      "n": 65536,
+      "threads": "4",
+      "seconds": 0.00022210904717212543,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "compute",
+      "n": 131072,
+      "threads": "4",
+      "seconds": 0.002009049436310306,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "stream",
+      "n": 131072,
+      "threads": "4",
+      "seconds": 0.0019475625013001263,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "local",
+      "n": 131072,
+      "threads": "4",
+      "seconds": 9.78623047558358e-05,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 131072,
+      "threads": "4",
+      "seconds": 0.00038907617272343487,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "rmul",
+      "n": 131072,
+      "threads": "4",
+      "seconds": 0.0004015280028397683,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "compute",
+      "n": 262144,
+      "threads": "4",
+      "seconds": 0.004063489497639239,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "stream",
+      "n": 262144,
+      "threads": "4",
+      "seconds": 0.003956958244089037,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "local",
+      "n": 262144,
+      "threads": "4",
+      "seconds": 0.00014846533213130897,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "rsum",
+      "n": 262144,
+      "threads": "4",
+      "seconds": 0.0007490573116228916,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "rmul",
+      "n": 262144,
+      "threads": "4",
+      "seconds": 0.0007698749977862462,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "compute",
+      "n": 524288,
+      "threads": "4",
+      "seconds": 0.008205812482628971,
+      "load": 2.494140625
+    },
+    {
+      "kernel": "stream",
+      "n": 524288,
+      "threads": "4",
+      "seconds": 0.00824573973659426,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "local",
+      "n": 524288,
+      "threads": "4",
+      "seconds": 0.00024752474200795405,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 524288,
+      "threads": "4",
+      "seconds": 0.0014998828119132668,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 524288,
+      "threads": "4",
+      "seconds": 0.001536104187835008,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "compute",
+      "n": 1048576,
+      "threads": "4",
+      "seconds": 0.016300791990943253,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "stream",
+      "n": 1048576,
+      "threads": "4",
+      "seconds": 0.016510645975358784,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "local",
+      "n": 1048576,
+      "threads": "4",
+      "seconds": 0.00043570117122726515,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 1048576,
+      "threads": "4",
+      "seconds": 0.00303420313866809,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 1048576,
+      "threads": "4",
+      "seconds": 0.00310625511338003,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "compute",
+      "n": 2097152,
+      "threads": "4",
+      "seconds": 0.032342375023290515,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "stream",
+      "n": 2097152,
+      "threads": "4",
+      "seconds": 0.03308104211464524,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "local",
+      "n": 2097152,
+      "threads": "4",
+      "seconds": 0.0008422161627095193,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 2097152,
+      "threads": "4",
+      "seconds": 0.0060637915157713,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 2097152,
+      "threads": "4",
+      "seconds": 0.006135416741017252,
+      "load": 2.4541015625
+    },
+    {
+      "kernel": "compute",
+      "n": 4194304,
+      "threads": "4",
+      "seconds": 0.07009866693988442,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "stream",
+      "n": 4194304,
+      "threads": "4",
+      "seconds": 0.0756275828462094,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "local",
+      "n": 4194304,
+      "threads": "4",
+      "seconds": 0.0016892629937501624,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "rsum",
+      "n": 4194304,
+      "threads": "4",
+      "seconds": 0.012048374977894127,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "rmul",
+      "n": 4194304,
+      "threads": "4",
+      "seconds": 0.012168999994173646,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "compute",
+      "n": 16,
+      "threads": "8",
+      "seconds": 1.4816630368841288e-05,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "stream",
+      "n": 16,
+      "threads": "8",
+      "seconds": 1.4646199247181357e-05,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "local",
+      "n": 16,
+      "threads": "8",
+      "seconds": 1.4334350680655916e-05,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "rsum",
+      "n": 16,
+      "threads": "8",
+      "seconds": 1.439383936485683e-05,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "rmul",
+      "n": 16,
+      "threads": "8",
+      "seconds": 1.4435913044508197e-05,
+      "load": 2.41748046875
+    },
+    {
+      "kernel": "compute",
+      "n": 32,
+      "threads": "8",
+      "seconds": 4.33139648521319e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "stream",
+      "n": 32,
+      "threads": "8",
+      "seconds": 4.297631812733016e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "local",
+      "n": 32,
+      "threads": "8",
+      "seconds": 4.2595785089361016e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "rsum",
+      "n": 32,
+      "threads": "8",
+      "seconds": 4.317016600907664e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "rmul",
+      "n": 32,
+      "threads": "8",
+      "seconds": 4.27167146881402e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "compute",
+      "n": 64,
+      "threads": "8",
+      "seconds": 6.666715444225702e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "stream",
+      "n": 64,
+      "threads": "8",
+      "seconds": 6.687190807497245e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "local",
+      "n": 64,
+      "threads": "8",
+      "seconds": 6.613680079681217e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "rsum",
+      "n": 64,
+      "threads": "8",
+      "seconds": 6.623315402976004e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "rmul",
+      "n": 64,
+      "threads": "8",
+      "seconds": 6.60029295431741e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "compute",
+      "n": 128,
+      "threads": "8",
+      "seconds": 6.792960539314663e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "stream",
+      "n": 128,
+      "threads": "8",
+      "seconds": 6.726578703819541e-05,
+      "load": 2.3837890625
+    },
+    {
+      "kernel": "local",
+      "n": 128,
+      "threads": "8",
+      "seconds": 6.621297279707505e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "rsum",
+      "n": 128,
+      "threads": "8",
+      "seconds": 6.622501541642123e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "rmul",
+      "n": 128,
+      "threads": "8",
+      "seconds": 6.599137304874603e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "compute",
+      "n": 256,
+      "threads": "8",
+      "seconds": 6.824406045780051e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "stream",
+      "n": 256,
+      "threads": "8",
+      "seconds": 6.944002325326437e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "local",
+      "n": 256,
+      "threads": "8",
+      "seconds": 6.861010751890717e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "rsum",
+      "n": 256,
+      "threads": "8",
+      "seconds": 6.642236303378013e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "rmul",
+      "n": 256,
+      "threads": "8",
+      "seconds": 6.675235954389791e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "compute",
+      "n": 512,
+      "threads": "8",
+      "seconds": 7.085270135576138e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "stream",
+      "n": 512,
+      "threads": "8",
+      "seconds": 7.094466218404705e-05,
+      "load": 2.75341796875
+    },
+    {
+      "kernel": "local",
+      "n": 512,
+      "threads": "8",
+      "seconds": 6.578645661647897e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 512,
+      "threads": "8",
+      "seconds": 6.695288084301865e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 512,
+      "threads": "8",
+      "seconds": 6.733333202646463e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "compute",
+      "n": 1024,
+      "threads": "8",
+      "seconds": 7.910530894150725e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "stream",
+      "n": 1024,
+      "threads": "8",
+      "seconds": 7.89607738624909e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "local",
+      "n": 1024,
+      "threads": "8",
+      "seconds": 6.617618919335655e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 1024,
+      "threads": "8",
+      "seconds": 6.791528358007781e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 1024,
+      "threads": "8",
+      "seconds": 6.794539240218e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "compute",
+      "n": 2048,
+      "threads": "8",
+      "seconds": 9.353792120236903e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "stream",
+      "n": 2048,
+      "threads": "8",
+      "seconds": 9.470996064919746e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "local",
+      "n": 2048,
+      "threads": "8",
+      "seconds": 6.639558796450729e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rsum",
+      "n": 2048,
+      "threads": "8",
+      "seconds": 7.018269934633281e-05,
+      "load": 3.17333984375
+    },
+    {
+      "kernel": "rmul",
+      "n": 2048,
+      "threads": "8",
+      "seconds": 6.944555661902996e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "compute",
+      "n": 4096,
+      "threads": "8",
+      "seconds": 0.0001339397776973783,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "stream",
+      "n": 4096,
+      "threads": "8",
+      "seconds": 0.00013285205113788834,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "local",
+      "n": 4096,
+      "threads": "8",
+      "seconds": 6.699218738503987e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 4096,
+      "threads": "8",
+      "seconds": 7.387695313809672e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 4096,
+      "threads": "8",
+      "seconds": 7.385668914139387e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "compute",
+      "n": 8192,
+      "threads": "8",
+      "seconds": 0.00019136816445097793,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "stream",
+      "n": 8192,
+      "threads": "8",
+      "seconds": 0.00018500130499887746,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "local",
+      "n": 8192,
+      "threads": "8",
+      "seconds": 6.825211721661617e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 8192,
+      "threads": "8",
+      "seconds": 8.574007006245665e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 8192,
+      "threads": "8",
+      "seconds": 8.671679734106874e-05,
+      "load": 3.0791015625
+    },
+    {
+      "kernel": "compute",
+      "n": 16384,
+      "threads": "8",
+      "seconds": 0.0003179850318701938,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "stream",
+      "n": 16384,
+      "threads": "8",
+      "seconds": 0.0003171894531988073,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "local",
+      "n": 16384,
+      "threads": "8",
+      "seconds": 7.09913729224354e-05,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "rsum",
+      "n": 16384,
+      "threads": "8",
+      "seconds": 0.00010868652407225454,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "rmul",
+      "n": 16384,
+      "threads": "8",
+      "seconds": 0.00010929963991657132,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "compute",
+      "n": 32768,
+      "threads": "8",
+      "seconds": 0.000563199857424479,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "stream",
+      "n": 32768,
+      "threads": "8",
+      "seconds": 0.000550665361515712,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "local",
+      "n": 32768,
+      "threads": "8",
+      "seconds": 7.757259209029144e-05,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "rsum",
+      "n": 32768,
+      "threads": "8",
+      "seconds": 0.0001516863594588358,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "rmul",
+      "n": 32768,
+      "threads": "8",
+      "seconds": 0.0001555146482132841,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "compute",
+      "n": 65536,
+      "threads": "8",
+      "seconds": 0.0010586784046608955,
+      "load": 3.31298828125
+    },
+    {
+      "kernel": "stream",
+      "n": 65536,
+      "threads": "8",
+      "seconds": 0.0010273620064253919,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "local",
+      "n": 65536,
+      "threads": "8",
+      "seconds": 8.978759797173552e-05,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 65536,
+      "threads": "8",
+      "seconds": 0.00023989518740563653,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 65536,
+      "threads": "8",
+      "seconds": 0.0002526412736187922,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "compute",
+      "n": 131072,
+      "threads": "8",
+      "seconds": 0.0020333099382696673,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "stream",
+      "n": 131072,
+      "threads": "8",
+      "seconds": 0.0019946223765145987,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "local",
+      "n": 131072,
+      "threads": "8",
+      "seconds": 0.00011487776555441087,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 131072,
+      "threads": "8",
+      "seconds": 0.0004184824210824445,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 131072,
+      "threads": "8",
+      "seconds": 0.0004311816410336178,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "compute",
+      "n": 262144,
+      "threads": "8",
+      "seconds": 0.004042458371259272,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "stream",
+      "n": 262144,
+      "threads": "8",
+      "seconds": 0.00397926039295271,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "local",
+      "n": 262144,
+      "threads": "8",
+      "seconds": 0.0001729231807985343,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 262144,
+      "threads": "8",
+      "seconds": 0.0008009921875782311,
+      "load": 3.60791015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 262144,
+      "threads": "8",
+      "seconds": 0.0007975937478477135,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "compute",
+      "n": 524288,
+      "threads": "8",
+      "seconds": 0.008234479231759906,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "stream",
+      "n": 524288,
+      "threads": "8",
+      "seconds": 0.008285927004180849,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "local",
+      "n": 524288,
+      "threads": "8",
+      "seconds": 0.00026997493841918185,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 524288,
+      "threads": "8",
+      "seconds": 0.0015533437544945627,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 524288,
+      "threads": "8",
+      "seconds": 0.0015659193159081042,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "compute",
+      "n": 1048576,
+      "threads": "8",
+      "seconds": 0.016561249969527125,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "stream",
+      "n": 1048576,
+      "threads": "8",
+      "seconds": 0.016580062569119036,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "local",
+      "n": 1048576,
+      "threads": "8",
+      "seconds": 0.0004584889393299818,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "rsum",
+      "n": 1048576,
+      "threads": "8",
+      "seconds": 0.003124895883956924,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "rmul",
+      "n": 1048576,
+      "threads": "8",
+      "seconds": 0.003146645874949172,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "compute",
+      "n": 2097152,
+      "threads": "8",
+      "seconds": 0.03238937514834106,
+      "load": 3.63916015625
+    },
+    {
+      "kernel": "stream",
+      "n": 2097152,
+      "threads": "8",
+      "seconds": 0.0330791249871254,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "local",
+      "n": 2097152,
+      "threads": "8",
+      "seconds": 0.0008357630285900086,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "rsum",
+      "n": 2097152,
+      "threads": "8",
+      "seconds": 0.006146645988337696,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "rmul",
+      "n": 2097152,
+      "threads": "8",
+      "seconds": 0.006195687456056476,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "compute",
+      "n": 4194304,
+      "threads": "8",
+      "seconds": 0.07669195788912475,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "stream",
+      "n": 4194304,
+      "threads": "8",
+      "seconds": 0.06665366608649492,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "local",
+      "n": 4194304,
+      "threads": "8",
+      "seconds": 0.0016979114298010245,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "rsum",
+      "n": 4194304,
+      "threads": "8",
+      "seconds": 0.012140520964749157,
+      "load": 3.587890625
+    },
+    {
+      "kernel": "rmul",
+      "n": 4194304,
+      "threads": "8",
+      "seconds": 0.01224622898735106,
+      "load": 3.587890625
+    }
+  ],
+  "analysis": {
+    "kernels": {
+      "compute": {
+        "weight": 35,
+        "by_threads": {
+          "2": {
+            "crossover_n": 2048,
+            "min_work": 71680,
+            "speedup_at_largest_n": 1.9231281994098561,
+            "start_join_seconds": 1.4290807129668792e-05
+          },
+          "4": {
+            "crossover_n": 4096,
+            "min_work": 143360,
+            "speedup_at_largest_n": 1.8034722398583072,
+            "start_join_seconds": 1.4179336389474884e-05
+          },
+          "8": {
+            "crossover_n": 8192,
+            "min_work": 286720,
+            "speedup_at_largest_n": 1.6484257718380908,
+            "start_join_seconds": 1.4260818815614584e-05
+          }
+        },
+        "thread_cap": 2
+      },
+      "local": {
+        "weight": 39,
+        "by_threads": {
+          "2": {
+            "crossover_n": 131072,
+            "min_work": 5111808,
+            "speedup_at_largest_n": 1.5482570634992,
+            "start_join_seconds": 1.4220479899407223e-05
+          },
+          "4": {
+            "crossover_n": 131072,
+            "min_work": 5111808,
+            "speedup_at_largest_n": 2.5944715345407006,
+            "start_join_seconds": 1.4277690981501223e-05
+          },
+          "8": {
+            "crossover_n": 131072,
+            "min_work": 5111808,
+            "speedup_at_largest_n": 2.5812564040230344,
+            "start_join_seconds": 1.4218690013834134e-05
+          }
+        },
+        "thread_cap": 4
+      },
+      "rmul": {
+        "weight": 5,
+        "by_threads": {
+          "2": {
+            "crossover_n": 262144,
+            "min_work": 1310720,
+            "speedup_at_largest_n": 1.0819313973445683,
+            "start_join_seconds": 1.4217388330628467e-05
+          },
+          "4": {
+            "crossover_n": 262144,
+            "min_work": 1310720,
+            "speedup_at_largest_n": 1.1310776159481395,
+            "start_join_seconds": 1.4136109972362476e-05
+          },
+          "8": {
+            "crossover_n": 262144,
+            "min_work": 1310720,
+            "speedup_at_largest_n": 1.1239446458252218,
+            "start_join_seconds": 1.428967440109119e-05
+          }
+        },
+        "thread_cap": 2
+      },
+      "rsum": {
+        "weight": 3,
+        "by_threads": {
+          "2": {
+            "crossover_n": 1048576,
+            "min_work": 3145728,
+            "speedup_at_largest_n": 1.0432096325875164,
+            "start_join_seconds": 1.4423155502818474e-05
+          },
+          "4": {
+            "crossover_n": 524288,
+            "min_work": 1572864,
+            "speedup_at_largest_n": 1.0574420618212403,
+            "start_join_seconds": 1.4248309693876138e-05
+          },
+          "8": {
+            "crossover_n": 1048576,
+            "min_work": 3145728,
+            "speedup_at_largest_n": 1.0494161259811345,
+            "start_join_seconds": 1.4249306841129794e-05
+          }
+        },
+        "thread_cap": 2
+      },
+      "stream": {
+        "weight": 5,
+        "by_threads": {
+          "2": {
+            "crossover_n": 4194304,
+            "min_work": 20971520,
+            "speedup_at_largest_n": 1.110779999347167,
+            "start_join_seconds": 1.4414339947421695e-05
+          },
+          "4": {
+            "crossover_n": null,
+            "min_work": null,
+            "speedup_at_largest_n": 0.975885122990184,
+            "start_join_seconds": 1.4185722196913275e-05
+          },
+          "8": {
+            "crossover_n": 4194304,
+            "min_work": 20971520,
+            "speedup_at_largest_n": 1.1072734227634211,
+            "start_join_seconds": 1.4323702206553435e-05
+          }
+        },
+        "thread_cap": 2
+      }
+    },
+    "thread_counts": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "candidates": {
+      "threads": 8,
+      "from_kernels": [
+        "local",
+        "rmul",
+        "rsum"
+      ],
+      "no_crossover": [],
+      "TP_PAR_MIN_WORK": 5111808,
+      "TP_PAR_MIN_CHUNK": 16384,
+      "thread_cap": [
+        2,
+        4,
+        2,
+        2,
+        2
+      ]
+    }
+  }
+}
