@@ -28,8 +28,9 @@ representation for the whole function. An expression is RAW only when it is one 
   * a conditional expression whose two branches are both RAW;
   * `+ - *` and unary minus that the IR marks `proven` AND that the sound re-proof (below) proves AND whose operands
     are all RAW;
-  * `//` by a constant other than -1 of a RAW operand, and `%` of two RAW operands (the result lies between zero and
-    the divisor); a `//` by -1 or by a variable is TAGGED (INT64_MIN // -1 is 2**63).
+  * `//` by a constant other than -1 of a RAW operand, and `%` by a RAW divisor (the result lies between zero and
+    the divisor, so it is an int64 whatever the left operand is: `(s * 48271) % 2147483647` is RAW although the
+    product is not proved); a `//` by -1 or by a variable is TAGGED (INT64_MIN // -1 is 2**63).
 
 Everything else is TAGGED: the result of an operation that is not proved, of any operation with a TAGGED operand,
 `int(sys.argv[i])`, an int read from a dict or bound by a loop over one (tier S2b: a dict holds its ints as
@@ -624,9 +625,11 @@ class Representation:
             return TAGGED
         if isinstance(e, ir.BinOp):
             a, b = self._of(r, e.left), self._of(r, e.right)
+            k = e.op
+            if k is ir.BinOpKind.MOD and b == RAW:
+                return RAW                                 # between zero and the int64 divisor, whatever the left operand is
             if a == TAGGED or b == TAGGED:
                 return TAGGED
-            k = e.op
             if k in (ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL, ir.BinOpKind.LSHIFT):
                 return RAW if self.proved(e) else TAGGED
             if k in (ir.BinOpKind.MOD, ir.BinOpKind.AND, ir.BinOpKind.OR, ir.BinOpKind.XOR, ir.BinOpKind.RSHIFT):
