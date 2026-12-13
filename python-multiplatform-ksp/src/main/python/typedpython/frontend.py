@@ -413,13 +413,14 @@ def _src(node: ast.AST) -> str:
 OPTIONAL_MARK = "(aot/optional)"
 
 
-def _optional(line: int, node: ast.AST, cls: str | None = None) -> Skip:
+def _optional(line: int, node: ast.AST, cls: str | None = None, expr: bool = False) -> Skip:
     """AOT mode, tier S2a: a `str | None` value used where a str is needed, or a `C | None` value whose field or
     method is used, with no test before it that proves it is not None (design 4.3.2). The marker makes the finding
     `aot/optional` (aot/__init__.py)."""
     what = (f"a `{cls} | None` value whose field or method is used" if cls is not None
             else "a `str | None` value used where a str is needed")
-    return Skip(line, f"`{_src(node)}` is {what}, and nothing before it proves it is not None {OPTIONAL_MARK}: test "
+    first = f"bind it to a name (`x = {_src(node)}`) and test " if expr else "test "
+    return Skip(line, f"`{_src(node)}` is {what}, and nothing before it proves it is not None {OPTIONAL_MARK}: {first}"
                       "`is not None` first (`if x is not None:`, or an `if x is None:` branch that leaves)")
 
 
@@ -3203,9 +3204,12 @@ class _Lowerer:
 
     def field_decl_of(self, node: ast.Attribute) -> ir.FieldDecl | None:
         """The declaration of `name.field` of a compiled class (None for anything else; nothing is lowered)."""
-        if not (isinstance(node.value, ast.Name) and self.is_local(node.value.id)):
+        if not isinstance(node.value, ast.Name):
+            cls = self.obj_node_cls(node.value)         # #443: `xs[i].field`, `a.b.field` (lowered, then undone)
+        elif not self.is_local(node.value.id):
             return None
-        cls, _ = self.cls_of_name(node.value.id)
+        else:
+            cls, _ = self.cls_of_name(node.value.id)
         if cls is None:
             return None
         return next((f for f in getattr(self.info.classes[cls], "field_decls", ()) if f.name == node.attr), None)
@@ -4655,10 +4659,109 @@ class _Lowerer:
         self.check_not_none(node.value.id, cls, node.value)
         return ir.Local(Type.OBJ, node.value.id), cls, exact
 
+    def obj_expr_target(self, node: ast.Attribute) -> tuple[ir.Expr, str] | None:
+        """AOT mode (#443): (object, class) for `<expr>.field` where the object is not a name: an item of a list of
+        instances, a value of a dict of instances, a field that holds an instance, a call that returns one. None when
+        the expression is not an instance of a class with that field. An object that may be None is refused: a name
+        can be tested against None first, an expression cannot."""
+        if not self.info.aot or isinstance(node.value, ast.Name):
+            return None
+        if not isinstance(node.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            return None
+        if isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) \
+                and not self.is_local(node.value.value.id):
+            return None                              # (`sys.argv.x`, `math.pi.x`: not an object of the program)
+        saved = self.snapshot()
+        obj = self.value(node.value)
+        cls = self.cls_of_expr(obj) if obj.type is Type.OBJ else None
+        if cls is None or cls not in self.info.classes or node.attr not in self.info.classes[cls].fields:
+            self.restore(saved)
+            return None
+        if self.may_be_none(obj):
+            raise _optional(node.lineno, node.value, cls, expr=True)
+        return obj, cls
+
+    def reaches_finalizer(self, cls: str) -> bool:
+        """AOT mode: `cls` defines `__del__` or reaches a class that does through a field (the emitter's DelSet,
+        aot/classes.py): an instance of it is released at the point CPython releases it."""
+        seen: set[str] = set()
+        todo = [cls]
+        while todo:
+            c = todo.pop()
+            decl = self.info.classes.get(c)
+            if decl is None or c in seen:
+                continue
+            seen.add(c)
+            if decl.has_del:
+                return True
+            todo.extend(f.cls for f in decl.field_decls if getattr(f, "cls", None))
+        return False
+
+    def no_finalizer_temp(self, cls: str, node: ast.AST, what: str) -> None:
+        if self.reaches_finalizer(cls):
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}` is {what} of an instance of `{cls}` that no name holds, and `{cls}` has or "
+                       "reaches a finalizer: the point where CPython releases such a temporary is kept only for a "
+                       "name (aot/del-shape): bind it to a name first")
+
+    def snapshot(self) -> tuple:
+        """What lowering an expression may add to (hidden temporaries and the statements that bind them), so a
+        lowering made only to learn a type can be undone (`restore`)."""
+        return (list(self.pre), dict(self.temps), dict(self.temp_cls), dict(self.dict_locals), self.impure,
+                self.hoist_ok, dict(self.list_cls), self.view_call_ok)
+
+    def restore(self, saved: tuple) -> None:
+        self.pre[:] = saved[0]
+        for mine, old in ((self.temps, saved[1]), (self.temp_cls, saved[2]), (self.dict_locals, saved[3]),
+                          (self.list_cls, saved[6])):
+            mine.clear()
+            mine.update(old)
+        self.impure, self.hoist_ok, self.view_call_ok = saved[4], saved[5], saved[7]
+
+    def obj_node_cls(self, node: ast.expr) -> str | None:
+        """AOT mode (#443): the class of the instance the expression `node` (not a name) evaluates to, learned by
+        lowering it and undoing that; None when it is not an instance."""
+        if not self.info.aot or not isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+            return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and not self.is_local(node.value.id):
+            return None
+        saved = self.snapshot()
+        try:
+            e = self.value(node)
+            return self.cls_of_expr(e) if e.type is Type.OBJ else None
+        except Skip:
+            return None
+        finally:
+            self.restore(saved)
+
+    def may_be_none(self, e: ir.Expr) -> bool:
+        """AOT mode: the instance expression `e` (not a name) can be None: a `C | None` field, `d.get(k)` with no
+        default, a call of a function declared `-> C | None`, None itself."""
+        if isinstance(e, ir.Const):
+            return True
+        if isinstance(e, ir.Local):
+            return self.cls_optional(e.name) and e.name not in self.not_none
+        if isinstance(e, ir.FieldGet):
+            fd = next((f for f in self.info.classes[e.cls].field_decls if f.name == e.field), None)
+            return fd is None or fd.optional
+        if isinstance(e, ir.DictGet):
+            return e.get and e.default is None
+        if isinstance(e, ir.Call):
+            callee = self.env.get(e.function)
+            return callee is None or bool(getattr(callee, "return_optional", True))
+        if isinstance(e, ir.Cond):
+            return self.may_be_none(e.then) or self.may_be_none(e.orelse)
+        return not isinstance(e, (ir.New, ir.ObjListIndex, ir.DictPop, ir.DictSetDefault, ir.ListPop))
+
     def field_get(self, node: ast.Attribute) -> ir.Expr | None:
         found = self.field_target(node)
         if found is None:
-            return None
+            through = self.obj_expr_target(node)
+            if through is None:
+                return None
+            obj_e, cls_e = through
+            fd = next((f for f in self.info.classes[cls_e].field_decls if f.name == node.attr), None)
+            return ir.FieldGet(fd.type if fd is not None else Type.OBJ, obj_e, cls_e, node.attr)
         obj, cls, exact = found
         if self.info.aot:
             decl = self.info.classes[cls]
@@ -4677,9 +4780,44 @@ class _Lowerer:
     def field_set(self, target: ast.Attribute, value_node: ast.expr) -> list[ir.Stmt] | None:
         found = self.field_target(target)
         if found is None:
-            return None
+            return self.field_set_through(target, value_node)
         obj, cls, exact = found
         if self.info.aot:
+            return self.field_store(obj, cls, target, value_node)
+        if not exact:
+            raise Skip(target.lineno, f"`{_src(target)} = ...`: the exact type of `{obj.name}` is "
+                                      f"not proved to be `{cls}`, and a store cannot be guarded by "
+                                      "a deopting check")
+        value = self.boxed(self.value(value_node), value_node)
+        self.impure = True
+        return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
+
+    def field_set_through(self, target: ast.Attribute, value_node: ast.expr) -> list[ir.Stmt] | None:
+        """AOT mode (#443): `<expr>.field = value` where the object is not a name (`xs[i].f = v`, `a.b.f = v`). CPython
+        evaluates the value, then the object: the value is held in a hidden temporary unless it is a name or a
+        constant, then the object is lowered."""
+        cls = self.obj_node_cls(target.value)
+        if cls is None or target.attr not in self.info.classes[cls].fields:
+            return None
+        hold = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.OBJ, Type.DICT)
+
+        def held(value: ir.Expr) -> ir.Expr:
+            if _trivial(value):
+                return value
+            if value.type not in hold:
+                raise Skip(target.lineno, f"`{_src(target)} = {_src(value_node)}` stores a "
+                                          f"{TYPE_NAME.get(value.type, value.type.value)} into a field of an object "
+                                          "that is not a name: bind the object to a name first")
+            return self.temp(value)
+
+        stmts = self.field_store(None, cls, target, value_node, held)
+        return stmts
+
+    def field_store(self, obj: ir.Expr | None, cls: str, target: ast.Attribute, value_node: ast.expr,
+                    held=None) -> list[ir.Stmt]:
+        """AOT mode: `obj.field = value` of the class `cls`; `obj` None: the object is `target.value`, lowered after
+        the value (which `held` keeps)."""
+        if True:
             decl = self.info.classes[cls]
             fd = next((f for f in decl.field_decls if f.name == target.attr), None)
             if fd is not None and fd.type in ir.ARRAYS:
@@ -4700,17 +4838,18 @@ class _Lowerer:
                                          f"field `{cls}.{target.attr}`")
             else:
                 value = self.value(value_node)
-                if fd is not None and fd.type == Type.F64 and value.type == Type.I64:
-                    value = ir.ToFloat(Type.F64, value)
+                if fd is not None and fd.type == Type.F64 and value.type in (Type.I64, Type.INT, Type.BOOL):
+                    # (before #443 the int was converted, and `print(o.ratio)` wrote 2.0 where CPython writes 2)
+                    raise Skip(target.lineno, f"`{_src(value_node)}` is {TYPE_NAME[value.type]}, but the field "
+                                              f"`{cls}.{target.attr}` is float (CPython keeps an int there, it does "
+                                              "not convert it to float): write a float (`2.0`, `float(n)`)")
+            if obj is None:
+                value = held(value)
+                through = self.obj_expr_target(target)
+                assert through is not None and through[1] == cls
+                obj = through[0]
             self.impure = True
             return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
-        if not exact:
-            raise Skip(target.lineno, f"`{_src(target)} = ...`: the exact type of `{obj.name}` is "
-                                      f"not proved to be `{cls}`, and a store cannot be guarded by "
-                                      "a deopting check")
-        value = self.boxed(self.value(value_node), value_node)
-        self.impure = True
-        return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
 
     def arg_proved(self, e: ir.Expr, p: ir.Param) -> bool:
         """The argument `e` is certainly accepted by the callee's entry guard for `p.cls`."""
@@ -4831,9 +4970,42 @@ class _Lowerer:
             result = self.coerce(result, elem, node, f"`{array}: {TYPE_NAME[self.arrays[array]]}`")
             self.store_effect(array)
             return self.take() + [ir.StoreIndex(array, index, result)]
+        if self.info.aot and isinstance(target, ast.Attribute):
+            return self.aug_field(node, target, op)
         if isinstance(target, ast.Attribute):
             raise Skip(line, f"assignment to attribute `{_src(target)}` is not supported")
         raise _unsupported(target)
+
+    def aug_field(self, node: ast.AugAssign, target: ast.Attribute, op) -> list[ir.Stmt]:
+        """AOT mode (#443): `obj.field op= v` of an int, float or str field: the object once, the field read, then
+        `v`, the operation and the store, as CPython (LOAD_ATTR before the value, STORE_ATTR after)."""
+        line = node.lineno
+        found = self.field_target(target)
+        obj: ir.Expr
+        if found is not None:
+            obj, cls = found[0], found[1]
+            self.check_not_none(obj.name, cls, target.value)
+        else:
+            through = self.obj_expr_target(target)
+            if through is None:
+                raise Skip(line, f"`{_src(target)}` is not a field of a compiled class's instance")
+            obj, cls = through
+            if not isinstance(obj, ir.Local):
+                self.no_finalizer_temp(cls, target.value, "the object of an augmented assignment")
+                obj = self.temp(obj)
+        fd = next((f for f in self.info.classes[cls].field_decls if f.name == target.attr), None)
+        if fd is None or fd.type not in (Type.I64, Type.F64, Type.STR):
+            what = TYPE_NAME.get(fd.type, fd.type.value) if fd is not None else "object"
+            raise Skip(line, f"`{_src(node)}`: an augmented assignment to a field is of an int, a float or a str "
+                             f"field, and `{cls}.{target.attr}` is a {what}: write `x = {_src(target)}`, change `x`")
+        self.impure = True
+        self.hoist_ok = False
+        load = self.temp(ir.FieldGet(fd.type, obj, cls, target.attr))
+        result = self.arith(op, load, self.sub(node.value), node, inplace=True)
+        if result.type is not fd.type:
+            raise Skip(line, f"`{_src(node)}` makes a {TYPE_NAME.get(result.type, result.type.value)}, and the field "
+                             f"`{cls}.{target.attr}` is a {TYPE_NAME.get(fd.type, fd.type.value)}")
+        return self.take() + [ir.FieldSet(obj, cls, target.attr, result)]
 
     def for_object(self, node: ast.For, call: ast.Call | None = None) -> list[ir.Stmt]:
         """`for t in obj` / `for a, b in obj` (ir.ForObj); `call` is an object-bounded `range(...)`."""
@@ -6212,6 +6384,8 @@ class _Lowerer:
         (`CallObject(GetAttr(obj, m), args)`, CPython's own lookup, which finds the descriptor the
         module installed) lowers the call, decided before any argument is lowered. A callee with
         entry globals is left to the generic path too (its guard reads would need the caller's)."""
+        if self.info.aot and not isinstance(func.value, ast.Name):
+            return self.method_call_through(func, node)
         if (self.impure_mode and not self.info.aot) \
                 or not (isinstance(func.value, ast.Name) and self.is_local(func.value.id)):
             return None
@@ -6253,6 +6427,34 @@ class _Lowerer:
         typed = tuple(self.boxed(e, a) if p.type == Type.OBJ else e
                       for p, e, a in zip(callee.params, args, [func] + list(node.args)))
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
+
+    def method_call_through(self, func: ast.Attribute, node: ast.Call) -> ir.Expr | None:
+        """AOT mode (#443): `<expr>.m(args)` where the receiver is an instance that is not a name (`xs[i].m()`,
+        `d[k].m()`, `a.b.m()`, `make().m()`). The receiver is evaluated once, before the arguments, and held in a
+        hidden temporary; then as `method_call`. None when the receiver is not an instance with that method."""
+        if not any(f"{c}.{func.attr}" in self.env for c in self.info.classes):
+            return None
+        cls = self.obj_node_cls(func.value)
+        callee = self.env.get(f"{cls}.{func.attr}") if cls is not None else None
+        if cls is None or callee is None or callee.owner != cls or len(node.args) != len(callee.params) - 1:
+            return None
+        if callee.return_view is not None and not self.view_call_ok:
+            assert callee.return_kinds is not None
+            raise Skip(node.lineno, _view_misuse(f"`{_src(node)}`", callee.return_view, callee.return_kinds))
+        self.view_call_ok = False
+        obj = self.value(func.value)
+        if self.may_be_none(obj):
+            raise _optional(node.lineno, func.value, cls, expr=True)
+        if not isinstance(obj, ir.Local):
+            self.no_finalizer_temp(cls, func.value, "the receiver of a method call")
+        recv: ir.Expr = obj if isinstance(obj, ir.Local) else self.temp(obj)
+        self.hoist_ok = False
+        args = [recv] + [self.dict_arg(p, a, f"{cls}.{func.attr}") for p, a in zip(callee.params[1:], node.args)]
+        if not callee.pure:
+            self.impure = True
+        if callee.may_deopt:
+            self.deopts = True
+        return ir.Call(callee.returns, f"{cls}.{func.attr}", tuple(args))
 
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
         return self.aot_exit(node.args, node.lineno)
