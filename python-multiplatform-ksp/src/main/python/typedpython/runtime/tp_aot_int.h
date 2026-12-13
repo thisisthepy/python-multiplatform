@@ -825,6 +825,28 @@ TPA_INLINE int tpa_int_mod(tpa_int a, tpa_int b, tpa_int *out)
     return tpa_int__divmod(a, b, NULL, out);
 }
 
+/* a % d for any int `a` and an int64 divisor: the result lies between zero and `d`, so it is an int64. 0 with *out
+ * written, -1 with the exception set (a zero divisor, or no memory for the big intermediate). */
+static TPA_UNUSED int tpa_int_mod_i64(tpa_int a, int64_t d, int64_t *out)
+{
+    int64_t x;
+    tpa_int db = tpa_int_small(0), r = tpa_int_small(0);
+    int rc;
+    if (tpa_int_to_i64(a, &x) == 0) {
+        return tpa_mod_i64(x, d, out);
+    }
+    if (tpa_int_from_i64(d, &db)) {
+        return -1;
+    }
+    rc = tpa_int_mod(a, db, &r);
+    if (rc == 0 && tpa_int_to_i64(r, out) != 0) {
+        rc = tpa_raise(TPA_OverflowError, "an int modulo an int64 left the int64 range");   /* cannot happen: |r| < |d| */
+    }
+    tpa_int_release(db);
+    tpa_int_release(r);
+    return rc;
+}
+
 /* divmod(a, b): *q and *r both written on 0, neither on -1. */
 static inline int tpa_int_divmod(tpa_int a, tpa_int b, tpa_int *q, tpa_int *r)
 {

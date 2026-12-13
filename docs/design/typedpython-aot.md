@@ -2831,6 +2831,24 @@ tuple, so it had no narrow version and `n` itself was a big integer in the build
 interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
 name (`aot/rep.py` "What this cannot find").
 
+**Modulo by an int64 divisor (#443; agent proposal, not owner-confirmed).** `x % d` lies between zero and `d`, so
+when `d` is an int64 the result is an int64 whatever `x` is. The representation rule (`aot/rep.py`) therefore makes
+`%` RAW when its divisor is RAW, also when the left operand is TAGGED: `(s * 48271) % 2147483647` is RAW although the
+product is not proved, and so are the names it flows into (`s`, and `a = s % KEYS`, `key = a * b // KEYS` after it).
+The operation itself is unchanged: the left operand is computed as any int, and `tpa_int_mod_i64` (tp_aot_int.h)
+takes the modulo, in int64 arithmetic when the left operand fits and through the big-integer division otherwise. A
+zero divisor raises ZeroDivisionError as before.
+
+- *Checked (2026-12-14, macOS arm64).* One program (a 200-bit left operand by 97, -97, 2**63 - 1 and its negative, a
+  divisor that is a variable, the product of two 200-bit values, `-(2**63) % -1`, a zero divisor) prints what CPython
+  prints, also with ASan and UBSan. In lru-cache and wordfreq the state, the two draws and the key are RAW now.
+- *Measured (2026-12-14, macOS arm64, a shared machine, five runs each, not a quiet window).* lru-cache at
+  2,000,000: 0.29 s before, 0.27 to 0.28 s after. wordfreq at 2,000,000: 0.42 to 0.43 s before, 0.40 to 0.41 s after
+  (best runs). Small: what remains in both is the dictionary, the counts and, in `next_state`, the product, which
+  is still computed as any int because the interval of a call result is not read yet.
+- *Tests.* `test_aot_mod_int64.py`.
+
+
 ## 6. Objects and memory (N-17 items 2 and 4)
 
 ### 6.1 What can be observed
@@ -2965,6 +2983,29 @@ review 2026-11-20, not owner-confirmed).
     self-referential `Node` accepted; mutable self-referential class rejected with `aot/cycle-possible`;
     `__init__` `self` escape rejected; `aot-lib` mutable class rejected with `aot/library-mutable-class`).
   - `aot-check` sync: `binary_trees.py` reports 0 blocking findings.
+
+**Temporaries of a statement (#443; agent proposal, not owner-confirmed).** An instance a call or a constructor
+gives is held in a temporary of the function. For a class with no finalizer that temporary used to be released when it
+was next written or when the function returned, so `stretch = check(make(depth))` kept the whole tree until `main`
+returned. It is now released right after its statement when the statement cannot have kept a reference: an assignment
+of an int, a float or a bool to a name of that type, or an expression statement of such a value or of None. CPython
+drops the instance at the same place. A statement that binds or stores a reference (`kept = make(n)`,
+`first = make(3).first()`) and the header of an `if`, a `while` or a `for` are as they were; a callee that keeps its
+argument (an append to a list) holds its own count. Classes with a finalizer already had their own rule (6.3.4).
+
+- *Measured (2026-12-14, macOS arm64).* binary-trees at depth 16: peak resident memory 18.3 MiB before, 9.9 MiB
+  after (Rust 5.5 MiB; a node is 24 bytes here, with its count, and 16 there). CPU time is unchanged (0.55 s).
+- *Where the rest of the CPU gap is (hand-edited copies of the generated C, same machine).* A hand-written C program
+  with a count in each node takes 0.34 s, without one 0.28 s (Rust 0.26 s). Of the 0.20 s above that floor: the
+  temporaries and the single cleanup point of `make` 0.08 s, moving the arguments into the constructor and the
+  result out of the function instead of a retain and a release each 0.04 s, the tagged depth and count 0.04 s, the
+  deferred-release counter 0.01 s. None of these is built.
+- *Checked.* One program (a call argument, two arguments, a method and a field of a temporary, a comparison, an
+  augmented assignment, an expression statement, the body of a `for`, the conditions of an `if` and a `while`, a big
+  integer result, an instance a list keeps, an instance a name keeps) prints what CPython prints, also with ASan and
+  UBSan.
+- *Tests.* `test_aot_statement_temporaries.py`.
+
 
 ### 6.3.2 Tier O step 2 (PR-O2): virtual objects, scope regions, cycle collector, and acyclic `__del__`
 

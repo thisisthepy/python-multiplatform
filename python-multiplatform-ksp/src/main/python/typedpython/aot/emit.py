@@ -1311,6 +1311,7 @@ class _Fn:
         self.tagged_slots: list[str] = []        # TAGGED temporaries: released at the cleanup point
         self.str_slots: list[str] = []           # `char *` temporaries (a formatted TAGGED int): freed there too
         self.obj_slots: list[tuple[str, str]] = []   # (cls, slot_name) class temporaries: released at cleanup
+        self.stmt_oslots: list[tuple[str, str]] = []  # the class temporaries the statement being emitted wrote (no finalizer)
         self.list_slots: list[tuple[str, str]] = []  # (kind, slot_name) retained mutable list field reads
         self.pystr_slots: list[str] = []         # tier S1: `tpa_str *` temporaries, each owns its value; released at cleanup
         self.excobj_slots: list[str] = []        # tier S3d: exception objects a `finally` holds; released at cleanup
@@ -1668,6 +1669,8 @@ class _Fn:
         self.obj_slots.append((cls, t))
         if cls in self.g.del_set:
             self.dslots.append((cls, t))
+        else:
+            self.stmt_oslots.append((cls, t))
         return t
 
     def dlslot(self, cls: str) -> str:
@@ -3685,6 +3688,8 @@ class _Fn:
             return self.fallible("int64_t", f"tpa_plshift_i64({a}, {b}, @)")
         if k is ir.BinOpKind.MOD:
             # the result lies between 0 and the divisor, so it always fits in 64 bits (not marked `proven`)
+            if self.rep(e.left) == TAGGED:                  # any int modulo an int64: an int64 (aot/rep.py)
+                return self.fallible("int64_t", f"tpa_int_mod_i64({self.tagged(e.left)}, {self.ev(e.right)}, @)")
             return self.fallible("int64_t", f"tpa_mod_i64({self.ev(e.left)}, {self.ev(e.right)}, @)")
         if k is ir.BinOpKind.FLOORDIV:
             r = e.right
@@ -4469,6 +4474,7 @@ class _Fn:
         if self.tgroups:
             self.col_op_check(s)
         mark = len(self.dslots)
+        omark = len(self.stmt_oslots)
         fails = self.fails
         top, cur = self.nest == 0, self.cur
         self.nest += 1
@@ -4483,6 +4489,14 @@ class _Fn:
                 m(s)
         finally:
             self.nest -= 1
+        if len(self.stmt_oslots) > omark:
+            if self.scalar_statement(s) and not self.found:
+                # An instance a call or a constructor gave this statement, and nothing holds once the statement is over
+                # (the statement binds a number, or nothing): CPython drops it here, so the memory goes back here and not
+                # at the end of the function. A statement that binds or stores a reference keeps the slot as before.
+                for cls, t in self.stmt_oslots[omark:]:
+                    self.emit(f"tpa_cls_{mangle(cls)}_release({t}); {t} = NULL;")
+            del self.stmt_oslots[omark:]
         if top and self.f.name == MAIN and self.g.del_set:
             self.top.append((s, cur, self.fails > fails))
         if len(self.dslots) > mark:
@@ -4492,6 +4506,16 @@ class _Fn:
                 del self.dslots[mark:]
             else:
                 self.flush_dslots(mark)                  # PR-D1a: an unused result is released right after its statement
+
+    def scalar_statement(self, s: ir.Stmt) -> bool:
+        """`s` is one simple statement whose value is a number, a bool or nothing: an assignment to such a name, or an
+        expression statement of such a value. No name and no container can hold a reference this statement made."""
+        scalar = (Type.I64, Type.F64, Type.BOOL)
+        if isinstance(s, ir.Assign):
+            return not s.unbind and self.types.get(s.target) in scalar and s.value.type in scalar
+        if isinstance(s, ir.ExprStmt):
+            return s.value.type in (*scalar, Type.NONE)
+        return False
 
     def block(self, ss) -> None:
         self.depth += 1
