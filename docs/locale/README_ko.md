@@ -56,7 +56,9 @@ python-multiplatform 은 **진짜 CPython 인터프리터**를 Kotlin Multiplatf
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform
 cd python-multiplatform
-./gradlew :sample:run          # 데스크톱 데모 앱
+./gradlew :sample:run          # 데스크톱 데모 앱 (JVM)
+./gradlew :sample:runDebugExecutableMacosArm64   # Kotlin/Native 데스크톱, 포크의 AppKit 창 (#191)
+./gradlew :sample:packageNativeImage -Psample.desktopOutput=NativeImage   # GraalVM 네이티브 이미지, 포크의 AWT 없는 창, macOS (#191)
 ```
 
 ### Kotlin → Python

@@ -56,7 +56,9 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform
 cd python-multiplatform
-./gradlew :sample:run          # desktop demo app
+./gradlew :sample:run          # desktop demo app (JVM)
+./gradlew :sample:runDebugExecutableMacosArm64   # Kotlin/Native desktop, the fork's AppKit window (#191)
+./gradlew :sample:packageNativeImage -Psample.desktopOutput=NativeImage   # GraalVM native image, the fork's AWT-free window, macOS (#191)
 ```
 
 ### Kotlin → Python
