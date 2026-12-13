@@ -126,6 +126,11 @@ print(json.dumps({"extension": str(r.extension) if r.extension else None,
 
 RUN_SNIPPET = """
 import importlib.machinery, importlib.util, sys
+import builtins
+if not hasattr(builtins, "compiled"):   # what PMP initialisation installs (SPEC L-8): the identity decorator
+    def compiled(f=None, /, **opts):
+        return f if f is not None else (lambda g: g)
+    builtins.compiled = compiled
 name, path = sys.argv[1], sys.argv[2]
 loader = importlib.machinery.ExtensionFileLoader(name, path)
 spec = importlib.util.spec_from_file_location(name, path, loader=loader)
