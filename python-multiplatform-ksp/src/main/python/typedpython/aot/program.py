@@ -400,7 +400,11 @@ class _Checker:
         if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg:
             self.rep.error(fn, "aot/parameters", fn.name, "only plain positional parameters are supported")
         if a.defaults or any(d is not None for d in a.kw_defaults):
-            self.rep.error(fn, "aot/parameters", fn.name, "default parameter values are outside the first AOT step")
+            # (#443: constant defaults were written into the calls and removed by aotargs; what is left is not one)
+            self.rep.error(fn, "aot/parameters", fn.name,
+                           "a default parameter value is a constant in an AOT program (an int, a float, a str, a bool "
+                           "or None): CPython evaluates a default once and every call shares that one object (use "
+                           "None and make the value in the body); a user exception class takes no default")
         for idx, arg in enumerate(a.args):
             if is_method and idx == 0:
                 if arg.annotation is not None:

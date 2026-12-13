@@ -659,8 +659,12 @@ front end, the verifier and the emitter are unchanged.
 
 - *A default is a constant*: an int, a float, a str, a bytes, a bool, None, or a negative number. CPython evaluates a
   default once, when the `def` runs, and every call that omits the argument gets that one object; for a constant that
-  is the same as writing it at the call. `[]`, `{}`, a name or a call is `aot/parameters`: one list shared by every
-  call is what writing `[]` at each call would not be.
+  is the same as writing it at the call. `[]`, `{}`, a name or a call is `aot/parameters` (the function is left as
+  written and the program check refuses it): one list shared by every call is what writing `[]` at each call would
+  not be.
+- *A user exception class is left as written* (`aot/exc-init`, `aot/exc-args` as before): `E()` and `E(1)` differ in
+  `e.args`, and a keyword is not part of it, so filling a default or moving a keyword would change what `str(e)`
+  prints.
 - *Order.* CPython evaluates positional arguments left to right, then keyword values in the order they are written;
   the rewritten call evaluates in parameter order. They agree when the keywords are written in parameter order, or
   when of every two values that change places one is a constant. Otherwise `aot/keyword`, with the order to write.

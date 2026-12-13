@@ -11,8 +11,9 @@ What keeps this equal to CPython:
 
   - A default is a constant (an int, a float, a str, a bytes, a bool, None, or a negative number). CPython evaluates
     a default once, when the `def` runs, and every call that omits the argument gets that one object: for a constant
-    that is the same as writing the constant at the call. Any other default (`[]`, `{}`, a name, a call) is refused
-    (`aot/parameters`): one shared list is exactly what writing `[]` at each call would not be.
+    that is the same as writing the constant at the call. A function with any other default (`[]`, `{}`, a name, a
+    call) is left as written and the program check refuses it (`aot/parameters`): one shared list is exactly what
+    writing `[]` at each call would not be.
   - CPython evaluates the positional arguments left to right, then the keyword arguments in the order they are
     WRITTEN. The rewritten call evaluates them in parameter order. The two are the same when the keywords are
     written in parameter order, or when every argument that moves ahead of another is a constant; anything else is
@@ -77,7 +78,9 @@ class _Pass:
         for s in tree.body:
             if isinstance(s, ast.FunctionDef):
                 self.functions[s.name] = _sig(s.name, s, False)
-            elif isinstance(s, ast.ClassDef):
+            elif isinstance(s, ast.ClassDef) and not s.bases:
+                # (a class with a base is a user exception: `E()` and `E(1)` differ in `e.args`, and a keyword is
+                # not part of it, so its constructor takes what is written; aotexc reports the rest)
                 self.classes.add(s.name)
                 self.class_nodes.append(s)
                 for m in s.body:
@@ -101,14 +104,10 @@ class _Pass:
                 continue
             if not sig.plain:
                 continue                    # (the program check refuses the parameter forms)
-            for name, d in list(sig.defaults.items()):
-                if not _is_constant(d):
-                    self.refuse(d, "aot/parameters", sig.owner,
-                                f"the default `{name}={ast.unparse(d)}` of `{sig.owner}` is not a constant: CPython "
-                                "evaluates a default once and every call shares that one object, which an AOT "
-                                "program has only for an int, a float, a str, a bool or None (use None and make the "
-                                "value in the body)")
-                    del sig.defaults[name]
+            if not all(_is_constant(d) for d in sig.defaults.values()):
+                # (left as written: the program check reports it, and what else reads a default still sees it)
+                sig.plain = False
+                sig.defaults = {}
 
     # --- one call ---------------------------------------------------------------------------------
 

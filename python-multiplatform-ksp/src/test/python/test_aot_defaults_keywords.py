@@ -321,8 +321,8 @@ def test_a_call_cpython_would_refuse_or_reorder_is_one_finding(tmp_path: Path, d
 @pytest.mark.parametrize("default", ["[]", "{}", "val(1)", "(1, 2)"])
 def test_a_default_that_is_not_a_constant_is_refused(tmp_path: Path, default: str):
     found = _refused(tmp_path, f"def f(a: int, b: object = {default}) -> int:\n        return a", "f(1)")
-    assert any(m.startswith("aot/parameters: ") and "is not a constant" in m and "shares that one object" in m
-               for m in found), found
+    assert any(m.startswith("aot/parameters: ") and "a default parameter value is a constant" in m
+               and "shares that one object" in m for m in found), found
 
 
 def test_a_keyword_only_parameter_is_still_refused(tmp_path: Path):
