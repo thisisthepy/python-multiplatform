@@ -647,6 +647,9 @@ AOT_BENCHMARKS: dict[str, tuple[str, str, str | None]] = {
     "nbody": ("nbody.py", "nbody", "200000"),
     "spectral-norm": ("spectral_norm.py", "spectral_norm", "400"),
     "fannkuch-redux": ("fannkuch.py", "fannkuch", "9"),
+    # tier O and tier S (#443): objects, and str with a dict; both build in the AOT mode since those tiers landed
+    "binary-trees": ("binary_trees.py", "binary_trees", "12"),
+    "wordfreq": ("wordfreq.py", "wordfreq", "200000"),
 }
 AOT_SHARED_RUNNER_NOTE = "Recorded on a shared runner; compare ratios, not absolute times."
 

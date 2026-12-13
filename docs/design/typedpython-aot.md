@@ -2502,7 +2502,7 @@ so an AOT program always runs with 4300. A program that calls `sys.set_int_max_s
 error, and a program that relies on the option or the environment variable computes something else
 under CPython than as an AOT binary: that is a stated limit of the mode, not an accepted difference.
 
-### 5.1 Proposal: parameter intervals and narrow versions (#443; agent proposal, not owner-confirmed, not implemented)
+### 5.1 Parameter intervals and narrow versions (#443; agent proposal, leader-approved 2026-12-13, built: #637, #638)
 
 **What it is for.** Section 9.2 records spectral-norm at about 9 times Rust's time after the runtime's fast paths
 were inlined. The rest is arithmetic that is TAGGED although every value in it is small. Three builds of the same
@@ -3621,6 +3621,12 @@ for it is an index arena (`Vec<Node>` with integer links) or `Rc<RefCell<..>>`; 
 the faster one is "the best safe Rust". It needs tiers O and S. A dispatch-heavy program (richards) is
 a later addition once inheritance exists.
 
+**Measured today by `run.py aot-measure`** (the CI artifact `typedpython-aot-measure-ubuntu`): empty, hello, nbody,
+spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wordfreq (tier S: str and a dict).
+Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own) and `lru_cache`: its `dict[int, Node]` is
+outside the subset today (a dict's values are int, float, bool, str or `str | None`; a list of instances is accepted),
+so the benchmark waits for dict values of a class type.
+
 **Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
 before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
 can be recorded first so the targets are concrete.
@@ -3697,6 +3703,8 @@ not quiet, load about 3.5, so these are not a recorded measurement in the sense 
 What is left of the gap on spectral-norm (about 9 times) is the TAGGED arithmetic itself and that Rust vectorises
 the division. Closing it needs a representation that proves `i` and `j` inside 64 bits when `n` came from the command
 line (for example a version of the loop guarded by a test of `n` at run time); it is not designed here.
+(Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
+the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
 ## 10. Decisions
 
@@ -3758,9 +3766,9 @@ no behaviour and reports every construct of a program that would be an AOT compi
 
 ## 11. What this note does not establish
 
-- No size, memory or time number for AOT exists. That the kernel tier lands near Rust is an
-  expectation from the runtime it links (a C entry point, checked arithmetic, formatting), not an
-  observation.
+- When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
+  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
+  scaling, and any number for the object-heavy benchmark `lru_cache`, which is not in the repository yet (section 9 says why).
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown
