@@ -3621,17 +3621,28 @@ static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCo
  * itself. A thread that cannot be created is not an error: its chunk runs on the calling thread.
  * Without pthreads (TP_NO_THREADS, wasm) tp_par_threads() is 1 and the region is dead code. */
 #ifndef TP_PAR_MIN_WORK
-/* PLACEHOLDER, not a measurement: units are "weighted loop iterations" (trip count times the loop's
- * node count `ParInfo.weight`). It is to be measured together with thread creation cost in a quiet
- * window and recorded on #151 (design/typedpython-parallel-loops.md, decision 7). */
-#define TP_PAR_MIN_WORK 65536
+/* Units are "weighted loop iterations" (trip count times the loop's node count `ParInfo.weight`).
+ * Measured 2026-12-13 on the Mac mini (8 cores, alone; #278, design/typedpython-parallel-loops.md 8.3,
+ * benchmarks/typedpython/results/2026-12-13-par-threshold-macmini.json): the largest crossover of the
+ * three loop shapes that run on threads, a local-array map loop of weight 39 at 131072 iterations.
+ * (65536 before, a placeholder that started threads 78 times below that crossover.) */
+#define TP_PAR_MIN_WORK 5111808
 #endif
 #ifndef TP_PAR_MAX_THREADS
-#define TP_PAR_MAX_THREADS 8        /* default cap; TYPEDPYTHON_THREADS overrides, up to TP_PAR_HARD_CAP */
+/* Default cap; TYPEDPYTHON_THREADS overrides, up to TP_PAR_HARD_CAP. Same measurement: the local-array
+ * loop gains nothing from 4 to 8 threads (2.59x, 2.58x) and the reductions nothing past 2. (8 before.) */
+#ifdef __ANDROID__
+/* Android: one thread unless TYPEDPYTHON_THREADS says otherwise. Inside a foreground app on a Flip4 the
+ * threads lost up to 45 % where TP_PAR_MIN_WORK starts them and gained at most 9 % (one device, one run;
+ * design 8.4, results/2026-12-13-par-threshold-android-arm64-app.json). */
+#define TP_PAR_MAX_THREADS 1
+#else
+#define TP_PAR_MAX_THREADS 4
+#endif
 #endif
 #define TP_PAR_HARD_CAP 64
 #ifndef TP_PAR_MIN_CHUNK                /* overridable like TP_PAR_MIN_WORK: benchmarks/typedpython/par_threshold.py (#278) */
-#define TP_PAR_MIN_CHUNK 1024u      /* fewest iterations worth a thread of their own (placeholder, #151) */
+#define TP_PAR_MIN_CHUNK 16384u     /* fewest iterations worth a thread of their own: the measured crossover / 8 threads (#278; 1024 before) */
 #endif
 #ifndef TP_PAR_LIST_WRITEBACK
 /* #278 option (b): 0 = a parallel loop that stores into a list parameter (copy-in plus PyFloat

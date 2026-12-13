@@ -454,12 +454,97 @@ kernel. The sequential cost is about 40 ns per element for both kernels alike, s
 copy-in and `PyFloat` write-back on the calling thread (this section, second input above), not the
 arithmetic; the threaded part is too small a share to pay for the start and join (about 0.1 to 0.15 ms).
 Consequence for the constants: there is no measured `TP_PAR_MIN_WORK` on this device for these shapes; the
-current placeholder 65536 would let both kernels run on threads from n = 1873 (compute) and n = 13108
+placeholder 65536 of that date would let both kernels run on threads from n = 1873 (compute) and n = 13108
 (stream), which this table shows to be a slowdown up to 1.75x. The thread cap candidate is 2 (more threads
 only lose). What was decided from this table is 8.1: list write-back loops run sequentially. Both kernels of
 this run are such loops, so this table measures no loop that still starts threads: `TP_PAR_MIN_WORK` and
-`TP_PAR_MIN_CHUNK` for reductions, loops over local arrays and loops that only read lists are still not measured
-on any device.
+`TP_PAR_MIN_CHUNK` for reductions, loops over local arrays and loops that only read lists were not measured by
+this run; 8.3 measures them.
+
+### 8.3 Measurement: the loops that run on threads (#278, 2026-12-13)
+
+`par_threshold.py` with three more kernels, the shapes that still start threads after 8.1: `local` (a map loop
+over a local array, a degree-8 polynomial per element, weight 39), `rsum` (`s += xs[i]` over `list[int]`,
+weight 3) and `rmul` (`s += xs[i] * c`, weight 5). Built with `TP_PAR_MIN_WORK=0`, `TP_PAR_MIN_CHUNK=1`,
+`TP_PAR_LIST_WRITEBACK=1`. Speedups are at n = 2^22 against one thread; n* is the smallest trip count from
+which every larger one is faster on the threads.
+
+Mac mini (8 cores, alone, load 0.83 at the start, `results/2026-12-13-par-threshold-macmini.json`):
+
+| kernel | 1 thread, ns/elem | speedup T=2 / 4 / 8 | n* at T=8 | n* x weight |
+|---|---|---|---|---|
+| local | 1.04 | 1.55 / 2.59 / 2.58 | 131072 | 5111808 |
+| rmul | 3.28 | 1.08 / 1.13 / 1.12 | 262144 | 1310720 |
+| rsum | 3.04 | 1.04 / 1.06 / 1.05 | 1048576 | 3145728 |
+| compute (list write-back) | 30.14 | 1.92 / 1.80 / 1.65 | 8192 | 286720 |
+| stream (list write-back) | 17.60 | 1.11 / 0.98 / 1.11 | 4194304 | 20971520 |
+
+Start plus join is 14 us at every thread count. `local` gains nothing from 4 to 8 threads and the reductions
+nothing past 2.
+
+Galaxy Z Flip4 (`adb shell`, 6 schedulable cores as in 8.2, device load 0.38 at the start,
+`results/2026-12-13-par-threshold-android-arm64.json`):
+
+| kernel | 1 thread, ns/elem | speedup T=2 / 4 / 6 | n* |
+|---|---|---|---|
+| local | 4.9 | 0.69 / 0.94 / 0.69 | none up to 2^22 |
+| rmul | 11.5 | 0.89 / 0.79 / 0.77 | none |
+| rsum | 11.1 | 0.92 / 0.78 / 0.80 | none |
+| compute (list write-back) | 52.9 | 0.83 / 0.76 / 0.70 | none |
+| stream (list write-back) | 55.0 | 0.88 / 0.77 / 0.77 | none |
+
+Start plus join is 0.12 to 0.17 ms. No kernel is faster on threads at any size, `local` included, which does
+no Python work inside the region. Why was not established: one possibility is that the shell's cores are four
+little and two big ones, so equal chunks finish at the pace of a little core; the run was made from
+`adb shell`, not from inside an app process, where the scheduler's choices may differ.
+
+What these tables say about the constants: the placeholder `TP_PAR_MIN_WORK` 65536 started threads for `local`
+from 1681 elements, 78 times below its crossover on the Mac mini; the candidate from the three kernels is
+5111808 (the largest n* x weight), `TP_PAR_MIN_CHUNK` 16384 (n* / 8) and a cap of 4 threads. On the Flip4 no
+value of the threshold makes threads pay.
+
+As set (leader, 2026-12-13): `TP_PAR_MIN_WORK` 5111808, `TP_PAR_MIN_CHUNK` 16384, `TP_PAR_MAX_THREADS` 4, on
+every platform (on Android the cap became 1 after 8.4). They change when a region starts and on how many threads, never a result
+(sequential is always a valid schedule), and each is still overridable with `-D`; `TYPEDPYTHON_THREADS` still
+overrides the cap. The Android default thread count is not changed on the `adb shell` table alone: it is to
+be decided from a run inside an app process (8.4).
+
+### 8.4 Measurement: inside a foreground app on arm64 Android (#278, 2026-12-13)
+
+`par_threshold.py android-kit --build-tools ... --android-jar ...` also writes `run-in-app.sh`: a one-activity
+app (built with aapt2, javac, d8 and apksigner, no Gradle) that starts the same driver as a child process for
+each thread count, with the launcher packaged as a native library because an app may execute only files of
+its native library directory. On the Flip4 the app's process reported `cpuset /top-app`, `Cpus_allowed_list
+0-7` and 8 cores (the shell of 8.2 and 8.3 has 6), so the series is 1, 2, 4, 8 threads. One run, device load
+0.35 at the start, `results/2026-12-13-par-threshold-android-arm64-app.json`.
+
+| kernel | 1 thread, ns/elem at 2^22 | speedup T=2 / 4 / 8 at 2^22 | start+join |
+|---|---|---|---|
+| local | 6.3 | 0.94 / 1.07 / 1.09 | 0.13 to 0.18 ms |
+| rmul | 14.6 | 1.02 / 0.97 / 1.02 | 0.11 to 0.14 ms |
+| rsum | 14.1 | 1.00 / 1.01 / 1.00 | 0.13 to 0.14 ms |
+| compute (list write-back) | 73.5 | 1.05 / 1.05 / 1.05 | 0.12 to 0.14 ms |
+| stream (list write-back) | 68.5 | 0.96 / 0.94 / 0.96 | 0.13 ms |
+
+At the sizes where the constants as set let a region start (n x weight >= 5111808), speedup of `local`:
+
+| n | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 |
+|---|---|---|---|---|---|---|
+| app, T=2 | 0.71 | 0.72 | 0.91 | 0.94 | 0.77 | 0.94 |
+| app, T=4 | 0.55 | 0.60 | 0.74 | 0.80 | 0.72 | 1.07 |
+| `adb shell`, T=4 | 0.52 | 0.42 | 0.40 | 0.54 | 0.54 | 0.94 |
+| Mac mini, T=4 | 1.32 | 1.74 | 2.16 | 2.47 | 2.56 | 2.59 |
+
+The reductions are within 8 % of one thread at every such size in the app (0.92 to 1.02). Reading: in the app
+the threads no longer lose at the largest size, as they do from the shell, but they gain at most 9 % there and
+lose up to 45 % for `local` between 131072 and 2097152 elements, where the default constants start them.
+
+As set (leader, 2026-12-13): on Android the default thread count is 1 (`TP_PAR_MAX_THREADS` is 1 under
+`__ANDROID__`), so no region starts unless `TYPEDPYTHON_THREADS` names a count; results do not change.
+
+Limits of this basis: it is one run on one device (a Galaxy Z Flip4), and the single-thread times in the app
+are slower than from the shell (6.3 against 4.9 ns per element for `local`), which was not explained. Another
+device, or a pool that keeps its threads (7.2), may give a different answer.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 
