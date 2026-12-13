@@ -561,9 +561,7 @@ decision D9, needs it (`dict[int, Node]`).
   `clear()`, `copy()` / `dict(d)` (a dict of the same sort, tracked when d is), `update` from a dict of the same
   type, `popitem()` (unpacked into two names), and loops over the dict, `keys()`, `values()` and `items()` (the value
   variable is a C local that is never None). A field or method of a value is used through a name (`x = d[k]`, then
-  `x.count`), as a field of a list item is: the AOT mode reads an attribute of a name only (`d[k].count`,
-  `xs[i].count` and `a.b.c` are `aot/attribute` today, a limit of the whole mode and not of this step). Locals,
-  parameters, returns, and fields of classes.
+  `x.count`) or directly (`d[k].count`, the next paragraph). Locals, parameters, returns, and fields of classes.
 - *The hidden temporary of a constructor call* (`d[k] = C(...)`; the value is evaluated before the dict and the key,
   so it is held in a temporary) now records its class. `xs[i] = C(...)` of a list of instances used the same
   temporary and failed with `` `_tp0` has the type obj `` before this step; it compiles now.
@@ -583,6 +581,50 @@ decision D9, needs it (`dict[int, Node]`).
   `aot/thread-cycle`, like any instance of one (the collector belongs to one thread). A program in which four threads
   store into, read, pop from and copy one dict runs clean under ThreadSanitizer (2026-12-13, macOS arm64, one run).
 - *Tests.* `test_aot_dict_instances.py`.
+
+**A field of an instance that is not a name (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 the AOT
+mode read an attribute of a name only: `xs[i].count`, `d[k].count`, `a.b.c` and `make().count` were `aot/attribute`,
+a method call on them `aot/call`, and `obj.count += 1` was `aot/assign` even for a name (`self.count += by`). A
+program had to bind every intermediate object to a name, which ordinary Python does not do.
+
+- *Read.* `<expr>.field` where `<expr>` is an item of a list of instances, a value of a dict of instances, a field
+  that holds an instance, or a call that returns one, to any depth. It is the `FieldGet` a name has, with the
+  expression as its object: the verifier and the emitter took any object operand already.
+- *Store.* `<expr>.field = v`. CPython evaluates the value, then the object, then stores (`pick(xs, 1).count =
+  val(5)` prints `val 5` before `pick 1`): the value is held in a hidden temporary unless it is a name or a constant,
+  then the object is lowered.
+- *Method call.* `<expr>.m(args)`: the receiver once, before the arguments, held in a hidden temporary that records
+  its class.
+- *`obj.field op= v`* of an int, float or str field, through a name or an expression: the object once, the field
+  read, then `v`, the operation and the store (LOAD_ATTR before the value, STORE_ATTR after). A field of another type
+  is refused with the reason (`x = obj.items`, then change `x`).
+- *Container fields through a chain* (`r.nodes[1].tags.append(x)`, `r.by_key[2].table["x"] += 2`, `for t in
+  r.nodes[1].tags`) are the operations a `name.field` container has: the lookup of a field's declaration follows the
+  chain.
+- *The class of the expression* is not derived by a second set of rules: the front end lowers the expression, reads
+  the class of the result and undoes the lowering (`obj_node_cls`, `snapshot` / `restore`: the hidden temporaries
+  and the statements that bind them). The program check (`aot/program.py`) has its own name-to-class inference; it
+  follows the same chains (`_infer_expr_class`, `_infer_list_class`, `_infer_dict_class`).
+- *An object that may be None is refused* (`aot/optional`): a `C | None` field (`a.next.key`), `d.get(k)` with no
+  default, a call of a function declared `-> C | None`. A name can be tested against None first, an expression
+  cannot, so the message says to bind it to a name and test. Without this the read would crash where CPython raises
+  AttributeError.
+- *A class with a finalizer.* A field read or stored through a call result releases the temporary where CPython does
+  (the emitter's PR-D1a path for a temporary object: `make("tmp").name` prints `make tmp`, `del tmp 0`, `tmp`). A
+  method call or `op=` on a temporary of a class that has or reaches a finalizer needs a hidden temporary whose slot
+  order CPython does not define, and is refused with that reason; through a name both compile.
+- *An int stored into a float field is refused* (`self.ratio = 2`, `xs[0].ratio = 2`). Before this step the store
+  converted the int, and `print(o.ratio)` wrote `2.0` where CPython writes `2`: a float local and a float parameter
+  refused the int already, the field did not.
+- *Not built* (each was a limit before this step, for a name too, and is found by the same probes): a `list[int]` or
+  `list[float]` FIELD is not subscripted, measured or changed through the field (`o.nums[i]`, `len(o.nums)`,
+  `o.nums.append(v)`; bind it to a name), and is not bound from a display (`self.nums = [key]` reports an internal
+  `verify/array-escape`).
+- *Checked (2026-12-13, macOS arm64).* Five programs print what CPython prints, also when built with ASan and UBSan;
+  a ring of nodes built and walked through chains leaves `remaining=0` with the default trigger and with
+  `-DTPA_GC_STRESS`; four threads reading and writing fields through chains report no ThreadSanitizer warning (one
+  run).
+- *Tests.* `test_aot_attribute_chains.py`.
 
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
@@ -3322,8 +3364,9 @@ where it differs from the design above. Every choice marked "recommended" there 
   `co_varnames` is `aot/del-slot-order`.
 - *Release points.* A temporary holding an instance is moved into its consumer (call argument, constructor argument, binding,
   field store, return), released at once after an identity test, or released at the end of its statement (an unused result). The
-  front end already refuses an attribute or a method call on a call result or a constructor (`aot/attribute`, `aot/call`), so no
-  other temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
+  front end refuses a method call and an augmented assignment on a call result or a constructor of such a class (4.3.2, "A field of
+  an instance that is not a name"; a field read or store of one is the temporary the emitter releases at once), so no other
+  temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
   statement, newest first, before a handler runs or the frame is handed over.
 - *`__init__` of a class in DelSet* must be the trivial one (`trivial_init`: each field stored once from the parameter of its
   slot), else `aot/del-field-order`: an `__init__` that can fail half way would run `__del__` on a half built object, whose

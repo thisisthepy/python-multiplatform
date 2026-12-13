@@ -69,6 +69,10 @@ def _is_view_call(a: ast.expr | None) -> bool:
         and not a.args and not a.keywords
 
 
+# #443: (class, field) of the fields annotated with a tuple type, filled when a program's classes are read.
+_TUPLE_FIELDS: set[tuple[str, str]] = set()
+
+
 @dataclass
 class Program:
     path: Path
@@ -233,6 +237,10 @@ class _Checker:
             recv = self.var_classes.get(e.value.id)
             if recv is not None:
                 return self.field_list_class.get((recv, e.attr))        # a list field
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv = self._infer_expr_class(e.value)                      # #443: `xs[i].items`, `a.b.items`
+            if recv is not None:
+                return self.field_list_class.get((recv, e.attr))
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             if e.func.id == "sorted" and e.args and "sorted" not in self.shadow:
                 return self._infer_list_class(e.args[0])                # tier S2c: sorted(xs, key=k) of a list[C]
@@ -250,6 +258,9 @@ class _Checker:
             return self.dict_classes.get(e.id)
         if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
             recv = self.var_classes.get(e.value.id)
+            return self.field_dict_class.get((recv, e.attr)) if recv is not None else None
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv = self._infer_expr_class(e.value)                      # #443: `xs[i].table`, `a.b.table`
             return self.field_dict_class.get((recv, e.attr)) if recv is not None else None
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             if e.func.id == "dict" and len(e.args) == 1 and "dict" not in self.shadow:
@@ -322,8 +333,17 @@ class _Checker:
                 recv_cls = self.var_classes.get(e.func.value.id)
                 if recv_cls is not None:
                     return self.method_return_class.get((recv_cls, e.func.attr))
+            if isinstance(e.func, ast.Attribute) and isinstance(e.func.value, (ast.Subscript, ast.Attribute, ast.Call)) \
+                    and e.func.attr not in ("get", "pop", "setdefault"):
+                recv_cls = self._infer_expr_class(e.func.value)         # #443: `a.b.m()`, `xs[i].m()`
+                if recv_cls is not None and (recv_cls, e.func.attr) in self.method_return_class:
+                    return self.method_return_class[(recv_cls, e.func.attr)]
         if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
             recv_cls = self.var_classes.get(e.value.id)
+            if recv_cls is not None:
+                return self.field_class.get((recv_cls, e.attr))
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv_cls = self._infer_expr_class(e.value)          # #443: `a.b.c`, `xs[i].next`
             if recv_cls is not None:
                 return self.field_class.get((recv_cls, e.attr))
         if isinstance(e, ast.IfExp):
@@ -487,7 +507,9 @@ class _Checker:
                     self.expr(s.value)          # (`x: list[str] = []`: an empty list of str, tier S1b; of int, float and
                 #                             tuples, tier S2a)
         elif isinstance(s, ast.AugAssign):
-            if not (isinstance(s.target, ast.Name) or self.subscript_target(s.target)) \
+            if isinstance(s.target, ast.Attribute) and isinstance(s.op, _BIN_OPS) and self.attribute_target(s.target):
+                pass                            # #443: `obj.field op= v` (the front end checks the field's type)
+            elif not (isinstance(s.target, ast.Name) or self.subscript_target(s.target)) \
                     or not isinstance(s.op, _BIN_OPS):
                 self.rep.error(s, "aot/assign", "augmented assignment",
                                f"the augmented assignment `{ast.unparse(s)}` is outside the first AOT step")
@@ -623,6 +645,13 @@ class _Checker:
 
     def attribute_target(self, t: ast.expr) -> bool:
         """`name.field`: a store into a compiled class field."""
+        if isinstance(t, ast.Attribute) and isinstance(t.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            cls = self._infer_expr_class(t.value)       # #443: `xs[i].f = v`, `a.b.f = v`
+            if cls is not None and t.attr in self.class_fields.get(cls, ()) \
+                    and (cls, t.attr) not in _TUPLE_FIELDS:
+                self.expr(t.value)
+                return True
+            return False
         if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)):
             return False
         cls = self.var_classes.get(t.value.id)
@@ -837,6 +866,13 @@ class _Checker:
             if isinstance(e.value, ast.Name):
                 cls = self.var_classes.get(e.value.id)
                 if cls is not None and e.attr in self.class_fields.get(cls, ()):
+                    return
+            elif isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+                # #443: a field of an instance that is not a name (`xs[i].f`, `d[k].f`, `a.b.f`, `make().f`)
+                cls = self._infer_expr_class(e.value)
+                if cls is not None and e.attr in self.class_fields.get(cls, ()) \
+                    and (cls, e.attr) not in _TUPLE_FIELDS:
+                    self.expr(e.value)
                     return
             self.rep.error(e, "aot/attribute", e.attr, f"the attribute access `{ast.unparse(e)}` is outside the AOT mode "
                            "(`sys.argv`, `sys.maxsize`, `math` constants, and compiled class fields only)")
@@ -1146,6 +1182,10 @@ class _Checker:
               and f.value.id in self.var_classes
               and f.attr in self.class_methods.get(self.var_classes[f.value.id], ())):
             pass
+        elif (isinstance(f, ast.Attribute) and isinstance(f.value, (ast.Subscript, ast.Attribute, ast.Call))
+              and (rcls := self._infer_expr_class(f.value)) is not None
+              and f.attr in self.class_methods.get(rcls, ())):
+            self.expr(f.value)                  # #443: a method of an instance that is not a name (`xs[i].m()`)
         elif isinstance(f, ast.Attribute) and f.attr in ("encode", "decode") and not (
                 isinstance(f.value, ast.Name) and f.value.id in ("sys", "math", "time") and f.value.id not in self.shadow):
             if not isinstance(f.value, ast.Name):
@@ -1613,6 +1653,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     class_names = {c.name for c in program.classes}
     class_arity: dict[str, int] = {}
     class_fields: dict[str, set[str]] = {}
+    _TUPLE_FIELDS.clear()
     class_methods: dict[str, set[str]] = {}
     method_return_class: dict[tuple[str, str], str] = {}
     field_class: dict[tuple[str, str], str] = {}
@@ -1651,6 +1692,10 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
             class_arity[c.name] = sum(1 for st in c.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name))
         class_fields[c.name] = fields
         class_methods[c.name] = methods
+        for st in ast.walk(c):                      # #443: tuple fields are split by name (tuples.py), not chained
+            if isinstance(st, ast.AnnAssign) and "tuple" in ast.unparse(st.annotation):
+                t = st.target
+                _TUPLE_FIELDS.add((c.name, t.id if isinstance(t, ast.Name) else getattr(t, "attr", "")))
     func_return_class: dict[str, str] = {}
     func_return_list_class: dict[str, str] = {}
     func_return_dict_class: dict[str, str] = {}
