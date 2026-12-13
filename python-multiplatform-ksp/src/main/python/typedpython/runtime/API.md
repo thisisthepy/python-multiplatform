@@ -620,10 +620,10 @@ for the epoch's increment. `tp_runtime.h` needs the GCC/Clang `__atomic` builtin
 A `ForRange` the verifier marked `par` (`ir.ParInfo`; marked function, `a[i] = F64 expression` stores
 or i64 `+ * & | ^` reductions, or min/max `if e < acc: acc = e` on an i64 or f64) runs its iterations on per-region C threads above a work threshold. Workers touch no Python
 object and no Python API, are not Python threads and never outlive the call.
-    #define TP_PAR_MIN_WORK 65536          /* PLACEHOLDER, to be measured on #151: weighted iterations (trip count * ParInfo.weight) */
-    #define TP_PAR_MAX_THREADS 8           /* default cap; TYPEDPYTHON_THREADS overrides (1 disables), hard cap 64 */
+    #define TP_PAR_MIN_WORK 5111808        /* measured 2026-12-13, Mac mini (#278): weighted iterations (trip count * ParInfo.weight) */
+    #define TP_PAR_MAX_THREADS 4           /* default cap (measured, #278); TYPEDPYTHON_THREADS overrides (1 disables), hard cap 64 */
     #define TP_PAR_HARD_CAP 64
-    #define TP_PAR_MIN_CHUNK 1024u         /* fewest iterations worth a thread (placeholder) */
+    #define TP_PAR_MIN_CHUNK 16384u        /* fewest iterations worth a thread (measured, #278) */
     #define TP_PAR_ALIGN 8u                /* chunk starts are multiples of 8 iterations (one cache line of doubles) */
     #define TP_PAR_HAVE_THREADS            /* defined with pthreads; -DTP_NO_THREADS compiles the threads out */
     #define TP_PAR_TEST_FAIL_CREATE        /* test hook: every pthread_create reports failure */

@@ -454,7 +454,7 @@ kernel. The sequential cost is about 40 ns per element for both kernels alike, s
 copy-in and `PyFloat` write-back on the calling thread (this section, second input above), not the
 arithmetic; the threaded part is too small a share to pay for the start and join (about 0.1 to 0.15 ms).
 Consequence for the constants: there is no measured `TP_PAR_MIN_WORK` on this device for these shapes; the
-current placeholder 65536 would let both kernels run on threads from n = 1873 (compute) and n = 13108
+placeholder 65536 of that date would let both kernels run on threads from n = 1873 (compute) and n = 13108
 (stream), which this table shows to be a slowdown up to 1.75x. The thread cap candidate is 2 (more threads
 only lose). What was decided from this table is 8.1: list write-back loops run sequentially. Both kernels of
 this run are such loops, so this table measures no loop that still starts threads: `TP_PAR_MIN_WORK` and
@@ -498,10 +498,16 @@ no Python work inside the region. Why was not established: one possibility is th
 little and two big ones, so equal chunks finish at the pace of a little core; the run was made from
 `adb shell`, not from inside an app process, where the scheduler's choices may differ.
 
-What these tables say about the constants: the placeholder `TP_PAR_MIN_WORK` 65536 starts threads for `local`
+What these tables say about the constants: the placeholder `TP_PAR_MIN_WORK` 65536 started threads for `local`
 from 1681 elements, 78 times below its crossover on the Mac mini; the candidate from the three kernels is
 5111808 (the largest n* x weight), `TP_PAR_MIN_CHUNK` 16384 (n* / 8) and a cap of 4 threads. On the Flip4 no
 value of the threshold makes threads pay.
+
+As set (leader, 2026-12-13): `TP_PAR_MIN_WORK` 5111808, `TP_PAR_MIN_CHUNK` 16384, `TP_PAR_MAX_THREADS` 4, on
+every platform, Android included. They change when a region starts and on how many threads, never a result
+(sequential is always a valid schedule), and each is still overridable with `-D`; `TYPEDPYTHON_THREADS` still
+overrides the cap. The Android default thread count is not changed on the `adb shell` table alone: it is to
+be decided from a run inside an app process, which is still to be made.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 

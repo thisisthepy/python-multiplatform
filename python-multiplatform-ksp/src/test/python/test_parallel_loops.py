@@ -112,7 +112,9 @@ def local_dyn(n: int, a: float) -> float:
 # and PyFloat write-back on the calling thread dominate, Flip4 2026-12-04). The tests below that
 # exercise the thread machinery (counters, thread counts, creation failure, signals, TSan) through
 # list write-back loops opt back in with -DTP_PAR_LIST_WRITEBACK=1; the default is tested further down.
-WB_ON = ("-DTP_PAR_LIST_WRITEBACK=1",)
+# They also keep the thresholds they were written for (#278 raised the defaults to the measured values,
+# under which loops of these sizes run on one thread): the defaults are tested further down.
+WB_ON = ("-DTP_PAR_LIST_WRITEBACK=1", "-DTP_PAR_MIN_WORK=65536", "-DTP_PAR_MIN_CHUNK=1024u", "-DTP_PAR_MAX_THREADS=8")
 
 
 def build(tmp: Path, source: str = SOURCE, flags: tuple[str, ...] = cbuild.DEFAULT_FLAGS + WB_ON, name: str = "parmod"):
@@ -360,11 +362,22 @@ def test_list_writeback_loops_never_start_threads_by_default(wb_default):
 
 
 def test_local_array_loops_keep_the_threshold_by_default(wb_default):
+    """The measured default (#278): TP_PAR_MIN_WORK 5111808 weighted iterations. A local-array loop below
+    it starts no region, one above it does."""
+    header = (Path(cgen.__file__).parent / "runtime" / "tp_runtime.h").read_text()
+    assert "#define TP_PAR_MIN_WORK 5111808\n" in header
+    assert "#define TP_PAR_MAX_THREADS 4\n" in header and "#define TP_PAR_MIN_CHUNK 16384u " in header
+    weight = next(s.par.weight for f in wb_default[0].functions if f.name == "local_dyn"
+                  for s in f.body if isinstance(s, ir.ForRange) and s.par is not None)
+    edge = -(-5111808 // weight)                    # the smallest trip count at the threshold
     m = cbuild.load("parwbmod", wb_default[2])
     r0 = regions(m)
-    assert m.local_fill(0.5) == m.__typedpython_interpreted__["local_fill"](0.5)
-    if (os.cpu_count() or 1) > 1:
-        assert regions(m) == r0 + 1                 # a buffer loop above the threshold still runs parallel
+    assert m.local_fill(0.5) == m.__typedpython_interpreted__["local_fill"](0.5)     # 300000 iterations
+    assert m.local_dyn(edge - 1, 0.5) == m.__typedpython_interpreted__["local_dyn"](edge - 1, 0.5)
+    assert regions(m) == r0                         # below the threshold: the calling thread alone
+    assert m.local_dyn(edge, 0.5) == m.__typedpython_interpreted__["local_dyn"](edge, 0.5)
+    if (os.cpu_count() or 1) > 1 and os.environ.get("TYPEDPYTHON_THREADS") != "1":
+        assert regions(m) == r0 + 1                 # at the threshold the region runs
 
 
 # --- child processes: thread counts, creation failure, concurrency -----------------------------------
