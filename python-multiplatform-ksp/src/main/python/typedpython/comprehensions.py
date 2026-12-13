@@ -59,6 +59,7 @@ first, as CPython evaluates the first iterable in the enclosing scope; its varia
 from __future__ import annotations
 
 import ast
+import copy
 from dataclasses import dataclass, field
 
 from typedpython import rebinding
@@ -176,6 +177,24 @@ def _check_key(key: ast.expr, line: int) -> None:
                                  "or `:=` in an AOT program")
 
 
+def _view_list(value: ast.expr, taken: set[str]) -> ast.ListComp | None:
+    """`list(d.keys())` (`values()`, `items()`) as the list comprehension it means, `[v for v in d.keys()]`: list() of
+    any iterable is the list its loop builds (tier S2c, #443). None: the value is not that."""
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list" \
+            and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Call) \
+            and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr in ("keys", "values", "items") \
+            and not value.args[0].args and not value.args[0].keywords:
+        k = 0
+        while f"item__v{k}" in taken:
+            k += 1
+        v = f"item__v{k}"
+        taken.add(v)
+        comp = ast.ListComp(elt=ast.Name(id=v, ctx=ast.Load()), generators=[ast.comprehension(
+            target=ast.Name(id=v, ctx=ast.Store()), iter=value.args[0], ifs=[], is_async=0)])
+        return ast.copy_location(comp, value)
+    return None
+
+
 def _comp_of(s: ast.stmt) -> ast.ListComp | ast.SetComp | ast.DictComp | None:
     value = _value_of(s)
     if value is None:
@@ -193,6 +212,8 @@ def sites(functions: list[tuple[str, ast.FunctionDef]]) -> list[Site]:
         taken = _names(fn)
         k = 0
         for s in _own_statements(fn):
+            if (view := _view_list(_value_of(s), taken)) is not None:
+                s.value = view                                  # type: ignore[attr-defined]
             if (c := _comp_of(s)) is not None:
                 out.append(Site(q, s, c))
             elif (call := _reducer_of(s)) is not None and isinstance(call.args[0], ast.GeneratorExp):
@@ -409,6 +430,21 @@ def _variables(comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorEx
     return names
 
 
+def _src(node: ast.AST) -> str:
+    """`ast.unparse(node)` for a probe, except that a call the threads desugar rewrote (tier T1d: `q.get()` is
+    `q._tp_get_Queue_int(True, False, 0.0)`, a name the type checker does not know) is spelled as the program wrote it
+    (`tp_src`), so the probe is typed."""
+    if not any(hasattr(n, "tp_src") for n in ast.walk(node)):
+        return ast.unparse(node)
+
+    class Back(ast.NodeTransformer):
+        def visit(self, n: ast.AST) -> ast.AST:
+            if hasattr(n, "tp_src"):
+                return ast.Name(id=n.tp_src, ctx=ast.Load())       # type: ignore[attr-defined]
+            return super().visit(n)
+    return ast.unparse(Back().visit(copy.deepcopy(node)))
+
+
 def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Assignment],
           found: list[Site]) -> tuple[str, list[rebinding.Probe], dict[tuple[int, str], tuple[int, int]]]:
     """`probed` (rebinding.probe's copy) with a probe before each site's statement: (the new copy, the assignment
@@ -434,7 +470,7 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
                 and (len(names) == 1 or isinstance(site.comp, ast.GeneratorExp)):
             try:
                 _check_key(key, s.lineno)
-                applied = ast.unparse(_applied_to(key, site.comp.elt))             # type: ignore[union-attr]
+                applied = _src(_applied_to(key, site.comp.elt))             # type: ignore[union-attr]
             except _Problem:
                 applied = ""                        # (refused with its reason by the rewrite)
         head = "[(" + "".join(f"{n}, " for n in names)
@@ -452,7 +488,7 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
             pos += len(bound.encode()) + len("tp_key__p, ".encode())
         if getattr(site.stmt, "tp_hoisted", False):
             # the hidden name's type: the whole value, typed through a name (`hoist_inline`)
-            bound = f"(tp_op__p := {ast.unparse(site.stmt.value)}), "    # type: ignore[attr-defined]
+            bound = f"(tp_op__p := {_src(site.stmt.value)}), "    # type: ignore[attr-defined]
             head += bound + "tp_op__p, "
             offsets["<whole>"] = pos + len(bound.encode())
             pos += len(bound.encode()) + len("tp_op__p, ".encode())
@@ -463,12 +499,12 @@ def probe(probed: str, probes: list[rebinding.Probe], wanted: list[rebinding.Ass
             pos += len(bound.encode()) + len("tp_op__p, ".encode())
         for label, op in operand_probes(site.comp):
             # an expression operand of a zip() / reversed() the comprehension's loop reads, typed through a name
-            bound = f"(tp_op__p := {ast.unparse(op)}), "
+            bound = f"(tp_op__p := {_src(op)}), "
             head += bound + "tp_op__p, "
             offsets[label] = pos + len(bound.encode())
             pos += len(bound.encode()) + len("tp_op__p, ".encode())
         text = head + ") for "
-        text += " for ".join(f"{ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in site.comp.generators)
+        text += " for ".join(f"{_src(g.target)} in {_src(g.iter)}" for g in site.comp.generators)
         text += "]; "
         size = len(text.encode())
         encoded = lines[line_no - 1].encode()
@@ -564,15 +600,15 @@ def inner_probes(comp: ast.expr) -> list[tuple[str, str]]:
     variables: `<in k>` the comprehension, `<in k.v>` the variable (`[v for <its clauses, no conditions>][0]`)."""
     out: list[tuple[str, str]] = []
     for k, c in enumerate(_inners(comp)):
-        out.append((f"<in{k}>", ast.unparse(c)))
-        clauses = " ".join(f"for {ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in c.generators)
+        out.append((f"<in{k}>", _src(c)))
+        clauses = " ".join(f"for {_src(g.target)} in {_src(g.iter)}" for g in c.generators)
         for v in _variables(c):
             out.append((f"<in{k}.{v}>", f"[{v} {clauses}][0]"))
     for k, c in enumerate(_nested(comp)):
         # (inside the probe's head, where the outer variables are bound, as they are where the inner one is built)
-        out.append((f"<ne{k}>", ast.unparse(c)))
+        out.append((f"<ne{k}>", _src(c)))
         body = _nested_body(c)
-        clauses = " ".join(f"for {ast.unparse(g.target)} in {ast.unparse(g.iter)}" for g in body.generators)  # type: ignore[attr-defined]
+        clauses = " ".join(f"for {_src(g.target)} in {_src(g.iter)}" for g in body.generators)  # type: ignore[attr-defined]
         for v in _variables(body):                                      # type: ignore[arg-type]
             out.append((f"<ne{k}.{v}>", f"[{v} {clauses}][0]"))
     return out

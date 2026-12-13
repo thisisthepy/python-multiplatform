@@ -78,7 +78,7 @@ dependencyResolutionManagement { repositories { mavenCentral(); google() } }
 // build.gradle.kts of a Kotlin Multiplatform app
 plugins {
     kotlin(&quot;multiplatform&quot;) version &quot;2.4.20-Beta2&quot;
-    id(&quot;org.thisisthepy.python.multiplatform.bindings&quot;) version &quot;3.15.0-alpha03&quot;
+    id(&quot;org.thisisthepy.python.multiplatform.bindings&quot;) version &quot;3.15.0&quot;
 }
 kotlin {
     jvm(&quot;desktop&quot;) {
@@ -86,9 +86,9 @@ kotlin {
         binaries { executable { mainClass.set(&quot;app.MainKt&quot;) } }
     }
     sourceSets.commonMain.dependencies {
-        implementation(&quot;org.thisisthepy:python-multiplatform:3.15.0-alpha03&quot;)
+        implementation(&quot;org.thisisthepy:python-multiplatform:3.15.0&quot;)
         // Compose hosts (PythonAppView, PythonWidget, PythonLauncher):
-        // implementation(&quot;org.thisisthepy:python-multiplatform-compose:3.15.0-alpha03&quot;)
+        // implementation(&quot;org.thisisthepy:python-multiplatform-compose:3.15.0&quot;)
     }
 }
 // A KMP executable is otherwise treated as a library and gets no FunctionTable.
@@ -120,7 +120,7 @@ fun main() {
     PythonProxySource.install()
     Python3.exec(&quot;from app import Greeter\nprint(Greeter('Kotlin').greet(2), flush=True)&quot;)
 }</code></pre>
-  <p><span data-lang="en">The library, the KSP processor, the Compose host and the Gradle plugin share one version, <code>$pythonVersion-$libraryVersionSuffix</code>, and are published together on Maven Central; the current release is <code>3.15.0-alpha03</code>. <code>google()</code> is needed for Android targets.</span><span data-lang="ko">라이브러리, KSP 프로세서, Compose 호스트, Gradle 플러그인은 <code>$pythonVersion-$libraryVersionSuffix</code> 라는 한 버전을 쓰고 Maven Central 에 함께 올라간다. 현재 릴리스는 <code>3.15.0-alpha03</code> 이다. Android 타깃에는 <code>google()</code> 이 필요하다.</span></p>
+  <p><span data-lang="en">The library, the KSP processor, the Compose host and the Gradle plugin share one version, <code>$pythonVersion-$libraryVersionSuffix</code>, and are published together on Maven Central; the current release is <code>3.15.0</code>. <code>google()</code> is needed for Android targets.</span><span data-lang="ko">라이브러리, KSP 프로세서, Compose 호스트, Gradle 플러그인은 <code>$pythonVersion-$libraryVersionSuffix</code> 라는 한 버전을 쓰고 Maven Central 에 함께 올라간다. 현재 릴리스는 <code>3.15.0</code> 이다. Android 타깃에는 <code>google()</code> 이 필요하다.</span></p>
 
   <h2><span class="num">05</span><span data-lang="en">Verify a change</span><span data-lang="ko">변경 검증하기</span></h2>
   <pre translate="no"><code class="language-bash">./gradlew :python-multiplatform:compileKotlinAndroidNativeArm64 --console=plain &gt; .cache/build.log 2&gt;&amp;1; echo &quot;EXIT=$?&quot;

@@ -342,7 +342,17 @@ nothing above changes. Its interval rules differ from the table above in these, 
 
 It records, for each node of the verified IR (by identity), whether a `proven` ADD / SUB / MUL / NEG (or
 FLOORDIV / MOD) is re-proved under these intervals and whether an Index / StoreIndex is proved in bounds. What
-this cannot find: a fact the ordinary rules cannot prove either (it proves less, never more).
+this cannot find: a fact the ordinary rules cannot prove either (it proves less, never more), except in a whole
+program:
+
+Parameter intervals (`sound_proofs(closed=True)`, #443, design typedpython-aot.md 5.1; agent proposal, not
+owner-confirmed). For an executable the module is the whole program, so a module-level function is entered only
+through the `Call` nodes of the module. The base of an int parameter the body never rebinds is then the join of the
+intervals of the arguments at every `Call` of the function (met with the i64 range when the oracle holds it as
+int64), and the re-proof also tries the ADD / SUB / MUL / NEG the front end left unmarked, since the front end
+proves one function at a time and could not know that interval. `aot/rep.py` (`promoted`) reads those verdicts.
+A method, the entry and a function with a `Call` the walk did not read keep the rule above; so does everything in
+a library build, whose exports are entered from outside. `sound_proofs` says why any number of passes is sound.
 
 Every other rule is on in AOT mode, among them types, definite assignment, ownership, structure,
 `proven` re-proof (the interval proof is what makes an int operation acceptable to the AOT back end),
@@ -353,7 +363,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import ir, resume
+from . import aotexc, ir, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -364,6 +374,7 @@ from .ir import (
     ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
+from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
     StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
@@ -374,14 +385,14 @@ from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsEx
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
-from .ir import ListSort, ListSortKeyed
+from .ir import ListSort, ListSortKeyed, TupleLock
 from .ir import ListCompare, ListConcat, ListRepeat, ListSlice, ListDelete, ListSetSlice
 from .ir import ForObjList, ObjListDisplay, ObjListIndex, ObjListLen, ObjListStore, StrListStore, TupleIndex
 from .ir import (
     DictClear, DictCompare, DictContains, DictCopy, DictDelete, DictDisplay, DictGet, DictLen, DictPop, DictSetDefault,
     DictPopItem, DictStore, DictStr, DictUpdate, ForDict, DictListDisplay, DictListIndex, DictListLen, DictListStore,
     ForDictList, KeyTuple, SetAdd, SetCompare, SetDisplay, SetOp, SetRemove, DictHasValue, DictHasItem, DictViewStr,
-    DictView, SetFromList,
+    DictView, SetFromList, DictKeys, DictItems,
 )
 
 DA = "verify/definite-assignment"
@@ -437,12 +448,13 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
-RAISE_KINDS = frozenset({"ValueError"})
+RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
-_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr,
+_AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
                         ListAppend, ListInsert, ListExtend, ListClear, ListReverse, ListSort, ListSortKeyed, ListRemove,
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
+                        TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
 _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
@@ -454,6 +466,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
                         StrMethod, StrListDisplay, StrListLen, StrListIndex,
                         StrNarrow, ListPop, ListSearch, ListStr, ListCompare, ListConcat, ListRepeat, ListSlice,
                         ObjListDisplay, ObjListLen, ObjListIndex, TupleIndex,  # tier S2a
+                        ExcObj,                                                # tier S3d
                         *ir.DICT_EXPRS})                                       # tier S2b
 # Nodes whose OBJ result is a new reference (ir.py "ownership": Box, Global, GetAttr, CallObject,
 # OBJ BinOp, Tuple), plus reads of an OBJ local (the local owns its reference; the back end increfs or
@@ -462,7 +475,7 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString,
-                            ObjListIndex, ListPop})      # (tier S2a: a new reference to an item of a list[C])
+                            ObjListIndex, ListPop, ExcObj})      # (tier S2a: a new reference to an item of a list[C])
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
@@ -484,8 +497,9 @@ _ELEMENT = {Type.F64_ARRAY: Type.F64, Type.I64_ARRAY: Type.I64, Type.BOOL_ARRAY:
             Type.STR_OPT_LIST: Type.STR_OPT, Type.DICT_LIST: Type.DICT, Type.BYTES_LIST: Type.BYTES, **ir.ROW_TYPE}
 _MATH_ARITY = {
     MathFunc.ATAN2: 2, MathFunc.HYPOT: 2, MathFunc.POW: 2, MathFunc.COPYSIGN: 2, MathFunc.FMOD: 2,
+    MathFunc.NAN_PAIR: 2,
 }            # every other MathFunc: 1
-_MATH_BOOL_FUNCS = frozenset({MathFunc.ISNAN, MathFunc.ISINF, MathFunc.ISFINITE})
+_MATH_BOOL_FUNCS = frozenset({MathFunc.ISNAN, MathFunc.ISINF, MathFunc.ISFINITE, MathFunc.NAN_PAIR})
 _MATH_INT_FUNCS = frozenset({MathFunc.FLOOR, MathFunc.CEIL, MathFunc.TRUNC})
 _I64_DEOPT_OPS = frozenset({BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MUL, BinOpKind.FLOORDIV,
                             BinOpKind.MOD, BinOpKind.TRUEDIV, BinOpKind.LSHIFT, BinOpKind.RSHIFT,
@@ -563,6 +577,9 @@ class _Checker:
         # what it found (id of a node of the input IR -> re-proved). None: every interval rule as it always was.
         self.sound = sound
         self.sound_ok: dict[int, bool] = {}
+        # the re-proof of a whole program (`sound_proofs(closed=True)`): it also tries the + - * and unary minus
+        # the front end did not mark `proven`, which the parameter intervals may now prove
+        self.sound_wider = getattr(sound, "param_interval", None) is not None
         # AOT mode: a list is the caller's own array, never copied in, so no list is "read element by element"
         self.direct = ir.direct_lists(function) and not aot   # #255: lists read element by element
         # #255 (d2): with an effect a node that fails to continue natively leaves through the
@@ -578,6 +595,10 @@ class _Checker:
         self.fixing = fixing
         self.eligible: frozenset[str] = frozenset()
         self.contrib: dict[str, tuple[int, int]] = {}
+        # The sound re-proof, parameter intervals (`sound_proofs`): (callee, parameter) -> the join of the intervals
+        # of the arguments this function passes, and the Call nodes (by id) that were read for it.
+        self.call_ivs: dict[tuple[str, str], tuple] = {}
+        self.call_seen: set[int] = set()
         self.bottom = False
         self.dead = 0                        # >0: inside code that is bottom in this round
         self.refine: dict[str, tuple[int, int]] = {}   # guard facts at this point
@@ -735,7 +756,7 @@ class _Checker:
     def dict_kinds(self, e: object) -> ir.DictKinds | None:
         """The key and value types of the DICT expression `e` (already checked), or None after an error."""
         cls = type(e)
-        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList):
+        if cls in (DictDisplay, DictCopy, SetDisplay, SetFromList, DictKeys, DictItems):
             return e.kinds if self.good_kinds(e.kinds) else None
         if cls is SetOp:
             return self.dict_kinds(e.left)
@@ -855,6 +876,27 @@ class _Checker:
         self.result(e, Type.DICT)
         return e
 
+    def e_DictKeys(self, e: DictKeys, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose keys are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictKeys")
+            if e.kinds != (kinds[0], Type.NONE):
+                self.error(TYPE, f"DictKeys of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
+    def e_DictItems(self, e: DictItems, state: _State) -> ir.Expr:
+        d, kinds = self.dict_operand(e.dict, state, "the dict whose items are taken")
+        if kinds is not None:
+            self.no_set(kinds, "DictItems")
+            ok = (Type.I64, Type.STR, Type.BOOL)
+            if kinds[0] not in ok or kinds[1] not in ok:
+                self.error(TYPE, f"DictItems of a dict of {kinds!r}: a tuple element is an int, a str or a bool")
+            if not (isinstance(e.kinds, tuple) and e.kinds == ((kinds[0], kinds[1]), Type.NONE)):
+                self.error(TYPE, f"DictItems of a dict of {kinds!r} as {e.kinds!r}")
+        self.result(e, Type.DICT)
+        return dataclasses.replace(e, dict=d)
+
     def e_SetDisplay(self, e: SetDisplay, state: _State) -> ir.Expr:
         if not isinstance(e.elements, tuple):
             self.error(STRUCTURE, "SetDisplay has a tuple of elements")
@@ -880,7 +922,7 @@ class _Checker:
         a, ka = self.set_operand(e.left, state, "the left operand of a set comparison")
         b, kb = self.set_operand(e.right, state, "the right operand of a set comparison")
         self.dict_same(kb, ka, "the right operand of a set comparison")
-        if e.op not in ("<=", "<", ">=", ">", "disjoint"):
+        if e.op not in ("<=", "<", ">=", ">", "disjoint", "==", "!="):
             self.error(STRUCTURE, f"SetCompare {e.op!r}")
         self.result(e, Type.BOOL)
         return dataclasses.replace(e, left=a, right=b)
@@ -1253,6 +1295,10 @@ class _Checker:
                         iv = _WIDE
                         if self.fixing:
                             self.bottom = True
+                else:
+                    of_param = getattr(self.sound, "param_interval", None)
+                    if of_param is not None:        # a parameter that is never rebound: what its call sites pass
+                        iv = _meet_interval(iv, of_param(self.fn.name, e.name))
             iv = _meet_interval(iv, self.refine.get(e.name))
             return _meet_interval(iv, _FULL) if raw else iv
         if cls in (StrLen, StrWrite, StrListLen, DictLen, DictListLen):
@@ -1404,6 +1450,10 @@ class _Checker:
                          if shape else _FULL)
                 proven = self.check_proven(shape, exact, f"{e.type.value} {e.op.value}")
             self.sound_record(e, proven)
+        elif (self.sound_wider and e.type is Type.I64 and lt is Type.I64 and rt is Type.I64
+              and e.op in _PROVABLE_OPS):
+            # a whole program: an operation the front end did not mark, proved under the parameter intervals
+            self.sound_record(e, _inside(_exact_sound(e.op, self.interval(left), self.interval(right))))
         if type(e.np) is not bool:
             self.error(TYPE, f"BinOp `np` {e.np!r} is not a bool")
         elif e.np:
@@ -1465,6 +1515,9 @@ class _Checker:
             proven = self.check_proven(shape, (-hi, -lo) if shape else _FULL,
                                        f"unary {e.op.value} of {getattr(ot, 'value', ot)}")
             self.sound_record(e, proven)
+        elif self.sound_wider and e.type is Type.I64 and ot is Type.I64 and e.op is UnaryOpKind.NEG:
+            lo, hi = self.interval(operand)
+            self.sound_record(e, _inside((-hi, -lo)))
         if e.op is UnaryOpKind.NOT:
             self.slot(operand, Type.BOOL, "operand of not")
             if e.type is not Type.BOOL:
@@ -1633,6 +1686,8 @@ class _Checker:
                                    f"this module")
             return dataclasses.replace(e, args=args)
         self.callees.add(e.function)
+        if self.sound is not None:
+            self.note_call_intervals(e, callee)
         if isinstance(callee.entry_globals, tuple) and callee.entry_globals and not self.covers(callee):
             # read at the call (cgen ev_Call); a covered one is passed from this function's snapshot
             g0 = getattr(callee.entry_globals[0], "name", "?")
@@ -1732,6 +1787,27 @@ class _Checker:
         self.effects.append(f"GetAttr .{e.name} (a property may have effects)")
         self.opens.append(f"GetAttr .{e.name}")
         return dataclasses.replace(e, obj=obj)
+
+    def note_call_intervals(self, e: Call, callee: Function) -> None:
+        """The sound re-proof, parameter intervals (`sound_proofs`): the interval of each int argument of this call,
+        joined into what this function passes to that parameter. Where the interval is not known in this walk
+        (code that is bottom in this round, a local without an interval yet) the argument counts as unbounded."""
+        self.call_seen.add(id(e))
+        if not isinstance(e.args, tuple) or len(e.args) != len(callee.params):
+            return
+        bottom = self.bottom
+        for p, a in zip(callee.params, e.args):
+            if type(p) is not Param or p.type is not Type.I64:
+                continue
+            iv = _WIDE
+            if not self.dead and getattr(a, "type", None) is Type.I64:
+                self.bottom = False
+                iv = self.interval(a)
+                if self.bottom:
+                    iv = _WIDE
+            key = (e.function, p.name)
+            self.call_ivs[key] = _join_interval(self.call_ivs.get(key), iv)
+        self.bottom = bottom
 
     def e_CallObject(self, e: CallObject, state: _State) -> ir.Expr:
         callee = self.obj_operand(e.callee, state, "callee of CallObject")
@@ -2737,7 +2813,8 @@ class _Checker:
         if at is not None and at not in _STR_LISTS:
             self.error(TYPE, f"StrListStore into '{s.array}' ({at.value})")
         value = self.expr(s.value, state)
-        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.STR, f"value stored into '{s.array}'")
+        self.slot(value, Type.STR_OPT if at is Type.STR_OPT_LIST else Type.BYTES if at is Type.BYTES_LIST else Type.STR,
+                  f"value stored into '{s.array}'")      # (#443 T1d: a bytes item of a list[bytes])
         idx = self.expr(s.index, state)
         self.slot(idx, Type.I64, f"index of a store into '{s.array}'")
         return dataclasses.replace(s, index=idx, value=value), state
@@ -2812,16 +2889,103 @@ class _Checker:
         self.slot(secs, Type.F64, "argument of time.sleep")
         return dataclasses.replace(s, seconds=secs), state
 
+    def s_Try(self, s: Try, state: _State):
+        """Tier S3b: the body may stop anywhere, so a handler starts from the state at the head of the `try` (what the
+        body assigned is not known to be assigned) with the guard facts of the names nothing in the statement assigns;
+        the state after is the meet of the end of the body and its `else` and the ends of the handlers."""
+        handlers = s.handlers
+        final = s.final
+        if not (isinstance(handlers, tuple) and (handlers or final) and all(type(h) is Handler for h in handlers)
+                and isinstance(final, tuple)):
+            self.error(STRUCTURE, "a Try needs a non-empty tuple of Handler or a finally block")
+            return s, state
+        killed = _assigned_names(s.body) | _assigned_names(s.orelse) | _assigned_names(final)
+        for h in handlers:
+            killed |= _assigned_names(h.body)
+        base_facts, base_refine = self.facts, self.refine
+        body, st = self.block(s.body, state)
+        orelse, st_else = self.block(s.orelse, st)
+        ends: _State = st_else
+        out = []
+        for h in handlers:
+            ranges = h.ranges
+            if not (isinstance(ranges, tuple) and ranges and all(
+                    isinstance(r, tuple) and len(r) == 2 and all(type(x) is int for x in r) and r[0] >= 1 and r[1] >= 1
+                    and r[0] + r[1] - 1 <= aotexc.max_id() for r in ranges)):
+                self.error(STRUCTURE, f"Handler ranges {ranges!r} are not (class id, size) pairs of the class table")
+            self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+            self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+            hb, sh = self.block(h.body, state)
+            ends = _meet(ends, sh)
+            out.append(dataclasses.replace(h, body=hb))
+        self.facts = {k: v for k, v in base_facts.items() if k not in killed}
+        self.refine = {k: v for k, v in base_refine.items() if k not in killed}
+        if final:
+            # tier S3c: the `finally` block runs after the body stopped anywhere, so it starts from the state at the head of
+            # the `try`; what it assigns is assigned afterwards, and a block that cannot end ends the statement
+            fb, sf = self.block(final, state)
+            if sf is None:
+                ends = None
+            elif ends is not None and state is not None:
+                ends = ends | (sf - state)
+            return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse, final=fb), ends
+        return dataclasses.replace(s, body=body, handlers=tuple(out), orelse=orelse), ends
+
+    def s_ExcBind(self, s: ExcBind, state: _State):
+        names = []
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR),
+                           (s.repr, Type.STR), (s.name, Type.STR)):
+            if name is None:
+                continue
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"ExcBind target '{name}' must be a declared {want.value} local")
+            self.refine.pop(name, None)
+            self.facts.pop(name, None)
+            names.append(name)
+        if s.text is None or s.cls is None or s.argk is None or s.rtext is None:
+            self.error(STRUCTURE, "ExcBind needs the text, class and argument kind locals")
+        return s, (None if state is None else state | set(names))
+
+    def s_Reraise(self, s: Reraise, state: _State):
+        for name, want in ((s.text, Type.STR), (s.cls, Type.I64), (s.argk, Type.I64), (s.rtext, Type.STR)):
+            if self.scalars.get(name) is not want:
+                self.error(TYPE, f"Reraise of '{name}', which is not a declared {want.value} local")
+            elif state is not None and name not in state:
+                self.error(STRUCTURE, f"Reraise reads '{name}' before it is assigned")
+        if s.obj is not None and state is not None and s.obj not in state:
+            self.error(STRUCTURE, f"Reraise reads '{s.obj}' before it is assigned")
+        return s, None
+
+    def e_ExcObj(self, e: ExcObj, state: _State) -> ir.Expr:
+        if not self.known_class(e.cls, "ExcObj") or not self.classes[e.cls].is_exc:
+            self.error(CLASS, f"ExcObj of '{e.cls}', which is not an exception class")
+        self.result(e, Type.OBJ)
+        return e
+
     def s_Raise(self, s: Raise, state: _State):
+        if s.obj is not None:               # tier S3d: `raise E(...)` of a user exception class
+            obj = self.expr(s.obj, state)
+            if self.known_class(s.kind, "Raise") and not self.classes[s.kind].is_exc:
+                self.error(CLASS, f"Raise of '{s.kind}', which is not an exception class")
+            if getattr(obj, "type", None) is not Type.OBJ:
+                self.error(TYPE, f"the object of raise {s.kind} is a {getattr(obj, 'type', None)}")
+            return dataclasses.replace(s, obj=obj), None
         if s.kind not in RAISE_KINDS:
             self.error(TYPE, f"Raise of {s.kind!r}: the AOT runtime raises only {', '.join(sorted(RAISE_KINDS))}")
-        return s, state
+        if s.value is not None:             # tier S3a: the program's `raise C(arg)`
+            value = self.expr(s.value, state)
+            want = (Type.STR, Type.I64, Type.F64, Type.BOOL) if s.kind == "KeyError" else (Type.STR,)
+            if getattr(value, "type", None) not in want:
+                self.error(TYPE, f"the argument of raise {s.kind} is a {getattr(value, 'type', None)}")
+            s = dataclasses.replace(s, value=value)
+        return s, None                      # the path ends here (a function may end in a raise)
 
     def s_SysExit(self, s: SysExit, state: _State):
         if s.code is None:
             return s, state
         code = self.expr(s.code, state)
-        self.slot(code, Type.I64, "argument of sys.exit")
+        self.slot(code, Type.STR if getattr(code, "type", None) is Type.STR and self.aot else Type.I64,
+                  "argument of sys.exit")
         return dataclasses.replace(s, code=code), state
 
     def stray(self, e: NewArray | CopyArray, state: _State) -> ir.Expr:
@@ -3081,6 +3245,10 @@ class _Checker:
         if at is not None and other is not None and at is not other:
             self.error(TYPE, f"slice of '{s.array}' ({at.value}) assigned from '{s.other}' ({other.value})")
         return dataclasses.replace(s, **self.list_bounds(s, state)), state
+
+    def s_TupleLock(self, s: TupleLock, state: _State):
+        """Tier T1c: a critical section's start or end (tuples.py); it reads and changes no local."""
+        return s, state
 
     def s_ListClear(self, s: ListClear, state: _State):
         self.list_changed(s.array, "clear", state)
@@ -3789,6 +3957,7 @@ class _Checker:
                     if isinstance(v.targets, tuple)}
         unpacked |= {t for vs in assigned.values() for v in vs if type(v) is DictPopItem
                      for t, _ in ir.dict_bound(v) if isinstance(t, str)}
+        unpacked |= {t for t, vs in assigned.items() if any(type(v) is ExcBind for v in vs)}      # tier S3b
         self.eligible = frozenset(
             n for n in assigned
             if self.scalars.get(n) is Type.I64 and n not in params and n not in loop_vars
@@ -3959,9 +4128,46 @@ class _RegionScan:
         self.ptr: dict[str, str | None] = {}            # consumer: pointer parameter / local -> class
         self.scalars = {p.name: p.type for p in fn.params if isinstance(p, Param)}
         self.scalars.update(fn.locals)
+        # SPEC N-12c step 1 (#440): a host's OBJ locals are region locals (`t = make(d); ... check(t)`):
+        # local -> its producers; `defined` is the set definitely assigned at the statement being scanned
+        self.rlocals: dict[str, set[str]] = {}
+        self.defined: set[str] = set()
 
     def fail(self) -> None:
         self.ok = False
+
+    def lfail(self) -> None:
+        """A refusal of the region-local rule (SPEC N-12c step 1): kept apart so a mutation test can
+        disable exactly this rule."""
+        self.fail()
+
+    def init_rlocals(self) -> None:
+        """A host's OBJ local is a region local only when every assignment to it is a plain `Assign` of a
+        producer `Call` (one class for all of them) and the function holds no snapshot, no continuation
+        and no virtual object (no path can write it back to an interpreter frame). Its reads are checked
+        where they appear: only as the region argument of a consumer call, after a definite assignment."""
+        fn = self.fn
+        objs = [n for n, t in fn.locals.items() if t is Type.OBJ]
+        if not objs:
+            return
+        if self.role != "h" or fn.entry_globals or fn.resumes or fn.virtual:
+            self.lfail()
+            return
+        for n in objs:
+            self.rlocals[n] = set()
+        for st in _nodes(fn.body):
+            if type(st) is Assign and st.target in self.rlocals:
+                v = st.value
+                if type(v) is Call and v.function in self.P and v.type is Type.OBJ and not v.redo \
+                        and len(v.args) == len(self.funcs[v.function].params):
+                    self.rlocals[st.target].add(v.function)
+                else:
+                    self.lfail()
+            elif isinstance(st, ir.Stmt) and getattr(st, "target", None) in self.rlocals:
+                self.lfail()                     # bound by anything but an Assign (a loop variable, ...)
+        for n, ps in self.rlocals.items():
+            if len({self.P[p] for p in ps}) != 1:
+                self.lfail()                     # never assigned, or producers of two classes
 
     def field_kind(self, cls: str, field: str):
         lay, cd = self.R.get(cls), self.cds.get(cls)
@@ -4068,6 +4274,12 @@ class _RegionScan:
                         ok, c = self.ptrclass(a)
                         if not (ok and c == p.cls):
                             self.fail()
+                    elif (self.role == "h" and type(a) is Local and a.name in self.rlocals
+                          and a.type is Type.OBJ and self.rlocals[a.name]
+                          and {self.P[x] for x in self.rlocals[a.name]} == {p.cls}):
+                        if a.name not in self.defined:
+                            self.lfail()         # read before a definite assignment
+                        self.sites.extend((x, e.function) for x in sorted(self.rlocals[a.name]))
                     elif (type(a) is Call and a.function in self.P and self.P[a.function] == p.cls
                           and a.type is Type.OBJ and not a.redo
                           and len(a.args) == len(self.funcs[a.function].params)):
@@ -4124,7 +4336,11 @@ class _RegionScan:
                 self.fail()
             elif t is Assign:
                 target = self.scalars.get(st.target)
-                if target is Type.OBJ:
+                if target is Type.OBJ and st.target in self.rlocals:
+                    for x in st.value.args if type(st.value) is Call else ():
+                        self.sc(x)               # (the shape was checked by init_rlocals)
+                    self.defined.add(st.target)
+                elif target is Type.OBJ:
                     if not self.ptrclass(st.value)[0]:
                         self.fail()
                 elif target in _REGION_SCALARS:
@@ -4133,17 +4349,25 @@ class _RegionScan:
                     self.fail()
             elif t is If:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.then)
+                then = self.defined
+                self.defined = set(before)
                 self.block(st.orelse)
+                self.defined &= then             # definitely assigned after: on both branches
             elif t is While:
                 self.sc(st.cond)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before            # the body may run zero times
             elif t is ForRange:
                 if st.par is not None or self.scalars.get(st.var) not in _REGION_SCALARS:
                     self.fail()
                 self.sc(st.start)
                 self.sc(st.stop)
+                before = set(self.defined)
                 self.block(st.body)
+                self.defined = before
             elif t is Return:
                 if st.value is None:
                     self.fail()
@@ -4161,8 +4385,11 @@ class _RegionScan:
             if not isinstance(p, Param) or (p.type not in _REGION_SCALARS and not (
                     p.type is Type.OBJ and self.role == "c" and p.cls is not None)):
                 self.fail()
-        if any(t not in _REGION_SCALARS and not (t is Type.OBJ and self.role == "c")
-               for t in fn.locals.values()):
+        if any(t not in _REGION_SCALARS and t is not Type.OBJ for t in fn.locals.values()):
+            self.fail()
+        if self.role == "h":
+            self.init_rlocals()
+        elif self.role == "p" and any(t is Type.OBJ for t in fn.locals.values()):
             self.fail()
         if (fn.returns is Type.OBJ) != (self.role == "p") or (
                 self.role != "p" and fn.returns not in _REGION_SCALARS):
@@ -4269,6 +4496,12 @@ def _assigned(body: object, counts: dict[str, int] | None = None) -> dict[str, i
                 _assigned(st.orelse, counts)
             elif cls in (While, ForRange, ForObj, ForStr, ForObjList, ForDict, ForDictList):
                 _assigned(st.body, counts)
+            elif cls is Try:                                # tier S3b
+                _assigned(st.body, counts)
+                _assigned(st.orelse, counts)
+                for h in st.handlers:
+                    _assigned(h.body, counts)
+                _assigned(st.final, counts)
     return counts
 
 
@@ -4285,6 +4518,16 @@ def _assigned_values(body: object, out: dict[str, list[object]]) -> None:
             elif cls is If:
                 _assigned_values(st.then, out)
                 _assigned_values(st.orelse, out)
+            elif cls is Try:                                # tier S3b
+                _assigned_values(st.body, out)
+                _assigned_values(st.orelse, out)
+                for h in st.handlers:
+                    _assigned_values(h.body, out)
+                _assigned_values(st.final, out)
+            elif cls is ExcBind:
+                for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name):
+                    if t is not None:
+                        out.setdefault(t, []).append(st)    # filled by the runtime: no interval of its own
             elif cls in (While, ForRange, ForStr, ForObjList, ForDictList):
                 _assigned_values(st.body, out)
             elif cls is ForDict:
@@ -4309,6 +4552,11 @@ def _loop_vars(body: object) -> set[str]:
             cls = type(st)
             if cls is If:
                 out |= _loop_vars(st.then) | _loop_vars(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _loop_vars(st.body) | _loop_vars(st.orelse)
+                for h in st.handlers:
+                    out |= _loop_vars(h.body)
+                out |= _loop_vars(st.final)
             elif cls in (While, ForObj, ForObjList):
                 out |= _loop_vars(st.body)
             elif cls is ForDictList:
@@ -4339,6 +4587,13 @@ def _assigned_names(body: object) -> set[str]:
                 out |= {v for v, _ in ir.dict_bound(st) if isinstance(v, str)}
             elif cls is If:
                 out |= _assigned_names(st.then) | _assigned_names(st.orelse)
+            elif cls is Try:                                # tier S3b
+                out |= _assigned_names(st.body) | _assigned_names(st.orelse)
+                for h in st.handlers:
+                    out |= _assigned_names(h.body)
+                out |= _assigned_names(st.final)
+            elif cls is ExcBind:
+                out |= {t for t in (st.text, st.cls, st.argk, st.rtext, st.repr, st.name) if t is not None}
             elif cls is While:
                 out |= _assigned_names(st.body)
             elif cls is ForObj:
@@ -4525,7 +4780,54 @@ def _prove(g: Function, sigs: dict[str, Function], classes: dict[str, ClassDecl]
     return c, c.run()
 
 
-def sound_proofs(module: Module, oracle) -> dict[int, bool]:
+_PARAM_ROUNDS = 6     # passes of `sound_proofs` that narrow the parameter intervals
+
+
+def _ir_nodes(node):
+    """`node` and every IR node under it (fields that are nodes, or tuples of nodes, to any depth)."""
+    yield node
+    for fl in dataclasses.fields(node):
+        stack = [getattr(node, fl.name)]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, tuple):
+                stack.extend(v)
+            elif isinstance(v, (ir.Expr, ir.Stmt)):
+                yield from _ir_nodes(v)
+
+
+def _names_bound(node) -> set[str]:
+    """Every string a node under `node` other than a `Local` carries (a name, or a tuple of names, to any depth): a
+    superset of the names the code can bind. A parameter that is not among them is never rebound."""
+    out: set[str] = set()
+    for n in _ir_nodes(node):
+        if type(n) is Local:
+            continue
+        for fl in dataclasses.fields(n):
+            stack = [getattr(n, fl.name)]
+            while stack:
+                v = stack.pop()
+                if isinstance(v, str):
+                    out.add(v)
+                elif isinstance(v, tuple):
+                    stack.extend(v)
+    return out
+
+
+class _WithParamIntervals:
+    """The oracle of `sound_proofs` with the parameter intervals of one pass added."""
+
+    def __init__(self, oracle, intervals: dict[tuple[str, str], tuple]) -> None:
+        self.raw_name = oracle.raw_name
+        self.raw_return = oracle.raw_return
+        self.raw_element = oracle.raw_element
+        self.intervals = intervals
+
+    def param_interval(self, fn: str, name: str):
+        return self.intervals.get((fn, name))
+
+
+def sound_proofs(module: Module, oracle, closed: bool = False) -> dict[int, bool]:
     """The sound re-proof of the AOT mode (module docstring, #462): `module` is the output of `verify(m, aot=True)`;
     `oracle.raw_name(function, name)` / `oracle.raw_return(function)` say which I64 names and returns hold an
     int64, `oracle.raw_element(function, list)` whether the elements of a list do (`aot/rep.py`). Returns, for every `proven` int operation and every Index / StoreIndex of the module's
@@ -4533,10 +4835,54 @@ def sound_proofs(module: Module, oracle) -> dict[int, bool]:
     `aot/rep.py` calls this; `verify()` never does."""
     sigs = {f.name: f for f in module.functions}
     classes, _ = _check_classes(module, set(sigs), [])
-    out: dict[int, bool] = {}
+
+    def one_pass(o):
+        out: dict[int, bool] = {}
+        passed: dict[tuple[str, str], tuple] = {}
+        seen: set[int] = set()
+        for g in module.functions:
+            c, _ = _prove(g, sigs, classes, True, o)
+            out.update(c.sound_ok)
+            seen |= c.call_seen
+            for key, iv in c.call_ivs.items():
+                passed[key] = _join_interval(passed.get(key), iv)
+        return out, passed, seen
+
+    if not closed:
+        return one_pass(oracle)[0]
+    # Parameter intervals (#443, design typedpython-aot.md 5.1; agent proposal, not owner-confirmed). `closed`: the
+    # module is a whole program (an executable), so a module-level function is entered only through the `Call` nodes
+    # of the module. The interval of an int parameter of such a function is then the join of the intervals of the
+    # arguments at all of them. A pass computes those joins under the intervals of the pass before; the first pass
+    # has none (a parameter is "any int64" or unbounded, as it always was). Every pass is sound on its own, by
+    # induction over the execution: if every parameter value lies inside the intervals a pass assumed, every interval
+    # that pass computed holds, so every argument, and with it the next parameter value, lies inside the joins. So
+    # stopping after any pass is sound, and no widening is needed.
+    # Left as they were: a method (entered by dispatch, `New`, a thread's start, a finalizer), a function no `Call`
+    # names (the entry), a function with a `Call` node the walk did not read, and a parameter the body may rebind.
+    calls: dict[str, set[int]] = {}
     for g in module.functions:
-        c, _ = _prove(g, sigs, classes, True, oracle)
-        out.update(c.sound_ok)
+        for s in g.body:
+            for n in _ir_nodes(s):
+                if type(n) is Call:
+                    calls.setdefault(n.function, set()).add(id(n))
+    stable: dict[str, set[str]] = {}
+    for g in module.functions:
+        if g.owner is None and "." not in g.name and g.name in calls:
+            bound: set[str] = set()
+            for s in g.body:
+                bound |= _names_bound(s)
+            stable[g.name] = {p.name for p in g.params
+                              if type(p) is Param and p.type is Type.I64 and p.name not in bound}
+    intervals: dict[tuple[str, str], tuple] = {}
+    out, passed, seen = one_pass(_WithParamIntervals(oracle, intervals))
+    for _ in range(_PARAM_ROUNDS):
+        found = {(fn, p): passed[(fn, p)] for fn, names in stable.items() if calls[fn] <= seen
+                 for p in names if (fn, p) in passed and passed[(fn, p)] != _WIDE}
+        if found == intervals:
+            break
+        intervals = found
+        out, passed, seen = one_pass(_WithParamIntervals(oracle, intervals))
     return out
 
 
@@ -4736,7 +5082,8 @@ def verify(module: Module, *, aot: bool = False) -> tuple[Module, list[Diagnosti
     skipped = dict(module.skipped)
     for name, reason in {**skipped_classes, **reasons}.items():
         skipped.setdefault(name, reason)
-    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants), diags
+    return Module(module.name, kept, skipped, tuple(classes.values()), region_variants,
+                  tuple_groups=module.tuple_groups), diags
 
 
 # Nodes that are an effect or run user code (an impure Call is checked against the callee's signature).

@@ -1275,7 +1275,7 @@ def error_of(exc: Exception) -> tuple[str, str]:
 
 def test_the_description_and_the_header_name_the_kind_a_signature_uses(biglib):
     d, h = biglib.description, biglib.header
-    assert d["abi_version"] == 6 and "int_list" in library.VOCABULARY
+    assert d["abi_version"] == 7 and "int_list" in library.VOCABULARY
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
     assert types["store_product"] == (["int_list", "i64", "i64", "i64"], [])
     assert types["make_big"] == (["i64", "i64"], ["int_list"]) and types["twice"] == (["i64", "i64"], ["int_list"])
@@ -1575,10 +1575,11 @@ def test_the_big_list_elements_are_read_and_written_only_through_the_locking_hel
     assert store.index("tpa_int_retain(v);") < store.index("tpa_int_list__lock(l);"), "the new reference is taken before the lock"
     assert "#else\n    tpa_int_set(&l->d[slot], v);" in store
     # (tier S2a: the first layout is the growable one, only for a program that resizes a big-capable list and never in
-    # a library, where TPA_THREADS stops the build; the layout a library uses is the fixed one after it)
+    # a library, where TPA_LIBRARY stops the build; tier T1b lets a threaded executable use it, with its own lock; the
+    # layout a library uses is the fixed one after it)
     grow = runtime[runtime.index("#if defined(TPA_GROW_INT)"):]
     grow = grow[:grow.index("typedef struct tpa_int_list {")]
-    assert "#if defined(TPA_THREADS)\n#error" in grow, "a growable big-capable list never reaches a library build"
+    assert "#if defined(TPA_THREADS) && defined(TPA_LIBRARY)\n#error" in grow, "a growable big-capable list never reaches a library build"
     first = runtime.index("typedef struct tpa_int_list {")
     layout = runtime[runtime.index("typedef struct tpa_int_list {", first + 1):]
     layout = layout[:layout.index("} tpa_int_list;")]
@@ -1597,7 +1598,7 @@ def test_a_library_with_no_big_capable_list_has_no_int_list_kind(generated):
     `lists` are what they were, and no `dicts` entry (the one thing that differs from ABI version 1 is `abi_version`)."""
     assert "int_list" not in generated.header and "int_list" not in generated.c
     assert set(generated.description["lists"]) == {"f64_list", "i64_list"}
-    assert "int_list" not in json.dumps(generated.description) and generated.description["abi_version"] == 6
+    assert "int_list" not in json.dumps(generated.description) and generated.description["abi_version"] == 7
     assert "dicts" not in generated.description and "_dict_" not in generated.header
 
 
@@ -1666,7 +1667,7 @@ def test_the_main_block_with_an_unsupported_construct_is_not_compiled(generated)
 
 def test_the_description_is_complete_and_in_the_vocabulary(generated):
     d = generated.description
-    assert d["prefix"] == PREFIX and d["abi_version"] == 6
+    assert d["prefix"] == PREFIX and d["abi_version"] == 7
     assert d["library"] == library.library_file_name(PREFIX)
     assert d["runtime"] == {"init": "kit_init", "shutdown": "kit_shutdown", "last_error": "kit_last_error"}
     assert [f["name"] for f in d["functions"]] == EXPORTS

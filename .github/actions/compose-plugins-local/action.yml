@@ -1,0 +1,55 @@
+name: Fork Compose Gradle plugins in mavenLocal
+description: >-
+  Builds the fork's Gradle plugins (org.thisisthepy.compose and
+  org.thisisthepy.kotlin.native.desktop) from compose-multiplatform-extended at one commit and
+  publishes them to ~/.m2 with publishToMavenLocal, so settings.gradle.kts resolves them there.
+  Maven Central does not carry 1.13.0-rc01-ext.2 of the plugins: the organization's monthly
+  file limit stopped publishing until 2027-01-01 (owner), so every consumer builds them itself.
+
+inputs:
+  ref:
+    description: >-
+      compose-multiplatform-extended commit to build. 03fdbc02 is the merge of #80, whose
+      gradle-plugins/gradle.properties says deploy.version=1.13.0-rc01-ext.2, the version
+      gradle/libs.versions.toml names as compose-plugin.
+    required: false
+    default: 03fdbc02af2079dcd144f73e40f474a2fc9c2733
+
+runs:
+  using: composite
+  steps:
+    # Only the two groups the build publishes are cached, keyed on the commit, so a new ref
+    # rebuilds and the same ref is built once per OS.
+    - name: Cache the plugins
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.m2/repository/org/thisisthepy/compose
+          ~/.m2/repository/org/thisisthepy/kotlin
+        key: ${{ runner.os }}-compose-plugins-${{ inputs.ref }}
+
+    # Only what the plugin build reads: gradle-plugins and the two extended directories its
+    # projects take sources from (settings.gradle.kts and compose/build.gradle.kts).
+    - name: Checkout compose-multiplatform-extended
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: thisisthepy/compose-multiplatform-extended
+        ref: ${{ inputs.ref }}
+        path: .compose-plugins-src
+        sparse-checkout: |
+          gradle-plugins
+          extended/kotlin-native-desktop
+          extended/gradle-plugin-kn
+
+    - name: Publish the plugins to mavenLocal
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: .compose-plugins-src/gradle-plugins
+      run: ./gradlew --no-daemon --console=plain publishToMavenLocal
+
+    - name: Remove the plugin sources
+      if: always() && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf .compose-plugins-src

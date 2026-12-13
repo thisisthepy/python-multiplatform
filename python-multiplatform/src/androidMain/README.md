@@ -184,7 +184,7 @@ The C wrapper for the `@FastNative` twin is the same body with a leading `JNIEnv
 
 `JniCallConventionClassificationTest` (desktopTest, it reads sources, so it needs no device)
 re-derives the classification on every run from `bindings.kt`, `artMain/cinterop/jni_onload.def` and
-the CPython headers bundled in `src/nativeInterop/cinterop/include`, and fails if a call site reaches
+the headers of the CPython the build downloads for the host (`CPythonHeaders`), and fails if a call site reaches
 a GC-blocking binding that is not in its enumerated promoted set.
 
 Two things it is deliberately not:
@@ -234,7 +234,7 @@ they do.
 ## `System.gc()` does not collect on Android
 
 Measured on both emulators, reproduced on three consecutive runs (`GCProbe` in
-`androidInstrumentedTest/.../GCLeakTest.androidInstrumented.kt` logs it every run):
+`androidDeviceTest/.../GCLeakTest.androidInstrumented.kt` logs it every run):
 
 ```
 bare System.gc():                     canary cleared = false after 20 attempts

@@ -80,6 +80,9 @@ typedef struct tpa_dict {
     uint8_t kbytes, vbytes;  /* #443 S2: the str keys / values are bytes (repr only); the layout's size is unchanged */
     int64_t *index;      /* 2**log2 slots */
     tpa_dict_entry *e;   /* USABLE_FRACTION(2**log2) entries */
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+    tpa_stripe_t lock;   /* T1c: the container lock of a dict or set another thread may reach (tp_aot.h `tpa_hold_io`) */
+#endif
 } tpa_dict;
 /* the kinds of `d` with its bytes flags, as tpa_dict_new and tpa_dict__repr_word take them */
 #define TPA__DKK(d) ((d)->kk | ((d)->kbytes ? TPA_D_BYTES : 0))
@@ -1007,9 +1010,64 @@ static int tpa_dict__value_eq(int vk, tpa_dw a, tpa_dw b)
     return a == b;           /* (float values: the front end refuses `==`, CPython tests identity first; aot/identity) */
 }
 
+/* Tier T1c: the in-object lock of a dict a deep operation reads (a dict value of a dict, a dict of a list of dicts): taken
+ * unless the generated code already holds it around the operation (`tpa__io_held`); two in address order. Absent without
+ * TPA_SHARED (no program without a shared container defines it), so the code is what it was. */
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+static inline void tpa_dict__lock(const tpa_dict *d)
+{
+    if (!tpa__io_is_held(d)) {
+        tpa__spin(TPA_IO((tpa_dict *)d));
+    }
+}
+
+static inline void tpa_dict__unlock(const tpa_dict *d)
+{
+    if (!tpa__io_is_held(d)) {
+        TPA__STRIPE_CLEAR(TPA_IO((tpa_dict *)d));
+    }
+}
+
+static inline void tpa_dict__lock2(const tpa_dict *a, const tpa_dict *b)
+{
+    if ((uintptr_t)a < (uintptr_t)b) {
+        tpa_dict__lock(a);
+        tpa_dict__lock(b);
+    }
+    else {
+        tpa_dict__lock(b);
+        tpa_dict__lock(a);
+    }
+}
+
+static inline void tpa_dict__unlock2(const tpa_dict *a, const tpa_dict *b)
+{
+    tpa_dict__unlock(a);
+    tpa_dict__unlock(b);
+}
+#endif
+
 /* a == b of two dicts of the same kinds (dict_equal): same length, then every key of a found in b with an equal
  * value. */
+static int tpa_dict__eq(const tpa_dict *a, const tpa_dict *b);
+
 static TPA_UNUSED int tpa_dict_eq(const tpa_dict *a, const tpa_dict *b)
+{
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+    int r;
+    if (a == b) {
+        return 1;
+    }
+    tpa_dict__lock2(a, b);
+    r = tpa_dict__eq(a, b);
+    tpa_dict__unlock2(a, b);
+    return r;
+#else
+    return tpa_dict__eq(a, b);
+#endif
+}
+
+static int tpa_dict__eq(const tpa_dict *a, const tpa_dict *b)
 {
     int64_t i;
     if (a == b) {
@@ -1090,8 +1148,23 @@ static TPA_UNUSED int tpa_dict_list_cmp(const tpa_obj_list *a, const tpa_obj_lis
     return op == 0 ? eq : !eq;
 }
 
-/* repr(d): "{1: 'a', 'b': 2.5}", "{}". */
+/* repr(d): "{1: 'a', 'b': 2.5}", "{}". (T1c: under the dict's lock, `tpa_dict__lock`, when another thread may hold it.) */
+static int tpa_dict__repr(const tpa_dict *d, tpa_str **out);
+
 static TPA_UNUSED int tpa_dict_repr(const tpa_dict *d, tpa_str **out)
+{
+#if defined(TPA_SHARED) && defined(TPA_THREADS)
+    int r;
+    tpa_dict__lock(d);
+    r = tpa_dict__repr(d, out);
+    tpa_dict__unlock(d);
+    return r;
+#else
+    return tpa_dict__repr(d, out);
+#endif
+}
+
+static int tpa_dict__repr(const tpa_dict *d, tpa_str **out)
 {
     int64_t i, k = 0, n = d->used == 0 ? 2 : 4 * d->used + 1;
     tpa_str **parts = (tpa_str **)calloc((size_t)n + 1, sizeof(tpa_str *));
@@ -1223,6 +1296,57 @@ static TPA_UNUSED int tpa_set_discard(tpa_dict *s, tpa_dw k, int kbool)
 static int tpa_set__new_like(const tpa_dict *a, tpa_dict **out)
 {
     return tpa_dict_new(TPA__DKK(a), TPA__DVK(a), 0, out);
+}
+
+/* The keys of the dict `d` as a new set, in the dict's order (what `d.keys()` is as the operand of a set operator). */
+static TPA_UNUSED int tpa_set_from_keys(const tpa_dict *d, tpa_dict **out)
+{
+    tpa_dict *r = NULL;
+    int64_t i;
+    if (tpa_dict_new(TPA__DKK(d), TPA_DV_BOOL, 0, &r)) {
+        return -1;
+    }
+    for (i = 0; i < d->nentries; i++) {
+        const tpa_dict_entry *ep = &d->e[i];
+        if (ep->live && tpa_set_add(r, ep->key, ep->kbool)) {
+            tpa_dict_release(r);
+            return -1;
+        }
+    }
+    *out = r;
+    return 0;
+}
+
+/* The items of the dict `d` (int, str or bool keys and values) as a new set of 2-tuples, in the dict's order (what
+ * `d.items()` is as the operand of a set operator or a comparison, #443 S2). `kv` is the tuple kinds, "is", "bb", ... */
+static TPA_UNUSED int tpa_set_from_items(const tpa_dict *d, const char *kv, tpa_dict **out)
+{
+    tpa_dict *r = NULL;
+    int64_t i;
+    if (tpa_dict_new(TPA_DK_TUP, TPA_DV_BOOL, 0, &r)) {
+        return -1;
+    }
+    for (i = 0; i < d->nentries; i++) {
+        const tpa_dict_entry *ep = &d->e[i];
+        if (ep->live) {
+            tpa_dw w[2];
+            tpa_dtup *t = NULL;
+            w[0] = ep->key;
+            w[1] = ep->value;
+            if (tpa_dtup_new(kv, 2, w, &t)) {
+                tpa_dict_release(r);
+                return -1;
+            }
+            if (tpa_set_add(r, (tpa_dw)(uintptr_t)t, 0)) {
+                tpa_dtup_release(t);
+                tpa_dict_release(r);
+                return -1;
+            }
+            tpa_dtup_release(t);
+        }
+    }
+    *out = r;
+    return 0;
 }
 
 /* `a | b`: a copy of a, then b's elements added (set_or: copy, then update). */

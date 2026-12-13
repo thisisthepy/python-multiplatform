@@ -1850,3 +1850,81 @@ def test_a_list_of_tuples_with_a_float_element_is_not_sorted(tmp_path: Path):
     with pytest.raises(aot.AotError) as raised:
         aot.generate(_write(tmp_path, src))
     assert "float element" in str(raised.value)
+
+
+POP_ROWS_LOOP = """
+import sys
+
+
+def main() -> None:
+    n = int(sys.argv[1])
+    m: list[list[int]] = [[i, i + 1] for i in range(n)]
+    f: list[list[float]] = [[i * 0.5] for i in range(n)]
+    s: list[list[str]] = [[str(i), "x"] for i in range(n)]
+    total = 0
+    while len(m) > 0:
+        r = m.pop()
+        r.append(1)
+        total += sum(r)
+    acc = 0.0
+    while len(f) > 0:
+        g = f.pop(0)
+        acc += g[0]
+    words = 0
+    while len(s) > 0:
+        w = s.pop()
+        words += len(w[0]) + len(w)
+    print(total, acc, words)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_popping_bound_rows_in_a_loop_releases_each_row_once(tmp_path: Path, monkeypatch):
+    """`r = m.pop()` of a list of lists in a loop: the row moves to `r`, so the pop's out slot must start empty on every
+    pass (it held the previous row, which `r` already released: a double free that AddressSanitizer reports). No thread."""
+    monkeypatch.setenv("TP_SANITIZE", "1")
+    _compare(tmp_path, POP_ROWS_LOOP, [["0"], ["1"], ["5"], ["40"]])
+
+
+BYTES_LIST_FIELD = """
+class Box:
+    bs: list[bytes]
+
+    def __init__(self, first: bytes) -> None:
+        self.bs = [first]
+
+
+def main() -> None:
+    x = Box(b"z")
+    x.bs.append(b"ab")
+    x.bs.append(b"\\x00\\xff")
+    print(x.bs, len(x.bs), x.bs[1], x.bs[0] < x.bs[1])
+    bs: list[bytes] = x.bs
+    print(b"ab" in bs, bs.index(b"z"), bs.count(b"q"))
+    for b in x.bs:
+        print(b, len(b))
+    bs.sort()
+    print(x.bs)
+    bs[0] = b"new"
+    w: bytes = x.bs.pop()
+    print(w, x.bs, f"{x.bs}", str(x.bs))
+    x.bs = []
+    x.bs.append(b"")
+    x.bs.insert(0, b"k")
+    print(x.bs)
+    x.bs = [b"1", b"2"]
+    print(x.bs)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_list_of_bytes_field_and_item_store(tmp_path: Path):
+    """#443 T1d: a class field `list[bytes]` (a `tpa_str_list` of kind-1 items, as the local), and `xs[i] = b` of a
+    list[bytes]. Red before: the field was left to the interpreter and the store was "stores bytes into a list of str"."""
+    _compare(tmp_path, BYTES_LIST_FIELD, [[]])

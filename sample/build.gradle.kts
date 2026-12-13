@@ -10,7 +10,7 @@ import org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpackConfig
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.application)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
     alias(libs.plugins.jetpack.compose)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.graalvm.native)
@@ -32,6 +32,23 @@ plugins {
     // `python-multiplatform-ksp/fixtures/android` is the regression test. It is the first fixture to apply an Android
     // plugin, which is exactly why nothing caught this.
     id("org.thisisthepy.python.multiplatform.bindings")
+}
+
+/**
+ * #191: which desktop path `compose.desktop.application` builds. Unset is the default JVM app
+ * (`desktopMain/.../main.kt`, upstream-style AWT window). `-Psample.desktopOutput=NativeImage` builds the
+ * same `App()` as an extended GraalVM native image in the fork's AWT-free window
+ * (`src/desktopAwtFreeMain/.../AwtFreeMain.kt`); the fork's plugin selects the path (#191 decision 5),
+ * so only `windowing`, `mainClass`, one source directory and the window dependencies change here.
+ */
+val sampleDesktopOutput = providers.gradleProperty("sample.desktopOutput").orNull
+val awtFreeImage = when (sampleDesktopOutput) {
+    null, "Jvm" -> false
+    "NativeImage" -> true
+    else -> throw GradleException("sample.desktopOutput must be Jvm or NativeImage, not '$sampleDesktopOutput'")
+}
+if (awtFreeImage && !System.getProperty("os.name").startsWith("Mac")) {
+    throw GradleException("sample.desktopOutput=NativeImage is macOS only so far (graalvm-macos); Linux follows")
 }
 
 kotlin {
@@ -60,7 +77,20 @@ kotlin {
         binaries.executable()
     }
 
-    androidTarget {
+    // The Android half of the demo as a library: AGP 9 does not apply `com.android.application`
+    // beside the Kotlin Multiplatform plugin, so the application itself is `:sample:androidApp` (#631).
+    android {
+        namespace = "org.thisisthepy.python.multiplatform.demo"
+        // 37.1: Compose 1.13's Android artifacts ask for it in their AAR metadata (#349).
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) { minorApiLevel = 1 }
+        }
+        minSdk = libs.versions.android.minSdk.get().toInt()
+        // Compose resources reach the application through this library's Android resources.
+        androidResources {
+            enable = true
+        }
+
         @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -111,14 +141,36 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(compose.ui)
-            implementation(compose.components.resources)
-            implementation(compose.components.uiToolingPreview)
+            // JetBrains' `components-*` modules (not published under `org.thisisthepy.compose`) name
+            // JetBrains' Compose modules, a second Compose next to the fork's: on Android the manifest
+            // merger stops on the namespaces the two share. Left out by hand, because the plugin at
+            // 1.13.0-rc01-ext.2 does not replace them yet (compose-multiplatform-extended#78 does).
+            for (components in listOf(compose.components.resources, compose.components.uiToolingPreview)) {
+                implementation(components) {
+                    exclude(group = "org.jetbrains.compose.runtime")
+                    exclude(group = "org.jetbrains.compose.foundation")
+                    exclude(group = "org.jetbrains.compose.animation")
+                    exclude(group = "org.jetbrains.compose.ui")
+                }
+            }
             implementation(libs.androidx.lifecycle.viewmodel)
             implementation(libs.androidx.lifecycle.runtime.compose)
         }
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
-            implementation(libs.kotlinx.coroutines.swing)
+            // Not in the AWT-free image: its MainDispatcherFactory makes Dispatchers.Main Swing's,
+            // which native-image rejects there (java.awt.EventQueue is a forbidden type).
+            if (!awtFreeImage) implementation(libs.kotlinx.coroutines.swing)
+        }
+        if (awtFreeImage) {
+            desktopMain.kotlin.srcDir("src/desktopAwtFreeMain/kotlin")
+            desktopMain.dependencies {
+                implementation(libs.compose.window.common)
+                implementation(libs.compose.window.scene)
+                implementation(libs.compose.window.graalvm.macos)
+                implementation(libs.compose.skiko.awt)
+                compileOnly(libs.graalvm.nativeimage.sdk)
+            }
         }
         val macosArm64Main by getting
         macosArm64Main.dependencies {
@@ -262,43 +314,11 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpack>().c
     }
 }
 
-android {
-    namespace = "io.github.thisisthepy.python.multiplatform.demo"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
-
-    defaultConfig {
-        applicationId = "io.github.thisisthepy.python.multiplatform.demo"
-        minSdk = libs.versions.android.minSdk.get().toInt()
-        targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0"
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
-        }
-    }
-    packaging {
-        resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        }
-    }
-    buildTypes {
-        getByName("release") {
-            isMinifyEnabled = false
-        }
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
-dependencies {
-    debugImplementation(compose.uiTooling)
-}
-
 pythonBindings {
-    // `role` is not stated: `com.android.application` is applied, so the plugin infers `app` and
-    // this module aggregates. That inference is half the reason the plugin exists.
+    // Stated since #631: the inference reads `com.android.application`, which is applied by
+    // `:sample:androidApp` now. This module still aggregates, and the application takes the
+    // generated table from it as a dependency.
+    role.set("app")
 
     // In-repo consumer: the processor is a project here rather than published coordinates.
     processor.set(projects.pythonMultiplatformKsp)
@@ -314,12 +334,35 @@ pythonBindings {
 
 compose.desktop {
     application {
-        mainClass = "org.thisisthepy.python.multiplatform.demo.MainKt"
+        mainClass = if (awtFreeImage) "org.thisisthepy.python.multiplatform.demo.AwtFreeMainKt" else "org.thisisthepy.python.multiplatform.demo.MainKt"
+        if (awtFreeImage) {
+            output = org.jetbrains.compose.desktop.application.dsl.ApplicationOutput.NativeImage
+            windowing = org.jetbrains.compose.desktop.application.dsl.ApplicationWindowing.AwtFree
+            // As in the fork's hello-awtfree. CORE_EXTENDED: a compose-multiplatform-core-extended
+            // checkout, whose extended/window C and Objective-C sources the image links. SKIKO_STATIC:
+            // the output of its extended/skiko/build-skiko-static-jvm.sh --no-jawt for this platform,
+            // since a single executable cannot load Skia from a file.
+            nativeImage {
+                providers.environmentVariable("CORE_EXTENDED").orNull?.let { windowSourcesDirectory.set(file(it)) }
+                providers.environmentVariable("SKIKO_STATIC").orNull?.let { skikoStaticDirectory.set(file(it)) }
+            }
+        }
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "io.github.thisisthepy.python.multiplatform.demo"
             packageVersion = "1.0.0"
+        }
+    }
+}
+
+// As in the fork's hello-awtfree: the fork's skiko-awt replaces upstream's under the same capability.
+if (awtFreeImage) {
+    configurations.configureEach {
+        // Nothing else may bring it back transitively, for the reason given at desktopMain.
+        exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-swing")
+        resolutionStrategy.capabilitiesResolution.withCapability("org.jetbrains.skiko:skiko-awt") {
+            select("org.thisisthepy.compose.skiko:skiko-awt:${libs.versions.compose.libraries.get()}")
         }
     }
 }
@@ -428,7 +471,15 @@ val nativeImageJavaLauncher = javaToolchains.launcherFor {
 val nativeImageOutputDir = layout.buildDirectory.dir("native/nativeCompile")
 
 pythonBindings {
-    nativeImageDirectory.set(nativeImageOutputDir)
+    // The AWT-free image is the fork plugin's packageNativeImage output (build/compose/native-image/main),
+    // and the CPython prefix goes beside it there; otherwise beside nativeCompile's image.
+    nativeImageDirectory.set(if (awtFreeImage) layout.buildDirectory.dir("compose/native-image/main") else nativeImageOutputDir)
+}
+
+// packageNativeImage empties its output directory first, so the prefix is staged after it.
+if (awtFreeImage) {
+    tasks.matching { it.name == "packageNativeImage" }.configureEach { finalizedBy("stageNativeImagePythonHome") }
+    tasks.matching { it.name == "stageNativeImagePythonHome" }.configureEach { mustRunAfter("packageNativeImage") }
 }
 
 val nativeCompile by tasks.registering(Exec::class) {

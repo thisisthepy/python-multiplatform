@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import frontend
-from typedpython.aotcheck import Finding
+from typedpython import aotexc, aotthreads, aotwith, frontend
+from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
 MATH_FUNCTIONS = {
@@ -62,6 +63,12 @@ _CONTAINER_NAMES = {
 }
 
 
+def _is_view_call(a: ast.expr | None) -> bool:
+    """`x.keys()`, `x.values()` or `x.items()` with no argument (#443 S2: a dict view's use as list() / dict() takes)."""
+    return isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in ("keys", "values", "items") \
+        and not a.args and not a.keywords
+
+
 @dataclass
 class Program:
     path: Path
@@ -74,6 +81,8 @@ class Program:
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
+    threads: dict[str, object] = field(default_factory=dict)  # tier T1a: bind function name -> aotthreads.Site
+    uses_threading: bool = False                             # tier T1a: the program imports `threading`
 
     def bodies(self) -> dict[str, object]:
         """IR function name -> an object with `.body` (the function's own statements, original nodes)
@@ -155,12 +164,14 @@ class _Checker:
         self.tuple_classes: dict[str, tuple[str | None, ...]] = {}
         self.list_tuple_classes: dict[str, tuple[str | None, ...]] = {}
         self.func_return_tuple: dict[str, tuple[str | None, ...]] = {}
+        self.exc_names: list[str | None] = []          # tier S3b: the name each enclosing `except` handler binds (or None)
 
     # -- one function (a def, or the entry block)
 
     def function(self, name: str, node: ast.FunctionDef | None, body: list[ast.stmt],
                  is_method: bool = False, owner_class: str | None = None) -> None:
         self.rep.function = name
+        self.exc_names = []
         self.var_classes = {}
         self.list_classes = {}
         self.tuple_classes, self.list_tuple_classes = {}, {}
@@ -182,10 +193,28 @@ class _Checker:
             self.shadow = set()
             for s in body:
                 self.shadow |= _bound_names(s)
+        if any(isinstance(n, ast.Try) for s in body for n in ast.walk(s)):
+            body = self.exception_names(node, body)
         for s in body:
             self.stmt(s)
         self.var_classes = {}
         self.rep.function = None
+
+    def exception_names(self, node: ast.FunctionDef | None, body: list[ast.stmt]) -> list[ast.stmt]:
+        """Tier S3b: the body with the uses of the names `except ... as e` binds rewritten as the front end reads them
+        (`aotexc.rewrite_function`), and the first use that is not compiled reported at its line."""
+        args = node.args if node is not None else ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[],
+                                                                 defaults=[])
+        holder = ast.FunctionDef(name="holder", args=args, body=copy.deepcopy(body), decorator_list=[], lineno=1,
+                                 col_offset=0)
+        aotexc.rewrite_function(holder, self.is_builtin)
+        refusal = getattr(holder, "tp_refusal", None)
+        if refusal is not None:
+            line, message = refusal
+            m = re.search(r"\((aot/exc-[a-z]+)\)$", message)
+            at = ast.Pass(lineno=line, col_offset=0, end_lineno=line, end_col_offset=0)
+            self.rep.error(at, m.group(1) if m else "aot/exc-use", "except", message)
+        return holder.body
 
     def _infer_list_class(self, e: ast.expr) -> str | None:
         """Tier S2a: the element class C of a list[C] expression (a name, a call of a function returning one, a
@@ -443,6 +472,8 @@ class _Checker:
         elif isinstance(s, ast.Delete):
             # tier S2a: `del a[i]`, `del a[i:j:k]` of a list (the front end checks `a` is one)
             for t in s.targets:
+                if isinstance(t, ast.Name):
+                    continue                            # tier D1: `del x` of an instance name (the front end checks it)
                 if self.subscript_target(t) or self.slice_target(t):
                     self.subscript_parts(t)
                     self.inner_receiver(t.value)        # type: ignore[attr-defined]
@@ -451,12 +482,70 @@ class _Checker:
                                    "`del a[i]` and `del a[i:j]` of a list)")
         elif isinstance(s, ast.Expr):
             self.expr_stmt(s)
+        elif isinstance(s, ast.Raise):
+            self.raise_stmt(s)
+        elif isinstance(s, ast.Try):
+            self.try_stmt(s)
+        elif isinstance(s, ast.Assert):
+            self.expr(s.test)                   # tier S3a: `if not test: raise AssertionError(str(msg))` (frontend.aot_asserts)
+            if s.msg is not None:
+                self.expr(s.msg)
         elif isinstance(s, ast.FunctionDef):
             self.rep.error(s, "aot/statement", "nested def", "a function defined inside a function is a closure, "
                            "outside the first AOT step")
+        elif isinstance(s, ast.With):
+            self.rep.error(s, "aot/with", "with", "`with` takes an instance of a context manager class of the program (a "
+                           "class with `__enter__` and `__exit__`) whose class is known from the program text: `C(...)`, a "
+                           "name or field annotated `C`, or a call annotated `-> C` (tier S3e)")
+            for b in s.body:
+                self.stmt(b)
         else:
             kind = _STATEMENT_NAMES.get(type(s).__name__, type(s).__name__)
             self.rep.error(s, "aot/statement", kind, f"a `{kind}` statement is outside the first AOT step")
+
+    def is_builtin(self, n: str) -> bool:
+        return (n not in self.shadow and n not in self.arity and n not in self.class_names
+                and n not in self.consts and hasattr(builtins, n))
+
+    def try_stmt(self, s: ast.Try) -> None:
+        """Tier S3b (design 4.3.3): `try` / `except` / `else` / `finally` (S3c). The clauses and what the front end
+        cannot see (the uses of the bound name) are checked here and there."""
+        for b in s.body:
+            self.stmt(b)
+        for h in s.handlers:
+            form = aotexc.classify_except(h, self.is_builtin)
+            if isinstance(form, aotexc.Refusal):
+                self.rep.error(h, form.rule, form.name, form.message)
+            self.exc_names.append(h.name)
+            for b in h.body:
+                self.stmt(b)
+            self.exc_names.pop()
+        for b in s.orelse:
+            self.stmt(b)
+        for b in s.finalbody:               # tier S3c
+            self.stmt(b)
+
+    def raise_stmt(self, s: ast.Raise) -> None:
+        """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(message)` of a built-in exception class;
+        `raise SystemExit(...)` is `sys.exit(...)`; tier S3b: a bare `raise` and `raise e` in a handler, `raise X from Y`.
+        The front end checks the argument's type."""
+        is_builtin = self.is_builtin
+        form = aotexc.classify_raise(s, is_builtin, frozenset(n for n in self.exc_names if n) if self.exc_names else None)
+        if isinstance(form, aotexc.Refusal):
+            self.rep.error(s, form.rule, form.name, form.message)
+            return
+        if form.cls == "":
+            return
+        if form.cls == "SystemExit" and self.library:
+            self.rep.error(s, "aot/library-exit", "SystemExit", "`raise SystemExit` is not allowed in a library build "
+                           "(`aot-lib`)")
+        for a in form.args:
+            self.expr(a)
+        cause = form.cause
+        while isinstance(cause, aotexc.RaiseForm):
+            for a in cause.args:
+                self.expr(a)
+            cause = cause.cause
 
     def subscript_target(self, t: ast.expr) -> bool:
         """`name[index]` (not a slice): a store into a list."""
@@ -805,6 +894,14 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
+            for a in c.args:
+                self.expr(a)
+            return
+        if isinstance(f, ast.Name) and f.id in (aotexc.SETARGS, aotexc.EXC_TAKE):     # tier S3d: written by aotexc.desugar
+            for a in c.args[2:] if f.id == aotexc.SETARGS else ():
+                self.expr(a)
+            return
         if isinstance(f, ast.Attribute) and f.attr == "join" and len(c.args) == 1 and not c.keywords \
                 and isinstance(c.args[0], ast.GeneratorExp):
             self.reduced_generators.add(id(c.args[0]))  # tier S2c: `sep.join(gen)`, the list it joins
@@ -902,6 +999,11 @@ class _Checker:
                 a = c.args[0] if len(c.args) == 1 else None
                 if isinstance(a, ast.Name) and not c.keywords:
                     return                  # tier S2a: `list(xs)`, a copy (the front end checks xs is a list)
+                if _is_view_call(a) and not c.keywords:
+                    # #443 S2: `list(d.keys())` is the loop it means (typedpython/comprehensions.py checks the place)
+                    self.for_stmt(ast.copy_location(ast.For(target=ast.Name(id="_", ctx=ast.Store()), iter=a,
+                                                            body=[], orelse=[]), c))
+                    return
                 if not (isinstance(a, ast.Call) and isinstance(a.func, ast.Name) and a.func.id == "range"
                         and 1 <= len(a.args) <= 3 and not a.keywords and "range" not in self.shadow):
                     self.rep.error(c, "aot/builtin", n, "`list()` is only supported as `list(range(...))`, `list(r)` "
@@ -928,6 +1030,10 @@ class _Checker:
                         self.expr(a)
                 return
             elif n == "dict":
+                if len(c.args) == 1 and not c.keywords and _is_view_call(c.args[0]) \
+                        and c.args[0].func.attr == "items":                       # type: ignore[attr-defined]
+                    self.expr(c.args[0].func.value)         # type: ignore[attr-defined]
+                    return                  # #443 S2: `dict(d.items())`, a copy (the front end checks d is a dict)
                 if not (len(c.args) == 1 and isinstance(c.args[0], ast.Name) and not c.keywords):
                     self.rep.error(c, "aot/builtin", n, "`dict()` is only supported as `dict(d)` of a dict in the AOT "
                                    "mode")
@@ -1177,9 +1283,9 @@ def _is_list_list_annotation(ann: ast.expr) -> bool:
 
 
 def _is_dict_list_annotation(ann: ast.expr) -> bool:
-    """`list[dict[K, V]]` (tier S2b)."""
+    """`list[dict[K, V]]` (tier S2b) and `list[set[T]]` (#443 T1d: a list of sets, held as a list of dicts is)."""
     return (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("list", "List")
-            and _is_dict_annotation(ann.slice))
+            and (_is_dict_annotation(ann.slice) or _is_set_annotation(ann.slice)))
 
 
 def _is_str_list_annotation(ann: ast.expr) -> bool:
@@ -1268,7 +1374,7 @@ def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int
     return "\n".join(lines), marked
 
 
-def analyze(entry: Path, *, library: bool = False) -> Program:
+def analyze(entry: Path, *, library: bool = False, target: str | None = None) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
     there is not part of the program (it is blanked before anything reads the source, `program.source` is the
@@ -1287,7 +1393,16 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
-    program = Program(entry, entry.name, source, tree, realtime=marked)
+    for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
+        rep.error(line, rule, name, message)
+    th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
+    for line, rule, name, message in th.findings:
+        rep.error(line, rule, name, message)
+    for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
+        rep.error(line, rule, name, message)
+    aotwith.finish(tree)                                       # tier S3e: the class tests of `__exit__`
+    program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
+                      uses_threading=th.used)
 
     # -- module level
     has_math = False
@@ -1295,6 +1410,13 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
     has_time = False
     main_guards: list[ast.If] = []
     seen_names: dict[str, int] = {}
+    finalizers = finalizer_classes(tree.body)          # PR-D1d: what a default, a class attribute or a global may not hold
+
+    def del_defaults(fn: ast.FunctionDef, owner: str) -> None:
+        for d in fn.args.defaults + [d for d in fn.args.kw_defaults if d is not None]:
+            if makes_finalizable(d, finalizers):
+                rep.error(d, "aot/del-global", owner, f"a default value of `{owner}` holds an instance of a class with "
+                          "`__del__`: CPython finalises it at interpreter shutdown in no defined order")
     for i, s in enumerate(tree.body):
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str) and i == 0:
             continue
@@ -1317,11 +1439,18 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                       "`from collections.abc import KeysView, ValuesView, ItemsView` are supported in the AOT mode")
         elif isinstance(s, ast.FunctionDef):
             program.functions.append(s)
+            del_defaults(s, s.name)
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
         elif isinstance(s, ast.ClassDef):
             program.classes.append(s)
+            for x in s.body:
+                if isinstance(x, ast.FunctionDef):
+                    del_defaults(x, f"{s.name}.{x.name}")
+                elif isinstance(x, (ast.Assign, ast.AnnAssign)) and makes_finalizable(x.value, finalizers):
+                    rep.error(x, "aot/del-global", s.name, f"a class attribute of `{s.name}` holds an instance of a class "
+                              "with `__del__`: CPython finalises it at interpreter shutdown in no defined order")
             if s.name in seen_names:
                 rep.error(s, "aot/redefinition", s.name, f"`{s.name}` is defined twice (first at line {seen_names[s.name]})")
             seen_names.setdefault(s.name, s.lineno)
@@ -1332,15 +1461,26 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                 rep.error(s, "aot/class", s.name, f"class `{s.name}` has a metaclass or class keyword")
             bases = [b for b in s.bases if not (isinstance(b, ast.Name) and b.id == "object")]
             if bases:
-                rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                          "(inheritance is outside PR-O1)")
+                has_del = lambda c: any(isinstance(x, ast.FunctionDef) and x.name == "__del__" for x in c.body)   # noqa: E731
+                base_del = any(isinstance(b, ast.Name) and any(c.name == b.id and has_del(c) for c in program.classes)
+                               for b in bases)
+                if has_del(s) or base_del:         # PR-D1a: inheritance from or of a class with a finalizer
+                    rep.error(s, "aot/del-inherit", s.name, f"class `{s.name}` is, or inherits from, a class with `__del__` "
+                              "(inheritance of a finalizer is outside the AOT mode)")
+                else:
+                    rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
+                              "(inheritance is outside PR-O1)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
             try:
                 _, v = frontend.aot_constant(s, program.consts)
             except ValueError as e:
-                rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
+                if makes_finalizable(s.value, finalizers):
+                    rep.error(s, "aot/del-global", name, f"the module global `{name}` holds an instance of a class with "
+                              "`__del__`: CPython finalises globals at shutdown in no defined order")
+                else:
+                    rep.error(s, "aot/constant", name, f"the module constant `{name}` {e}")
             else:
                 if name in seen_names:
                     rep.error(s, "aot/redefinition", name, f"`{name}` is bound twice at module level "
@@ -1470,6 +1610,11 @@ def analyze(entry: Path, *, library: bool = False) -> Program:
                     checker.field_list_class[(c.name, st.target.id)] = lc
                 if _is_dict_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))
+                elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",
+                                                                      "list[list[str]]"):
+                    checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1c: `self.names = []` (the front end types it)
+                elif _is_str_list_annotation(st.annotation):
+                    checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1d: list[bytes], list[str | None]
     for c in program.classes:
         for st in c.body:
             if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:

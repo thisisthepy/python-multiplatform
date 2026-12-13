@@ -668,9 +668,12 @@ def test_the_monitoring_cache_is_per_thread_and_never_stale(extension):
         stale = []
         calls = [0]
         checked = {}
+        retried = []
+        interp = m.__typedpython_interpreted__["mon_probe"]
         def worker():
             t = threading.get_ident()
             n = 0
+            interp(1)       # this thread's bytecode copy of the original exists before the first "on" span
             while not stop[0]:
                 p0 = phase[0]
                 c0 = seen.get(t, 0)
@@ -679,7 +682,18 @@ def test_the_monitoring_cache_is_per_thread_and_never_stale(extension):
                 if p0 % 2 == 1 and phase[0] == p0:
                     checked[t] = checked.get(t, 0) + 1
                     if seen.get(t, 0) == c0:
-                        stale.append(p0)
+                        # No event on this call. A stale cache keeps its answer for the whole span (the version
+                        # does not move), so every further call of the same span misses too; a one-off miss of
+                        # CPython's own lazy instrumentation of this thread's bytecode copy does not repeat.
+                        # Only a span that never delivers counts as stale.
+                        for _ in range(8):
+                            m.mon_probe(1)
+                            if phase[0] != p0 or seen.get(t, 0) != c0:
+                                break
+                        else:
+                            stale.append(p0)
+                        if phase[0] == p0 and seen.get(t, 0) != c0:
+                            retried.append(p0)
             calls[0] += n
         rt = threading.Thread(target=lambda: errs.extend(run_threads([worker] * 6)))
         errs = []
@@ -695,7 +709,7 @@ def test_the_monitoring_cache_is_per_thread_and_never_stale(extension):
         rt.join()
         mon.register_callback(TOOL, mon.events.PY_START, None)
         mon.free_tool_id(TOOL)
-        print(json.dumps({"stale": len(stale), "errs": errs, "checked": sum(checked.values())}))
+        print(json.dumps({"stale": len(stale), "errs": errs, "checked": sum(checked.values()), "retried": len(retried)}))
     """)
     assert r["stale"] == 0 and r["errs"] == [] and r["checked"] > 0, r
     print("monitoring stress", r)

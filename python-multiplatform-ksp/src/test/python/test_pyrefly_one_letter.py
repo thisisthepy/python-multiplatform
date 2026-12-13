@@ -35,3 +35,22 @@ def test_the_alias_report_is_the_report_of_the_module(tmp_path, monkeypatch):
     assert aliased.errors and aliased.errors[0].path == m
     assert aliased.expression_types == plain.expression_types and m in aliased.expression_types
     assert not any(pyrefly._ALIAS in e.message for e in aliased.errors)
+
+
+def test_a_one_letter_package_is_checked_under_a_longer_name(tmp_path, monkeypatch):
+    """`m/__init__.py` is module `m` too, so its report file is `m:<id>.json` as well; the package is copied whole so
+    its relative imports still resolve."""
+    pkg = tmp_path / "m"
+    pkg.mkdir()
+    init = pkg / "__init__.py"
+    init.write_text("from .x import P\n\n\ndef f(n: int) -> P:\n    return P(n)\n\n\nz: int = \"no\"\n")
+    (pkg / "x.py").write_text(SRC.split("\n\n\ndef f")[0] + "\n")
+    plain = pyrefly.run([init])
+    monkeypatch.setattr(pyrefly, "_WINDOWS", True)
+    original = str(init.resolve())
+    (tmp_path / "probe").mkdir()
+    assert list(pyrefly._one_letter_aliases([original], tmp_path / "probe").values()) == [original]
+    aliased = pyrefly.run([init])
+    assert [(e.path, e.line, e.kind, e.message) for e in aliased.errors] == [(e.path, e.line, e.kind, e.message) for e in plain.errors]
+    assert aliased.errors and aliased.errors[0].path == original
+    assert aliased.expression_types == plain.expression_types and original in aliased.expression_types

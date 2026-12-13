@@ -25,7 +25,7 @@ import kotlin.test.fail
  *
  * ## What is derived and what is enumerated
  *
- * Derived from the CPython headers bundled in `src/nativeInterop/cinterop/include`, per
+ * Derived from the downloaded CPython headers ([CPythonHeaders]), per
  * registration, by following the `JNINativeMethod` table into the C wrapper in `jni_onload.def` and
  * out to the CPython entry points that wrapper calls:
  *
@@ -188,7 +188,7 @@ class JniCallConventionClassificationTest {
         )
         assertTrue(
             prototypes.size > 900,
-            "only ${prototypes.size} PyAPI_FUNC prototypes indexed from the bundled CPython headers"
+            "only ${prototypes.size} PyAPI_FUNC prototypes indexed from the downloaded CPython headers"
         )
 
         // Canaries for the comment bug in each direction. Both names appear in bindings.kt, both
@@ -349,6 +349,36 @@ class JniCallConventionClassificationTest {
             }
         }
         assertTrue(wrong.isEmpty(), "calling-convention/prologue mismatches:\n  ${wrong.joinToString("\n  ")}")
+    }
+
+    /**
+     * #606: ART honours `@CriticalNative` only from API 26, and minSdk is 24. Below 26 every native
+     * method gets the ordinary JNI prologue, so `CustomJNI_OnLoad` swaps each `@CriticalNative`
+     * registration for the twin in `preApi26Twins`. A `@CriticalNative` declaration with no twin
+     * is bound to a function that reads `JNIEnv*` as its first argument on an API 24 or 25 device,
+     * which is how `PyUnicode_AsUTF8` crashed the first test on an API 24 emulator.
+     */
+    @Test
+    fun everyCriticalNativeRegistrationHasAJniPrologueTwinBelowApi26() {
+        val twins = nativeMethodTable("JNINativeMethod preApi26Twins[] = {").associateBy { it.jniName }
+        val wrong = registrations.mapNotNull { reg ->
+            val critical = declarations[reg.jniName] == Convention.CRITICAL_NATIVE
+            val twin = twins[reg.jniName]
+            when {
+                critical && twin == null -> "${reg.jniName} is @CriticalNative and has no pre-API-26 twin"
+                !critical && twin != null -> "${reg.jniName} is not @CriticalNative but has a pre-API-26 twin"
+                twin == null -> null
+                twin.descriptor != reg.descriptor ->
+                    "${reg.jniName}: twin descriptor ${twin.descriptor} differs from ${reg.descriptor}"
+                wrappers[twin.symbol]?.parameters?.contains("JNIEnv") != true ->
+                    "${reg.jniName}: twin ${twin.symbol} has no JNIEnv prologue"
+                else -> null
+            }
+        }
+        val stale = twins.keys.filter { name -> registrations.none { it.jniName == name } }
+        assertTrue(twins.isNotEmpty(), "no preApi26Twins table in jni_onload.def")
+        assertTrue(wrong.isEmpty() && stale.isEmpty(),
+            "pre-API-26 twins:\n  ${(wrong + stale.map { "$it is a twin of nothing registered" }).joinToString("\n  ")}")
     }
 
     /**
@@ -574,15 +604,17 @@ class JniCallConventionClassificationTest {
         }
 
         /** The `JNINativeMethod` table: the JNI name, its descriptor, and the C symbol it binds. */
-        val registrations: List<Registration> by lazy {
+        val registrations: List<Registration> by lazy { nativeMethodTable("JNINativeMethod methods[] = {") }
+
+        /** A `JNINativeMethod` table in `jni_onload.def`, found by the line that opens it. */
+        private fun nativeMethodTable(marker: String): List<Registration> {
             // Comment stripping also removes string literals, and the table *is* string literals, so
             // this one is read from the raw text.
-            val marker = "JNINativeMethod methods[] = {"
             val start = jniOnLoadSourceText.indexOf(marker)
-            assertTrue(start >= 0, "no JNINativeMethod table in jni_onload.def")
+            assertTrue(start >= 0, "no table '$marker' in jni_onload.def")
             val end = matchingBracket(jniOnLoadSourceText, jniOnLoadSourceText.indexOf('{', start), '{', '}')
             assertTrue(end > start, "the JNINativeMethod table is not closed")
-            Regex("""\{\s*"([A-Za-z0-9_]+)"\s*,\s*"([^"]*)"\s*,\s*\(void \*\)&([A-Za-z0-9_]+)\s*}""")
+            return Regex("""\{\s*"([A-Za-z0-9_]+)"\s*,\s*"([^"]*)"\s*,\s*\(void \*\)&([A-Za-z0-9_]+)\s*}""")
                 .findAll(jniOnLoadSourceText.substring(start, end))
                 .map { Registration(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
                 .toList()
@@ -624,10 +656,10 @@ class JniCallConventionClassificationTest {
         }
 
         /**
-         * `PyAPI_FUNC` prototypes from the bundled CPython headers -- the evidence base.
+         * `PyAPI_FUNC` prototypes from the downloaded CPython headers -- the evidence base.
          *
-         * That the bundled headers are the version the build ships is asserted by
-         * [VendoredHeaderVersionTest], not assumed here: this tree read 3.13 while `pythonVersion`
+         * That the downloaded headers are the version the build ships is asserted by
+         * [CPythonHeaderVersionTest], not assumed here: this tree read 3.13 while `pythonVersion`
          * was 3.14.7, which would have classified a re-signatured function from the wrong text
          * while this suite went on agreeing with itself. The refresh to 3.14.7 took this map from
          * 1129 prototypes to 1207 and left every classification below unchanged -- none of the six
@@ -635,8 +667,8 @@ class JniCallConventionClassificationTest {
          * the 319 that this file's wrappers call.
          */
         val prototypes: Map<String, Prototype> by lazy {
-            val includeRoot = File(moduleDirectory, "src/nativeInterop/cinterop/include")
-            assertTrue(includeRoot.isDirectory, "no bundled CPython headers at $includeRoot")
+            val includeRoot = CPythonHeaders.includeRoot
+            assertTrue(includeRoot.isDirectory, "no CPython headers at $includeRoot")
             val result = LinkedHashMap<String, Prototype>()
             includeRoot.walkTopDown()
                 // `internal/` is CPython's private API; nothing here binds it, and it duplicates
@@ -678,7 +710,7 @@ class JniCallConventionClassificationTest {
          */
         val callSites: Map<String, Set<String>> by lazy {
             val result = LinkedHashMap<String, MutableSet<String>>()
-            for (sourceSet in listOf("androidMain", "androidInstrumentedTest", "androidUnitTest")) {
+            for (sourceSet in listOf("androidMain", "androidDeviceTest", "androidHostTest")) {
                 val root = File(moduleDirectory, "src/$sourceSet")
                 if (!root.isDirectory) continue
                 root.walkTopDown()

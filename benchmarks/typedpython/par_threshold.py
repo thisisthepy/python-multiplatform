@@ -55,7 +55,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-FLAGS = ["-DTP_PAR_MIN_WORK=0", "-DTP_PAR_MIN_CHUNK=1u"]
+FLAGS = ["-DTP_PAR_MIN_WORK=0", "-DTP_PAR_MIN_CHUNK=1u", "-DTP_PAR_LIST_WRITEBACK=1"]   # #278 (b) default is off
 SIZES = [2 ** k for k in range(4, 23)]
 
 # The shapes N-15 step 1 runs on threads (test_parallel_loops.py): `for i in range(len(xs))` storing `xs[i]` from

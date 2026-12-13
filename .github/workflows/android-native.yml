@@ -21,6 +21,10 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Cache Konan
         uses: actions/cache@v6
         with:
@@ -37,10 +41,16 @@ jobs:
   # the AAR carries (the plugin stages nothing for Android, SPEC T-2; libpython and the stdlib travel
   # inside the AAR). Owner approval for this job and its emulator action: 2026-11-21 ("CI에 추가").
   # The benchmark classes are left out: timings on a shared CI emulator mean nothing (AGENTS.md 8).
+  # #606: API 24 is the minSdk (Gemstone's floor) and the API level the 3.15t build targets
+  # (upstream Platforms/Android/android-env.sh ANDROID_API_LEVEL=24); 34 stays as the current device.
   emulator:
-    name: Android x86_64 emulator on 3.15t (instrumented tests)
+    name: Android x86_64 emulator API ${{ matrix.api-level }} on 3.15t (instrumented tests)
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 24]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -51,6 +61,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
           cache: 'gradle'
+
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
 
       - name: Cache Konan
         uses: actions/cache@v6
@@ -68,19 +82,19 @@ jobs:
 
       - name: Build the test APK before the emulator starts
         # verifyAarStdlib: every staged stdlib file must reach the release AAR (#546).
-        run: ./gradlew :python-multiplatform:assembleDebugAndroidTest :python-multiplatform:verifyAarStdlib --console=plain
+        run: ./gradlew :python-multiplatform:assembleAndroidDeviceTest :python-multiplatform:verifyAarStdlib --console=plain
 
       - name: Instrumented tests on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ matrix.api-level }}
           arch: x86_64
           target: google_apis
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           script: >-
             rm -rf python-multiplatform/build/outputs/androidTest-results &&
-            ./gradlew :python-multiplatform:connectedDebugAndroidTest --console=plain
+            ./gradlew :python-multiplatform:connectedAndroidDeviceTest --console=plain
             -Pandroid.testInstrumentationRunnerArguments.notClass=python.native.ffi.CompositionBenchmark,python.native.ffi.JniOverheadBenchmark,python.native.ffi.UpcallOverheadTest
 
       - name: Count the tests
@@ -99,7 +113,7 @@ jobs:
                   failed += int(s.get("failures", 0)) + int(s.get("errors", 0))
                   skipped += int(s.get("skipped", 0))
                   classes.update(tc.get("classname", "") for tc in s.iter("testcase"))
-          print(f"Android emulator (x86_64, 3.15t): {total} tests, {total - failed - skipped} passed, {failed} failed, {skipped} skipped ({len(files)} files)")
+          print(f"Android emulator (x86_64, API ${{ matrix.api-level }}, 3.15t): {total} tests, {total - failed - skipped} passed, {failed} failed, {skipped} skipped ({len(files)} files)")
           print("AndroidFreeThreadedBuildTest ran" if "python.multiplatform.AndroidFreeThreadedBuildTest" in classes else "AndroidFreeThreadedBuildTest DID NOT RUN")
           PY
           cat "$GITHUB_STEP_SUMMARY"
@@ -109,7 +123,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: android-emulator-reports
+          name: android-emulator-reports-api${{ matrix.api-level }}
           path: |
             python-multiplatform/build/reports/androidTests
             python-multiplatform/build/outputs/androidTest-results

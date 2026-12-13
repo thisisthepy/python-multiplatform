@@ -16,6 +16,7 @@ import org.gradle.workers.WorkerExecutor
 import python.multiplatform.gradle.artifact.ArtifactScanner
 import python.multiplatform.gradle.artifact.isKlibArtifact
 import python.multiplatform.gradle.artifact.scanKlibIsolated
+import python.multiplatform.gradle.artifact.settleNamesAcrossArtifacts
 import javax.inject.Inject
 
 /**
@@ -103,9 +104,9 @@ abstract class PythonStubsTask : DefaultTask() {
         val excludes = excludePackages.get()
         val jars = artifacts.files.filter { it.isFile && it.name.endsWith(".jar") }
         val klibs = artifacts.files.filter { it.isFile && it.name.endsWith(".klib") }
-        val declarations = jars.sortedBy { it.name }.flatMap { jar ->
+        val perArtifact = jars.sortedBy { it.name }.map { jar ->
             ArtifactScanner.scanDeclarations(jar, includes, classpath = jars, excludePackages = excludes)
-        } + klibs.sortedBy { it.name }.flatMap { klib ->
+        } + klibs.sortedBy { it.name }.map { klib ->
             // A Kotlin/Native target resolves klibs where a JVM target resolves jars, and both
             // producers now build the same `DeclarationModel` -- so a stub is not a JVM-only product.
             // `KlibScanner`'s KDoc lists what a klib can and cannot fill; the fields it cannot are
@@ -122,6 +123,15 @@ abstract class PythonStubsTask : DefaultTask() {
                 klibClasspath = klibs + klibTypeClasspath.files.filter { isKlibArtifact(it) },
             ).declarations
         }
+        // `PythonArtifactBindingsTask`'s rule for a name two artefacts both claim, so a stub names a
+        // binding exactly as the table does.
+        val declarations = settleNamesAcrossArtifacts(
+            perArtifact,
+            bindingName = { model -> model.bindingName.takeIf { model.kind == "FUNCTION" } },
+            receiverTypeName = { it.receiver?.qualifiedName },
+            rename = { model, name -> model.copy(bindingName = name) },
+            decline = { model, reason -> model.copy(bindingName = null, declineReason = reason) },
+        ).flatten()
 
         val files = renderKotlinFqnStubs(declarations)
         caseCollidingPaths(files.keys).forEach { group ->

@@ -420,7 +420,22 @@ false sharing on `dirty` and the data; static partition because iterations are u
 (non-uniform bodies, e.g. data-dependent inner trip counts, get dynamic micro-chunk stealing in a later
 version). Partitioning cannot affect the result, only speed, because of §3.2.
 
-### 8.1 Measurement: arm64 Android (#278, 2026-12-04)
+### 8.1 List write-back loops run sequentially (#278, option (b))
+
+(b) chosen by the leader 2026-12-04; agent proposal, not owner-confirmed.
+
+A Flip4 (arm64) measurement (`benchmarks/typedpython/results/2026-12-04-par-threshold-android-arm64.json`)
+showed parallel `list[float]` loops never beating the sequential loop up to 2^22 elements: about
+40 ns per element goes to the copy-in and the `PyFloat` write-back on the calling thread. So a
+parallel loop that stores into a list parameter (and therefore writes back into a Python list) runs
+sequentially: `cgen` decides it at compile time and prefixes the region's gate with
+`TP_PAR_LIST_WRITEBACK && `, which `tp_runtime.h` defines as 0. No thread starts and the
+`__typedpython_parallel__` counters (regions, started, failed, reruns) do not move. Loops that only
+read lists, reductions and loops over local arrays keep the `TP_PAR_MIN_WORK` rule. Sequential is
+always a valid schedule, so results are unchanged. `-DTP_PAR_LIST_WRITEBACK=1` turns the region back
+on; the thread-machinery tests and `par_threshold.py` build with it.
+
+### 8.2 Measurement: arm64 Android (#278, 2026-12-04)
 
 `benchmarks/typedpython/par_threshold.py android-kit` on a Galaxy Z Flip4 (SM-F721N, Snapdragon 8+ Gen 1,
 3.15t from release `cpython-3.15.0t-mobile`, NDK 27.1 clang, API 24, `adb shell` load 0.4 to 1.0, USB power).
@@ -441,8 +456,10 @@ arithmetic; the threaded part is too small a share to pay for the start and join
 Consequence for the constants: there is no measured `TP_PAR_MIN_WORK` on this device for these shapes; the
 current placeholder 65536 would let both kernels run on threads from n = 1873 (compute) and n = 13108
 (stream), which this table shows to be a slowdown up to 1.75x. The thread cap candidate is 2 (more threads
-only lose). The decision on the values (raise `TP_PAR_MIN_WORK`, disable threads for list write-back
-loops, or a per-platform default) is the leader's; this records the data only.
+only lose). What was decided from this table is 8.1: list write-back loops run sequentially. Both kernels of
+this run are such loops, so this table measures no loop that still starts threads: `TP_PAR_MIN_WORK` and
+`TP_PAR_MIN_CHUNK` for reductions, loops over local arrays and loops that only read lists are still not measured
+on any device.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 

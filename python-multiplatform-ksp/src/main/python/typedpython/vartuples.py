@@ -211,6 +211,13 @@ class _Function:
             s.body = self.block(s.body)
             s.orelse = self.block(s.orelse)
             return [s]
+        if isinstance(s, ast.Try):                      # tier S3b: the blocks of a try statement
+            s.body = self.block(s.body)
+            for h in s.handlers:
+                h.body = self.block(h.body)
+            s.orelse = self.block(s.orelse)
+            s.finalbody = self.block(s.finalbody)
+            return [s]
         if isinstance(s, ast.For):
             s.iter = self.operand(s.iter, line) if self.var(s.iter) else self.expr(s.iter, line)
             s.body = self.block(s.body)

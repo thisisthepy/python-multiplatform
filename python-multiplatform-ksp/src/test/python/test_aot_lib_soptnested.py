@@ -132,7 +132,7 @@ def onlib(tmp_path_factory):
 
 def test_the_description_and_the_header_name_the_kind(onlib):
     d, h = onlib.description, onlib.header
-    assert d["abi_version"] == 6 and KIND in library.VOCABULARY
+    assert d["abi_version"] == 7 and KIND in library.VOCABULARY
     types = {f["name"]: ([p["type"] for p in f["params"]], f["returns"]) for f in d["functions"]}
     assert types["present"] == ([KIND], ["i64"])
     assert types["holes"] == (["i64"], [KIND])
