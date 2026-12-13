@@ -327,7 +327,12 @@ class _Checker:
                 if e.func.id in self.class_names:
                     return e.func.id
                 if e.func.id in ("min", "max") and len(e.args) == 1 and e.func.id not in self.shadow:
-                    return self._infer_list_class(e.args[0])            # tier S2c: min(xs, key=k) of a list[C]
+                    a0 = e.args[0]
+                    if isinstance(a0, (ast.GeneratorExp, ast.ListComp)) and len(a0.generators) == 1 \
+                            and isinstance(a0.elt, ast.Name) and isinstance(a0.generators[0].target, ast.Name) \
+                            and a0.elt.id == a0.generators[0].target.id:
+                        return self._infer_list_class(a0.generators[0].iter)    # #443: `min(x for x in xs if c, key=k)`
+                    return self._infer_list_class(a0)                   # tier S2c: min(xs, key=k) of a list[C]
                 return self.func_return_class.get(e.func.id)
             if isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name):
                 recv_cls = self.var_classes.get(e.func.value.id)

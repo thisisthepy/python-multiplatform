@@ -705,6 +705,26 @@ front end, the verifier and the emitter are unchanged.
   CPython 3.15, also when built with ASan and UBSan.
 - *Tests.* `test_aot_round.py`.
 
+**min() and max() of instances, by a key (#443; agent proposal, not owner-confirmed).** `min(xs, key=k)` and
+`max(xs, key=k)` are the loop they mean (typedpython/comprehensions.py): the key of each item as it is read, the
+item kept with its key, replaced by a strictly smaller (larger) key, so the first of equal keys stays. Until
+2026-12-13 the loop started from a placeholder of the items' type (0, 0.0, "", False, a tuple of them), and an
+instance of a program class has none, so `min(items, key=by_price)` was refused.
+
+- *The best item so far is `C | None`*, None until the first item; `if best is None` is the test that was "no item
+  seen yet", and the ValueError of an empty iterable (`min() iterable argument is empty`) is raised on it. The
+  target is bound to it after that test, where it is a `C`.
+- *Where*: the positions the loop already had: the whole value of an assignment (annotated or not) or of a
+  `return`; the iterable a list, a list comprehension or a generator.
+- *Refused, with the reason*: a class with a `__del__`, or one whose fields name such a class. The loop keeps the
+  best item in a hidden name until the function returns; CPython would run the `__del__` where the program's own
+  last name lets go. `default=` with instances, and `min(xs)` with no key (an instance has no order here).
+- *Not built* (as before, for every item type): `min(xs, key=k)` as an operand of a larger expression
+  (`min(xs, key=k).name`, an argument of `print`) when the key is a lambda.
+- *Checked (2026-12-13, macOS arm64).* One program (function and lambda keys of float, int and str, equal keys, a
+  generator, a comprehension, a return, an empty iterable) prints what CPython prints, also with ASan and UBSan.
+- *Tests.* `test_aot_min_max_key_instances.py`.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`

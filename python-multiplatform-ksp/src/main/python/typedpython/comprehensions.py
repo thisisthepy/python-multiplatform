@@ -671,10 +671,43 @@ def _annotation_of(spelled: str, line: int) -> ast.expr:
         raise _Problem(line, f"the comprehension is bound to a `{spelled}`, a type the AOT mode does not spell")
 
 
+_CLASSES: dict[str, bool] = {}      # the program's classes, for the call of `rewrite` that is running (see below)
+
+
+def program_classes(tree: ast.Module) -> dict[str, bool]:
+    """The program's classes: name -> whether an instance has a `__del__` to run or may hold one that has (a field
+    annotation or a base that names such a class, however it is written: `list[R]`, `"R | None"`)."""
+    classes = [c for c in tree.body if isinstance(c, ast.ClassDef)]
+    names = {c.name for c in classes}
+    final = {c.name for c in classes if any(isinstance(s, ast.FunctionDef) and s.name == "__del__" for s in c.body)}
+    mentions: dict[str, set[str]] = {}
+    for c in classes:
+        seen: set[str] = set()
+        for part in [*c.bases, *(s.annotation for s in ast.walk(c) if isinstance(s, ast.AnnAssign))]:
+            for n in ast.walk(part):
+                if isinstance(n, ast.Name):
+                    seen.add(n.id)
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    import re
+                    seen.update(re.findall(r"[A-Za-z_]\w*", n.value))
+        mentions[c.name] = seen & names
+    changed = True
+    while changed:
+        changed = False
+        for name, seen in mentions.items():
+            if name not in final and seen & final:
+                final.add(name)
+                changed = True
+    return {name: name in final for name in names}
+
+
 def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds,
-            types: dict[tuple[int, str], str]) -> Rewrite:
+            types: dict[tuple[int, str], str], classes: dict[str, bool] | None = None) -> Rewrite:
     """Rewrite every site in place (see the module docstring). `types`: (id of the comprehension, variable) -> the
-    type Pyrefly gives the variable at its probe."""
+    type Pyrefly gives the variable at its probe. `classes`: `program_classes` of the module (#443: min() and max()
+    with a key hold an instance of one)."""
+    global _CLASSES
+    _CLASSES = classes or {}
     out = Rewrite({q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()})
     by_function = dict(functions)
     taken = {q: _names(fn) for q, fn in functions}
@@ -977,12 +1010,21 @@ def _reduced_type(call: ast.Call, spelled: str, line: int) -> ast.expr:
             return ast.Name(id=next(iter(parts)), ctx=ast.Load())
         if len(parts) == 1 and _key_of(call) is not None and _zero_tuple(next(iter(parts))) is not None:
             return _annotation_of(next(iter(parts)), line)      # (with a key: a tuple of int, float, str or bool)
+        cls = next(iter(parts)).rsplit(".", 1)[-1] if len(parts) == 1 else ""      # (Pyrefly spells it `module.C`)
+        if cls in _CLASSES and _key_of(call) is not None and not any(k.arg == "default" for k in call.keywords):
+            if _CLASSES[cls]:
+                raise _Problem(line, f"`{ast.unparse(call)}`: a `{cls}` has a `__del__` to run (its own, or of an "
+                                     f"instance it holds), and the loop {name}() means keeps the best item so far in a "
+                                     "hidden name until the function returns, past the place CPython would run it: "
+                                     "write the loop, with the best item in a name of your own")
+            return ast.Name(id=cls, ctx=ast.Load())             # (#443: an instance of a program class, by its key)
         if any(k.arg == "default" for k in call.keywords):
             raise _Problem(line, f"`{ast.unparse(call)}` is a {spelled}: the default= of {name}() has the items' type "
                                  "in an AOT program (int, float, str or bool)")
         if _key_of(call) is not None:
             raise _Problem(line, f"`{ast.unparse(call)}` is a {spelled}: an AOT program compiles {name}() with a key of "
-                                 "int, float, str or bool items, or of tuples of them")
+                                 "int, float, str or bool items, of tuples of them, or of instances of one of the "
+                                 "program's classes")
         raise _Problem(line, f"`{ast.unparse(call)}` is a {spelled}: an AOT program compiles {name}() of int, float, "
                              "str or bool items")
     start = call.args[1] if len(call.args) == 2 else next((k.value for k in call.keywords if k.arg == "start"), None)
@@ -1152,14 +1194,24 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
     elif name in ("min", "max"):
         seen = _fresh("seen", taken, counter, site.qname)
         default = next((k.value for k in call.keywords if k.arg == "default"), None)
-        placeholder = ast.Constant(_ZERO[annotation.id]) if isinstance(annotation, ast.Name) else \
-            _zero_tuple(ast.unparse(annotation))
-        assert placeholder is not None
-        head = [ast.AnnAssign(target=store(seen), annotation=ast.Name(id="bool", ctx=ast.Load()),
-                              value=ast.Constant(False), simple=1),
-                ast.AnnAssign(target=store(acc), annotation=annotation,
-                              value=copy.deepcopy(default) if default is not None else placeholder,
-                              simple=1)]
+        # #443: an instance of a program class has no placeholder to start from, so the best one so far is held as
+        # `C | None`, None until the first item (only with a key, and with no default=: _reduced_type)
+        instance = isinstance(annotation, ast.Name) and annotation.id not in _ZERO
+        unseen: ast.expr = ast.UnaryOp(op=ast.Not(), operand=load(seen))
+        if instance:
+            assert key is not None and default is None
+            unseen = ast.Compare(left=load(acc), ops=[ast.Is()], comparators=[ast.Constant(None)])
+            head = [ast.AnnAssign(target=store(acc), simple=1, value=ast.Constant(None),
+                                  annotation=ast.BinOp(left=annotation, op=ast.BitOr(), right=ast.Constant(None)))]
+        else:
+            placeholder = ast.Constant(_ZERO[annotation.id]) if isinstance(annotation, ast.Name) else \
+                _zero_tuple(ast.unparse(annotation))
+            assert placeholder is not None
+            head = [ast.AnnAssign(target=store(seen), annotation=ast.Name(id="bool", ctx=ast.Load()),
+                                  value=ast.Constant(False), simple=1),
+                    ast.AnnAssign(target=store(acc), annotation=annotation,
+                                  value=copy.deepcopy(default) if default is not None else placeholder,
+                                  simple=1)]
         op = ast.Lt() if name == "min" else ast.Gt()
         if key is None:
             better = ast.Compare(left=item, ops=[op], comparators=[load(acc)])
@@ -1183,14 +1235,13 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
                 item = load(held)
             better = ast.Compare(left=load(kv), ops=[op], comparators=[load(best)])
             keep = [assign(acc, copy.deepcopy(item)), assign(best, load(kv))]
+            mark = [] if instance else [assign(seen, ast.Constant(True))]
             inner = [*first_stmts, assign(kv, _applied(key, held)),
-                     ast.If(test=ast.UnaryOp(op=ast.Not(), operand=load(seen)),
-                            body=[*copy.deepcopy(keep), assign(seen, ast.Constant(True))],
+                     ast.If(test=copy.deepcopy(unseen), body=[*copy.deepcopy(keep), *mark],
                             orelse=[ast.If(test=better, body=keep, orelse=[])])]
         empty = ast.Raise(exc=None, cause=None)
         empty.tp_builtin_raise = ("ValueError", f"{name}() iterable argument is empty")     # type: ignore[attr-defined]
-        tail = [] if default is not None else [ast.If(test=ast.UnaryOp(op=ast.Not(), operand=load(seen)), body=[empty],
-                                                      orelse=[])]
+        tail = [] if default is not None else [ast.If(test=copy.deepcopy(unseen), body=[empty], orelse=[])]
     elif name in ("any", "all"):
         found = name == "any"
         head = [ast.AnnAssign(target=store(acc), annotation=annotation, value=ast.Constant(not found), simple=1)]
