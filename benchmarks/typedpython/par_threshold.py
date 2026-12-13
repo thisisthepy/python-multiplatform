@@ -4,16 +4,22 @@
 was never measured. This script measures them on the Mac mini and on an arm64 Android device, one run each, by the
 coordinating session, alone, at a load below 1 (AGENTS.md rule 8). Stdlib only.
 
-Method. Two `@compiled(parallel=True)` map loops over `list[float]`, one compute-bound (sqrt, sin, cos per element)
-and one bandwidth-bound (`a[i] = a[i] + b[i]`), are built ONCE with `-DTP_PAR_MIN_WORK=0 -DTP_PAR_MIN_CHUNK=1`, so a
-loop runs on the threads whenever there is more than one. The same binary runs in one process per thread count
+Method. Five `@compiled(parallel=True)` loops are built ONCE with `-DTP_PAR_MIN_WORK=0 -DTP_PAR_MIN_CHUNK=1`, so a
+loop runs on the threads whenever there is more than one:
+  * the loops that run on threads by default (THREADED), from which the candidates are taken: `local` (a map loop
+    over a local array, a degree-8 polynomial per element), `rsum` (an int reduction `s += xs[i]`, one add per
+    element, memory-bound) and `rmul` (`s += xs[i] * c`);
+  * two map loops over a `list[float]` parameter, `compute` and `stream`. Since design 8.1 such a loop runs
+    sequentially by default (its copy-in and write-back dominate); they are built here with
+    `-DTP_PAR_LIST_WRITEBACK=1` and kept in the table to check that decision on each device, and they are not part
+    of the candidates. The same binary runs in one process per thread count
 (`TYPEDPYTHON_THREADS` is read once at start): 1 is the sequential baseline, then 2, 4, ... up to the cores. Every
 trip count of a geometric series (2**4 .. 2**22) is timed (calls repeated until a sample takes 20 ms, median of 7
 samples). From the table:
   * crossover n*(kernel, T): the smallest trip count from which every larger one is faster on T threads than on 1;
   * TP_PAR_MIN_WORK candidate = n* x the loop's weight (ParInfo.weight, the unit the gate in cgen uses), at the
-    default thread count; the larger of the two kernels is the conservative choice;
-  * TP_PAR_MIN_CHUNK candidate = n* / T of the compute kernel (the fewest iterations worth a thread);
+    default thread count; the largest over the THREADED kernels is the conservative choice;
+  * TP_PAR_MIN_CHUNK candidate = n* / T of the `local` kernel (the fewest iterations worth a thread);
   * thread cap: the smallest T after which one more step of threads gains less than 5 % at the largest n;
   * start/join cost: (time on T threads - time on 1 thread) at the smallest trip count.
 The script prints these; recording them in tp_runtime.h and the design is a PR, and the choice is the leader's.
@@ -73,7 +79,34 @@ def compute(xs: list[float], a: float) -> None:
 def stream(xs: list[float], a: float) -> None:
     for i in range(len(xs)):
         xs[i] = xs[i] + a
+
+
+@compiled(parallel=True)
+def local(n: int, a: float) -> float:
+    t = [0.25] * n
+    for i in range(len(t)):
+        t[i] = ((((((((t[i] * a + 0.5) * t[i] - 0.25) * t[i] + 0.125) * t[i] - 0.0625) * t[i] + 0.03125)
+                   * t[i] - 0.015625) * t[i] + 0.0078125) * t[i] - 0.00390625) + float(i) * a
+    return t[n - 1]
+
+
+@compiled(parallel=True)
+def rsum(xs: list[int]) -> int:
+    s: int = 0
+    for i in range(len(xs)):
+        s += xs[i]
+    return s
+
+
+@compiled(parallel=True)
+def rmul(xs: list[int], c: int) -> int:
+    s: int = 0
+    for i in range(len(xs)):
+        s += xs[i] * c
+    return s
 """
+KERNEL_NAMES = ("compute", "stream", "local", "rsum", "rmul")
+THREADED = ("local", "rsum", "rmul")        # run on threads by default (design 8.1): the candidates come from these
 
 # Runs in the build interpreter (the typedpython checkout on its path): the C of the kernels, the weight of each
 # parallel loop, and (host only) the built extension.
@@ -82,6 +115,7 @@ import json, sys
 from pathlib import Path
 from typedpython import cbuild, cgen, frontend, ir, verify
 src, out, flags, build = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4] == "1"
+names = json.loads(sys.argv[5])
 proved, _ = verify.verify(frontend.lower(src))
 weights = {}
 for f in proved.functions:
@@ -93,7 +127,7 @@ for f in proved.functions:
         for v in vars(s).values():
             if isinstance(v, tuple):
                 stack.extend(x for x in v if isinstance(x, ir.Stmt))
-missing = sorted({"compute", "stream"} - set(weights))
+missing = sorted(set(names) - set(weights))
 if missing:
     raise SystemExit(f"not compiled as parallel loops: {missing} (skipped: {proved.skipped})")
 c = cgen.generate(proved, src, src.name)
@@ -121,6 +155,11 @@ want = [((((((((v * 0.5 + 0.5) * v - 0.25) * v + 0.125) * v - 0.0625) * v + 0.03
          + 0.0078125) * v - 0.00390625) for v in x]
 m.compute(x, 0.5)
 assert x == want, "the compiled loop differs from the interpreter"
+ints = [(i * 7919) % 1009 - 500 for i in range(1000)]
+assert m.rsum(ints) == sum(ints) and m.rmul(ints, 3) == 3 * sum(ints), "a compiled reduction differs"
+v = 0.25
+assert m.local(5, 0.5) == ((((((((v * 0.5 + 0.5) * v - 0.25) * v + 0.125) * v - 0.0625) * v + 0.03125) * v - 0.015625) * v
+                           + 0.0078125) * v - 0.00390625) + 4.0 * 0.5, "the compiled local-array loop differs"
 
 
 def sample(fn, args):
@@ -139,7 +178,9 @@ with open(out, "w") as f:
     for n in sizes:
         x = [(i % 97) * 0.01 for i in range(n)]
         a = [0.5] * n
-        for kernel, fn, args in (("compute", m.compute, (x, 0.5)), ("stream", m.stream, (a, 1e-9))):
+        ints = [(i * 7919) % 1009 - 500 for i in range(n)]
+        for kernel, fn, args in (("compute", m.compute, (x, 0.5)), ("stream", m.stream, (a, 1e-9)),
+                                 ("local", m.local, (n, 0.5)), ("rsum", m.rsum, (ints,)), ("rmul", m.rmul, (ints, 3))):
             fn(*args)
             secs = statistics.median(sample(fn, args) for _ in range(7))
             load = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
@@ -168,7 +209,8 @@ def _build(args, out: Path, build: bool) -> dict:
     src = out / "par_kernels.py"
     src.write_text(KERNELS.lstrip())
     env = dict(os.environ, PYTHONPATH=str(Path(args.typedpython).resolve()))
-    r = subprocess.run([args.python, "-c", BUILD, str(src), str(out), json.dumps(FLAGS), "1" if build else "0"],
+    r = subprocess.run([args.python, "-c", BUILD, str(src), str(out), json.dumps(FLAGS), "1" if build else "0",
+                        json.dumps(KERNEL_NAMES)],
                        capture_output=True, text=True, env=env)
     if r.returncode != 0:
         raise SystemExit(f"build failed:\n{r.stdout}{r.stderr}")
@@ -223,11 +265,17 @@ def analyze(rows: list[dict], weights: dict[str, int]) -> dict:
         result["kernels"][k] = {"weight": weights.get(k, 1), "by_threads": per_t,
                                 "thread_cap": cap if cap is not None else (ts[-1] if ts else None)}
     default_t = max((t for t in counts if t <= 8), default=1)
-    works = [result["kernels"][k]["by_threads"].get(default_t, {}).get("min_work") for k in kernels]
+    # the candidates come from the loops that run on threads by default; a table of the two list write-back kernels
+    # alone (a run made before the others existed) keeps its own numbers
+    chosen = [k for k in kernels if k in THREADED] or kernels
+    works = [result["kernels"][k]["by_threads"].get(default_t, {}).get("min_work") for k in chosen]
+    no_crossover = [k for k, w in zip(chosen, works) if w is None]
     works = [w for w in works if w is not None]
-    comp = result["kernels"].get("compute", {}).get("by_threads", {}).get(default_t, {})
+    comp = result["kernels"].get("local" if "local" in kernels else "compute", {}).get("by_threads", {}).get(default_t, {})
     result["candidates"] = {
         "threads": default_t,
+        "from_kernels": chosen,
+        "no_crossover": no_crossover,       # faster on one thread at every size: no threshold makes threads pay there
         "TP_PAR_MIN_WORK": max(works) if works else None,
         "TP_PAR_MIN_CHUNK": (comp["crossover_n"] // default_t) if comp.get("crossover_n") else None,
         "thread_cap": [result["kernels"][k]["thread_cap"] for k in kernels],
