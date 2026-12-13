@@ -671,6 +671,10 @@ jobs:
           set-java-home: 'false'
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Kotlin/Native executable
         run: ./gradlew :sample:linkDebugExecutableMacosArm64 --console=plain
 
@@ -682,7 +686,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: thisisthepy/compose-multiplatform-core-extended
-          ref: v1.11.1-ext.4
+          ref: v1.13.0-rc01-ext.2
           path: core-extended
           sparse-checkout: |
             extended/window
@@ -693,7 +697,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/skiko-static-nojawt
-          key: skiko-static-nojawt-macos-arm64-v1.11.1-ext.4
+          key: skiko-static-nojawt-macos-arm64-v1.13.0-rc01-ext.2
 
       - name: Build skiko static archive (no JAWT)
         if: steps.skiko-cache.outputs.cache-hit != 'true'
