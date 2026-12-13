@@ -148,6 +148,15 @@ static inline int64_t tpa_int_small_value(tpa_int a)
 
 static inline int tpa_int__in_small_range(int64_t v) { return v >= TPA_INT_SMALL_MIN && v <= TPA_INT_SMALL_MAX; }
 
+/* Narrow versions (#443, design typedpython-aot.md 5.1 (2)): the test a call makes before it enters the version of a
+ * function compiled for int arguments inside [-2**30, 2**30] (verify.py NARROW_BOUND). */
+#define TPA_NARROW_BOUND ((int64_t)1073741824)
+static inline int tpa_i64_is_narrow(int64_t v) { return v >= -TPA_NARROW_BOUND && v <= TPA_NARROW_BOUND; }
+static inline int tpa_int_is_narrow(tpa_int a)
+{
+    return tpa_int_is_small(a) && tpa_i64_is_narrow(tpa_int_small_value(a));
+}
+
 static inline tpa_big *tpa_int__big(tpa_int a) { return (tpa_big *)(uintptr_t)a; }
 static inline tpa_int tpa_int__word(tpa_big *b) { return (tpa_int)(uintptr_t)b; }
 

@@ -202,7 +202,9 @@ class ListGroup:
 class Representation:
     """The result of `infer`: the representation of every int of every function."""
 
-    def __init__(self, module: ir.Module, strict: bool = False, closed: bool = False) -> None:
+    def __init__(self, module: ir.Module, strict: bool = False, closed: bool = False,
+                 seeds: dict[tuple[str, str], tuple] | None = None) -> None:
+        self.seeds = seeds
         self.module = module
         self.strict = strict
         # the module is a whole program (an executable, not a library): the sound re-proof may then read the interval
@@ -652,7 +654,7 @@ class Representation:
         while True:
             # the re-proof under the representation as it stands, then raise what it no longer proves; again until
             # a re-proof raises nothing (a representation only goes up, so this ends)
-            self.proofs = verify.sound_proofs(self.module, self, closed=self.closed)
+            self.proofs = verify.sound_proofs(self.module, self, closed=self.closed, seeds=self.seeds)
             raised = False
             changed = True
             while changed:
@@ -763,9 +765,10 @@ class Representation:
         return changed
 
 
-def infer(module: ir.Module, *, strict: bool = False, closed: bool = False) -> Representation:
+def infer(module: ir.Module, *, strict: bool = False, closed: bool = False,
+          seeds: dict[tuple[str, str], tuple] | None = None) -> Representation:
     """The representations of every int of `module`. (The int parameters of a library export also arrive from
     outside as int64, which is RAW, so they raise nothing: only the call sites inside the module do.) `closed`: the
     module is an executable's whole program, never a library's functions (an export is entered from outside); every
     caller that infers for one build passes the same value, so they all see one representation."""
-    return Representation(module, strict, closed)
+    return Representation(module, strict, closed, seeds)

@@ -58,6 +58,7 @@ from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
 from typedpython.aot import delplan
+from typedpython.aot import narrow as narrow_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -255,12 +256,21 @@ class _Gen:
     def __init__(self, module: ir.Module, program: Program, strict: bool = False,
                  alloc_plan: AllocPlan | None = None) -> None:
         self.list_elem_classes: set[str] = set()      # tier S2a: element classes of the lists of instances made
-        self.module = module
         self.program = program
         self.strict = strict
-        self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
+        # Narrow versions (aot/narrow.py): an executable without threads, not in strict mode (nothing is TAGGED there),
+        # and not where the caller planned the allocations of the module as it was
+        self.versions: dict[str, str] = {}
+        if program.main is not None and not strict and alloc_plan is None and not getattr(program, "threads", None):
+            module, self.reps, self.versions = narrow_mod.expand(module)
+        else:
+            self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
+        self.module = module
         self.fns = {f.name: f for f in module.functions}
-        self.bodies = program.bodies()
+        self.bodies = dict(program.bodies())
+        for name, version in self.versions.items():
+            if name in self.bodies:
+                self.bodies[version] = self.bodies[name]
         self.findings: list[Finding] = []
         self.chunks: list[str] = []
         self.argv_int = False           # some function reads `int(sys.argv[i])`: the entry point must keep the arguments whole
@@ -3847,7 +3857,10 @@ class _Fn:
             self.emit(f"tpa_int_list_init({t}, {i}, {v});" if kind == "int" else f"{t}->d[{i}] = {v};")
         return t
 
-    def call_args(self, callee: ir.Function, e: ir.Call) -> list[str] | None:
+    def call_args(self, callee: ir.Function, e: ir.Call, narrow: bool = False) -> list[str] | None:
+        """The C arguments of the call `e` of `callee`. `narrow`: `callee` is a narrow version entered without a test
+        (the re-proof proves every int argument inside the narrow bound), so a TAGGED argument is a small int and is
+        passed as its value."""
         if len(callee.params) != len(e.args):
             self.bad("aot/type", e.function, f"the arguments of `{e.function}` do not match its parameters")
             return None
@@ -3880,6 +3893,8 @@ class _Fn:
                 self.bad("aot/type", e.function, f"the arguments of `{e.function}` do not match its parameter types")
             elif self.g.tagged_param(callee, p):
                 out.append(self.tagged(a))                 # a RAW value is converted; the callee borrows the argument
+            elif narrow and a.type is Type.I64 and self.rep(a) == TAGGED:
+                out.append(f"tpa_int_small_value({self.ev(a)})")
             else:
                 out.append(self.ev(a))
                 if a.type is Type.I64 and self.rep(a) == TAGGED:
@@ -3894,6 +3909,9 @@ class _Fn:
         callee = self.g.fns.get(e.function)
         if callee is None or e.redo:
             return self.bad("aot/call", e.function, f"the call of `{e.function}` has no AOT form")
+        version = self.narrow_version(callee)
+        if version is not None:
+            return self.narrow_call(callee, version, e)
         args = self.call_args(callee, e)
         if args is None:
             return "0"
@@ -3943,6 +3961,76 @@ class _Fn:
             return t
         return self.bad("aot/call", e.function, f"`{e.function}` returns a tuple, which only `a, b = {e.function}(...)` "
                         "can use")
+
+    def narrow_version(self, callee: ir.Function) -> ir.Function | None:
+        """The narrow version of `callee` (aot/narrow.py) a call can enter: its list parameters are of the kinds the
+        callee's are, and it owns the parameters the callee owns."""
+        version = self.g.fns.get(self.g.versions.get(callee.name, ""))
+        if version is None or len(version.params) != len(callee.params):
+            return None
+        for p, q in zip(callee.params, version.params):
+            if isinstance(p, ir.ArrayParam) and self.g.array_kind(callee.name, p.name, p.type) \
+                    != self.g.array_kind(version.name, q.name, q.type):
+                return None
+            if self.g.del_owned_param(callee, p) != self.g.del_owned_param(version, q):
+                return None
+        return version
+
+    def narrow_call(self, callee: ir.Function, version: ir.Function, e: ir.Call) -> str:
+        """A call of a function that has a narrow version. Proved inside the bound: the narrow version's call. Else
+        the int arguments are tested: all inside, the narrow version with their values; otherwise the function as it
+        was. The result has the representation the caller expects, the function's own."""
+        wide_tagged = callee.returns is Type.I64 and self.g.reps.returns(callee.name) == TAGGED
+        narrow_tagged = version.returns is Type.I64 and self.g.reps.returns(version.name) == TAGGED
+        t = "0"
+        outs: list[tuple[bool, str]] = []
+        if callee.returns is not Type.NONE:
+            if wide_tagged:
+                t = self.tslot()
+                self.emit(f"tpa_int_clear(&{t});")
+            else:
+                t = self.tmp(CTYPE[callee.returns])
+            outs = [(wide_tagged, t)]
+        self.narrow_enter(callee, version, e, outs, [narrow_tagged])
+        return t
+
+    def narrow_enter(self, callee: ir.Function, version: ir.Function, e: ir.Call, outs: list[tuple[bool, str]],
+                     thin_tagged: list[bool]) -> bool:
+        """The call itself. `outs`: where the function writes each result and whether that result is TAGGED (the slots
+        are emptied by the caller); `thin_tagged`: whether the narrow version's result is. A result the narrow version
+        returns as an int64 where the function returns a TAGGED one is converted."""
+        proved = self.g.reps.proofs.get(id(e), False)
+        args = self.call_args(version if proved else callee, e, narrow=proved)
+        if args is None:
+            return False
+        ints = [i for i, p in enumerate(callee.params) if isinstance(p, ir.Param) and p.type is Type.I64]
+        if proved:
+            tests, values = [], args
+        else:
+            values = list(args)
+            tests = []
+            for i in ints:
+                if self.g.tagged_param(callee, callee.params[i]):
+                    tests.append(f"tpa_int_is_narrow({args[i]})")
+                    values[i] = f"tpa_int_small_value({args[i]})"
+                else:
+                    tests.append(f"tpa_i64_is_narrow({args[i]})")
+        wide, thin = f"tpf_{mangle(callee.name)}", f"tpf_{mangle(version.name)}"
+        out = ["&" + t for _, t in outs]
+        thin_out = list(out)
+        after = ""
+        for i, ((is_tagged, t), thin_is) in enumerate(zip(outs, thin_tagged)):
+            if is_tagged and not thin_is:
+                v = self.tmp("int64_t")
+                thin_out[i] = "&" + v
+                after += f" if (tpa_int_from_i64({v}, &{t})) {self.fail()}"
+        enter = f"if ({thin}({', '.join(values + thin_out)})) {self.fail()}{after}"
+        if proved:
+            self.emit(enter)
+        else:
+            self.emit(f"if ({' && '.join(tests)}) {{ {enter} }} "
+                      f"else {{ if ({wide}({', '.join(args + out)})) {self.fail()} }}")
+        return True
 
     def ev_ArgvInt(self, e: ir.ArgvInt) -> str:
         """`int(sys.argv[i])`: the value is any int CPython parses, so it is TAGGED. Strict mode: not proved to stay
@@ -5832,7 +5920,10 @@ class _Fn:
             self.bad("aot/call", call.function, f"the call of `{call.function}` has no AOT form")
             return
         kinds = self.g.tuple_kinds(callee)
-        args = self.call_args(callee, call)
+        version = self.narrow_version(callee)           # aot/narrow.py: a tuple of scalars only
+        if version is not None and (kinds is None or len(kinds) != len(s.targets) or any(k not in CTYPE for k in kinds)):
+            version = None
+        args = self.call_args(callee, call) if version is None else []
         if kinds is None or args is None or len(kinds) != len(s.targets):
             self.bad("aot/type", call.function, f"`{call.function}` does not return a tuple of {len(s.targets)} scalars")
             return
@@ -5857,7 +5948,12 @@ class _Fn:
         for is_tagged, t in outs:
             if is_tagged:
                 self.emit(f"tpa_int_clear(&{t});")
-        self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
+        if version is not None:
+            thin = [k is Type.I64 and self.g.reps.element(version.name, i) == TAGGED for i, k in enumerate(kinds)]
+            if not self.narrow_enter(callee, version, call, outs, thin):
+                return
+        else:
+            self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
         for i, (target, k, (is_tagged, t)) in enumerate(zip(s.targets, kinds, outs)):
             if self.types.get(target) is not k:
                 self.bad("aot/type", target, f"`{target}` is not a {k.value}, which `{call.function}` returns there")

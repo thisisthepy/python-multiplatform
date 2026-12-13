@@ -1796,6 +1796,7 @@ class _Checker:
         if not isinstance(e.args, tuple) or len(e.args) != len(callee.params):
             return
         bottom = self.bottom
+        narrow = True
         for p, a in zip(callee.params, e.args):
             if type(p) is not Param or p.type is not Type.I64:
                 continue
@@ -1807,7 +1808,10 @@ class _Checker:
                     iv = _WIDE
             key = (e.function, p.name)
             self.call_ivs[key] = _join_interval(self.call_ivs.get(key), iv)
+            narrow = narrow and -NARROW_BOUND <= iv[0] and iv[1] <= NARROW_BOUND
         self.bottom = bottom
+        if self.sound_wider:
+            self.sound_record(e, narrow)        # every int argument is proved inside the narrow bound (NARROW_BOUND)
 
     def e_CallObject(self, e: CallObject, state: _State) -> ir.Expr:
         callee = self.obj_operand(e.callee, state, "callee of CallObject")
@@ -3164,7 +3168,29 @@ class _Checker:
             self.stored.add(s.array)
             self.effects.append(f"stores into '{s.array}'")
         self.sound_record(s, proven)
+        self.index_fact(s.index)
         return dataclasses.replace(s, index=idx, value=value, proven=proven), state
+
+    def index_fact(self, index: object) -> None:
+        """The sound re-proof (AOT mode): the store `a[index] = v` has completed, so `index` was inside
+        [-len(a), len(a) - 1], and a length is at most `_LEN_MAX`. Where `index` is a local, or a local plus or minus a
+        constant, that bounds the local until it is assigned again (a guard fact, as a comparison gives one): `r - 1`
+        after `count[r - 1] = r` cannot leave 64 bits, whatever `r` was. It says nothing about the list afterwards."""
+        if self.sound is None:
+            return
+        name, off = None, 0
+        if type(index) is Local and index.type is Type.I64:
+            name = index.name
+        elif type(index) is BinOp and index.op in (BinOpKind.ADD, BinOpKind.SUB) and type(index.left) is Local \
+                and index.left.type is Type.I64 and type(index.right) is Const and type(index.right.value) is int \
+                and abs(index.right.value) <= 2 ** 32:
+            name = index.left.name
+            off = index.right.value if index.op is BinOpKind.ADD else -index.right.value
+        if name is not None:
+            # a new dict: the one in `self.refine` may be the saved state of an enclosing statement (a `try` hands it to
+            # its handlers, where this store may not have completed)
+            self.refine = dict(self.refine)
+            _narrow(self.refine, name, (-_LEN_MAX - off, _LEN_MAX - 1 - off))
 
     # --- AOT mode, tier S2a: lists that change length (ir.ListAppend ...) ---
 
@@ -4781,6 +4807,11 @@ def _prove(g: Function, sigs: dict[str, Function], classes: dict[str, ClassDecl]
 
 
 _PARAM_ROUNDS = 6     # passes of `sound_proofs` that narrow the parameter intervals
+# Narrow versions (#443, design typedpython-aot.md 5.1 (2); `aot/narrow.py`): the int parameters of the second version
+# of a function lie inside [-NARROW_BOUND, NARROW_BOUND]; a call enters it only after testing its arguments, or where
+# the re-proof proves them inside (`sound_proofs` records that for the `Call` node). runtime/tp_aot_int.h has the
+# same number.
+NARROW_BOUND = 2 ** 30
 
 
 def _ir_nodes(node):
@@ -4827,7 +4858,8 @@ class _WithParamIntervals:
         return self.intervals.get((fn, name))
 
 
-def sound_proofs(module: Module, oracle, closed: bool = False) -> dict[int, bool]:
+def sound_proofs(module: Module, oracle, closed: bool = False,
+                 seeds: dict[tuple[str, str], tuple] | None = None) -> dict[int, bool]:
     """The sound re-proof of the AOT mode (module docstring, #462): `module` is the output of `verify(m, aot=True)`;
     `oracle.raw_name(function, name)` / `oracle.raw_return(function)` say which I64 names and returns hold an
     int64, `oracle.raw_element(function, list)` whether the elements of a list do (`aot/rep.py`). Returns, for every `proven` int operation and every Index / StoreIndex of the module's
@@ -4874,11 +4906,23 @@ def sound_proofs(module: Module, oracle, closed: bool = False) -> dict[int, bool
                 bound |= _names_bound(s)
             stable[g.name] = {p.name for p in g.params
                               if type(p) is Param and p.type is Type.I64 and p.name not in bound}
-    intervals: dict[tuple[str, str], tuple] = {}
+    # `seeds` (narrow versions, `aot/narrow.py`): intervals that hold of a parameter by construction, because every
+    # entry of that function tests them or is proved inside them. They hold in every pass. A seeded parameter the
+    # body may rebind is left out, as above.
+    fixed: dict[tuple[str, str], tuple] = {}
+    for g in module.functions:
+        mine = [p for p in g.params if type(p) is Param and p.type is Type.I64 and (g.name, p.name) in (seeds or {})]
+        if mine:
+            bound = set()
+            for s in g.body:
+                bound |= _names_bound(s)
+            fixed.update({(g.name, p.name): seeds[(g.name, p.name)] for p in mine if p.name not in bound})
+    intervals: dict[tuple[str, str], tuple] = dict(fixed)
     out, passed, seen = one_pass(_WithParamIntervals(oracle, intervals))
     for _ in range(_PARAM_ROUNDS):
         found = {(fn, p): passed[(fn, p)] for fn, names in stable.items() if calls[fn] <= seen
                  for p in names if (fn, p) in passed and passed[(fn, p)] != _WIDE}
+        found.update(fixed)
         if found == intervals:
             break
         intervals = found
