@@ -71,6 +71,22 @@
 #define TPA_UNUSED
 #endif
 
+/* TPA_COLD: a slow path (an operand outside the small-int range, a raise). It is kept out of line, so the fast
+ * path that calls it stays small enough to be inlined. TPA_INLINE: such a fast path, a few instructions that end
+ * in a test; it is inlined at every call. Without the two, Clang and GCC at -O2 inlined the big-integer code into
+ * `tpa_int_add` and its like and then called those from the loops: spectral-norm (benchmarks/typedpython, n = 2000,
+ * macOS arm64, Apple clang 21) took 4.0 s, and 1.35 s with them (#443). */
+#if defined(__GNUC__) || defined(__clang__)
+#define TPA_COLD static __attribute__((noinline, cold, unused))
+#define TPA_INLINE static inline __attribute__((always_inline, unused))
+#elif defined(_MSC_VER)
+#define TPA_COLD static __declspec(noinline)
+#define TPA_INLINE static __forceinline
+#else
+#define TPA_COLD static
+#define TPA_INLINE static inline
+#endif
+
 /* tp_runtime.h line 110: thread-local storage */
 #if defined(_MSC_VER)
 #define TPA_THREAD_LOCAL __declspec(thread)
@@ -484,7 +500,7 @@ static inline void tpa_exc_set_obj(void *o)
 }
 
 /* Records the exception and returns -1, so `return tpa_raise(...)` and `if (...) return -1;` read alike. */
-static inline int tpa_raise(int kind, const char *msg)
+TPA_COLD int tpa_raise(int kind, const char *msg)
 {
     size_t n = strlen(msg);
     if (n >= sizeof tpa_exc.msg) {
@@ -660,7 +676,7 @@ static inline int tpa_truediv_small_i64(int64_t a, int64_t b, double *out)
  * ------------------------------------------------------------------------------------------ */
 
 /* tp_runtime.h lines 413 to 421, tp_truediv_f64 */
-static inline int tpa_truediv_f64(double a, double b, double *out)
+TPA_INLINE int tpa_truediv_f64(double a, double b, double *out)
 {
     if (b == 0.0) {
         return tpa_raise(TPA_ZeroDivisionError, TPA_MSG_DIVISION_ZERO);
@@ -1600,7 +1616,7 @@ static inline int tpa_tuple_slot(int64_t len, int64_t i, int64_t *slot)
 
 /* tp_runtime.h lines 1093 to 1108, tp__array_slot: a negative index counts from the end; out of range
  * raises IndexError with CPython's text, which differs for a store (line 1107). */
-static inline int tpa_slot(int64_t len, int64_t i, int store, int64_t *slot)
+TPA_INLINE int tpa_slot(int64_t len, int64_t i, int store, int64_t *slot)
 {
     if (i < 0) {
         if (i < -len) {
