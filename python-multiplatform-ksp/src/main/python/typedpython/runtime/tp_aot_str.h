@@ -572,6 +572,25 @@ static TPA_UNUSED int tpa_str_repr(tpa_str *s, tpa_str **out)
     return 0;
 }
 
+/* The built-in round(x, n) of a float, n >= 0 (#443): CPython's double_round (Objects/floatobject.c) writes x with
+ * n digits after the point, correctly rounded from its exact value (ties to even on that exact value), and reads
+ * the text back: the same two steps here (tpa_format_f64_fixed, then strtod, correctly rounded in the C locale).
+ * A NaN, an infinity and a zero are returned as they are. Never fails for n >= 0. Here and not in tp_aot.h, which
+ * reads no float with the C library (#450); `float("...")` below reads one the same way. */
+static TPA_UNUSED int tpa_math__tp_round_n(double x, double digits, double *out)
+{
+    char buf[400];
+    int n;
+    if (!isfinite(x) || x == 0.0) {
+        *out = x;
+        return 0;
+    }
+    n = tpa_format_f64_fixed(x, (int)digits, buf);
+    buf[n] = '\0';
+    *out = strtod(buf, NULL);
+    return 0;
+}
+
 /* format(v, '.<prec>f') of a float (an f-string field `{v:.Nf}`), as tp_aot.h's print of it. */
 static TPA_UNUSED int tpa_str_format_f64_fixed(double v, int prec, tpa_str **out)
 {
