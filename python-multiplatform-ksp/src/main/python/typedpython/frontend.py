@@ -170,7 +170,20 @@ DICT_METHOD_NAMES = frozenset({"get", "pop", "popitem", "setdefault", "copy", "k
                                "clear"})
 
 
-def _dict_kinds(kind: str) -> "ir.DictKinds | None":
+# #443: the names of the program's classes whose instances a dict may hold as values (`dict[K, C]`), set by `_classes`
+# for an AOT program (as aotthreads.SPELLED is): `_dict_kinds` reads an annotation's text, which does not say what is
+# a class.
+_DICT_CLASSES: set[str] = set()
+
+
+def _dict_value_class(val: str) -> "ir.Inst | None":
+    name = val.strip().strip("'\"")
+    if "." in name and name.rsplit(".", 1)[1] in _DICT_CLASSES:
+        name = name.rsplit(".", 1)[1]              # (Pyrefly spells an inferred class with its module)
+    return ir.Inst(name) if name in _DICT_CLASSES else None
+
+
+def _dict_kinds(kind: str, top: bool = True) -> "ir.DictKinds | None":
     """AOT mode, tier S2b: the key and value types of a `dict[K, V]` annotation or inferred type (K int, str or bool;
     V int, float, bool, str or `str | None`), else None."""
     k = _aot_kind(kind).strip()
@@ -190,7 +203,8 @@ def _dict_kinds(kind: str) -> "ir.DictKinds | None":
         return None
     kt = _DICT_KEY_KIND.get(key) or _tuple_key_kinds(key)
     vt = _DICT_VALUE_KIND.get(val) or (Type.STR_OPT if val.replace(" ", "") in _OPT_STR_SPELLINGS else None) \
-        or _dict_kinds(val)                                             # (a dict as a value)
+        or _dict_kinds(val, top=False) \
+        or (_dict_value_class(val) if top else None)                    # (a dict as a value; #443: an instance)
     return (kt, vt) if kt is not None and vt is not None else None
 
 
@@ -273,7 +287,8 @@ def _dict_list_kinds(kind: str) -> "ir.DictKinds | None":
     (#443 T1d: also of a `list[set[T]]`, a list of sets, whose kinds are a set's, `ir.is_set`)."""
     k = _aot_kind(kind).strip()
     m = re.fullmatch(r"(?:typing\.)?(?:list|List)\[(.+)\]", k)
-    return _dict_or_set_kinds(m.group(1)) if m is not None else None
+    kinds = _dict_or_set_kinds(m.group(1)) if m is not None else None
+    return None if kinds is not None and isinstance(kinds[1], ir.Inst) else kinds    # (#443: not as a list's items yet)
 
 
 def _dict_name(kinds: "ir.DictKinds") -> str:
@@ -289,7 +304,7 @@ def _kname(k: "Type | tuple[Type, ...]") -> str:
 
 def _vname(v: "Type | ir.DictKinds") -> str:
     """The name of the value type `v` of a dict (a dict's own kinds for a dict held as a value)."""
-    return _dict_name(v) if isinstance(v, tuple) else TYPE_NAME[v]
+    return _dict_name(v) if isinstance(v, tuple) else v.cls if isinstance(v, ir.Inst) else TYPE_NAME[v]
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # AOT mode: the `tpa_str_list` types (S1b, S2a, #443)
 # AOT mode, tier S2a: the list methods called as statements (they return None)
 LIST_STMT_METHODS = frozenset({"append", "insert", "extend", "clear", "reverse", "remove"})
@@ -1158,6 +1173,11 @@ def _classes(
         if isinstance(node, ast.ClassDef)
         and (aot or any(isinstance(d, ast.Name) and d.id == "compiled" for d in node.decorator_list))
     }
+    _DICT_CLASSES.clear()
+    if aot:
+        # (a class with a base is an exception class, a `_tp` class one the emitter writes natively: neither is a value)
+        _DICT_CLASSES.update(node.name for node in tree.body if isinstance(node, ast.ClassDef) and not node.bases
+                             and not node.name.startswith("_tp"))
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -1931,6 +1951,7 @@ class _Lowerer:
         self.types: dict[str, Type] = {}
         self.list_cls: dict[str, str] = {}      # AOT mode, tier S2a: the element class of an OBJ_LIST local
         self.loop_cls: dict[str, str] = {}      # ... and of the variable of a loop over one
+        self.temp_cls: dict[str, str] = {}      # #443: ... and of a hidden temporary that holds an instance
         self.dict_locals: dict[str, ir.DictKinds] = {}     # AOT mode, tier S2b: the kinds of every DICT local
         self.view_locals: dict[str, str] = {p.name: p.view for p in sig.params   # ... and the view ("keys", ...)
                                             if isinstance(p, ir.Param) and p.view}  # of a DICT local that is one
@@ -2249,6 +2270,8 @@ class _Lowerer:
             self.dict_locals[name] = self.kinds_of(value, self.current)      # tier S2b
         elif value.type is Type.DICT_LIST:
             self.dict_locals[name] = self.list_kinds_of(value, self.current)
+        elif value.type is Type.OBJ and self.info.aot and (cls := self.cls_of_expr(value)) is not None:
+            self.temp_cls[name] = cls           # #443: `xs[i] = C(...)`, `d[k] = C(...)`: the temporary is a C
         self.pre.append(ir.Assign(name, value))
         return ir.Local(value.type, name)
 
@@ -2864,7 +2887,7 @@ class _Lowerer:
             kt, vt = self.kinds_of(value, node.value)
             self.not_set((kt, vt), node, "a set is not subscriptable (TypeError in CPython)")
             return ir.DictGet(ir.dict_vtype(vt), value, self.dict_key(self.key_value(node.slice, kt), kt, node.slice,
-                                                                      insert=False))
+                                                                      insert=False), cls=ir.dict_vcls((kt, vt)))
         if value.type is Type.DICT_LIST:                      # tier S2b: a dict of a list of dicts
             if isinstance(node.slice, ast.Slice):
                 raise Skip(line, f"the slice `{_src(node)}` of a list of dicts is not in the AOT mode yet")
@@ -3471,6 +3494,15 @@ class _Lowerer:
         exact kinds, dicts are invariant)."""
         if isinstance(vt, tuple):
             return self.dict_coerce(e, vt, node, "a value of this dict")
+        if isinstance(vt, ir.Inst):                 # #443: an instance of the dict's class, as an item of a list[C] is
+            if e.type is not Type.OBJ or self.cls_of_expr(e) != vt.cls:
+                raise Skip(node.lineno, f"`{_src(node)}` is not known to be a `{vt.cls}` instance (the values of this "
+                                        f"dict are `{vt.cls}` instances only)")
+            if isinstance(e, ir.Const) or (isinstance(e, ir.Local) and self.cls_optional(e.name)
+                                           and e.name not in self.not_none):
+                raise Skip(node.lineno, f"`{_src(node)}` may be None, and the values of this dict are `{vt.cls}` "
+                                        "instances (test it against None first)")
+            return e
         if e.type is vt:
             return e
         if vt is Type.STR_OPT and (e.type is Type.STR or (isinstance(e, ir.Const) and e.value is None)):
@@ -3500,7 +3532,26 @@ class _Lowerer:
     def view_repr(self, node: ast.expr) -> ir.Expr | None:
         """The repr of a view (`dict_keys([...])`), made where it is used (print, str, repr, an f-string); else None."""
         found = self.view_of(node)
+        if found is not None and found[0] != "keys":
+            self.no_inst_repr(self.view_kinds(found[1]), node)
         return None if found is None else ir.DictViewStr(Type.STR, found[0], self.view_dict(found[1]))
+
+    def no_inst_repr(self, kinds: ir.DictKinds, node: ast.AST) -> None:
+        """#443: refuse the repr of the values of a dict of instances (what a list of instances is refused for)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: the repr of a {_dict_name(kinds)} shows each `{cls}` instance with its address "
+                       f"(`<__main__.{cls} object at 0x...>`), which no two runs share: print the fields (aot/repr)")
+
+    def inst_identity(self, kinds: ir.DictKinds, node: ast.AST, what: str) -> None:
+        """#443: `what` compares the values of a dict of instances: by identity, as CPython does for a class with no
+        `__eq__`; refused for a class that defines one (the comparison would have to call it)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None and f"{cls}.__eq__" in self.env:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: {what} compares `{cls}` instances, and `{cls}` defines `__eq__`: an AOT program "
+                       "calls `__eq__` for a search of a list of instances only (aot/eq)")
 
     def view_contains(self, node: ast.Compare) -> ir.Expr | None:
         """`x in d.keys()`, `x in d.values()`, `(k, v) in d.items()` (and `not in`), the left operand first; None when
@@ -3520,6 +3571,7 @@ class _Lowerer:
         if vt is Type.F64 or (isinstance(vt, tuple) and ir.dict_has_float(vt)):
             raise Skip(line, f"`{_src(node)}`: searching values of float tests each by identity first in CPython (a "
                              "NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(kinds, node, "the search")
         if view == "values":
             value = self.dict_value_of(node.left, vt)
             return ir.DictHasValue(Type.BOOL, value, self.view_dict(dnode), negate)
@@ -3541,6 +3593,7 @@ class _Lowerer:
         """The repr of a dict or a list of dicts (`ir.DictStr`); a set's is refused (its order is its table's)."""
         if e.type is Type.DICT:
             self.not_set(self.kinds_of(e, node), node, f"the repr of a set lists it in its table's order {SET_ORDER}")
+            self.no_inst_repr(self.kinds_of(e, node), node)
         if e.type is Type.DICT_LIST:                        # #443 T1d: and so does a list of sets
             self.not_set(self.list_kinds_of(e, node), node,
                          f"the repr of a set lists it in its table's order {SET_ORDER}")
@@ -3596,6 +3649,9 @@ class _Lowerer:
         if isinstance(v, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a dict of dicts are unhashable (CPython raises TypeError "
                              "when a set operator makes the set), which an AOT program does not reproduce")
+        if isinstance(v, ir.Inst):
+            raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
+                             "program (a tuple holds ints, strs and bools, not instances)")
         if v is Type.STR_OPT or v is Type.BYTES or k is Type.BYTES or isinstance(k, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
                              "program yet (a tuple holds ints, strs and bools)")
@@ -3659,6 +3715,7 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: comparing the items of dicts of float tests each pair of values by "
                                  "identity first in CPython (a NaN equals itself there), which an AOT program does "
                                  "not have (aot/identity)")
+            self.inst_identity(ka, node, "the comparison of the items")
             return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
         a, b = self.keys_operands(node, left, right, "a comparison")
         return ir.SetCompare(Type.BOOL, op, a, b)
@@ -3787,6 +3844,7 @@ class _Lowerer:
         if ir.dict_has_float(ka):
             raise Skip(line, f"`{_src(node)}`: comparing dicts of float tests each pair of values by identity first in "
                              "CPython (a NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(ka, node, "the comparison of the dicts")
         return ir.DictCompare(Type.BOOL, a, b, isinstance(node.ops[0], ast.NotEq))
 
     def dict_method_expr(self, func: ast.Attribute, node: ast.Call) -> ir.Expr:
@@ -3812,7 +3870,10 @@ class _Lowerer:
                 raise Skip(line, "get() takes one or two arguments")
             key = self.dict_key(self.key_value(args[0], kt), kt, args[0], insert=False)
             if len(args) == 2:
-                return ir.DictGet(ir.dict_vtype(vt), d, key, self.dict_value_of(args[1], vt), get=True)
+                return ir.DictGet(ir.dict_vtype(vt), d, key, self.dict_value_of(args[1], vt), get=True,
+                                  cls=ir.dict_vcls((kt, vt)))
+            if isinstance(vt, ir.Inst):             # #443: `C | None`, None when the key is absent
+                return ir.DictGet(Type.OBJ, d, key, None, get=True, cls=vt.cls)
             if vt not in (Type.STR, Type.STR_OPT):
                 raise Skip(line, f"`{_src(node)}` is None when the key is absent, and the values of this dict are "
                                  f"{_vname(vt)}: give a default (`.get(k, default)`)")
@@ -3824,7 +3885,7 @@ class _Lowerer:
             dflt = self.dict_value_of(args[1], vt) if len(args) == 2 else None
             self.impure = True
             self.hoist_ok = False
-            return ir.DictPop(ir.dict_vtype(vt), d, key, dflt)
+            return ir.DictPop(ir.dict_vtype(vt), d, key, dflt, cls=ir.dict_vcls((kt, vt)))
         assert m == "setdefault"
         if len(args) == 1 and vt is Type.STR_OPT:
             args = [*args, ast.copy_location(ast.Constant(value=None), node)]
@@ -3835,7 +3896,7 @@ class _Lowerer:
         dflt = self.dict_value_of(args[1], vt)
         self.impure = True
         self.hoist_ok = False
-        return ir.DictSetDefault(ir.dict_vtype(vt), d, key, dflt)
+        return ir.DictSetDefault(ir.dict_vtype(vt), d, key, dflt, cls=ir.dict_vcls((kt, vt)))
 
     def dict_method_stmt(self, call: ast.Call, target: ast.Tuple | ast.List | None = None) -> list[ir.Stmt]:
         """`d.update(other)` (a dict of the same kinds), `d.clear()` and `d.popitem()` as statements, and
@@ -3938,11 +3999,18 @@ class _Lowerer:
                 if isinstance(want, tuple):
                     self.dict_locals[var] = want
             self.check_bound(var, t, want, f"this loop over a {_dict_name(kinds)}", line)
+            if isinstance(want, ir.Inst):           # #443: the value variable of a loop over a dict of instances
+                if self.cls_of_name(var)[0] not in (None, want.cls):
+                    raise Skip(line, f"loop variable `{var}` is not a `{want.cls}`, but this loop over a "
+                                     f"{_dict_name(kinds)} binds `{want.cls}` instances")
+                self.loop_cls[var] = want.cls
         pre = self.take()
         killed = _stored_names(node.body) | set(names)
         head = {k: v for k, v in self.refined.items() if k not in killed}
         self.refined = head
         self.not_none -= killed
+        if isinstance(kinds[1], ir.Inst) and value_var is not None:
+            self.not_none.add(value_var)            # a value of a dict of instances is never None
         body = self.block(node.body)
         self.refined = dict(head)
         self.not_none -= killed
@@ -4172,6 +4240,8 @@ class _Lowerer:
             return e.cls
         if isinstance(e, ir.ObjListIndex):
             return e.cls
+        if isinstance(e, (ir.DictGet, ir.DictPop, ir.DictSetDefault)) and e.type is Type.OBJ:
+            return e.cls                            # #443: a value of a dict of instances
         if isinstance(e, ir.ListPop) and e.type is Type.OBJ:
             return self.obj_list_cls(e.array)
         if isinstance(e, ir.FieldGet) and e.type is Type.OBJ:
@@ -4532,6 +4602,8 @@ class _Lowerer:
     def cls_of_name(self, name: str) -> tuple[str | None, bool]:
         """(compiled class the name is declared to hold, whether its exact type is proved)."""
         classes = self.info.classes
+        if name in self.temp_cls:
+            return self.temp_cls[name], True        # #443: a hidden temporary bound once to an instance
         if name in self.loop_cls:
             return self.loop_cls[name], True        # tier S2a: the variable of a loop over a list[C]
         if name in self.params:

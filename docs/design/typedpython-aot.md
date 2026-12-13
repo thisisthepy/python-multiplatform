@@ -542,6 +542,48 @@ where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
 dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError).
 
+**Instances as dict values (#443 S2b; agent proposal, the leader approved the step on 2026-12-13, not
+owner-confirmed).** `dict[K, C]`, C a compiled class and K any key type above. The paragraph "dict and set (S2b)" says
+"V any S2 type"; this is the part of it that was not built, and `lru_cache`, the second object-heavy benchmark of
+decision D9, needs it (`dict[int, Node]`).
+
+- *Layout.* A value word is the instance's pointer, value kind `TPA_DV_OBJ`, one reference per stored word. The dict
+  is a `tpa_dict_obj`: the `tpa_dict` first (so every dict function takes it, and the layout of every other dict is
+  unchanged), then the class's retain and release functions, as a `tpa_obj_list` has them, and the function that frees
+  the block. A value is never None (`dict[K, C | None]` is refused: `aot/type`).
+- *The collector (B4).* The type graph gets the edge `dict[K, C] -> C`. When C is cyclic-capable the dict is a tracked
+  object, as a list of C is (`tpa_gc_dict`: the collector's header, then the `tpa_dict_obj`; `traverse` visits the
+  live values, `clear` is `tpa_dict_clear`). So `self.table: dict[int, Node]` in a class that a `Node` can reach is a
+  cycle the collector finds. A dict of an acyclic class is counted only.
+- *Operations.* `{}` where the type is known and displays of instances, `d[k]` (a new reference, never None;
+  `KeyError`), `d[k] = v`, `del d[k]`, `k in d`, `d.get(k)` (type `C | None`, as `get` of a dict of str gives `str |
+  None`), `d.get(k, default)`, `d.pop(k)` and `d.pop(k, default)`, `d.setdefault(k, default)`, `len`, truth,
+  `clear()`, `copy()` / `dict(d)` (a dict of the same sort, tracked when d is), `update` from a dict of the same
+  type, `popitem()` (unpacked into two names), and loops over the dict, `keys()`, `values()` and `items()` (the value
+  variable is a C local that is never None). A field or method of a value is used through a name (`x = d[k]`, then
+  `x.count`), as a field of a list item is: the AOT mode reads an attribute of a name only (`d[k].count`,
+  `xs[i].count` and `a.b.c` are `aot/attribute` today, a limit of the whole mode and not of this step). Locals,
+  parameters, returns, and fields of classes.
+- *The hidden temporary of a constructor call* (`d[k] = C(...)`; the value is evaluated before the dict and the key,
+  so it is held in a temporary) now records its class. `xs[i] = C(...)` of a list of instances used the same
+  temporary and failed with `` `_tp0` has the type obj `` before this step; it compiles now.
+- *The order references are released in* is the dict's own (2026-11-25): a replaced value after the new one is stored,
+  a deleted value after its key, `clear()` and the last release in entry order.
+- *Refused, each with its reason.* `print`, `str`, `repr` and f-strings of the dict or of its `values()` / `items()`
+  view (an instance prints its address, `<__main__.C object at 0x...>`, which no two runs share: the refusal a list
+  of instances has); `==` / `!=` of two such dicts, `x in d.values()` and `(k, v) in d.items()` when C defines
+  `__eq__` (the list search calls `__eq__` through generated helpers; the dict comparison has none yet), and by
+  identity otherwise; a class with a finalizer (`aot/del-container-op`, as every container but a list of instances);
+  set operators on `items()` (an instance is not a set element); an exception class or a `threading` object as the
+  value; `dict[K, C | None]`; a `dict[K, C]` as a parameter or the result of an exported function of a library
+  (`aot/export`; inside the library it compiles); a dict of instances as a value of another dict or as an item of a
+  list.
+- *Threads.* A `dict[K, C]` of an acyclic class may be shared between threads, as a list of instances may (4.4.1):
+  every operation runs under the dict's lock, and a value read is retained there. Of a cyclic-capable class it is
+  `aot/thread-cycle`, like any instance of one (the collector belongs to one thread). A program in which four threads
+  store into, read, pop from and copy one dict runs clean under ThreadSanitizer (2026-12-13, macOS arm64, one run).
+- *Tests.* `test_aot_dict_instances.py`.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`
@@ -2502,7 +2544,7 @@ so an AOT program always runs with 4300. A program that calls `sys.set_int_max_s
 error, and a program that relies on the option or the environment variable computes something else
 under CPython than as an AOT binary: that is a stated limit of the mode, not an accepted difference.
 
-### 5.1 Proposal: parameter intervals and narrow versions (#443; agent proposal, not owner-confirmed, not implemented)
+### 5.1 Parameter intervals and narrow versions (#443; agent proposal, leader-approved 2026-12-13, built: #637, #638)
 
 **What it is for.** Section 9.2 records spectral-norm at about 9 times Rust's time after the runtime's fast paths
 were inlined. The rest is arithmetic that is TAGGED although every value in it is small. Three builds of the same
@@ -3621,6 +3663,12 @@ for it is an index arena (`Vec<Node>` with integer links) or `Rc<RefCell<..>>`; 
 the faster one is "the best safe Rust". It needs tiers O and S. A dispatch-heavy program (richards) is
 a later addition once inheritance exists.
 
+**Measured today by `run.py aot-measure`** (the CI artifact `typedpython-aot-measure-ubuntu`): empty, hello, nbody,
+spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wordfreq (tier S: str and a dict).
+`lru-cache` (`py/lru_cache.py`) followed the same day, once a dict could hold instances (4.3.2): its Rust column is
+the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
+with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
+
 **Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
 before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
 can be recorded first so the targets are concrete.
@@ -3697,6 +3745,8 @@ not quiet, load about 3.5, so these are not a recorded measurement in the sense 
 What is left of the gap on spectral-norm (about 9 times) is the TAGGED arithmetic itself and that Rust vectorises
 the division. Closing it needs a representation that proves `i` and `j` inside 64 bits when `n` came from the command
 line (for example a version of the loop guarded by a test of `n` at run time); it is not designed here.
+(Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
+the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
 ## 10. Decisions
 
@@ -3758,9 +3808,10 @@ no behaviour and reports every construct of a program that would be an AOT compi
 
 ## 11. What this note does not establish
 
-- No size, memory or time number for AOT exists. That the kernel tier lands near Rust is an
-  expectation from the runtime it links (a C entry point, checked arithmetic, formatting), not an
-  observation.
+- When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
+  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
+  scaling, and a recorded number for the object-heavy benchmark `lru_cache` (in the repository and in `aot-measure`
+  since 2026-12-13; its first CI artifact is the record).
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown

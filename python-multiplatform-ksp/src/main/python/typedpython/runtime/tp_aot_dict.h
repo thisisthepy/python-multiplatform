@@ -28,7 +28,12 @@
  *
  * A dict crosses a library boundary as `dict[int, int | float | bool]` (the TPA_LIBRARY block at the end).
  *
- * Not here yet (later, each its own named test): class instances and lists as values (they need the cycle collector).
+ * A value may be an instance of one compiled class (TPA_DV_OBJ, #443): the dict is then a `tpa_dict_obj`, the
+ * `tpa_dict` followed by the class's retain and release functions (as a `tpa_obj_list` has them) and the functions
+ * that make an empty dict of the same sort and free the block. A dict of a cyclic-capable class is a tracked object
+ * (`tpa_gc_dict`, tp_aot_gc.h). Values compare by identity; the front end refuses the repr.
+ *
+ * Not here yet (later, each its own named test): lists as values.
  */
 #ifndef TP_AOT_DICT_H
 #define TP_AOT_DICT_H
@@ -49,6 +54,7 @@
 #define TPA_DV_INT 3     /* a TAGGED tpa_int, owned */
 #define TPA_DV_STR 4     /* a tpa_str *, owned; NULL is None (a `str | None` value) */
 #define TPA_DV_DICT 5    /* a tpa_dict *, owned (a dict held as a value) */
+#define TPA_DV_OBJ 6     /* an instance of one compiled class, owned, never NULL; the dict is a tpa_dict_obj (#443) */
 /* #443 S2: a flag on the kk / vk given to tpa_dict_new: the str keys / values are bytes (kind-1 tpa_str whose code
  * points are the bytes). They hash, compare and are held as strs; only their repr differs (b'...'). */
 #define TPA_D_BYTES 0x40
@@ -84,6 +90,20 @@ typedef struct tpa_dict {
     tpa_stripe_t lock;   /* T1c: the container lock of a dict or set another thread may reach (tp_aot.h `tpa_hold_io`) */
 #endif
 } tpa_dict;
+/* #443: a dict whose values are instances of one compiled class (vk TPA_DV_OBJ). The `tpa_dict` comes first, so every
+ * dict function takes it and no other dict's layout changes. */
+typedef struct tpa_dict_obj tpa_dict_obj;
+struct tpa_dict_obj {
+    tpa_dict d;
+    tpa_obj_fn ret;
+    tpa_obj_fn rel;
+    int (*like)(const tpa_dict_obj *o, tpa_dict **out);   /* a new empty dict of the same sort (copy) */
+    void (*free_self)(tpa_dict *d);                       /* frees the block once the table is detached: plain, or (a
+                                                           * dict of a cyclic-capable class, tp_aot_gc.h) untracked first */
+};
+#define TPA_DICT_OBJ(dp) ((tpa_dict_obj *)(void *)(dp))
+#define TPA_DICT_OBJ_C(dp) ((const tpa_dict_obj *)(const void *)(dp))
+
 /* the kinds of `d` with its bytes flags, as tpa_dict_new and tpa_dict__repr_word take them */
 #define TPA__DKK(d) ((d)->kk | ((d)->kbytes ? TPA_D_BYTES : 0))
 #define TPA__DVK(d) ((d)->vk | ((d)->vbytes ? TPA_D_BYTES : 0))
@@ -221,6 +241,9 @@ static void tpa_dict__value_retain(const tpa_dict *d, tpa_dw v)
     else if (d->vk == TPA_DV_DICT) {
         TPA_RC_INC((tpa_dict *)(uintptr_t)v);
     }
+    else if (d->vk == TPA_DV_OBJ && v != 0) {         /* (0: None, the absent key of a `get` without a default) */
+        TPA_DICT_OBJ_C(d)->ret((void *)(uintptr_t)v);
+    }
 }
 
 static void tpa_dict__value_release(const tpa_dict *d, tpa_dw v)
@@ -233,6 +256,9 @@ static void tpa_dict__value_release(const tpa_dict *d, tpa_dw v)
     }
     else if (d->vk == TPA_DV_DICT) {
         tpa_dict_release((tpa_dict *)(uintptr_t)v);
+    }
+    else if (d->vk == TPA_DV_OBJ && v != 0) {
+        TPA_DICT_OBJ_C(d)->rel((void *)(uintptr_t)v);
     }
 }
 
@@ -586,6 +612,18 @@ static int tpa_dict__append(tpa_dict *d, tpa_dw k, int kbool, int64_t hash, tpa_
 
 /* A new dict: `{}` (presize 0) or a display of `presize` pairs (dict_new_presized: up to USABLE_FRACTION(8) pairs
  * start from the empty table, more from a table that holds them all, at most 2**17 slots). */
+static int tpa_dict__presize(tpa_dict *d, int64_t presize)
+{
+    if (presize > TPA_DICT_USABLE(TPA_DICT_MINSIZE)) {
+        int log2 = presize > TPA_DICT_USABLE((int64_t)1 << 17) ? 17 : tpa_dict__log2_estimate(presize);
+        if (tpa_dict__alloc_table(log2, &d->index, &d->e, &d->usable)) {
+            return -1;
+        }
+        d->log2 = log2;
+    }
+    return 0;
+}
+
 static TPA_UNUSED int tpa_dict_new(int kk, int vk, int64_t presize, tpa_dict **out)
 {
     tpa_dict *d = (tpa_dict *)calloc(1, sizeof(tpa_dict));
@@ -597,16 +635,52 @@ static TPA_UNUSED int tpa_dict_new(int kk, int vk, int64_t presize, tpa_dict **o
     d->vk = (int8_t)(vk & ~TPA_D_BYTES);
     d->kbytes = (uint8_t)((kk & TPA_D_BYTES) != 0);
     d->vbytes = (uint8_t)((vk & TPA_D_BYTES) != 0);
-    if (presize > TPA_DICT_USABLE(TPA_DICT_MINSIZE)) {
-        int log2 = presize > TPA_DICT_USABLE((int64_t)1 << 17) ? 17 : tpa_dict__log2_estimate(presize);
-        if (tpa_dict__alloc_table(log2, &d->index, &d->e, &d->usable)) {
-            free(d);
-            return -1;
-        }
-        d->log2 = log2;
+    if (tpa_dict__presize(d, presize)) {
+        free(d);
+        return -1;
     }
     *out = d;
     return 0;
+}
+
+/* #443: a new empty dict of instances (`ret` / `rel`: the class's retain and release). */
+static void tpa_dict_obj__free_plain(tpa_dict *d)
+{
+    free(d);
+}
+
+static int tpa_dict_obj__like(const tpa_dict_obj *o, tpa_dict **out);
+
+static void tpa_dict_obj__init(tpa_dict_obj *o, int kk, tpa_obj_fn ret, tpa_obj_fn rel)
+{
+    o->d.rc = 1;
+    o->d.kk = (int8_t)(kk & ~TPA_D_BYTES);
+    o->d.vk = TPA_DV_OBJ;
+    o->d.kbytes = (uint8_t)((kk & TPA_D_BYTES) != 0);
+    o->ret = ret;
+    o->rel = rel;
+    o->like = tpa_dict_obj__like;
+    o->free_self = tpa_dict_obj__free_plain;
+}
+
+static TPA_UNUSED int tpa_dict_new_obj(int kk, int64_t presize, tpa_obj_fn ret, tpa_obj_fn rel, tpa_dict **out)
+{
+    tpa_dict_obj *o = (tpa_dict_obj *)calloc(1, sizeof(tpa_dict_obj));
+    if (o == NULL) {
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    tpa_dict_obj__init(o, kk, ret, rel);
+    if (tpa_dict__presize(&o->d, presize)) {
+        free(o);
+        return -1;
+    }
+    *out = &o->d;
+    return 0;
+}
+
+static int tpa_dict_obj__like(const tpa_dict_obj *o, tpa_dict **out)
+{
+    return tpa_dict_new_obj(TPA__DKK(&o->d), 0, o->ret, o->rel, out);
 }
 
 /* The entries' references, in entry order (free_keys_object: each key, then its value). */
@@ -631,6 +705,16 @@ static inline void tpa_dict_retain(tpa_dict *d)
 static TPA_UNUSED void tpa_dict_release(tpa_dict *d)
 {
     if (d != NULL && TPA_RC_DEC_IS_ZERO(d)) {
+        if (d->vk == TPA_DV_OBJ) {
+            /* As tpa_obj_list_release: a tracked dict leaves the collector's list, and its block is freed, before the
+             * value releases below cascade (they may free other tracked objects and their dicts). */
+            tpa_dict_obj o = *TPA_DICT_OBJ(d);
+            o.free_self(d);
+            tpa_dict__drop_entries(&o.d, o.d.e, o.d.nentries);
+            free(o.d.index);
+            free(o.d.e);
+            return;
+        }
         tpa_dict__drop_entries(d, d->e, d->nentries);
         free(d->index);
         free(d->e);
@@ -909,7 +993,7 @@ static TPA_UNUSED int tpa_dict_update(tpa_dict *d, const tpa_dict *o)
 static TPA_UNUSED int tpa_dict_copy(const tpa_dict *d, tpa_dict **out)
 {
     tpa_dict *c = NULL;
-    if (tpa_dict_new(TPA__DKK(d), TPA__DVK(d), 0, &c)) {
+    if (d->vk == TPA_DV_OBJ ? TPA_DICT_OBJ_C(d)->like(TPA_DICT_OBJ_C(d), &c) : tpa_dict_new(TPA__DKK(d), TPA__DVK(d), 0, &c)) {
         return -1;
     }
     if (d->used != 0) {
