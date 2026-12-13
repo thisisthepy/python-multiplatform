@@ -1128,7 +1128,8 @@ def test_slot_order_is_the_one_of_cpython_itself():
 def test_programs_without_a_finalizer_generate_the_c_they_did_before():
     """An empty DelSet changes nothing: the generated C of the benchmarks hashes to what it did before PR-D1a (recorded
     from the emitter at the parent commit; refresh the table only with a deliberate emitter change). Refreshed for
-    fannkuch, nbody and spectral_norm when narrow versions were added (#443, aot/narrow.py)."""
+    binary_trees_region, fannkuch, nbody, spectral_norm and wordfreq when narrow versions were added (#443,
+    aot/narrow.py): each has a function with a big-integer parameter, which now has a second version."""
     golden = {
         "binary_trees.py": "90fcbd85eb0f39f8", "binary_trees_region.py": "a4874f5512a8dc41", "empty.py": "ee9d06054211aded",
         "fannkuch.py": "0095831b6d97e4eb", "hello.py": "bd35074c36beb90d", "nbody.py": "e229ede6ef314095",
