@@ -332,7 +332,11 @@ def cmd_android_kit(args) -> None:
         f"{q(str(clang))} -O2 -I{q(str(inc))} launcher.c -L{q(str(prefix / 'lib'))} -lpython3.15t -o pylaunch",
         "adb shell nproc > cores.txt",
         f"adb shell rm -rf {dev} && adb shell mkdir -p {dev}",
-        f"adb push {q(str(prefix))} {dev}/prefix > /dev/null",
+        # adb cannot create the package's symlinks (lib/libsqlite3.so.0 and others) under /data/local/tmp
+        # ("remote symlink failed: Permission denied"), so a copy with every link resolved is what is pushed
+        f"rm -rf stage && mkdir stage && cp -RL {q(str(prefix))} stage/prefix",
+        f"adb push stage/prefix {dev}/prefix > /dev/null",
+        "rm -rf stage",
         f"adb push par_kernels.so driver.py pylaunch {dev}/",
         "mkdir -p results",
         "CORES=$(tr -d '\\r' < cores.txt)",
