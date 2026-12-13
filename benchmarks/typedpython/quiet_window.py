@@ -74,6 +74,11 @@ print(json.dumps({"so": str(so), "compiled": names, "vector_helper": "tp_buf_ld2
 
 KERNEL_TIME = """
 import array, importlib.machinery, importlib.util, json, os, statistics, sys, time
+import builtins
+if not hasattr(builtins, "compiled"):   # what PMP initialisation installs (SPEC L-8): the identity decorator
+    def compiled(f=None, /, **opts):
+        return f if f is not None else (lambda g: g)
+    builtins.compiled = compiled
 mods = {}
 for spec in json.loads(sys.argv[1]):
     name, path = spec
