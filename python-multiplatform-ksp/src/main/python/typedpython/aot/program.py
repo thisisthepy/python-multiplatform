@@ -1733,7 +1733,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                 if _is_dict_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))
                 elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",
-                                                                      "list[list[str]]"):
+                                                                      "list[list[str]]", "list[int]", "list[float]",
+                                                                      "list[bool]"):
                     checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1c: `self.names = []` (the front end types it)
                 elif _is_str_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1d: list[bytes], list[str | None]
