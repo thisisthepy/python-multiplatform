@@ -616,15 +616,37 @@ program had to bind every intermediate object to a name, which ordinary Python d
 - *An int stored into a float field is refused* (`self.ratio = 2`, `xs[0].ratio = 2`). Before this step the store
   converted the int, and `print(o.ratio)` wrote `2.0` where CPython writes `2`: a float local and a float parameter
   refused the int already, the field did not.
-- *Not built* (each was a limit before this step, for a name too, and is found by the same probes): a `list[int]` or
-  `list[float]` FIELD is not subscripted, measured or changed through the field (`o.nums[i]`, `len(o.nums)`,
-  `o.nums.append(v)`; bind it to a name), and is not bound from a display (`self.nums = [key]` reports an internal
-  `verify/array-escape`).
 - *Checked (2026-12-13, macOS arm64).* Five programs print what CPython prints, also when built with ASan and UBSan;
   a ring of nodes built and walked through chains leaves `remaining=0` with the default trigger and with
   `-DTPA_GC_STRESS`; four threads reading and writing fields through chains report no ThreadSanitizer warning (one
   run).
 - *Tests.* `test_aot_attribute_chains.py`.
+
+**A list of numbers held by a field (#443; agent proposal, not owner-confirmed).** A `list[int]`, `list[float]` or
+`list[bool]` is a native array that the front end knows by NAME (4.3.2, S2a): a field of that type could be bound to
+a name (`ns = o.nums`) and bound from one, and nothing else. `o.nums[i]`, `len(o.nums)`, `o.nums.append(v)`, `for x
+in o.nums` and `print(o.nums)` were refused, and `self.nums = []` or `[key]` reported an internal
+`verify/array-escape`.
+
+- *The field's list is held in a hidden list name* wherever a list name is read (`held_field`): a subscript (read,
+  store, `op=`, slice), `len`, `sum`, `min`, `max`, `in`, a method, a loop, `print`, `sorted`, an operand of `+` and
+  `*`, the argument of `extend`. The hidden name shares the list, as CPython's reference does: nothing is copied,
+  and a store through it is a store into the field's list. It is the device a row of a list of lists already uses
+  (`held_row`).
+- *A list made in place* as the field's value (`self.nums = []`, `[a, b]`, `[0.5] * 2`, `xs[:]`) is bound to a hidden
+  list name first, then stored: the verifier allows a list to be made only as the value of a binding to a list name.
+- *Order.* The hidden name is bound before its statement, so the field is read at that point. That is CPython's
+  order when nothing before the field in the statement can rebind it or be seen to run before it:
+  the statement's first operand; or the object is a name or a chain of fields of names (reading it runs no code and
+  cannot fail) and the statement's expressions call no program function, method or constructor, and the program has
+  no `__eq__` and no `__del__` (code that runs with no call written). A stored value and a searched value are bound
+  first (`pick(bs, 0).nums[val(0)] = val(3)` prints `val 3`, `pick 0`, `val 0`). Any other statement is refused with
+  the reason and the rewrite (`x = o.nums` in a statement of its own): `print(a.swap(), a.nums)` prints the list
+  `swap()` stored in CPython, and would print the old one here.
+- *Checked (2026-12-13, macOS arm64).* Two programs covering the uses, aliasing, a field rebound in a method and the
+  order print what CPython prints, also with ASan and UBSan; a cyclic pair holding such lists leaves `remaining=0`
+  with the default trigger and with `-DTPA_GC_STRESS`.
+- *Tests.* `test_aot_number_list_fields.py`.
 
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,

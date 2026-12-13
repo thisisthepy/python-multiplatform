@@ -2546,6 +2546,25 @@ class _Lowerer:
             key = self.dict_key(self.key_value(target.slice, kt), kt, target.slice, insert=True)
             self.impure = True
             return self.take() + [ir.DictStore(d, key, value)]
+        if self.info.aot and isinstance(target, ast.Subscript) and self.array_field(target.value) is not None:
+            # #443: `obj.nums[i] = v` (and a slice) of a list[int] / list[float] field. CPython evaluates v, then
+            # obj.nums, then i: the value is held first unless it is a name or a constant, then the field's list
+            vnode = value_node
+            if not isinstance(value_node, (ast.Name, ast.Constant)):
+                held_v = self.value(value_node)
+                if held_v.type not in ir.SCALARS:
+                    raise Skip(line, f"`{_src(node)}`: the value stored into an item of a list field is an int, a "
+                                     f"float or a bool, not {TYPE_NAME.get(held_v.type, held_v.type.value)}")
+                if not _trivial(held_v):
+                    held_v = self.temp(held_v)
+                    vnode = ast.copy_location(ast.Name(id=held_v.name, ctx=ast.Load()), value_node)
+                self.hoist_ok = True                            # (the value is bound: what follows runs after it)
+            fld = self.held_field(target.value)                 # type: ignore[arg-type]
+            pre = self.take()
+            store = ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Subscript(
+                value=ast.copy_location(ast.Name(id=fld, ctx=ast.Load()), target.value), slice=target.slice,
+                ctx=ast.Store()), target)], value=vnode), node)
+            return pre + self.stmt(store)
         if self.info.aot and isinstance(target, ast.Subscript) and self.row_of(target.value) is not None:
             # tier S2c: `m[i][j] = v` (and `m[i][a:b] = ...`): the row `m[i]` held in a hidden name, then the store
             # into it (CPython evaluates v, then m[i], then j: m and i are names or constants here)
@@ -2658,6 +2677,7 @@ class _Lowerer:
         `CopyArray`, `ListDisplay` or a `Call` of a program function; else Skip."""
         line = node.lineno
         elem = _array_elem(want)
+        node = self.fields_held(node)
         if isinstance(node, ast.Name):
             if node.id not in self.arrays:
                 raise Skip(line, f"`{_src(node)}` is not a list, but {what} is {TYPE_NAME[want]}")
@@ -3337,21 +3357,108 @@ class _Lowerer:
 
     def unrowed(self, node: ast.expr) -> ast.expr:
         """Tier S2c: `m[i]` of a list[list[int]] read where a list[int] name is read (`m[i][j]`, `len(m[i])`,
-        `print(m[i])`, `m[i].append(v)`) is a hidden name holding the row, bound first."""
+        `print(m[i])`, `m[i].append(v)`) is a hidden name holding the row, bound first. #443: so is `obj.nums` of a
+        list[int] / list[float] / list[bool] field (`o.nums[i]`, `len(o.nums)`, `sum(o.nums)`, `o.nums.pop()`)."""
+        def is_held(x: ast.expr) -> bool:
+            return self.row_of(x) is not None or self.array_field(x) is not None
+
         def held(x: ast.expr) -> ast.expr:
-            return ast.copy_location(ast.Name(id=self.held_row(x), ctx=ast.Load()), x)  # type: ignore[arg-type]
+            name = self.held_row(x) if self.row_of(x) is not None else self.held_field(x)  # type: ignore[arg-type]
+            return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), x)
         if self.row_of(node) is not None:
             return held(node)
-        if isinstance(node, ast.Subscript) and self.row_of(node.value) is not None:
+        if isinstance(node, ast.Subscript) and is_held(node.value):
             return ast.copy_location(ast.Subscript(value=held(node.value), slice=node.slice, ctx=node.ctx), node)
-        if isinstance(node, ast.Call) and (any(self.row_of(a) is not None for a in node.args) or (
-                isinstance(node.func, ast.Attribute) and self.row_of(node.func.value) is not None)):
+        if isinstance(node, ast.Call) and (any(is_held(a) for a in node.args) or (
+                isinstance(node.func, ast.Attribute) and is_held(node.func.value))):
             func = node.func
-            if isinstance(func, ast.Attribute) and self.row_of(func.value) is not None:
+            if isinstance(func, ast.Attribute) and is_held(func.value):
                 func = ast.copy_location(ast.Attribute(value=held(func.value), attr=func.attr, ctx=func.ctx), func)
-            args = [held(a) if self.row_of(a) is not None else a for a in node.args]
+            args = [held(a) if is_held(a) else a for a in node.args]
             return ast.copy_location(ast.Call(func=func, args=args, keywords=node.keywords), node)
         return node
+
+    def fields_held(self, node: ast.expr) -> ast.expr:
+        """#443: the operands of a list-making expression that are list[int] / list[float] fields (`o.nums[1:]`,
+        `o.nums + xs`, `o.nums * 2`, `list(o.nums)`, `sorted(o.nums)`) become hidden names holding the field's list;
+        `node` itself is left as it is (a field bound to a name shares the list)."""
+        def held(x: ast.expr) -> ast.expr:
+            if self.array_field(x) is None:
+                return x
+            return ast.copy_location(ast.Name(id=self.held_field(x), ctx=ast.Load()), x)  # type: ignore[arg-type]
+        if not self.info.aot:
+            return node
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice) and self.array_field(node.value) is not None:
+            return ast.copy_location(ast.Subscript(value=held(node.value), slice=node.slice, ctx=node.ctx), node)
+        if isinstance(node, ast.BinOp) and (self.array_field(node.left) is not None
+                                            or self.array_field(node.right) is not None):
+            return ast.copy_location(ast.BinOp(left=held(node.left), op=node.op, right=held(node.right)), node)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("list", "sorted") \
+                and any(self.array_field(a) is not None for a in node.args):
+            return ast.copy_location(ast.Call(func=node.func, args=[held(a) for a in node.args],
+                                              keywords=node.keywords), node)
+        return node
+
+    def array_field(self, node: ast.expr) -> Type | None:
+        """#443: the type of `obj.field` when it is a list[int], list[float] or list[bool] field (nothing is
+        lowered), else None."""
+        if not (self.info.aot and isinstance(node, ast.Attribute)):
+            return None
+        if isinstance(node.value, ast.Name) and not self.is_local(node.value.id):
+            return None
+        fd = self.field_decl_of(node)
+        return fd.type if fd is not None and fd.type in ir.ARRAYS else None
+
+    def quiet_field(self, node: ast.Attribute) -> bool:
+        """`obj.nums` may be read before the operands that precede it in its statement: reading it runs no program
+        code and cannot fail (the object is a name or a chain of fields of names), and nothing in the statement's own
+        expressions calls a program function, a method of a class or a constructor, the only code that can rebind a
+        field while the statement runs."""
+        obj = node.value
+        while isinstance(obj, ast.Attribute):
+            obj = obj.value
+        if not isinstance(obj, ast.Name):
+            return False
+        st = self.current
+        if isinstance(st, (ast.If, ast.While)):
+            roots: list[ast.AST] = [st.test]
+        elif isinstance(st, ast.For):
+            roots = [st.iter]
+        elif isinstance(st, ast.stmt) and not hasattr(st, "body"):
+            roots = [st]
+        else:
+            return False
+        methods = {name.split(".", 1)[1] for name in self.env if "." in name}
+        if methods & {"__eq__", "__del__"}:
+            return False        # (a list search calls `__eq__`, a release runs `__del__`: program code with no call)
+        for root in roots:
+            for n in ast.walk(root):
+                if not isinstance(n, ast.Call):
+                    continue
+                f = n.func
+                if isinstance(f, ast.Name) and (f.id in self.env or f.id in self.info.classes or self.is_local(f.id)):
+                    return False
+                if isinstance(f, ast.Attribute) and f.attr in methods:
+                    return False
+                if not isinstance(f, (ast.Name, ast.Attribute)):
+                    return False
+        return True
+
+    def held_field(self, node: ast.Attribute) -> str:
+        """`obj.nums` held in a hidden list name: the field's own list (shared, as CPython's reference is), so a store
+        through the name is a store into the field's list."""
+        if not self.hoist_ok and not self.quiet_field(node):
+            # (the hidden name is bound before the statement: a call lowered earlier in it could rebind the field, and
+            # CPython reads the field after that call)
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}` cannot be held in a temporary here (part of the statement before it must run "
+                       f"first); bind the list to a name in a statement of its own (`x = {_src(node)}`)")
+        fg = self.field_get(node)
+        assert fg is not None and fg.type in ir.ARRAYS
+        self.hoist_ok = True        # (reading the field runs no program code: a later field may be held too)
+        held = self.temp(fg)
+        self.arrays[held.name] = fg.type
+        return held.name
 
     def row_of(self, node: ast.expr) -> tuple[str, ast.expr] | None:
         """`m[i]` of a list[list[int]] name (not a slice): (m, i)."""
@@ -4045,9 +4152,11 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS):
+        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS, *ir.ARRAYS):
             return None
         held = self.temp(fg)
+        if fg.type in ir.ARRAYS:
+            self.arrays[held.name] = fg.type        # #443: `self.nums.append(v)` of a list[int] field
         if fg.type is Type.OBJ_LIST:
             self.list_cls[held.name] = self.list_cls_of(fg, func.value)
         new_func = ast.copy_location(ast.Attribute(value=ast.copy_location(ast.Name(id=held.name, ctx=ast.Load()),
@@ -4182,6 +4291,8 @@ class _Lowerer:
         str and the repr of a list are the same text (tier S2a). None for anything else."""
         if self.info.aot and isinstance(node, ast.Name) and node.id in self.arrays:
             return ir.ListStr(Type.STR, node.id)
+        if self.array_field(node) is not None:
+            return ir.ListStr(Type.STR, self.held_field(node))  # #443: `print(obj.nums)`  # type: ignore[arg-type]
         if self.info.aot and self.row_of(node) is not None \
                 and ir.ROW_TYPE[self.list_type(self.row_of(node)[0])] not in STR_LISTS:  # (a str row: a value)
             return ir.ListStr(Type.STR, self.held_row(node))     # tier S2c: `print(m[i])`, the row
@@ -4360,6 +4471,9 @@ class _Lowerer:
         func = node.func
         assert isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
         array, m, args, line = func.value.id, func.attr, node.args, node.lineno
+        if m == "extend" and len(args) == 1 and self.array_field(args[0]) is not None:
+            # #443: `a.extend(obj.nums)`: the field's list, held in a hidden name
+            args = [ast.copy_location(ast.Name(id=self.held_field(args[0]), ctx=ast.Load()), args[0])]  # type: ignore[arg-type]
         want = {"append": 1, "insert": 2, "extend": 1, "clear": 0, "reverse": 0, "remove": 1}[m]
         if node.keywords or len(args) != want:
             raise Skip(line, f"`{_src(node)}`: list.{m}() takes {want} positional argument(s) in an AOT program")
@@ -4822,6 +4936,12 @@ class _Lowerer:
             fd = next((f for f in decl.field_decls if f.name == target.attr), None)
             if fd is not None and fd.type in ir.ARRAYS:
                 value = self.array_expr(value_node, fd.type, f"field `{cls}.{target.attr}`")
+                if not isinstance(value, ir.Local):
+                    # #443: a list made here (`self.nums = []`, `[a, b]`, `[0] * n`, `xs[:]`) is held in a hidden list
+                    # name, then stored (a list is made only as the value of a binding to a list name)
+                    made = self.temp(value)
+                    self.arrays[made.name] = fd.type
+                    value = ir.Local(fd.type, made.name)
             elif fd is not None and fd.type is Type.OBJ_LIST and isinstance(value_node, ast.List) \
                     and not value_node.elts:
                 value = ir.ObjListDisplay(Type.OBJ_LIST, fd.cls, ())       # tier S2a: `self.items = []`
@@ -5214,6 +5334,11 @@ class _Lowerer:
         line = node.lineno
         if node.orelse:
             raise Skip(line, "`for ... else` is not supported")
+        if self.array_field(node.iter) is not None:
+            # #443: `for x in obj.nums` of a list[int] field: the loop is over the field's list, held in a hidden name
+            name = ast.copy_location(ast.Name(id=self.held_field(node.iter), ctx=ast.Load()), node.iter)  # type: ignore[arg-type]
+            node = ast.copy_location(ast.For(target=node.target, iter=name, body=node.body, orelse=node.orelse,
+                                             type_comment=None), node)
         if isinstance(node.iter, ast.Name) and node.iter.id in self.arrays:
             if self.info.aot:
                 return self.for_list(node)
@@ -5625,9 +5750,12 @@ class _Lowerer:
                                  f"len() (in `{_src(where)}`)")
 
     def array_of(self, node: ast.Subscript) -> tuple[str, Type]:
-        if not (isinstance(node.value, ast.Name) and node.value.id in self.arrays):
+        if self.array_field(node.value) is not None:
+            name = self.held_field(node.value)              # #443: `obj.nums[i]` of a list[int] field  # type: ignore[arg-type]
+        elif not (isinstance(node.value, ast.Name) and node.value.id in self.arrays):
             raise Skip(node.lineno, f"subscript `{_src(node)}` of an object is not supported")
-        name = node.value.id
+        else:
+            name = node.value.id
         return name, {Type.F64_ARRAY: Type.F64, Type.BOOL_ARRAY: Type.BOOL}.get(self.arrays[name], Type.I64)
 
     def index(self, node: ast.expr) -> ir.Expr:
@@ -5817,6 +5945,19 @@ class _Lowerer:
                                         "CPython (a NaN equals itself there), which an AOT program does not have "
                                         "(aot/identity)")
             return ir.ListCompare(Type.BOOL, COMPARE[type(node.ops[0])], a, b)
+        if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
+                and self.array_field(node.comparators[0]) is not None:
+            # #443: `v in obj.nums` of a list[int] field: v first (CPython), then the field's list in a hidden name
+            lnode = node.left
+            hoist_ok = self.hoist_ok
+            if not isinstance(lnode, (ast.Name, ast.Constant)):
+                lv = self.value(lnode)
+                if lv.type in ir.SCALARS and not _trivial(lv) and hoist_ok:
+                    lnode = ast.copy_location(ast.Name(id=self.temp(lv).name, ctx=ast.Load()), node.left)
+                    self.hoist_ok = True                        # (the value is bound: the field is read after it)
+            fld = ast.copy_location(ast.Name(id=self.held_field(node.comparators[0]), ctx=ast.Load()),  # type: ignore[arg-type]
+                                    node.comparators[0])
+            return self.compare(ast.copy_location(ast.Compare(left=lnode, ops=node.ops, comparators=[fld]), node), cond)
         if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
                 and isinstance(node.comparators[0], ast.Name) and self.is_list_name(node.comparators[0].id):
             # tier S2a: `v in a` / `v not in a` of a list[int] / list[str] (a list of float: aot/identity)
@@ -6447,9 +6588,10 @@ class _Lowerer:
             raise _optional(node.lineno, func.value, cls, expr=True)
         if not isinstance(obj, ir.Local):
             self.no_finalizer_temp(cls, func.value, "the receiver of a method call")
-        recv: ir.Expr = obj if isinstance(obj, ir.Local) else self.temp(obj)
+        # (no hidden name: the receiver is the call's first argument, evaluated where CPython evaluates it, after
+        # the operands lowered before it in the statement)
         self.hoist_ok = False
-        args = [recv] + [self.dict_arg(p, a, f"{cls}.{func.attr}") for p, a in zip(callee.params[1:], node.args)]
+        args = [obj] + [self.dict_arg(p, a, f"{cls}.{func.attr}") for p, a in zip(callee.params[1:], node.args)]
         if not callee.pure:
             self.impure = True
         if callee.may_deopt:
