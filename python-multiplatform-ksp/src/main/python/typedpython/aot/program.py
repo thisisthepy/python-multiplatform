@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotexc, aotthreads, aotwith, frontend
+from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -400,7 +400,11 @@ class _Checker:
         if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg:
             self.rep.error(fn, "aot/parameters", fn.name, "only plain positional parameters are supported")
         if a.defaults or any(d is not None for d in a.kw_defaults):
-            self.rep.error(fn, "aot/parameters", fn.name, "default parameter values are outside the first AOT step")
+            # (#443: constant defaults were written into the calls and removed by aotargs; what is left is not one)
+            self.rep.error(fn, "aot/parameters", fn.name,
+                           "a default parameter value is a constant in an AOT program (an int, a float, a str, a bool "
+                           "or None): CPython evaluates a default once and every call shares that one object (use "
+                           "None and make the value in the body); a user exception class takes no default")
         for idx, arg in enumerate(a.args):
             if is_method and idx == 0:
                 if arg.annotation is not None:
@@ -977,6 +981,20 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if getattr(c, "tp_args_refused", False):        # #443: aotargs reported this call; its arguments are checked
+            for a in c.args:
+                self.expr(a)
+            for k in c.keywords:
+                self.expr(k.value)
+            return
+        if isinstance(f, ast.Attribute) and aotargs.SIGS:
+            # #443: a method of a class of the program called with a default omitted or with keywords: positional now
+            rcls = self.var_classes.get(f.value.id) if isinstance(f.value, ast.Name) else self._infer_expr_class(f.value)
+            if rcls is not None and f"{rcls}.{f.attr}" in aotargs.SIGS:
+                why = aotargs.method_args(c, f"{rcls}.{f.attr}")
+                if why is not None:
+                    self.rep.error(c, "aot/keyword", f.attr, why)
+                    return
         if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
             for a in c.args:
                 self.expr(a)
@@ -1502,6 +1520,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
+        rep.error(line, rule, name, message)
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
         rep.error(line, rule, name, message)
     th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
