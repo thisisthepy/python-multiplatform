@@ -2559,6 +2559,31 @@ existing differential tests (`test_aot_int.py` and the tier tests, which compare
 it. (2) after it, with tests that run each program on both sides of the bound and at the bound itself
 (`2**30`, `2**30 + 1`, `-2**30`, `-2**30 - 1`, a value beyond int64) and compare with CPython.
 
+**(1) as built** (`verify.sound_proofs(closed=True)`, `aot/rep.py` `promoted`, `test_aot_param_intervals.py`;
+agent proposal, not owner-confirmed).
+
+- *Passes go down, not up.* The first pass assumes what the re-proof always assumed (a parameter is any int64, or
+  unbounded). Each further pass takes the joins of the argument intervals the pass before computed. Every pass is
+  sound on its own: if every parameter value lies inside what a pass assumed, every interval it computed holds, so
+  every argument lies inside the joins. So there is no widening and the number of passes (at most 6) only decides
+  how much is found. The price: a recursive parameter is not narrowed (`tri(n - 1)` under `n > 0` lowers the bound
+  by one per pass). A fixpoint that climbs from the first call would find it; not built.
+- *Which functions.* An executable only (`Program.main` is set; a library's exports are entered from outside). A
+  module-level function that some `Call` names and whose every `Call` node the walk read. Not a method (entered by
+  dispatch, by `New`, by a thread's start, by a finalizer), not the entry. A parameter the body may rebind is left
+  out: the test is that its name is not carried by any node of the body other than a read.
+- *Unmarked operations.* The front end marks `proven` one function at a time, so it never marked `i + j` in
+  `eval_a`. In a whole program the re-proof also tries the unmarked `+ - *` and unary minus, and the back end emits
+  one it proves as it emits a marked one. Under `TP_CHECK_PROVEN` (the sanitizer job) such an operation that
+  overflows stops the program, as a marked one does.
+- *Measured* (Mac mini, n = 2000, user time, one run each, not quiet): the `n = 2000` build of the table above goes
+  from 2.16 s to 0.19 s (Rust 0.15 s); its `eval_a` is machine arithmetic. The build as written
+  (`n = int(sys.argv[1])`) is unchanged at 1.38 s: that is (2).
+- *Found on the way.* A value read from the command line and then guarded (`if 0 <= n < 1000: sq(n)`) has a known
+  interval at the call, but `n` is a TAGGED name, so the parameter is TAGGED and the callee's arithmetic with it.
+  Passing such an argument as an int64 (it is proved to fit) would make the callee RAW without a second version;
+  it is a smaller step than (2) and is not built.
+
 **Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
 interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
 name (`aot/rep.py` "What this cannot find").
