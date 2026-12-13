@@ -155,6 +155,10 @@ class _Checker:
         self.field_list_class: dict[tuple[str, str], str] = {}     # tier S2a: (class, list field) -> element class
         self.field_dict_lists: set[tuple[str, str]] = set()         # tier S2b: (class, list-of-dicts field)
         self.list_classes: dict[str, str] = {}             # tier S2a: list[C] names of the function -> C
+        # #443: the same for dict[K, C]: names of the function, functions returning one, fields -> C
+        self.dict_classes: dict[str, str] = {}
+        self.func_return_dict_class: dict[str, str] = {}
+        self.field_dict_class: dict[tuple[str, str], str] = {}
         self.method_return_class: dict[tuple[str, str], str] = method_return_class or {}
         self.field_class: dict[tuple[str, str], str] = field_class or {}
         self.consts = program.consts
@@ -174,6 +178,7 @@ class _Checker:
         self.exc_names = []
         self.var_classes = {}
         self.list_classes = {}
+        self.dict_classes = {}
         self.tuple_classes, self.list_tuple_classes = {}, {}
         if node is not None:
             self.signature(node, is_method=is_method)
@@ -188,6 +193,9 @@ class _Checker:
                     lcls = _list_class_name(arg.annotation, self.class_names)
                     if lcls is not None:
                         self.list_classes[arg.arg] = lcls       # tier S2a
+                    dcls = _dict_class_name(arg.annotation, self.class_names)
+                    if dcls is not None:
+                        self.dict_classes[arg.arg] = dcls       # #443
                     self.note_tuple(arg.arg, arg.annotation)
         else:
             self.shadow = set()
@@ -235,6 +243,22 @@ class _Checker:
                 return next(iter(found))
         return None
 
+    def _infer_dict_class(self, e: ast.expr) -> str | None:
+        """#443: the value class C of a dict[K, C] expression (a name, a field, a call of a function returning one,
+        `d.copy()`, `dict(d)`)."""
+        if isinstance(e, ast.Name):
+            return self.dict_classes.get(e.id)
+        if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
+            recv = self.var_classes.get(e.value.id)
+            return self.field_dict_class.get((recv, e.attr)) if recv is not None else None
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
+            if e.func.id == "dict" and len(e.args) == 1 and "dict" not in self.shadow:
+                return self._infer_dict_class(e.args[0])
+            return self.func_return_dict_class.get(e.func.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "copy":
+            return self._infer_dict_class(e.func.value)
+        return None
+
     def note_tuple(self, name: str, ann: ast.expr | None) -> None:
         """#443 S2 step B: remember the element classes of a tuple or list of tuples annotation."""
         self.tuple_classes.pop(name, None)
@@ -272,11 +296,16 @@ class _Checker:
             got = self.tuple_classes[e.value.id]                     # #443 S2 step B: `t[k]` of a tuple
             return got[e.slice.value] if -len(got) <= e.slice.value < len(got) else None
         if isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
-            return self._infer_list_class(e.value)            # tier S2a: an element of a list[C]
+            # tier S2a: an element of a list[C]; #443: a value of a dict[K, C]
+            return self._infer_list_class(e.value) or self._infer_dict_class(e.value)
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "pop":
             lc = self._infer_list_class(e.func.value)
             if lc is not None:
                 return lc
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in ("get", "pop", "setdefault"):
+            dc = self._infer_dict_class(e.func.value)           # #443: a value of a dict[K, C] (`get(k)`: or None)
+            if dc is not None:
+                return dc
         if isinstance(e, ast.Name):
             return self.var_classes.get(e.id)
         if isinstance(e, ast.Call):
@@ -322,8 +351,8 @@ class _Checker:
             return                          # #443 S2 step C: tuple[T, ...] (typedpython/vartuples.py)
         elif allow_tuple and _is_tuple_annotation(ann, self.class_names):
             return
-        elif _is_dict_annotation(ann):
-            return                          # tier S2b: dict[K, V]
+        elif _is_dict_annotation(ann, self.class_names):
+            return                          # tier S2b: dict[K, V] (#443: V a compiled class)
         elif _is_set_annotation(ann):
             return                          # tier S2b: set[T]
         elif _is_dict_list_annotation(ann):
@@ -413,6 +442,9 @@ class _Checker:
                 lcls = self._infer_list_class(s.value)
                 if lcls is not None:
                     self.list_classes[s.targets[0].id] = lcls       # tier S2a
+                dcls = self._infer_dict_class(s.value)
+                if dcls is not None:
+                    self.dict_classes[s.targets[0].id] = dcls       # #443
                 cls = self._infer_expr_class(s.value)
                 if cls is not None:
                     self.var_classes[s.targets[0].id] = cls
@@ -432,6 +464,11 @@ class _Checker:
                 lcls = _list_class_name(s.annotation, self.class_names)
                 if lcls is not None:
                     self.list_classes[s.target.id] = lcls        # tier S2a
+                dcls = _dict_class_name(s.annotation, self.class_names)
+                if dcls is not None:
+                    self.dict_classes[s.target.id] = dcls        # #443
+                else:
+                    self.dict_classes.pop(s.target.id, None)
             if s.value is not None and not (isinstance(s.value, ast.List) and not s.value.elts
                                             and (_is_str_list_annotation(s.annotation)
                                                  or _is_tuple_list_annotation(s.annotation, self.class_names)
@@ -611,6 +648,13 @@ class _Checker:
             lcls = self._infer_list_class(it)
             if lcls is not None and isinstance(s.target, ast.Name):
                 self.var_classes[s.target.id] = lcls        # tier S2a: the variable of a loop over a list[C]
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and it.func.attr in ("values", "items") \
+                    and not it.args and (dcls := self._infer_dict_class(it.func.value)) is not None:
+                # #443: the value variable of a loop over the values or the items of a dict[K, C]
+                vt = s.target if it.func.attr == "values" else (
+                    s.target.elts[1] if isinstance(s.target, ast.Tuple) and len(s.target.elts) == 2 else None)
+                if isinstance(vt, ast.Name):
+                    self.var_classes[vt.id] = dcls
             if isinstance(it, ast.Name) and it.id in self.list_tuple_classes:
                 if isinstance(s.target, ast.Tuple):         # #443 S2 step B: `for x, m in ps`
                     self.unpack_classes(s.target, self.list_tuple_classes[it.id])
@@ -1190,6 +1234,24 @@ DICT_METHODS = frozenset({"get", "setdefault", "pop", "popitem", "keys", "values
                           "issubset", "issuperset", "isdisjoint"})
 
 
+def _dict_class_name(ann: ast.expr | None, class_names) -> str | None:
+    """#443: C of a `dict[K, C]` annotation of a compiled class, else None."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("dict", "Dict")
+            and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
+            and _is_dict_annotation(ann, class_names)):
+        return None
+    v = ann.slice.elts[1]
+    name = v.value if isinstance(v, ast.Constant) else v.id if isinstance(v, ast.Name) else None
+    return name if isinstance(name, str) and name in class_names else None
+
+
 def _list_class_name(ann: ast.expr | None, class_names) -> str | None:
     """Tier S2a: C of a `list[C]` annotation of a compiled class, else None."""
     if ann is None or not _is_class_list_annotation(ann, class_names):
@@ -1226,8 +1288,9 @@ def _is_optional_str_annotation(ann: ast.expr) -> bool:
     return text in ("str|None", "None|str", "Optional[str]", "typing.Optional[str]")
 
 
-def _is_dict_annotation(ann: ast.expr) -> bool:
-    """`dict[K, V]` with K int, str or bool and V int, float, bool, str or `str | None` (tier S2b)."""
+def _is_dict_annotation(ann: ast.expr, class_names=frozenset()) -> bool:
+    """`dict[K, V]` with K int, str or bool and V int, float, bool, str or `str | None` (tier S2b), or a compiled
+    class of `class_names` (#443: instances as values, at the top only)."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
             ann = ast.parse(ann.value, mode="eval").body
@@ -1245,6 +1308,9 @@ def _is_dict_annotation(ann: ast.expr) -> bool:
     return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool", "bytes")
             and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str", "bytes"))
                  or _is_optional_str_annotation(v)
+                 or (isinstance(v, ast.Name) and v.id in class_names and not v.id.startswith("_tp"))
+                 or (isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value in class_names
+                     and not v.value.startswith("_tp"))
                  or _is_dict_annotation(v)))         # (a dict as a value: tier S2b)
 
 
@@ -1584,6 +1650,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         class_methods[c.name] = methods
     func_return_class: dict[str, str] = {}
     func_return_list_class: dict[str, str] = {}
+    func_return_dict_class: dict[str, str] = {}
     for f in program.functions:
         rcls = _extract_class_name(f.returns, class_names)
         if rcls is not None:
@@ -1591,6 +1658,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         lcls = _list_class_name(f.returns, class_names)
         if lcls is not None:
             func_return_list_class[f.name] = lcls          # tier S2a: a function returning list[C]
+        dcls = _dict_class_name(f.returns, class_names)
+        if dcls is not None:
+            func_return_dict_class[f.name] = dcls          # #443: a function returning dict[K, C]
     func_return_tuple = {f.name: t for f in program.functions
                          if (t := _tuple_classes(f.returns, class_names)) is not None}
     arity = {f.name: len(f.args.args) for f in program.functions}
@@ -1601,6 +1671,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                        method_return_class=method_return_class,
                        field_class=field_class)
     checker.func_return_list_class = func_return_list_class      # tier S2a
+    checker.func_return_dict_class = func_return_dict_class      # #443
     checker.func_return_tuple = func_return_tuple                # #443 S2 step B
     for c in program.classes:
         for st in c.body:
@@ -1608,6 +1679,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                 lc = _list_class_name(st.annotation, class_names)
                 if lc is not None:
                     checker.field_list_class[(c.name, st.target.id)] = lc
+                dc = _dict_class_name(st.annotation, class_names)
+                if dc is not None:
+                    checker.field_dict_class[(c.name, st.target.id)] = dc      # #443
                 if _is_dict_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))
                 elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",

@@ -1734,6 +1734,8 @@ class _Fn:
             return callee.return_cls if callee is not None else None
         if isinstance(e, ir.ObjListIndex):
             return e.cls
+        if isinstance(e, (ir.DictGet, ir.DictPop, ir.DictSetDefault)):
+            return e.cls                            # #443: a value of a dict of instances
         if isinstance(e, ir.ListPop):
             return self.dlist_name(e.array) and self.f.list_classes.get(e.array) or next(
                 (p.cls for p in self.f.params if isinstance(p, ir.Param) and p.name == e.array), None)
@@ -2100,6 +2102,11 @@ class _Fn:
         if isinstance(vt, tuple):
             found = self.dict_of(e, "a dict value")
             return self.word(f"(tpa_dw)(uintptr_t)({found[0] if found is not None else 'NULL'})")
+        if isinstance(vt, ir.Inst):                 # #443: an instance, borrowed (its slot or its name holds it)
+            if e.type is not Type.OBJ or self.expr_class(e) != vt.cls:
+                self.bad("aot/type", "dict", f"a value of a dict of `{vt.cls}` is not known to be a `{vt.cls}` instance")
+                return "0"
+            return self.word(f"(tpa_dw)(uintptr_t)({self.ev(e)})")
         if vt is Type.I64:
             return self.word(f"(tpa_dw)({self.tagged(e)})")
         if vt is Type.F64:
@@ -2110,17 +2117,24 @@ class _Fn:
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict value')})")
         return self.word(f"(tpa_dw)(uintptr_t)({self.opt_str_value(e, 'a dict value')})")
 
-    def dict_out_g(self, e: ir.Expr, d: str, t: Type, call: str, fallible: bool = True) -> str:
+    def dict_out_g(self, e: ir.Expr, d: str, t: Type, call: str, fallible: bool = True, cls: str | None = None) -> str:
         """`dict_out` under the lock of the dict `e` (C `d`) when another thread may reach it (tier T1c)."""
         lk = self.lk_dict(e, d)
         if lk is None:
-            return self.dict_out(t, call, fallible)
+            return self.dict_out(t, call, fallible, cls)
         with self.guard(lk):
-            return self.dict_out(t, call, fallible)
+            return self.dict_out(t, call, fallible, cls)
 
-    def dict_out(self, t: Type, call: str, fallible: bool = True) -> str:
-        """The value a dict call writes as a new reference to the word `@`, held by a slot of type `t`."""
-        if t is Type.I64:
+    def dict_out(self, t: Type, call: str, fallible: bool = True, cls: str | None = None) -> str:
+        """The value a dict call writes as a new reference to the word `@`, held by a slot of type `t` (`cls`, #443:
+        the class of an instance, type OBJ)."""
+        if t is Type.OBJ:
+            if cls is None:
+                return self.bad("aot/type", "dict", "the class of a value of a dict of instances is not known")
+            slot = self.oslot(cls)
+            self.emit(f"tpa_cls_{mangle(cls)}_release({slot}); {slot} = NULL;")
+            conv = f"({self.g.cls_ptr(cls).strip()})(uintptr_t)w_"
+        elif t is Type.I64:
             slot = self.tslot()
             self.emit(f"tpa_int_clear(&{slot});")
             conv = "(tpa_int)w_"
@@ -2150,12 +2164,21 @@ class _Fn:
         (BUILD_MAP n), a longer one starts empty (BUILD_MAP 0, MAP_ADD); every chunk after the first is merged into the
         first (DICT_UPDATE). So a later loop that changes the dict sees CPython's layout."""
         kk = "TPA_DK_TUP" if isinstance(kinds[0], tuple) else DICT_KK[kinds[0]]
-        vk = DICT_VK[ir.dict_vtype(kinds[1])]
+        vcls = ir.dict_vcls(kinds)
+        if vcls is not None and vcls in self.g.del_set:
+            self.bad("aot/del-container-op", "dict", f"a dict of `{vcls}`, a class with a finalizer (or one that holds "
+                     "one): only a list of instances releases in a measured order (D1c)")
+            return
+        vk = None if vcls is not None else DICT_VK[ir.dict_vtype(kinds[1])]
         chunks = [words[i:i + 17] for i in range(0, len(words), 17)] or [[]]
         for ci, chunk in enumerate(chunks):
             into = target if ci == 0 else self.dslot()
             presize = len(chunk) if len(chunk) <= 15 else 0
-            self.emit(f"if (tpa_dict_new({kk}, {vk}, {presize}, &{into})) {self.fail()}")
+            if vcls is not None:                    # #443: a dict of instances; tracked when the class is cyclic-capable
+                new = "tpa_dict_new_obj_gc" if self.g.gc_class(vcls) else "tpa_dict_new_obj"
+                self.emit(f"if ({new}({kk}, {presize}, {self.obj_fns(vcls)}, &{into})) {self.fail()}")
+            else:
+                self.emit(f"if (tpa_dict_new({kk}, {vk}, {presize}, &{into})) {self.fail()}")
             for kw, kb, vw in chunk:
                 self.emit(f"if (tpa_dict_setitem({into}, {kw}, {kb}, {vw})) {self.fail()}")
             if ci:
@@ -2306,9 +2329,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if not e.get:
-            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)", cls=e.cls)
         dflt = "0" if e.default is None else self.value_word(e.default, vt)      # (no default: None, a NULL str)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False)
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False, cls=e.cls)
 
     def ev_DictContains(self, e: ir.DictContains) -> str:
         kinds = self.dict_kinds(e.dict)
@@ -2340,9 +2363,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if e.default is None:
-            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)", cls=e.cls)
         dv = self.value_word(e.default, vt)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {dv}, @)")
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {dv}, @)", cls=e.cls)
 
     def ev_DictSetDefault(self, e: ir.DictSetDefault) -> str:
         found = self.dict_of(e.dict, "the dict of setdefault()")
@@ -2351,7 +2374,7 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         dv = self.value_word(e.default, vt)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {dv}, @)")
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {dv}, @)", cls=e.cls)
 
     def ev_DictCopy(self, e: ir.DictCopy) -> str:
         found = self.dict_of(e.value, "the dict copied")
@@ -2478,6 +2501,12 @@ class _Fn:
             self.emit(f"{v} = tpa_dict_to_f64({w});")
         elif t is Type.DICT:
             self.emit(f"tpa_dict_release({v}); {v} = (tpa_dict *)(uintptr_t){w};")
+        elif t is Type.OBJ:                          # #443: a value of a dict of instances, a new reference
+            cls = self.f.local_classes.get(var, (None, False))[0]
+            if cls is None:
+                self.bad("aot/type", var, f"the class of `{var}`, bound to a value of a dict of instances, is not known")
+                return False
+            self.emit(f"tpa_cls_{mangle(cls)}_release({v}); {v} = ({self.g.cls_ptr(cls).strip()})(uintptr_t){w};")
         else:
             self.emit(f"{v} = (int){w};")
         return True

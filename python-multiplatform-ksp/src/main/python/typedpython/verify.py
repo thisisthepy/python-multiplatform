@@ -475,7 +475,8 @@ _AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToI
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString,
-                            ObjListIndex, ListPop, ExcObj})      # (tier S2a: a new reference to an item of a list[C])
+                            ObjListIndex, ListPop, ExcObj,       # (tier S2a: a new reference to an item of a list[C])
+                            DictGet, DictPop, DictSetDefault})   # (#443: ... to a value of a dict of instances)
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
 _VALUE_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.OBJ)        # what a local may hold
 _AOT_STR_TYPES = (Type.STR, Type.STR_LIST, Type.STR_OPT, Type.STR_OPT_LIST, Type.BYTES_LIST)    # AOT mode, tier S1/S2a: what a local
@@ -983,6 +984,9 @@ class _Checker:
                 self.error(TYPE, f"{what} is not a dict")
             else:
                 self.dict_same(self.dict_kinds(value), kinds[1], what)
+        elif kinds is not None and isinstance(kinds[1], ir.Inst):     # #443: an instance of the dict's class
+            self.known_class(kinds[1].cls, what)
+            self.slot(value, Type.OBJ, what)
         elif kinds is not None:
             if kinds[1] is Type.STR_OPT or getattr(value, "type", None) is not kinds[1]:
                 self.slot(value, kinds[1], what)
@@ -2484,12 +2488,20 @@ class _Checker:
             self.error(STRUCTURE, "DictGet has a default only as get()")
         if kinds is not None:
             want = ir.dict_vtype(kinds[1])
-            if e.get and e.default is None:
+            if e.get and e.default is None and want is Type.OBJ:
+                pass                                 # #443: `C | None` of a dict of instances
+            elif e.get and e.default is None:
                 if want not in (Type.STR, Type.STR_OPT):
                     self.error(TYPE, "get() without a default of a dict whose values are not str")
                 want = Type.STR_OPT
+            self.value_cls(e, kinds, "DictGet")
             self.result(e, want)
         return dataclasses.replace(e, dict=d, key=key, default=default)
+
+    def value_cls(self, e: object, kinds: ir.DictKinds, what: str) -> None:
+        """#443: `cls` of a read of a dict is the class of the dict's values (None unless they are instances)."""
+        if getattr(e, "cls", None) != ir.dict_vcls(kinds):
+            self.error(STRUCTURE, f"{what}.cls is {getattr(e, 'cls', None)!r} for a dict of kinds {kinds!r}")
 
     def e_DictContains(self, e: DictContains, state: _State) -> ir.Expr:
         key = self.expr(e.key, state)                # (the key first, as CPython evaluates `a in b`)
@@ -2513,6 +2525,7 @@ class _Checker:
         default = None if e.default is None else self.dict_value(e.default, kinds, state, "the default of pop()")
         self.effects.append("pops from a dict")
         if kinds is not None:
+            self.value_cls(e, kinds, "DictPop")
             self.result(e, ir.dict_vtype(kinds[1]))
         return dataclasses.replace(e, dict=d, key=key, default=default)
 
@@ -2523,6 +2536,7 @@ class _Checker:
         default = self.dict_value(e.default, kinds, state, "the default of setdefault()")
         self.effects.append("inserts into a dict")
         if kinds is not None:
+            self.value_cls(e, kinds, "DictSetDefault")
             self.result(e, ir.dict_vtype(kinds[1]))
         return dataclasses.replace(e, dict=d, key=key, default=default)
 
