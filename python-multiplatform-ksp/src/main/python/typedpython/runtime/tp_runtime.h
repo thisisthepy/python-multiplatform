@@ -3631,7 +3631,14 @@ static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCo
 #ifndef TP_PAR_MAX_THREADS
 /* Default cap; TYPEDPYTHON_THREADS overrides, up to TP_PAR_HARD_CAP. Same measurement: the local-array
  * loop gains nothing from 4 to 8 threads (2.59x, 2.58x) and the reductions nothing past 2. (8 before.) */
+#ifdef __ANDROID__
+/* Android: one thread unless TYPEDPYTHON_THREADS says otherwise. Inside a foreground app on a Flip4 the
+ * threads lost up to 45 % where TP_PAR_MIN_WORK starts them and gained at most 9 % (one device, one run;
+ * design 8.4, results/2026-12-13-par-threshold-android-arm64-app.json). */
+#define TP_PAR_MAX_THREADS 1
+#else
 #define TP_PAR_MAX_THREADS 4
+#endif
 #endif
 #define TP_PAR_HARD_CAP 64
 #ifndef TP_PAR_MIN_CHUNK                /* overridable like TP_PAR_MIN_WORK: benchmarks/typedpython/par_threshold.py (#278) */

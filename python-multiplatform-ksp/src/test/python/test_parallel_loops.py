@@ -366,6 +366,7 @@ def test_local_array_loops_keep_the_threshold_by_default(wb_default):
     it starts no region, one above it does."""
     header = (Path(cgen.__file__).parent / "runtime" / "tp_runtime.h").read_text()
     assert "#define TP_PAR_MIN_WORK 5111808\n" in header
+    assert "#ifdef __ANDROID__" in header and "#define TP_PAR_MAX_THREADS 1\n" in header   # Android: opt-in
     assert "#define TP_PAR_MAX_THREADS 4\n" in header and "#define TP_PAR_MIN_CHUNK 16384u " in header
     weight = next(s.par.weight for f in wb_default[0].functions if f.name == "local_dyn"
                   for s in f.body if isinstance(s, ir.ForRange) and s.par is not None)

@@ -621,7 +621,7 @@ A `ForRange` the verifier marked `par` (`ir.ParInfo`; marked function, `a[i] = F
 or i64 `+ * & | ^` reductions, or min/max `if e < acc: acc = e` on an i64 or f64) runs its iterations on per-region C threads above a work threshold. Workers touch no Python
 object and no Python API, are not Python threads and never outlive the call.
     #define TP_PAR_MIN_WORK 5111808        /* measured 2026-12-13, Mac mini (#278): weighted iterations (trip count * ParInfo.weight) */
-    #define TP_PAR_MAX_THREADS 4           /* default cap (measured, #278); TYPEDPYTHON_THREADS overrides (1 disables), hard cap 64 */
+    #define TP_PAR_MAX_THREADS 4           /* default cap (measured, #278), 1 on Android; TYPEDPYTHON_THREADS overrides (1 disables), hard cap 64 */
     #define TP_PAR_HARD_CAP 64
     #define TP_PAR_MIN_CHUNK 16384u        /* fewest iterations worth a thread (measured, #278) */
     #define TP_PAR_ALIGN 8u                /* chunk starts are multiples of 8 iterations (one cache line of doubles) */

@@ -504,7 +504,7 @@ from 1681 elements, 78 times below its crossover on the Mac mini; the candidate 
 value of the threshold makes threads pay.
 
 As set (leader, 2026-12-13): `TP_PAR_MIN_WORK` 5111808, `TP_PAR_MIN_CHUNK` 16384, `TP_PAR_MAX_THREADS` 4, on
-every platform, Android included. They change when a region starts and on how many threads, never a result
+every platform (on Android the cap became 1 after 8.4). They change when a region starts and on how many threads, never a result
 (sequential is always a valid schedule), and each is still overridable with `-D`; `TYPEDPYTHON_THREADS` still
 overrides the cap. The Android default thread count is not changed on the `adb shell` table alone: it is to
 be decided from a run inside an app process (8.4).
@@ -537,9 +537,14 @@ At the sizes where the constants as set let a region start (n x weight >= 511180
 
 The reductions are within 8 % of one thread at every such size in the app (0.92 to 1.02). Reading: in the app
 the threads no longer lose at the largest size, as they do from the shell, but they gain at most 9 % there and
-lose up to 45 % for `local` between 131072 and 2097152 elements, where the default constants start them. It is
-one run on one device; the single-thread times are also slower than from the shell (6.3 against 4.9 ns per
-element for `local`), which was not explained.
+lose up to 45 % for `local` between 131072 and 2097152 elements, where the default constants start them.
+
+As set (leader, 2026-12-13): on Android the default thread count is 1 (`TP_PAR_MAX_THREADS` is 1 under
+`__ANDROID__`), so no region starts unless `TYPEDPYTHON_THREADS` names a count; results do not change.
+
+Limits of this basis: it is one run on one device (a Galaxy Z Flip4), and the single-thread times in the app
+are slower than from the shell (6.3 against 4.9 ns per element for `local`), which was not explained. Another
+device, or a pool that keeps its threads (7.2), may give a different answer.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 
