@@ -650,6 +650,9 @@ AOT_BENCHMARKS: dict[str, tuple[str, str, str | None]] = {
     # tier O and tier S (#443): objects, and str with a dict; both build in the AOT mode since those tiers landed
     "binary-trees": ("binary_trees.py", "binary_trees", "12"),
     "wordfreq": ("wordfreq.py", "wordfreq", "200000"),
+    # the second object-heavy benchmark (decision D9): a dict[int, Node] and a doubly linked list of Node, whose links
+    # form cycles; the Rust column is the index arena (rust/src/bin/lru_cache_rc.rs is the reference-counted shape)
+    "lru-cache": ("lru_cache.py", "lru_cache", "200000"),
 }
 AOT_SHARED_RUNNER_NOTE = "Recorded on a shared runner; compare ratios, not absolute times."
 

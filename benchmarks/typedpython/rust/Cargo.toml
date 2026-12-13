@@ -35,3 +35,11 @@ path = "src/bin/wordfreq.rs"
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[[bin]]
+name = "lru_cache"
+path = "src/bin/lru_cache.rs"
+
+[[bin]]
+name = "lru_cache_rc"
+path = "src/bin/lru_cache_rc.rs"

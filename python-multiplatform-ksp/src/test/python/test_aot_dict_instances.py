@@ -10,7 +10,8 @@ Covers (design: docs/design/typedpython-aot.md 4.3.2, "Instances as dict values"
   - the refusals, each with its reason;
   - `xs[i] = C(...)` and `d[k] = C(...)`: the hidden temporary of the constructor call knows its class (the list form
     failed with an internal `_tp0 has the type obj` before this change);
-  - a dict of instances of an acyclic class shared with a thread; of a cyclic-capable class it is `aot/thread-cycle`;
+  - a dict field, method parameters and returns;
+  - a dict of instances of an acyclic class shared with threads; of a cyclic-capable class it is `aot/thread-cycle`;
   - a library: `dict[K, C]` is refused at the boundary (`aot/export`) and compiles inside.
 """
 from __future__ import annotations
@@ -88,6 +89,10 @@ THREAD = 'class Leaf:\n    __slots__ = ("name", "count")\n    name: str\n    cou
 
 THREAD_CYCLE = 'import threading\n\n\nclass Node:\n    __slots__ = ("key", "next")\n    key: int\n    next: "Node | None"\n\n    def __init__(self, key: int) -> None:\n        self.key = key\n        self.next = None\n\n\ndef work(d: dict[int, Node]) -> None:\n    n: Node = Node(1)\n    n.next = n\n    d[1] = n\n\n\ndef main() -> None:\n    d: dict[int, Node] = {}\n    t = threading.Thread(target=work, args=(d,))\n    t.start()\n    t.join()\n    print(len(d))\n\n\nif __name__ == "__main__":\n    main()\n'
 
+FIELDS = 'import sys\n\n\nclass Leaf:\n    __slots__ = ("name", "count")\n    name: str\n    count: int\n\n    def __init__(self, name: str, count: int) -> None:\n        self.name = name\n        self.count = count\n\n\nclass Registry:\n    __slots__ = ("table", "hits")\n    table: dict[str, Leaf]\n    hits: int\n\n    def __init__(self, table: dict[str, Leaf]) -> None:\n        self.table = table\n        self.hits = 0\n\n    def find(self, name: str) -> "Leaf | None":\n        got: Leaf | None = self.table.get(name)\n        if got is not None:\n            self.hits = self.hits + 1\n        return got\n\n    def add(self, leaf: Leaf) -> None:\n        self.table[leaf.name] = leaf\n\n    def all(self) -> dict[str, Leaf]:\n        return self.table\n\n    def swap(self, other: dict[str, Leaf]) -> dict[str, Leaf]:\n        old: dict[str, Leaf] = self.table\n        self.table = other\n        return old\n\n\ndef count_of(leaf: "Leaf | None") -> int:\n    if leaf is None:\n        return -1\n    return leaf.count\n\n\ndef build(n: int) -> dict[str, Leaf]:\n    d: dict[str, Leaf] = {}\n    for i in range(n):\n        d["k" + str(i)] = Leaf("k" + str(i), i)\n    return d\n\n\ndef main() -> None:\n    n: int = int(sys.argv[1])\n    reg: Registry = Registry(build(n))\n    reg.add(Leaf("extra", 99))\n    print(count_of(reg.find("k1")), count_of(reg.find("nope")), count_of(reg.table.get("extra")), reg.hits)\n    if reg.table.get("zz") is None:\n        print("none")\n    if reg.table.get("k0") is not None:\n        print("some")\n    t: dict[str, Leaf] = reg.all()\n    print(len(t), len(reg.table))\n    old: dict[str, Leaf] = reg.swap({})\n    print(len(old), len(reg.table))\n    reg.add(Leaf("z", 1))\n    total: int = 0\n    for k, v in old.items():\n        total += v.count + len(k)\n    for v2 in reg.table.values():\n        total += v2.count\n    print(total)\n    while len(old) > 2:\n        k3, v3 = old.popitem()\n        total += v3.count\n    print(total, len(old))\n    old.clear()\n    print(len(old))\n\n\nif __name__ == "__main__":\n    main()\n'
+
+THREADS = 'import sys\nimport threading\n\n\nclass Leaf:\n    __slots__ = ("name", "count")\n    name: str\n    count: int\n\n    def __init__(self, name: str, count: int) -> None:\n        self.name = name\n        self.count = count\n\n\ndef work(d: dict[int, Leaf], base: int, n: int, seen: list[int]) -> None:\n    hit: int = 0\n    for i in range(n):\n        d[base + i] = Leaf("w", base + i)\n        got: Leaf | None = d.get(i)\n        if got is not None:\n            hit += 1\n        if i % 7 == 0:\n            d.pop(base + i)\n    snap: dict[int, Leaf] = d.copy()\n    for v in snap.values():\n        hit += v.count % 2\n    seen.append(hit)\n\n\ndef main() -> None:\n    n: int = int(sys.argv[1])\n    d: dict[int, Leaf] = {}\n    seen: list[int] = []\n    ts: list[threading.Thread] = []\n    for k in range(4):\n        ts.append(threading.Thread(target=work, args=(d, k * n, n, seen)))\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    total: int = 0\n    for key, leaf in d.items():\n        total += leaf.count - key\n    print(len(d), total, len(seen))\n\n\nif __name__ == "__main__":\n    main()\n'
+
 LIBRARY = 'class Leaf:\n    __slots__ = ("name", "count")\n    name: str\n    count: int\n\n    def __init__(self, name: str, count: int) -> None:\n        self.name = name\n        self.count = count\n\n\ndef total(d: dict[int, Leaf]) -> int:\n    t: int = 0\n    for v in d.values():\n        t += v.count\n    return t\n\n\ndef inner(n: int) -> int:\n    d: dict[int, Leaf] = {}\n    for i in range(n):\n        d[i] = Leaf("x", i)\n    return total(d)\n'
 
 
@@ -125,6 +130,16 @@ def test_values_compare_by_identity(tmp_path: Path):
     # two dicts holding the same instance are equal; an equal-looking other instance is another value
     assert _same(tmp_path, IDENTITY).splitlines() == ["True False", "True True", "False False True False False False",
                                                      "dict_keys(['a'])"]     # (the keys view still prints)
+
+
+def test_fields_method_parameters_and_returns(tmp_path: Path):
+    """A dict of instances as a class field, passed to and returned from methods, `get` used as an argument and
+    against None."""
+    _same(tmp_path, FIELDS, ["30"])
+
+
+def test_four_threads_store_read_pop_and_copy_one_dict(tmp_path: Path):
+    _same(tmp_path, THREADS, ["300"])
 
 
 def test_popitem(tmp_path: Path):
