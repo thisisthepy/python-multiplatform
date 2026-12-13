@@ -871,10 +871,13 @@ class _Gen:
         out.append("{")
         out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)h;")
         edges = [fd for fd in decl.field_decls
-                 if fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None and self.gc_class(fd.cls)]
+                 if (fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None and self.gc_class(fd.cls))
+                 or (fd.type is Type.DICT and (vc := ir.dict_vcls(fd.kinds)) is not None and self.gc_class(vc))]
         for fd in edges:
             mf = mangle(fd.name)
-            if fd.type is Type.OBJ_LIST:        # tier S2a: a list of a cyclic-capable class is tracked (tp_aot_gc.h)
+            if fd.type is Type.DICT:            # #443: a dict of a cyclic-capable class is tracked (tp_aot_gc.h)
+                out.append(f"    if (p->f_{mf} != NULL) visit(&TPA_GC_DICT_OF(p->f_{mf})->gc, arg);")
+            elif fd.type is Type.OBJ_LIST:        # tier S2a: a list of a cyclic-capable class is tracked (tp_aot_gc.h)
                 out.append(f"    if (p->f_{mf} != NULL) visit(&TPA_GC_LIST_OF(p->f_{mf})->gc, arg);")
             else:
                 out.append(f"    if (p->f_{mf} != NULL) visit(&p->f_{mf}->gc, arg);")

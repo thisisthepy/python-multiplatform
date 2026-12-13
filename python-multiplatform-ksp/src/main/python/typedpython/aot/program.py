@@ -277,6 +277,9 @@ class _Checker:
             return self.tuple_classes.get(e.id)
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             return self.func_return_tuple.get(e.func.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "popitem" and not e.args \
+                and (dcls := self._infer_dict_class(e.func.value)) is not None:
+            return (None, dcls)                     # #443: `k, v = d.popitem()` of a dict[K, C]
         if isinstance(e, ast.Tuple):
             got = tuple(self._infer_expr_class(x) for x in e.elts)
             return got if any(got) else None

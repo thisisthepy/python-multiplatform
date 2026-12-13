@@ -1175,7 +1175,9 @@ def _classes(
     }
     _DICT_CLASSES.clear()
     if aot:
-        _DICT_CLASSES.update(n for n in known_names if not n.startswith("_tp"))
+        # (a class with a base is an exception class, a `_tp` class one the emitter writes natively: neither is a value)
+        _DICT_CLASSES.update(node.name for node in tree.body if isinstance(node, ast.ClassDef) and not node.bases
+                             and not node.name.startswith("_tp"))
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -3530,7 +3532,26 @@ class _Lowerer:
     def view_repr(self, node: ast.expr) -> ir.Expr | None:
         """The repr of a view (`dict_keys([...])`), made where it is used (print, str, repr, an f-string); else None."""
         found = self.view_of(node)
+        if found is not None and found[0] != "keys":
+            self.no_inst_repr(self.view_kinds(found[1]), node)
         return None if found is None else ir.DictViewStr(Type.STR, found[0], self.view_dict(found[1]))
+
+    def no_inst_repr(self, kinds: ir.DictKinds, node: ast.AST) -> None:
+        """#443: refuse the repr of the values of a dict of instances (what a list of instances is refused for)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: the repr of a {_dict_name(kinds)} shows each `{cls}` instance with its address "
+                       f"(`<__main__.{cls} object at 0x...>`), which no two runs share: print the fields (aot/repr)")
+
+    def inst_identity(self, kinds: ir.DictKinds, node: ast.AST, what: str) -> None:
+        """#443: `what` compares the values of a dict of instances: by identity, as CPython does for a class with no
+        `__eq__`; refused for a class that defines one (the comparison would have to call it)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None and f"{cls}.__eq__" in self.env:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: {what} compares `{cls}` instances, and `{cls}` defines `__eq__`: an AOT program "
+                       "calls `__eq__` for a search of a list of instances only (aot/eq)")
 
     def view_contains(self, node: ast.Compare) -> ir.Expr | None:
         """`x in d.keys()`, `x in d.values()`, `(k, v) in d.items()` (and `not in`), the left operand first; None when
@@ -3550,6 +3571,7 @@ class _Lowerer:
         if vt is Type.F64 or (isinstance(vt, tuple) and ir.dict_has_float(vt)):
             raise Skip(line, f"`{_src(node)}`: searching values of float tests each by identity first in CPython (a "
                              "NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(kinds, node, "the search")
         if view == "values":
             value = self.dict_value_of(node.left, vt)
             return ir.DictHasValue(Type.BOOL, value, self.view_dict(dnode), negate)
@@ -3571,6 +3593,7 @@ class _Lowerer:
         """The repr of a dict or a list of dicts (`ir.DictStr`); a set's is refused (its order is its table's)."""
         if e.type is Type.DICT:
             self.not_set(self.kinds_of(e, node), node, f"the repr of a set lists it in its table's order {SET_ORDER}")
+            self.no_inst_repr(self.kinds_of(e, node), node)
         if e.type is Type.DICT_LIST:                        # #443 T1d: and so does a list of sets
             self.not_set(self.list_kinds_of(e, node), node,
                          f"the repr of a set lists it in its table's order {SET_ORDER}")
@@ -3626,6 +3649,9 @@ class _Lowerer:
         if isinstance(v, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a dict of dicts are unhashable (CPython raises TypeError "
                              "when a set operator makes the set), which an AOT program does not reproduce")
+        if isinstance(v, ir.Inst):
+            raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
+                             "program (a tuple holds ints, strs and bools, not instances)")
         if v is Type.STR_OPT or v is Type.BYTES or k is Type.BYTES or isinstance(k, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
                              "program yet (a tuple holds ints, strs and bools)")
@@ -3689,6 +3715,7 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: comparing the items of dicts of float tests each pair of values by "
                                  "identity first in CPython (a NaN equals itself there), which an AOT program does "
                                  "not have (aot/identity)")
+            self.inst_identity(ka, node, "the comparison of the items")
             return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
         a, b = self.keys_operands(node, left, right, "a comparison")
         return ir.SetCompare(Type.BOOL, op, a, b)
@@ -3817,6 +3844,7 @@ class _Lowerer:
         if ir.dict_has_float(ka):
             raise Skip(line, f"`{_src(node)}`: comparing dicts of float tests each pair of values by identity first in "
                              "CPython (a NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(ka, node, "the comparison of the dicts")
         return ir.DictCompare(Type.BOOL, a, b, isinstance(node.ops[0], ast.NotEq))
 
     def dict_method_expr(self, func: ast.Attribute, node: ast.Call) -> ir.Expr:

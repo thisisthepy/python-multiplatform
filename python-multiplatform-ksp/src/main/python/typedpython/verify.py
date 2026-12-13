@@ -832,7 +832,7 @@ class _Checker:
         self.no_set(kinds, "DictHasValue")
         self.view_values(kinds, "DictHasValue")
         if kinds is not None and not isinstance(kinds[1], tuple):
-            self.slot(value, kinds[1], "the value searched in values()")
+            self.slot(value, ir.dict_vtype(kinds[1]), "the value searched in values()")
         if type(e.negate) is not bool:
             self.error(STRUCTURE, "DictHasValue.negate is a bool")
         self.result(e, Type.BOOL)
@@ -847,7 +847,7 @@ class _Checker:
         if kinds is not None:
             self.key_fits(key, kinds[0], "the key searched in items()", insert=False)
             if not isinstance(kinds[1], tuple):
-                self.slot(value, kinds[1], "the value searched in items()")
+                self.slot(value, ir.dict_vtype(kinds[1]), "the value searched in items()")
         if type(e.negate) is not bool:
             self.error(STRUCTURE, "DictHasItem.negate is a bool")
         self.result(e, Type.BOOL)
