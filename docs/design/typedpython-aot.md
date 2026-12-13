@@ -542,6 +542,37 @@ where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
 dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError).
 
+**Instances as dict values (#443 S2b; agent proposal, the leader approved the step on 2026-12-13, not
+owner-confirmed).** `dict[K, C]`, C a compiled class and K any key type above. The paragraph "dict and set (S2b)" says
+"V any S2 type"; this is the part of it that was not built, and `lru_cache`, the second object-heavy benchmark of
+decision D9, needs it (`dict[int, Node]`).
+
+- *Layout.* A value word is the instance's pointer, value kind `TPA_DV_OBJ`, one reference per stored word. The dict
+  is a `tpa_dict_obj`: the `tpa_dict` first (so every dict function takes it, and the layout of every other dict is
+  unchanged), then the class's retain and release functions, as a `tpa_obj_list` has them, and the function that frees
+  the block. A value is never None (`dict[K, C | None]` is refused: `aot/type`).
+- *The collector (B4).* The type graph gets the edge `dict[K, C] -> C`. When C is cyclic-capable the dict is a tracked
+  object, as a list of C is (`tpa_gc_dict`: the collector's header, then the `tpa_dict_obj`; `traverse` visits the
+  live values, `clear` is `tpa_dict_clear`). So `self.table: dict[int, Node]` in a class that a `Node` can reach is a
+  cycle the collector finds. A dict of an acyclic class is counted only.
+- *Operations.* `{}` where the type is known and displays of instances, `d[k]` (a new reference, never None;
+  `KeyError`), `d[k] = v`, `del d[k]`, `k in d`, `d.get(k)` (type `C | None`, as `get` of a dict of str gives `str |
+  None`), `d.get(k, default)`, `d.pop(k)` and `d.pop(k, default)`, `d.setdefault(k, default)`, `len`, truth,
+  `clear()`, `copy()` / `dict(d)` (a dict of the same sort, tracked when d is), `update` from a dict of the same
+  type, and loops over the dict, `keys()`, `values()` and `items()` (the value variable is a C local that is never
+  None). A field or method of the value is used through a name or directly (`d[k].count += 1`). Locals, parameters,
+  returns and fields of classes.
+- *The order references are released in* is the dict's own (2026-11-25): a replaced value after the new one is stored,
+  a deleted value after its key, `clear()` and the last release in entry order.
+- *Refused, each with its reason.* `print`, `str`, `repr` and f-strings of the dict or of its `values()` / `items()`
+  view (an instance prints its address, `<__main__.C object at 0x...>`, which no two runs share: the refusal a list
+  of instances has); `==` / `!=` of two such dicts, `x in d.values()` and `(k, v) in d.items()` when C defines
+  `__eq__` (the list search calls `__eq__` through generated helpers; the dict comparison has none yet), and by
+  identity otherwise; a class with a finalizer (`aot/del-container-op`, as every container but a list of instances);
+  set operators on `items()` (an instance is not a set element); a `dict[K, C]` shared between threads or crossing a
+  library boundary (`aot/thread-share`, `aot/library-type`: the rules a list of instances of a mutable class has);
+  a dict of instances as a value of another dict or as an item of a list.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`
