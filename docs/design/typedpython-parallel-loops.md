@@ -458,8 +458,50 @@ current placeholder 65536 would let both kernels run on threads from n = 1873 (c
 (stream), which this table shows to be a slowdown up to 1.75x. The thread cap candidate is 2 (more threads
 only lose). What was decided from this table is 8.1: list write-back loops run sequentially. Both kernels of
 this run are such loops, so this table measures no loop that still starts threads: `TP_PAR_MIN_WORK` and
-`TP_PAR_MIN_CHUNK` for reductions, loops over local arrays and loops that only read lists are still not measured
-on any device.
+`TP_PAR_MIN_CHUNK` for reductions, loops over local arrays and loops that only read lists were not measured by
+this run; 8.3 measures them.
+
+### 8.3 Measurement: the loops that run on threads (#278, 2026-12-13)
+
+`par_threshold.py` with three more kernels, the shapes that still start threads after 8.1: `local` (a map loop
+over a local array, a degree-8 polynomial per element, weight 39), `rsum` (`s += xs[i]` over `list[int]`,
+weight 3) and `rmul` (`s += xs[i] * c`, weight 5). Built with `TP_PAR_MIN_WORK=0`, `TP_PAR_MIN_CHUNK=1`,
+`TP_PAR_LIST_WRITEBACK=1`. Speedups are at n = 2^22 against one thread; n* is the smallest trip count from
+which every larger one is faster on the threads.
+
+Mac mini (8 cores, alone, load 0.83 at the start, `results/2026-12-13-par-threshold-macmini.json`):
+
+| kernel | 1 thread, ns/elem | speedup T=2 / 4 / 8 | n* at T=8 | n* x weight |
+|---|---|---|---|---|
+| local | 1.04 | 1.55 / 2.59 / 2.58 | 131072 | 5111808 |
+| rmul | 3.28 | 1.08 / 1.13 / 1.12 | 262144 | 1310720 |
+| rsum | 3.04 | 1.04 / 1.06 / 1.05 | 1048576 | 3145728 |
+| compute (list write-back) | 30.14 | 1.92 / 1.80 / 1.65 | 8192 | 286720 |
+| stream (list write-back) | 17.60 | 1.11 / 0.98 / 1.11 | 4194304 | 20971520 |
+
+Start plus join is 14 us at every thread count. `local` gains nothing from 4 to 8 threads and the reductions
+nothing past 2.
+
+Galaxy Z Flip4 (`adb shell`, 6 schedulable cores as in 8.2, device load 0.38 at the start,
+`results/2026-12-13-par-threshold-android-arm64.json`):
+
+| kernel | 1 thread, ns/elem | speedup T=2 / 4 / 6 | n* |
+|---|---|---|---|
+| local | 4.9 | 0.69 / 0.94 / 0.69 | none up to 2^22 |
+| rmul | 11.5 | 0.89 / 0.79 / 0.77 | none |
+| rsum | 11.1 | 0.92 / 0.78 / 0.80 | none |
+| compute (list write-back) | 52.9 | 0.83 / 0.76 / 0.70 | none |
+| stream (list write-back) | 55.0 | 0.88 / 0.77 / 0.77 | none |
+
+Start plus join is 0.12 to 0.17 ms. No kernel is faster on threads at any size, `local` included, which does
+no Python work inside the region. Why was not established: one possibility is that the shell's cores are four
+little and two big ones, so equal chunks finish at the pace of a little core; the run was made from
+`adb shell`, not from inside an app process, where the scheduler's choices may differ.
+
+What these tables say about the constants: the placeholder `TP_PAR_MIN_WORK` 65536 starts threads for `local`
+from 1681 elements, 78 times below its crossover on the Mac mini; the candidate from the three kernels is
+5111808 (the largest n* x weight), `TP_PAR_MIN_CHUNK` 16384 (n* / 8) and a cap of 4 threads. On the Flip4 no
+value of the threshold makes threads pay.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 
