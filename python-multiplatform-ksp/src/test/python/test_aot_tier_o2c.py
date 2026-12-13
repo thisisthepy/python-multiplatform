@@ -502,7 +502,7 @@ if __name__ == "__main__":
     p = _write(tmp_path, src)
     c_text = aot.generate(p)
     _syntax_check(c_text, tmp_path, "ring")
-    release = c_text[c_text.index("static void tpa_cls_Ring_release(tpa_cls_Ring *p)\n{") :]
+    release = c_text[c_text.index("static void tpa_cls_Ring_dead(tpa_cls_Ring *p)\n{") :]
     release = release[: release.index("\n}\n")]
     assert "tpa_cls_Ring *next = p->f_r;" in release      # the premise: the tail loop follows `r`, not `l`
     n = 500000

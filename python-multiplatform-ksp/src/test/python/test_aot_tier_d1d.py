@@ -315,7 +315,7 @@ def test_the_compile_set_of_the_benchmarks_is_unchanged():
         assert "tpa_del" not in c and "->down" not in c, name
     c = aot.generate(REPO / "benchmarks" / "typedpython" / "py" / "binary_trees.py")
     import hashlib
-    assert hashlib.sha256(c.encode()).hexdigest()[:16] == "96b8afa67beecff5"       # binary_trees.py, as test_aot_tier_d1a.py pins it
+    assert hashlib.sha256(c.encode()).hexdigest()[:16] == "6473eeec1b46bf3c"       # binary_trees.py, as test_aot_tier_d1a.py pins it
 
 
 # --- default mode (`@compiled`) --------------------------------------------------------------------------------------------
