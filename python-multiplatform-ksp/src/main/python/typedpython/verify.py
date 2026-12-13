@@ -342,7 +342,17 @@ nothing above changes. Its interval rules differ from the table above in these, 
 
 It records, for each node of the verified IR (by identity), whether a `proven` ADD / SUB / MUL / NEG (or
 FLOORDIV / MOD) is re-proved under these intervals and whether an Index / StoreIndex is proved in bounds. What
-this cannot find: a fact the ordinary rules cannot prove either (it proves less, never more).
+this cannot find: a fact the ordinary rules cannot prove either (it proves less, never more), except in a whole
+program:
+
+Parameter intervals (`sound_proofs(closed=True)`, #443, design typedpython-aot.md 5.1; agent proposal, not
+owner-confirmed). For an executable the module is the whole program, so a module-level function is entered only
+through the `Call` nodes of the module. The base of an int parameter the body never rebinds is then the join of the
+intervals of the arguments at every `Call` of the function (met with the i64 range when the oracle holds it as
+int64), and the re-proof also tries the ADD / SUB / MUL / NEG the front end left unmarked, since the front end
+proves one function at a time and could not know that interval. `aot/rep.py` (`promoted`) reads those verdicts.
+A method, the entry and a function with a `Call` the walk did not read keep the rule above; so does everything in
+a library build, whose exports are entered from outside. `sound_proofs` says why any number of passes is sound.
 
 Every other rule is on in AOT mode, among them types, definite assignment, ownership, structure,
 `proven` re-proof (the interval proof is what makes an int operation acceptable to the AOT back end),
@@ -567,6 +577,9 @@ class _Checker:
         # what it found (id of a node of the input IR -> re-proved). None: every interval rule as it always was.
         self.sound = sound
         self.sound_ok: dict[int, bool] = {}
+        # the re-proof of a whole program (`sound_proofs(closed=True)`): it also tries the + - * and unary minus
+        # the front end did not mark `proven`, which the parameter intervals may now prove
+        self.sound_wider = getattr(sound, "param_interval", None) is not None
         # AOT mode: a list is the caller's own array, never copied in, so no list is "read element by element"
         self.direct = ir.direct_lists(function) and not aot   # #255: lists read element by element
         # #255 (d2): with an effect a node that fails to continue natively leaves through the
@@ -582,6 +595,10 @@ class _Checker:
         self.fixing = fixing
         self.eligible: frozenset[str] = frozenset()
         self.contrib: dict[str, tuple[int, int]] = {}
+        # The sound re-proof, parameter intervals (`sound_proofs`): (callee, parameter) -> the join of the intervals
+        # of the arguments this function passes, and the Call nodes (by id) that were read for it.
+        self.call_ivs: dict[tuple[str, str], tuple] = {}
+        self.call_seen: set[int] = set()
         self.bottom = False
         self.dead = 0                        # >0: inside code that is bottom in this round
         self.refine: dict[str, tuple[int, int]] = {}   # guard facts at this point
@@ -1278,6 +1295,10 @@ class _Checker:
                         iv = _WIDE
                         if self.fixing:
                             self.bottom = True
+                else:
+                    of_param = getattr(self.sound, "param_interval", None)
+                    if of_param is not None:        # a parameter that is never rebound: what its call sites pass
+                        iv = _meet_interval(iv, of_param(self.fn.name, e.name))
             iv = _meet_interval(iv, self.refine.get(e.name))
             return _meet_interval(iv, _FULL) if raw else iv
         if cls in (StrLen, StrWrite, StrListLen, DictLen, DictListLen):
@@ -1429,6 +1450,10 @@ class _Checker:
                          if shape else _FULL)
                 proven = self.check_proven(shape, exact, f"{e.type.value} {e.op.value}")
             self.sound_record(e, proven)
+        elif (self.sound_wider and e.type is Type.I64 and lt is Type.I64 and rt is Type.I64
+              and e.op in _PROVABLE_OPS):
+            # a whole program: an operation the front end did not mark, proved under the parameter intervals
+            self.sound_record(e, _inside(_exact_sound(e.op, self.interval(left), self.interval(right))))
         if type(e.np) is not bool:
             self.error(TYPE, f"BinOp `np` {e.np!r} is not a bool")
         elif e.np:
@@ -1490,6 +1515,9 @@ class _Checker:
             proven = self.check_proven(shape, (-hi, -lo) if shape else _FULL,
                                        f"unary {e.op.value} of {getattr(ot, 'value', ot)}")
             self.sound_record(e, proven)
+        elif self.sound_wider and e.type is Type.I64 and ot is Type.I64 and e.op is UnaryOpKind.NEG:
+            lo, hi = self.interval(operand)
+            self.sound_record(e, _inside((-hi, -lo)))
         if e.op is UnaryOpKind.NOT:
             self.slot(operand, Type.BOOL, "operand of not")
             if e.type is not Type.BOOL:
@@ -1658,6 +1686,8 @@ class _Checker:
                                    f"this module")
             return dataclasses.replace(e, args=args)
         self.callees.add(e.function)
+        if self.sound is not None:
+            self.note_call_intervals(e, callee)
         if isinstance(callee.entry_globals, tuple) and callee.entry_globals and not self.covers(callee):
             # read at the call (cgen ev_Call); a covered one is passed from this function's snapshot
             g0 = getattr(callee.entry_globals[0], "name", "?")
@@ -1757,6 +1787,27 @@ class _Checker:
         self.effects.append(f"GetAttr .{e.name} (a property may have effects)")
         self.opens.append(f"GetAttr .{e.name}")
         return dataclasses.replace(e, obj=obj)
+
+    def note_call_intervals(self, e: Call, callee: Function) -> None:
+        """The sound re-proof, parameter intervals (`sound_proofs`): the interval of each int argument of this call,
+        joined into what this function passes to that parameter. Where the interval is not known in this walk
+        (code that is bottom in this round, a local without an interval yet) the argument counts as unbounded."""
+        self.call_seen.add(id(e))
+        if not isinstance(e.args, tuple) or len(e.args) != len(callee.params):
+            return
+        bottom = self.bottom
+        for p, a in zip(callee.params, e.args):
+            if type(p) is not Param or p.type is not Type.I64:
+                continue
+            iv = _WIDE
+            if not self.dead and getattr(a, "type", None) is Type.I64:
+                self.bottom = False
+                iv = self.interval(a)
+                if self.bottom:
+                    iv = _WIDE
+            key = (e.function, p.name)
+            self.call_ivs[key] = _join_interval(self.call_ivs.get(key), iv)
+        self.bottom = bottom
 
     def e_CallObject(self, e: CallObject, state: _State) -> ir.Expr:
         callee = self.obj_operand(e.callee, state, "callee of CallObject")
@@ -4729,7 +4780,54 @@ def _prove(g: Function, sigs: dict[str, Function], classes: dict[str, ClassDecl]
     return c, c.run()
 
 
-def sound_proofs(module: Module, oracle) -> dict[int, bool]:
+_PARAM_ROUNDS = 6     # passes of `sound_proofs` that narrow the parameter intervals
+
+
+def _ir_nodes(node):
+    """`node` and every IR node under it (fields that are nodes, or tuples of nodes, to any depth)."""
+    yield node
+    for fl in dataclasses.fields(node):
+        stack = [getattr(node, fl.name)]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, tuple):
+                stack.extend(v)
+            elif isinstance(v, (ir.Expr, ir.Stmt)):
+                yield from _ir_nodes(v)
+
+
+def _names_bound(node) -> set[str]:
+    """Every string a node under `node` other than a `Local` carries (a name, or a tuple of names, to any depth): a
+    superset of the names the code can bind. A parameter that is not among them is never rebound."""
+    out: set[str] = set()
+    for n in _ir_nodes(node):
+        if type(n) is Local:
+            continue
+        for fl in dataclasses.fields(n):
+            stack = [getattr(n, fl.name)]
+            while stack:
+                v = stack.pop()
+                if isinstance(v, str):
+                    out.add(v)
+                elif isinstance(v, tuple):
+                    stack.extend(v)
+    return out
+
+
+class _WithParamIntervals:
+    """The oracle of `sound_proofs` with the parameter intervals of one pass added."""
+
+    def __init__(self, oracle, intervals: dict[tuple[str, str], tuple]) -> None:
+        self.raw_name = oracle.raw_name
+        self.raw_return = oracle.raw_return
+        self.raw_element = oracle.raw_element
+        self.intervals = intervals
+
+    def param_interval(self, fn: str, name: str):
+        return self.intervals.get((fn, name))
+
+
+def sound_proofs(module: Module, oracle, closed: bool = False) -> dict[int, bool]:
     """The sound re-proof of the AOT mode (module docstring, #462): `module` is the output of `verify(m, aot=True)`;
     `oracle.raw_name(function, name)` / `oracle.raw_return(function)` say which I64 names and returns hold an
     int64, `oracle.raw_element(function, list)` whether the elements of a list do (`aot/rep.py`). Returns, for every `proven` int operation and every Index / StoreIndex of the module's
@@ -4737,10 +4835,54 @@ def sound_proofs(module: Module, oracle) -> dict[int, bool]:
     `aot/rep.py` calls this; `verify()` never does."""
     sigs = {f.name: f for f in module.functions}
     classes, _ = _check_classes(module, set(sigs), [])
-    out: dict[int, bool] = {}
+
+    def one_pass(o):
+        out: dict[int, bool] = {}
+        passed: dict[tuple[str, str], tuple] = {}
+        seen: set[int] = set()
+        for g in module.functions:
+            c, _ = _prove(g, sigs, classes, True, o)
+            out.update(c.sound_ok)
+            seen |= c.call_seen
+            for key, iv in c.call_ivs.items():
+                passed[key] = _join_interval(passed.get(key), iv)
+        return out, passed, seen
+
+    if not closed:
+        return one_pass(oracle)[0]
+    # Parameter intervals (#443, design typedpython-aot.md 5.1; agent proposal, not owner-confirmed). `closed`: the
+    # module is a whole program (an executable), so a module-level function is entered only through the `Call` nodes
+    # of the module. The interval of an int parameter of such a function is then the join of the intervals of the
+    # arguments at all of them. A pass computes those joins under the intervals of the pass before; the first pass
+    # has none (a parameter is "any int64" or unbounded, as it always was). Every pass is sound on its own, by
+    # induction over the execution: if every parameter value lies inside the intervals a pass assumed, every interval
+    # that pass computed holds, so every argument, and with it the next parameter value, lies inside the joins. So
+    # stopping after any pass is sound, and no widening is needed.
+    # Left as they were: a method (entered by dispatch, `New`, a thread's start, a finalizer), a function no `Call`
+    # names (the entry), a function with a `Call` node the walk did not read, and a parameter the body may rebind.
+    calls: dict[str, set[int]] = {}
     for g in module.functions:
-        c, _ = _prove(g, sigs, classes, True, oracle)
-        out.update(c.sound_ok)
+        for s in g.body:
+            for n in _ir_nodes(s):
+                if type(n) is Call:
+                    calls.setdefault(n.function, set()).add(id(n))
+    stable: dict[str, set[str]] = {}
+    for g in module.functions:
+        if g.owner is None and "." not in g.name and g.name in calls:
+            bound: set[str] = set()
+            for s in g.body:
+                bound |= _names_bound(s)
+            stable[g.name] = {p.name for p in g.params
+                              if type(p) is Param and p.type is Type.I64 and p.name not in bound}
+    intervals: dict[tuple[str, str], tuple] = {}
+    out, passed, seen = one_pass(_WithParamIntervals(oracle, intervals))
+    for _ in range(_PARAM_ROUNDS):
+        found = {(fn, p): passed[(fn, p)] for fn, names in stable.items() if calls[fn] <= seen
+                 for p in names if (fn, p) in passed and passed[(fn, p)] != _WIDE}
+        if found == intervals:
+            break
+        intervals = found
+        out, passed, seen = one_pass(_WithParamIntervals(oracle, intervals))
     return out
 
 

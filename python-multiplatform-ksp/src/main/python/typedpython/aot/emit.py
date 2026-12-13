@@ -258,7 +258,7 @@ class _Gen:
         self.module = module
         self.program = program
         self.strict = strict
-        self.reps = rep_mod.infer(module, strict=strict)
+        self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
         self.fns = {f.name: f for f in module.functions}
         self.bodies = program.bodies()
         self.findings: list[Finding] = []
@@ -3523,7 +3523,7 @@ class _Fn:
             if self.rep(e) == TAGGED:
                 return self.fallible_int(f"tpa_int_neg({self.tagged(e.operand)}, @)")
             v = self.ev(e.operand)
-            if e.proven:
+            if e.proven or self.g.reps.promoted(e):
                 return f"tpa_pneg_i64({v})"
             return self.unproven(e, "aot/int-unproven", "-", ast.USub, "")
         if e.op is ir.UnaryOpKind.INVERT and t is Type.I64:
@@ -3627,7 +3627,7 @@ class _Fn:
             return self.bad("aot/operator", sym, f"the int operator `{sym}` is outside the first AOT step")
         if k in (ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL):
             a, b = self.ev(e.left), self.ev(e.right)
-            if not e.proven:
+            if not e.proven and not self.g.reps.promoted(e):
                 return self.unproven(e, "aot/int-unproven", sym, _AST_OP[k], "")
             name = {"+": "add", "-": "sub", "*": "mul"}[sym]
             return f"tpa_p{name}_i64({a}, {b})"

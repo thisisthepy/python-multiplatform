@@ -2502,6 +2502,110 @@ so an AOT program always runs with 4300. A program that calls `sys.set_int_max_s
 error, and a program that relies on the option or the environment variable computes something else
 under CPython than as an AOT binary: that is a stated limit of the mode, not an accepted difference.
 
+### 5.1 Proposal: parameter intervals and narrow versions (#443; agent proposal, not owner-confirmed, not implemented)
+
+**What it is for.** Section 9.2 records spectral-norm at about 9 times Rust's time after the runtime's fast paths
+were inlined. The rest is arithmetic that is TAGGED although every value in it is small. Three builds of the same
+program on the Mac mini (macOS arm64, Apple clang 21, n = 2000, user time, one run each, the machine not quiet):
+
+| Build | What the representation inference sees | Time |
+|---|---|---|
+| as written, `n = int(sys.argv[1])` | `n`, `i`, `j` and `eval_a`'s parameters TAGGED | 1.38 s |
+| `n = 2000` in the source | `i`, `j` and `eval_a`'s parameters RAW, `eval_a`'s arithmetic TAGGED: every operand is converted with `tpa_int_from_i64` first | 2.16 s |
+| `n = 2000`, `eval_a` written into the two loops by hand | the same, but the C compiler sees the whole expression | 0.46 s |
+| Rust | `usize` | 0.15 s |
+
+The second row is slower than the first: a RAW parameter is "any int64" to the sound re-proof (`verify.sound_proofs`),
+so `i + j` is not proved and the body is TAGGED arithmetic on values converted from RAW at every use. Two things are
+missing, and they are independent.
+
+**(1) Parameter intervals from the call sites.** Today the re-proof gives a RAW parameter the interval of int64. The
+proposal: the interval of a parameter is the join of the intervals of the arguments at every call site of the
+program (an export of a library keeps int64, since a caller outside is not seen). It is one more component of the
+fixpoint `aot/rep.py` already runs: intervals start empty (no call seen), a call site widens the callee's parameter
+interval, and the re-proof of the callee runs again when an interval changed. Termination needs a widening, because
+an interval can grow for ever through recursion (`f(n + 1)`): after a fixed number of growths of one parameter (3 is
+enough for the usual patterns) the bound that grew goes to the int64 bound, which is what it is today. Soundness is
+by the same induction as the RAW names: every value that reaches the parameter at run time is the value of an
+argument expression whose interval was proved to hold of unbounded ints. Function returns get the same treatment
+(the join of the intervals of the `return` expressions). With this alone the second row becomes fully RAW:
+`i` and `j` are in `[0, 2000)`, so `(i + j) * (i + j + 1) // 2 + i + 1` is proved.
+
+**(2) Narrow versions for values the program reads.** `int(sys.argv[1])` has no interval, and no analysis gives it
+one. The proposal: a function with at least one TAGGED int parameter gets a second version, the narrow version, in
+which those parameters are RAW with the interval `[-2**30, 2**30]`. At a call site with TAGGED arguments the generated
+code tests each of them against that interval (one comparison of the word for a small int) and calls the narrow
+version when all are inside, the general version otherwise. Inside a narrow version a call whose arguments are proved
+inside the interval calls the callee's narrow version directly. For spectral-norm, `main` tests `n` once per call of
+`mul_atav`; inside, `i` and `j` are in `[0, 2**30)`, and with (1) `eval_a`'s narrow version proves its expression,
+whose largest intermediate value is below `2**62`.
+
+- *Why `2**30`.* The bound decides only which version runs, never what is computed. `2**30` is the largest power
+  of two for which the product of two sums of two such values stays inside int64, the commonest shape of index
+  arithmetic. A program whose values are larger runs the general version, as today.
+- *What a narrow version may differ in.* Nothing that can be observed: both versions are compiled from the same IR
+  by the same rules, and the narrow one only has more operations proved. Its returns are converted to the
+  representation the call site expects (a RAW return of the narrow version and a TAGGED one of the general version
+  are the same int).
+- *Size.* A narrow version is emitted only when it has at least one operation RAW that the general version has
+  TAGGED, and never for a function the `@realtime` rules or a library export name. The size ratio of section 9 is
+  measured before and after; the aim there is the owner's, so a program that grows by more than the measured gain
+  justifies is a reason to restrict the rule (for example to functions that contain a loop).
+- *Lists.* An index is still checked where the list's length is not related to the bound (`v[j]` with `j < n`: the
+  length of `v` is `n` only in `main`). That check is one comparison and is left as it is.
+
+**Order.** (1) first, on its own: it changes no generated function's shape, only which operations are RAW, and the
+existing differential tests (`test_aot_int.py` and the tier tests, which compare every program with CPython) cover
+it. (2) after it, with tests that run each program on both sides of the bound and at the bound itself
+(`2**30`, `2**30 + 1`, `-2**30`, `-2**30 - 1`, a value beyond int64) and compare with CPython.
+
+**(1) as built** (`verify.sound_proofs(closed=True)`, `aot/rep.py` `promoted`, `test_aot_param_intervals.py`;
+agent proposal, not owner-confirmed).
+
+- *Passes go down, not up.* The first pass assumes what the re-proof always assumed (a parameter is any int64, or
+  unbounded). Each further pass takes the joins of the argument intervals the pass before computed. Every pass is
+  sound on its own: if every parameter value lies inside what a pass assumed, every interval it computed holds, so
+  every argument lies inside the joins. So there is no widening and the number of passes (at most 6) only decides
+  how much is found. The price: a recursive parameter is not narrowed (`tri(n - 1)` under `n > 0` lowers the bound
+  by one per pass). A fixpoint that climbs from the first call would find it; not built.
+- *Which functions.* An executable only (`Program.main` is set; a library's exports are entered from outside). A
+  module-level function that some `Call` names and whose every `Call` node the walk read. Not a method (entered by
+  dispatch, by `New`, by a thread's start, by a finalizer), not the entry. A parameter the body may rebind is left
+  out: the test is that its name is not carried by any node of the body other than a read.
+- *Unmarked operations.* The front end marks `proven` one function at a time, so it never marked `i + j` in
+  `eval_a`. In a whole program the re-proof also tries the unmarked `+ - *` and unary minus, and the back end emits
+  one it proves as it emits a marked one. Under `TP_CHECK_PROVEN` (the sanitizer job) such an operation that
+  overflows stops the program, as a marked one does.
+- *Measured* (Mac mini, n = 2000, user time, one run each, not quiet): the `n = 2000` build of the table above goes
+  from 2.16 s to 0.19 s (Rust 0.15 s); its `eval_a` is machine arithmetic. The build as written
+  (`n = int(sys.argv[1])`) is unchanged at 1.38 s: that is (2).
+- *Found on the way.* A value read from the command line and then guarded (`if 0 <= n < 1000: sq(n)`) has a known
+  interval at the call, but `n` is a TAGGED name, so the parameter is TAGGED and the callee's arithmetic with it.
+  Passing such an argument as an int64 (it is proved to fit) would make the callee RAW without a second version;
+  it is a smaller step than (2) and is not built.
+
+**(2) measured before building** (Mac mini, clang, load about 4.7, one run each; `wide` is the benchmark as
+written, `const` has its size fixed in the source, which is what a narrow version can reach at best):
+
+| benchmark | wide, user | const, user | wide `__text` | const `__text` | `tpa_int_` uses wide / const |
+|---|---|---|---|---|---|
+| spectral-norm 2000 | 1.46 s | 0.16 s | 27,116 B | 13,044 B | 84 / 0 |
+| fannkuch 10 | 0.34 s | 0.37 s | 16,740 B | 10,792 B | 92 / 89 |
+| nbody 500000 | 0.05 s | 0.05 s | 22,944 B | 14,536 B | 15 / 0 |
+
+- Only spectral-norm gains: up to 9 times. fannkuch does not: its big-integer uses are list and tuple elements, not
+  values bounded by a parameter, and they remain with the size constant. nbody has nothing to gain.
+- Size: a build with both versions holds at most the code of both, so for spectral-norm at most 40,160 B of code
+  against 27,116 B (+48 %); less if only the functions whose representation differs get a second version. The
+  stripped file is 84,088 B today.
+- A third build, with the size reduced by `% 1073741824` in the source, changed nothing (1.45 s): the name read from
+  the command line is TAGGED, so a narrow version has to take its parameter as an int64 after the test. That
+  conversion at the call is the whole of (2); there is no smaller step that gains anything here.
+
+**Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
+interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
+name (`aot/rep.py` "What this cannot find").
+
 ## 6. Objects and memory (N-17 items 2 and 4)
 
 ### 6.1 What can be observed

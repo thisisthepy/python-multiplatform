@@ -554,6 +554,7 @@ def test_abs_of_an_int_follows_the_strict_rule(tmp_path):
 
         if __name__ == "__main__":
             print(f(1))
+            print(f(-9223372036854775807 - 1))    # in a whole program `a` is otherwise the interval [1, 1]
         """, "bad.py")
     assert "tpa_int_neg(" in aot.generate(bad)          # accepted without strict_int: -(-2**63) is a TAGGED result
     with pytest.raises(aot.AotError) as raised:

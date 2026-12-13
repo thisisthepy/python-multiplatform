@@ -1677,6 +1677,7 @@ def test_a_big_capable_list_is_created_stored_read_and_released_at_the_cleanup_p
 
         if __name__ == "__main__":
             print(f(4))
+            print(f(3037000500))    # its square is beyond int64: in a whole program `n * n` is proved otherwise
         """))
     [body] = re.findall(r"^static int tpf_f\([^)]*\)\n\{.*?^\}", c, flags=re.S | re.M)
     assert "tpa_int_list *v_a" in body
