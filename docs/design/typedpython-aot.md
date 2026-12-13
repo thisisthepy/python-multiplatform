@@ -2593,14 +2593,56 @@ written, `const` has its size fixed in the source, which is what a narrow versio
 | fannkuch 10 | 0.34 s | 0.37 s | 16,740 B | 10,792 B | 92 / 89 |
 | nbody 500000 | 0.05 s | 0.05 s | 22,944 B | 14,536 B | 15 / 0 |
 
-- Only spectral-norm gains: up to 9 times. fannkuch does not: its big-integer uses are list and tuple elements, not
-  values bounded by a parameter, and they remain with the size constant. nbody has nothing to gain.
+- Only spectral-norm gains from the parameter alone: up to 9 times. fannkuch does not, and nbody has nothing to
+  gain. (This note first said fannkuch's big-integer uses were list and tuple elements. That was written without
+  reading the generated C and was wrong; "fannkuch" below has what the C shows.)
 - Size: a build with both versions holds at most the code of both, so for spectral-norm at most 40,160 B of code
   against 27,116 B (+48 %); less if only the functions whose representation differs get a second version. The
   stripped file is 84,088 B today.
 - A third build, with the size reduced by `% 1073741824` in the source, changed nothing (1.45 s): the name read from
   the command line is TAGGED, so a narrow version has to take its parameter as an int64 after the test. That
   conversion at the call is the whole of (2); there is no smaller step that gains anything here.
+
+**(2) as built** (`aot/narrow.py`, `aot/emit.py` `narrow_call`, `test_aot_narrow_versions.py`; agent proposal,
+leader approved because behaviour is unchanged).
+
+- *What is added.* For a function with a TAGGED int parameter, a copy of its IR named `<name>__narrow` whose int
+  parameters are int64 values inside [-2**30, 2**30]. Nothing in the IR calls it; the back end enters it from a call
+  of the function.
+- *How a call enters it.* Where the re-proof proves every int argument inside the bound (`sound_proofs` records
+  that for the `Call` node), the call is the narrow version's, with no test: this is how a narrow version calls the
+  next one in a loop. Anywhere else the call tests its int arguments (`tpa_int_is_narrow`, `tpa_i64_is_narrow`) and
+  enters the narrow version when all are inside, the function as it was otherwise.
+- *Why it is the same program.* The copy is the same text under a stronger assumption, which every entry
+  establishes. An operation the re-proof does not prove inside 64 bits under that assumption is big-integer
+  arithmetic in the copy as well (`x * x * x` for an `x` up to 2**30).
+- *Which functions.* Only those with a TAGGED int parameter (a function whose parameters are all int64 already is
+  left alone, which is the "only where the representation differs" of the approval). Module-level, not the entry,
+  returning nothing, a float, a bool or an int; an executable without threads, not strict mode. A copy whose int
+  parameter is still TAGGED after the inference (the body assigns it a big value) is dropped.
+- *Measured* (Mac mini, clang, alternating runs, user time): spectral-norm 2000 as written 1.33 s to 0.15 s (Rust
+  0.15 s on this machine in 9.2), code 27,116 B to 28,328 B (+4.5 %), stripped file 84,088 B to 84,096 B. nbody
+  5,000,000 steps 0.49 s to 0.47 s (one narrow version, of `advance`). fannkuch 10 unchanged, no narrow version.
+- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; a program with threads (the
+  thread-escape analysis names functions by their source name); the bound is one number for every parameter.
+
+**fannkuch** (leader approved (a) and (b): behaviour unchanged). What the generated C of the size-constant build
+showed: the counter `r` was a big integer, and with it `count` (it stores `r`) and the `i` of
+`for i in range(r)`, the loop that rotates `perm1`. `r` changes by `r -= 1` under `while r != 1` and by `r += 1`
+after `if r == n: return`; neither comparison bounds it, so neither operation was proved. And `fannkuch` returns a
+tuple, so it had no narrow version and `n` itself was a big integer in the build as written.
+
+- *(a)* A function that returns a tuple of scalars gets a narrow version too; `a, b = f(...)` enters it the way a
+  call does, converting an element the narrow version returns as an int64 where the function returns a big one.
+- *(b)* A fact of the re-proof (`verify.py` `index_fact`): when the store `a[i] = v` has completed, `i` was inside
+  [-len(a), len(a) - 1], and a length is at most 2**62. Where the index is a local, or a local plus or minus a
+  constant, that bounds the local until it is assigned again, like the fact a comparison gives. So after
+  `count[r - 1] = r` the `r -= 1` cannot leave 64 bits, and after `count[r] -= 1` neither can `r += 1`. The fact is
+  not carried into an `except` handler (the store may not have completed) or out of a branch.
+- *Measured* (Mac mini, clang, fannkuch 10, five runs each, load about 9): as it was 0.32 to 0.35 s, now 0.27 s,
+  Rust 0.26 to 0.30 s. Code 16,740 B to 20,856 B (+25 %, the second version), stripped file 67,368 B both.
+- *Still big integers in the narrow version:* `flips`, `checksum`, `perm_count`, `max_flips` (accumulators nothing
+  bounds) and the elements of `count` (`count[r] -= 1` has no lower bound an interval can see).
 
 **Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
 interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
