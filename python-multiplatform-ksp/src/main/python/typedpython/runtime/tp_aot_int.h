@@ -3153,6 +3153,17 @@ static TPA_UNUSED int tpa_int_from_f64(double x, tpa_int *out)
 static inline int tpa_math_floor(double x, tpa_int *out) { return tpa_int_from_f64(floor(x), out); }
 static inline int tpa_math_ceil(double x, tpa_int *out) { return tpa_int_from_f64(ceil(x), out); }
 static inline int tpa_math_trunc(double x, tpa_int *out) { return tpa_int_from_f64(trunc(x), out); }
+/* The built-in round(x) of a float (#443): the nearest integer, a tie to the even one, as CPython's float___round__
+ * with no ndigits (Objects/floatobject.c: round(), then 2 * round(x / 2) on a tie). NaN and the infinities fail as
+ * floor() does (ValueError, OverflowError). */
+static inline int tpa_math__tp_round(double x, tpa_int *out)
+{
+    double r = round(x);
+    if (fabs(x - r) == 0.5) {
+        r = 2.0 * round(x / 2.0);
+    }
+    return tpa_int_from_f64(r, out);
+}
 
 /* Parse a UTF-8 string literal as a Python base-10 int (matching int("...")). */
 static TPA_UNUSED int tpa_int_parse_literal(const char *bytes, size_t n, tpa_int *out)

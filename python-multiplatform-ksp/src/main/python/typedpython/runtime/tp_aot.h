@@ -3504,6 +3504,24 @@ static inline int tpa_format_f64_fixed(double v, int prec, char *buf)
     }
 }
 
+/* The built-in round(x, n) of a float, n >= 0 (#443): CPython's double_round (Objects/floatobject.c) writes x with
+ * n digits after the point, correctly rounded from its exact value (ties to even on that exact value), and reads
+ * the text back: the same two steps here (tpa_format_f64_fixed, then strtod, correctly rounded in the C locale).
+ * A NaN, an infinity and a zero are returned as they are. Never fails for n >= 0. */
+static inline int tpa_math__tp_round_n(double x, double digits, double *out)
+{
+    char buf[400];
+    int n;
+    if (!isfinite(x) || x == 0.0) {
+        *out = x;
+        return 0;
+    }
+    n = tpa_format_f64_fixed(x, (int)digits, buf);
+    buf[n] = '\0';
+    *out = strtod(buf, NULL);
+    return 0;
+}
+
 static inline void tpa_print_f64_fixed(double v, int prec)
 {
     char stack_buf[400];
