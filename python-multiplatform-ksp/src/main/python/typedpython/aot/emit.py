@@ -3704,7 +3704,9 @@ class _Fn:
             return f"tpa_math_{e.func.value}({args[0]})"
         if e.func is ir.MathFunc.NAN_PAIR:
             return f"tpa_nan_pair({args[0]}, {args[1]})"     # #443 T1d: two ordered tuples (tuples.py)
-        if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC):
+        if e.func is ir.MathFunc.ROUND_N:
+            self.g.uses_str = True          # (#443: round(x, n) reads its decimal back with tp_aot_str.h's strtod)
+        if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC, ir.MathFunc.ROUND):
             return self.fallible_int(f"tpa_math_{e.func.value}({args[0]}, @)")
         return self.fallible("double", f"tpa_math_{e.func.value}({', '.join(args)}, @)")
 

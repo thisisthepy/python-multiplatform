@@ -1163,6 +1163,11 @@ class _Checker:
                 for a in c.args[1:]:
                     self.expr(a)
                 return
+            elif n == "round" and n not in self.shadow:
+                # #443. Not in BUILTINS_USED: a program that defines its own `round` compiles as it did, and its
+                # calls never reach here. A keyword is the keyword finding; the front end checks the digits.
+                if not c.keywords and len(c.args) not in (1, 2):
+                    self.rep.error(c, "aot/call", n, "round() takes a number, and optionally a number of digits")
             elif hasattr(builtins, n) or n not in self.consts:
                 self.rep.error(f, "aot/builtin", n, f"the call of `{n}` is not provided in the first AOT step "
                                "(the program's functions, float, math functions and print)")

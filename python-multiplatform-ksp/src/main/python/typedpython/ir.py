@@ -408,6 +408,10 @@ class MathFunc(Enum):
     # tuples are ordered at a float position. False, or the program stops when both are NaN (CPython's answer then
     # depends on whether they are one float object, which an AOT program does not track; tuples.py)
     NAN_PAIR = "_tp_nan_pair"
+    # #443, AOT mode only, never a `math` attribute: the built-in `round(x)` of a float (an int, ties to even) and
+    # `round(x, n)` with a constant n >= 0 (a float, the correctly rounded decimal, as CPython's float.__round__)
+    ROUND = "_tp_round"
+    ROUND_N = "_tp_round_n"
 
 
 @dataclass(frozen=True)

@@ -684,6 +684,27 @@ front end, the verifier and the emitter are unchanged.
   program, a thread target, a key function) print what CPython prints, the first two also with ASan and UBSan.
 - *Tests.* `test_aot_defaults_keywords.py`.
 
+**round() (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 every call of `round` was `aot/builtin`.
+
+- *`round(x)` of a float* is an int: the nearest, a tie to the even one (`round(0.5)` is 0, `round(1.5)` is 2), as
+  CPython's `float.__round__` with no digits. NaN is ValueError and an infinity OverflowError, with CPython's texts:
+  the conversion `math.floor` uses.
+- *`round(x, n)`*, n an int constant from 0 to 30, is a float: CPython writes x with n digits after the point,
+  correctly rounded from its exact binary value, and reads the text back. The runtime does the same two steps
+  (`tpa_format_f64_fixed`, which an f-string's `{x:.2f}` already uses, then `strtod`), so `round(2.675, 2)` is 2.67
+  and `round(1.005, 2)` is 1.0, as in CPython. A NaN, an infinity and a zero come back as they are.
+- *`round` of an int* is the int.
+- *The IR* is two `MathFunc` members that are never attributes of `math` (`_tp_round`, `_tp_round_n`), so the
+  verifier and the emitter treat the first as they treat `math.floor`.
+- *A program that defines its own `round`*, or has a local of that name, compiles as before: `round` is not added
+  to the names a program may not rebind.
+- *Not built*: a negative number of digits (CPython rounds to tens: another algorithm), a computed number of digits,
+  `round` of a bool, `ndigits=` as a keyword, `round(x, None)`.
+- *Checked (2026-12-13, macOS arm64).* 22 written values at 0 to 30 digits, and 4000 generated values (decimal ties
+  as written, exact binary ties, large and small magnitudes) at 0, 1, 2, 3, 7 and 12 digits: the same output as
+  CPython 3.15, also when built with ASan and UBSan.
+- *Tests.* `test_aot_round.py`.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`

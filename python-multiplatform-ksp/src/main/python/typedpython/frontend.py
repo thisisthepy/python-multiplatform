@@ -360,6 +360,7 @@ MATH_ARITY = {
     ir.MathFunc.HYPOT: 2, ir.MathFunc.POW: 2, ir.MathFunc.COPYSIGN: 2, ir.MathFunc.FMOD: 2,
     ir.MathFunc.ISNAN: 1, ir.MathFunc.ISINF: 1, ir.MathFunc.ISFINITE: 1,
     ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1, ir.MathFunc.NAN_PAIR: 2,
+    ir.MathFunc.ROUND: 1, ir.MathFunc.ROUND_N: 2,
 }
 _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.SQRT, ir.MathFunc.EXP, ir.MathFunc.LOG, ir.MathFunc.SIN,
@@ -367,7 +368,7 @@ _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.HYPOT,
 })
 _MATH_BOOL_FUNCS = frozenset({ir.MathFunc.ISNAN, ir.MathFunc.ISINF, ir.MathFunc.ISFINITE})
-_MATH_INT_FUNCS = frozenset({ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC})
+_MATH_INT_FUNCS = frozenset({ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC, ir.MathFunc.ROUND})
 _MATH_CONSTS = {
     "pi": 3.141592653589793,
     "e": 2.718281828459045,
@@ -6356,6 +6357,28 @@ class _Lowerer:
                 return self.view_truth(args[0])
             x = self.value(args[0])
             return self.truth(x, args[0])
+        if self.info.aot and name == "round" and self.builtin("round") and not self.is_local("round"):
+            # #443: round(x) of a float is an int (ties to even); round(x, n), n a constant >= 0, the float CPython
+            # gives (the correctly rounded decimal); of an int both are the int itself
+            if node.keywords or len(args) not in (1, 2):
+                raise Skip(line, "round() takes a number, and optionally a number of digits given by position")
+            digits = None
+            if len(args) == 2:
+                d = args[1]
+                if not (isinstance(d, ast.Constant) and type(d.value) is int and 0 <= d.value <= 30):
+                    raise Skip(line, f"`{_src(node)}`: the number of digits of round() is an int constant from 0 to 30 "
+                                     "in an AOT program (a negative or computed number of digits is not built)")
+                digits = d.value
+            x = self.value(args[0])
+            if x.type == Type.I64:
+                return x
+            if x.type != Type.F64:
+                raise Skip(line, f"`{_src(node)}`: round() of a {TYPE_NAME.get(x.type, x.type.value)} is not in the AOT "
+                                 "mode (an int or a float)")
+            self.hoist_ok = False
+            if digits is None:
+                return ir.MathCall(Type.I64, ir.MathFunc.ROUND, (x,))
+            return ir.MathCall(Type.F64, ir.MathFunc.ROUND_N, (x, ir.Const(Type.F64, float(digits))))
         if name == "abs" and self.builtin("abs"):
             if len(args) != 1:
                 raise Skip(line, "abs() takes one argument")
@@ -6799,8 +6822,8 @@ class _Lowerer:
             func = ir.MathFunc(attr)
         except ValueError:
             return None
-        if func is ir.MathFunc.NAN_PAIR:
-            return None                         # (#443 T1d: the tuple pass's own, not an attribute of `math`)
+        if func in (ir.MathFunc.NAN_PAIR, ir.MathFunc.ROUND, ir.MathFunc.ROUND_N):
+            return None                         # (#443: the tuple pass's own and `round`, not attributes of `math`)
         if not self.info.aot and func not in _DEFAULT_MATH_FUNCS:
             return None
         if len(node.args) != MATH_ARITY[func]:
