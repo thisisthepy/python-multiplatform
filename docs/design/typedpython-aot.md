@@ -2584,6 +2584,24 @@ agent proposal, not owner-confirmed).
   Passing such an argument as an int64 (it is proved to fit) would make the callee RAW without a second version;
   it is a smaller step than (2) and is not built.
 
+**(2) measured before building** (Mac mini, clang, load about 4.7, one run each; `wide` is the benchmark as
+written, `const` has its size fixed in the source, which is what a narrow version can reach at best):
+
+| benchmark | wide, user | const, user | wide `__text` | const `__text` | `tpa_int_` uses wide / const |
+|---|---|---|---|---|---|
+| spectral-norm 2000 | 1.46 s | 0.16 s | 27,116 B | 13,044 B | 84 / 0 |
+| fannkuch 10 | 0.34 s | 0.37 s | 16,740 B | 10,792 B | 92 / 89 |
+| nbody 500000 | 0.05 s | 0.05 s | 22,944 B | 14,536 B | 15 / 0 |
+
+- Only spectral-norm gains: up to 9 times. fannkuch does not: its big-integer uses are list and tuple elements, not
+  values bounded by a parameter, and they remain with the size constant. nbody has nothing to gain.
+- Size: a build with both versions holds at most the code of both, so for spectral-norm at most 40,160 B of code
+  against 27,116 B (+48 %); less if only the functions whose representation differs get a second version. The
+  stripped file is 84,088 B today.
+- A third build, with the size reduced by `% 1073741824` in the source, changed nothing (1.45 s): the name read from
+  the command line is TAGGED, so a narrow version has to take its parameter as an int64 after the test. That
+  conversion at the call is the whole of (2); there is no smaller step that gains anything here.
+
 **Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
 interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
 name (`aot/rep.py` "What this cannot find").
