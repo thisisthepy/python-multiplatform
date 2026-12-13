@@ -3007,6 +3007,35 @@ argument (an append to a list) holds its own count. Classes with a finalizer alr
 - *Tests.* `test_aot_statement_temporaries.py`.
 
 
+**Ownership of instances, step 1 (#443; agent proposal, leader-approved 2026-12-14).** For a class with no
+finalizer (a class with one keeps the rules of 6.3.4), two changes to the generated C. Neither changes what a program
+does: the order in which such instances are freed cannot be observed.
+
+- *A returned temporary is moved.* When the value of a `return` is the temporary a call, a constructor or a field
+  read of that statement just filled, the caller takes the reference the temporary holds: `*out = t; t = NULL;`.
+  Before, the value was retained for the caller and the temporary released at the cleanup point. A returned name (a
+  parameter, a local) is retained as before: the name keeps its own reference until the function ends.
+- *The release is in line.* `tpa_cls_C_release` takes the count down in line and calls `tpa_cls_C_dead` only when it
+  reached zero; `_dead` holds what the release did from there (leave the collector's list, the deferred-release
+  counter, the fields, `free`, the loop down the tail field). Most releases of a program leave the object alive (a
+  field store, a temporary of a field read), and they no longer pay a call.
+- *The convention as it stands after this step.* A parameter is borrowed. A call result, a constructor result and a
+  field read are owned by the temporary that receives them. A returned value is a reference the caller owns. A
+  temporary is released when it is next written, after a statement that binds only a number (above), or at the
+  cleanup point. Step 2 (not built) lets a constructor take over an argument that `__init__` stores once.
+- *Not built, on purpose.* Skipping the release of the old value at the first store of a field in `__init__`, and
+  the clearing of a temporary before its only write: with the release in line each is one test of a pointer.
+- *Measured (2026-12-14, macOS arm64, instructions retired, since another session's build shared the machine).*
+  binary-trees at depth 16: 8,180 M before, 7,670 M after (a hand-written C program with a count: 5,600 M).
+  lru-cache at 2,000,000: 2,970 M before, 2,630 M after.
+- *Checked.* One program (a returned constructor, call, parameter, local and field, a recursive builder, a method
+  that returns a new instance, a cycle the collector frees, a list field) prints what CPython prints, also with ASan
+  and UBSan; so do binary_trees, binary_trees_region and lru_cache.
+- *Also fixed here.* A program whose only class has a finalizer and that has no str value did not compile: the
+  entry calls `tpa_exit_pending`, which is in tp_aot_str.h, and that header was not included.
+- *Tests.* `test_aot_instance_moves.py`.
+
+
 ### 6.3.2 Tier O step 2 (PR-O2): virtual objects, scope regions, cycle collector, and acyclic `__del__`
 
 Design for PR-O2 (`binary_trees_region.py`, `binary_trees.py` region allocation, mutable cyclic classes,

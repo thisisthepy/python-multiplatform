@@ -156,7 +156,7 @@ def _check_chain(tmp_path: Path, src: str, name: str, cls: str) -> Path:
     report = aot.explain_alloc(p)
     assert "-> heap-rc" in report and "-> region" not in report, report   # the premise: heap objects, freed by release
     c_text = aot.generate(p)
-    release = c_text[c_text.index(f"static void tpa_cls_{cls}_release(tpa_cls_{cls} *p)\n{{"):]
+    release = c_text[c_text.index(f"static void tpa_cls_{cls}_dead(tpa_cls_{cls} *p)\n{{"):]
     release = release[: release.index("\n}\n")]
     assert f"tpa_trash_enter(p, tpa_cls_{cls}_drop)" in release and "tpa_trash_leave();" in release
     cp = subprocess.run([sys.executable, str(p), str(N)], capture_output=True, text=True)
@@ -201,7 +201,7 @@ def test_without_the_depth_bound_the_release_nests_once_per_object(tmp_path: Pat
 def test_a_class_without_object_fields_keeps_its_release(tmp_path: Path):
     p = _write(tmp_path, LEAF, "leaf.py")
     c_text = aot.generate(p)
-    release = c_text[c_text.index("static void tpa_cls_P_release(tpa_cls_P *p)\n{"):]
+    release = c_text[c_text.index("static void tpa_cls_P_dead(tpa_cls_P *p)\n{"):]
     release = release[: release.index("\n}\n")]
     assert "tpa_trash" not in release and "tpa_cls_P_drop" not in c_text
     cp = subprocess.run([sys.executable, str(p), "1000"], capture_output=True, text=True)

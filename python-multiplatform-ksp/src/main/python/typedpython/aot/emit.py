@@ -302,6 +302,7 @@ class _Gen:
         self.user_exc = any(c.is_exc for c in module.classes)             # tier S3d: the program has user exception classes
         if self.del_set:
             self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
+            self.uses_str = True        # the entry's `tpa_exit_pending` is in tp_aot_str.h (a program with no str value too)
         # tier S3e: an `__exit__` may read the SystemExit, so its record keeps CPython's `str` of the code, not the status
         self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
@@ -753,7 +754,15 @@ class _Gen:
             mc = mangle(decl.name)
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) TPA_UNUSED;")
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if (p != NULL) {{ TPA_RC_INC(p); }} }}")
-            out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+            if decl.is_exc or decl.native in _NAT or decl.name in self.del_set:
+                out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+            else:
+                # The count is taken down in line, and only an object whose count reached zero pays a call (`_dead`):
+                # most releases of a program leave the object alive (a field store, a name going out of use).
+                out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
+                out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+                out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) "
+                           f"{{ if (p != NULL && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
@@ -806,11 +815,10 @@ class _Gen:
             trash = any(fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None for fd in decl.field_decls)
             if trash:
                 out.append(f"static void tpa_cls_{mc}_drop(void *v);")
-            out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p)")
+            out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
             out.append("{")
             if tf is not None:
-                out.append("    while (p != NULL) {")
-                out.append("        if (!TPA_RC_DEC_IS_ZERO(p)) return;")
+                out.append("    for (;;) {")
                 if self.gc_class(decl.name):
                     out.append("        tpa_gc_untrack(&p->gc);")
                 if trash:
@@ -824,10 +832,9 @@ class _Gen:
                 if trash:
                     out.append("        tpa_trash_leave();")
                 out.append("        p = next;")
+                out.append("        if (p == NULL || !TPA_RC_DEC_IS_ZERO(p)) return;")
                 out.append("    }")
             else:
-                out.append("    if (p == NULL) return;")
-                out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
                 if self.gc_class(decl.name):
                     out.append("    tpa_gc_untrack(&p->gc);")
                 if trash:
@@ -1312,6 +1319,7 @@ class _Fn:
         self.str_slots: list[str] = []           # `char *` temporaries (a formatted TAGGED int): freed there too
         self.obj_slots: list[tuple[str, str]] = []   # (cls, slot_name) class temporaries: released at cleanup
         self.stmt_oslots: list[tuple[str, str]] = []  # the class temporaries the statement being emitted wrote (no finalizer)
+        self.stmt_omark = 0                           # where the innermost statement's part of `stmt_oslots` starts
         self.list_slots: list[tuple[str, str]] = []  # (kind, slot_name) retained mutable list field reads
         self.pystr_slots: list[str] = []         # tier S1: `tpa_str *` temporaries, each owns its value; released at cleanup
         self.excobj_slots: list[str] = []        # tier S3d: exception objects a `finally` holds; released at cleanup
@@ -4478,6 +4486,7 @@ class _Fn:
         fails = self.fails
         top, cur = self.nest == 0, self.cur
         self.nest += 1
+        outer_omark, self.stmt_omark = self.stmt_omark, omark
         try:
             if isinstance(s, _LOOPS):
                 self.push_scope("loop", None)
@@ -4489,6 +4498,7 @@ class _Fn:
                 m(s)
         finally:
             self.nest -= 1
+            self.stmt_omark = outer_omark
         if len(self.stmt_oslots) > omark:
             if self.scalar_statement(s) and not self.found:
                 # An instance a call or a constructor gave this statement, and nothing holds once the statement is over
@@ -5824,6 +5834,12 @@ class _Fn:
                 return
             val = self.ev(s.value)
             if not self.no_region(s.value, "a return"):
+                return
+            if any(t == val for _, t in self.stmt_oslots[self.stmt_omark:]):
+                # the value is the temporary a call or a constructor of this statement just filled: the caller takes
+                # the reference the temporary holds (no retain here and no release at the cleanup point)
+                self.emit(f"*out = {val}; {val} = NULL;")
+                self.leave()
                 return
             tmp = self.tmp(self.g.cls_ptr(cls), "NULL")
             self.emit(f"{tmp} = {val};")
