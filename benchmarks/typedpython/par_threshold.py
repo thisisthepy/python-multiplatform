@@ -200,6 +200,86 @@ int main(int argc, char **argv)
 """
 
 
+# android-kit --app (#278): the same driver, started by an app in the foreground. `adb shell` runs in the shell's
+# cpuset (6 of the Flip4's 8 cores, no prime core); a foreground app's processes are in the top-app cpuset, and
+# the child process the activity starts inherits it. The launcher is packaged as lib/arm64-v8a/libpylaunch.so
+# because an app may only execute files of its native library directory.
+APP_ID = "org.thisisthepy.parthreshold"
+APP_MANIFEST = """\
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="%s"
+    android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <application android:label="par threshold" android:debuggable="true" android:extractNativeLibs="true"
+        android:hasCode="true">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+""" % APP_ID
+APP_JAVA = """\
+package %s;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.view.WindowManager;
+import java.io.File;
+import java.io.FileWriter;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.TreeSet;
+
+public class Main extends Activity {
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        final String sizes = getIntent().getStringExtra("sizes");
+        final File dir = getFilesDir();
+        final String launcher = getApplicationInfo().nativeLibraryDir + "/libpylaunch.so";
+        new Thread(new Runnable() { public void run() {
+            StringBuilder info = new StringBuilder();
+            try {
+                int cores = Runtime.getRuntime().availableProcessors();
+                info.append("cores ").append(cores).append("\\n");
+                for (String line : Files.readAllLines(new File("/proc/self/status").toPath()))
+                    if (line.startsWith("Cpus_allowed")) info.append(line).append("\\n");
+                info.append("cpuset ").append(new String(Files.readAllBytes(new File("/proc/self/cpuset").toPath())));
+                TreeSet<Integer> counts = new TreeSet<Integer>();
+                counts.add(1);
+                for (int t = 2; t < cores; t *= 2) counts.add(t);
+                if (cores > 1) counts.add(cores);
+                for (int t : counts) {
+                    ArrayList<String> cmd = new ArrayList<String>();
+                    cmd.add(launcher); cmd.add(new File(dir, "driver.py").getPath());
+                    cmd.add(new File(dir, "par_kernels.so").getPath()); cmd.add(sizes);
+                    cmd.add(new File(dir, "threads-" + t + ".jsonl").getPath());
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
+                    Map<String, String> env = pb.environment();
+                    env.put("LD_LIBRARY_PATH", new File(dir, "prefix/lib").getPath());
+                    env.put("PYTHONHOME", new File(dir, "prefix").getPath());
+                    env.put("TYPEDPYTHON_THREADS", String.valueOf(t));
+                    pb.redirectErrorStream(true);
+                    pb.redirectOutput(new File(dir, "log-" + t + ".txt"));
+                    int code = pb.start().waitFor();
+                    info.append("threads ").append(t).append(" exit ").append(code).append("\\n");
+                }
+            } catch (Throwable e) {
+                info.append("error ").append(e).append("\\n");
+            }
+            try { FileWriter w = new FileWriter(new File(dir, "done.txt")); w.write(info.toString()); w.close(); }
+            catch (Throwable e) { }
+        } }).start();
+    }
+}
+""" % APP_ID
+
+
 def _load() -> float:
     return os.getloadavg()[0]
 
@@ -353,6 +433,45 @@ def cmd_android_kit(args) -> None:
     script = kit / "run-on-device.sh"
     script.write_text("\n".join(lines) + "\n")
     print(f"kit written to {kit}; next: sh {script}")
+    if not args.build_tools:
+        return
+    bt, jar = Path(args.build_tools).resolve(), Path(args.android_jar).resolve()
+    app = kit / "app"
+    (app / "src" / APP_ID.replace(".", "/")).mkdir(parents=True, exist_ok=True)
+    (app / "AndroidManifest.xml").write_text(APP_MANIFEST)
+    (app / "src" / APP_ID.replace(".", "/") / "Main.java").write_text(APP_JAVA)
+    ra = f"adb shell run-as {APP_ID}"
+    lines = lines[:6] + [
+        "# the app: one activity that runs the driver for every thread count (no Gradle: aapt2, javac, d8, apksigner)",
+        "rm -rf app/out stage && mkdir -p app/out/classes app/out/apk/lib/arm64-v8a stage",
+        f"{q(str(bt / 'aapt2'))} link -o app/out/base.apk --manifest app/AndroidManifest.xml -I {q(str(jar))}",
+        f"javac -source 8 -target 8 -nowarn -cp {q(str(jar))} -d app/out/classes "
+        f"app/src/{APP_ID.replace('.', '/')}/Main.java",
+        f"{q(str(bt / 'd8'))} --lib {q(str(jar))} --output app/out/apk $(find app/out/classes -name '*.class')",
+        "cp pylaunch app/out/apk/lib/arm64-v8a/libpylaunch.so",
+        "(cd app/out/apk && zip -q -r ../base.apk classes.dex lib)",
+        f"{q(str(bt / 'zipalign'))} -f 4 app/out/base.apk app/out/aligned.apk",
+        f"{q(str(bt / 'apksigner'))} sign --ks \"$HOME/.android/debug.keystore\" --ks-pass pass:android "
+        "--out app/out/par-threshold.apk app/out/aligned.apk",
+        "adb install -r app/out/par-threshold.apk > /dev/null",
+        "# the app's own files directory is filled through run-as (it cannot read /data/local/tmp)",
+        f"cp -RL {q(str(prefix))} stage/prefix && cp par_kernels.so driver.py stage/",
+        f"{ra} mkdir -p files",
+        f"tar -C stage -cf - . | {ra} tar -C files -xf -",
+        "rm -rf stage",
+        "mkdir -p results-app",
+        "adb shell input keyevent KEYCODE_WAKEUP",
+        "adb shell uptime",
+        f"adb shell am start -n {APP_ID}/.Main --es sizes {sizes} > /dev/null",
+        f"until {ra} ls files/done.txt > /dev/null 2>&1; do sleep 10; done",
+        f"{ra} cat files/done.txt | tee results-app/done.txt",
+        f"for f in $({ra} ls files | tr -d '\\r' | grep -E '^(threads|log)-'); do "
+        f"{ra} cat files/$f > results-app/$f; done",
+        f"adb uninstall {APP_ID} > /dev/null",
+    ]
+    script = kit / "run-in-app.sh"
+    script.write_text("\n".join(lines) + "\n")
+    print(f"app kit: sh {script} (the device must be unlocked or show activities over the lock screen)")
 
 
 def cmd_analyze(args) -> None:
@@ -391,6 +510,9 @@ def main() -> None:
     k.add_argument("--ndk", required=True)
     k.add_argument("--api", default="24")
     k.add_argument("--kit", default=str(ROOT / ".cache" / "par-kit"))
+    k.add_argument("--build-tools", help="$ANDROID_HOME/build-tools/<version>: also write run-in-app.sh, which "
+                   "runs the driver from a foreground app (needs --android-jar and javac on PATH)")
+    k.add_argument("--android-jar", help="$ANDROID_HOME/platforms/android-<n>/android.jar")
     a = sub.add_parser("analyze")
     a.add_argument("results", nargs="+")
     a.add_argument("--out")

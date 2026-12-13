@@ -507,7 +507,39 @@ As set (leader, 2026-12-13): `TP_PAR_MIN_WORK` 5111808, `TP_PAR_MIN_CHUNK` 16384
 every platform, Android included. They change when a region starts and on how many threads, never a result
 (sequential is always a valid schedule), and each is still overridable with `-D`; `TYPEDPYTHON_THREADS` still
 overrides the cap. The Android default thread count is not changed on the `adb shell` table alone: it is to
-be decided from a run inside an app process, which is still to be made.
+be decided from a run inside an app process (8.4).
+
+### 8.4 Measurement: inside a foreground app on arm64 Android (#278, 2026-12-13)
+
+`par_threshold.py android-kit --build-tools ... --android-jar ...` also writes `run-in-app.sh`: a one-activity
+app (built with aapt2, javac, d8 and apksigner, no Gradle) that starts the same driver as a child process for
+each thread count, with the launcher packaged as a native library because an app may execute only files of
+its native library directory. On the Flip4 the app's process reported `cpuset /top-app`, `Cpus_allowed_list
+0-7` and 8 cores (the shell of 8.2 and 8.3 has 6), so the series is 1, 2, 4, 8 threads. One run, device load
+0.35 at the start, `results/2026-12-13-par-threshold-android-arm64-app.json`.
+
+| kernel | 1 thread, ns/elem at 2^22 | speedup T=2 / 4 / 8 at 2^22 | start+join |
+|---|---|---|---|
+| local | 6.3 | 0.94 / 1.07 / 1.09 | 0.13 to 0.18 ms |
+| rmul | 14.6 | 1.02 / 0.97 / 1.02 | 0.11 to 0.14 ms |
+| rsum | 14.1 | 1.00 / 1.01 / 1.00 | 0.13 to 0.14 ms |
+| compute (list write-back) | 73.5 | 1.05 / 1.05 / 1.05 | 0.12 to 0.14 ms |
+| stream (list write-back) | 68.5 | 0.96 / 0.94 / 0.96 | 0.13 ms |
+
+At the sizes where the constants as set let a region start (n x weight >= 5111808), speedup of `local`:
+
+| n | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 |
+|---|---|---|---|---|---|---|
+| app, T=2 | 0.71 | 0.72 | 0.91 | 0.94 | 0.77 | 0.94 |
+| app, T=4 | 0.55 | 0.60 | 0.74 | 0.80 | 0.72 | 1.07 |
+| `adb shell`, T=4 | 0.52 | 0.42 | 0.40 | 0.54 | 0.54 | 0.94 |
+| Mac mini, T=4 | 1.32 | 1.74 | 2.16 | 2.47 | 2.56 | 2.59 |
+
+The reductions are within 8 % of one thread at every such size in the app (0.92 to 1.02). Reading: in the app
+the threads no longer lose at the largest size, as they do from the shell, but they gain at most 9 % there and
+lose up to 45 % for `local` between 131072 and 2097152 elements, where the default constants start them. It is
+one run on one device; the single-thread times are also slower than from the shell (6.3 against 4.9 ns per
+element for `local`), which was not explained.
 
 ## 9. Verifier and back end plan (for the implementation issue)
 
