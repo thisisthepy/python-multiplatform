@@ -14,7 +14,8 @@ Covers:
   - CPython's order: the stored value before the object and the index, an IndexError after the value's print;
   - the refusal: a statement that calls a program function before the field would read the field too early, and is
     refused with the reason (the program prints a different list in CPython when the call rebinds the field);
-  - a cyclic pair holding such lists is collected.
+  - a cyclic pair holding such lists is collected;
+  - four threads store into, append to and measure the list fields of one object.
 """
 from __future__ import annotations
 
@@ -194,6 +195,51 @@ SHARED = """
         main()
 """
 
+THREADS = """
+    import sys
+    import threading
+
+
+    class Bag:
+        __slots__ = ("nums", "ws")
+        nums: list[int]
+        ws: list[float]
+
+        def __init__(self, n: int) -> None:
+            self.nums = [0] * n
+            self.ws = []
+
+
+    def work(b: Bag, me: int, n: int, seen: list[int]) -> None:
+        acc: int = 0
+        for i in range(n):
+            b.nums[me] += 1
+            b.nums.append(i)
+            b.ws.append(0.5)
+            acc += len(b.nums) % 2 + b.nums[(me + 1) % 4] % 2
+            if i % 100 == 0:
+                acc += sum(b.nums) % 2
+        seen.append(acc % 2)
+
+
+    def main() -> None:
+        n: int = int(sys.argv[1])
+        b: Bag = Bag(4)
+        seen: list[int] = []
+        ts: list[threading.Thread] = []
+        for k in range(4):
+            ts.append(threading.Thread(target=work, args=(b, k, n, seen)))
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        print(b.nums[0] + b.nums[1] + b.nums[2] + b.nums[3], len(b.nums), len(b.ws), len(seen))
+
+
+    if __name__ == "__main__":
+        main()
+"""
+
 REBOUND = """
     class Bag:
         __slots__ = ("nums",)
@@ -259,3 +305,7 @@ def test_the_same_program_with_the_call_in_its_own_statement(tmp_path: Path):
 def test_a_str_is_not_stored_into_an_item_of_a_list_of_int_field(tmp_path: Path):
     msg = _messages(tmp_path, REBOUND.replace("STATEMENT", 'a.nums[0] = "x" + str(1)'))
     assert "the value stored into an item of a list field is an int, a float or a bool" in msg
+
+
+def test_four_threads_use_the_list_fields_of_one_object(tmp_path: Path):
+    assert _same(tmp_path, THREADS, ["500"]) == "2000 2004 2000 4\n"

@@ -645,7 +645,8 @@ in o.nums` and `print(o.nums)` were refused, and `self.nums = []` or `[key]` rep
   `swap()` stored in CPython, and would print the old one here.
 - *Checked (2026-12-13, macOS arm64).* Two programs covering the uses, aliasing, a field rebound in a method and the
   order print what CPython prints, also with ASan and UBSan; a cyclic pair holding such lists leaves `remaining=0`
-  with the default trigger and with `-DTPA_GC_STRESS`.
+  with the default trigger and with `-DTPA_GC_STRESS`; four threads storing into, appending to and measuring the
+  list fields of one object report no ThreadSanitizer warning (one run).
 - *Tests.* `test_aot_number_list_fields.py`.
 
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
