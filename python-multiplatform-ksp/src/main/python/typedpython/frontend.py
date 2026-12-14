@@ -2662,8 +2662,43 @@ class _Lowerer:
                 return self.dict_method_stmt(value_node, target)               # tier S2b
             if self.info.aot:
                 return self.aot_unpack(target, value_node, node)
-            raise Skip(line, "tuple unpacking is not supported")
+            return self.display_unpack(target, value_node, node)
         raise _unsupported(target)
+
+    def display_unpack(self, target: ast.Tuple | ast.List, value_node: ast.expr, node: ast.stmt) -> list[ir.Stmt]:
+        """`a, b = x, y`: names bound from a display of the same length, as CPython runs it: every value
+        first, left to right, then the names, left to right (so `a, b = b, a + b` reads the old `a` and `b`).
+        Each value is coerced to its name's type, as `a = x` is; no tuple object is made. Anything else
+        (a starred name, a target that is not a plain scalar name, a value that is not a display of the
+        same length) is refused."""
+        line = node.lineno
+        if not isinstance(value_node, (ast.Tuple, ast.List)):
+            raise Skip(line, "tuple unpacking is only supported from a display of the same length (`a, b = x, y`)")
+        if len(target.elts) != len(value_node.elts) or any(isinstance(e, ast.Starred)
+                                                            for e in (*target.elts, *value_node.elts)):
+            raise Skip(line, f"`{_src(node)}`: the names and the values differ in number, or one is starred")
+        names: list[str] = []
+        for e in target.elts:
+            if not isinstance(e, ast.Name):
+                raise Skip(line, f"the target `{_src(e)}` of a tuple unpacking must be a name")
+            if e.id in self.arrays or e.id in self.local_arrays:
+                raise Skip(line, f"`{e.id}` is a list; a tuple unpacking binds scalar names only")
+            names.append(e.id)
+        if len(set(names)) != len(names):
+            raise Skip(line, f"`{_src(target)}` binds a name twice")
+        held: list[tuple[str, ir.Expr]] = []
+        for name, elt in zip(names, value_node.elts):
+            value = self.value(elt)
+            t = self.local_type(name, line)
+            if t == Type.INT and value.type == Type.OBJ:
+                raise _ObjInt(name)         # fed from an object: the local stays one (SPEC N-13)
+            value = self.coerce(value, t, elt, f"local `{name}`")
+            held.append((name, value if isinstance(value, ir.Const) else self.temp(value)))
+        out = self.take()
+        for name, value in held:
+            self.note_assign(name, value)
+            out.append(ir.Assign(name, value))
+        return out
 
     # --- AOT mode: native lists as values, tuples, formatted print arguments ---
 

@@ -607,7 +607,7 @@ def test_sys_is_used_only_as_argv_in_int_and_len(tmp_path, source, text):
 DEFAULT_MODE_ROWS = [
     ("def f() -> list[float]:\n    return [1.0, 2.0]\n", "list display is not supported"),
     ("def g(x: float) -> tuple[float, float]:\n    return x, x\n\ndef f(x: float) -> float:\n    a, b = g(x)\n"
-     "    return a\n", "tuple unpacking is not supported"),
+     "    return a\n", "tuple unpacking is only supported from a display"),
     ("def f(x: float) -> float:\n    return 1.0 if x > 0.0 else 2.0\n", "conditional expression is not supported"),
     ("def g(n: int) -> list[float]:\n    return [0.0] * n\n\ndef f(n: int) -> float:\n    a = g(n)\n    return a[0]\n",
      "a list local is a native array only when created by"),
