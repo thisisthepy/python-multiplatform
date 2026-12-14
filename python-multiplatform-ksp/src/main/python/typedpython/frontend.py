@@ -6129,6 +6129,12 @@ class _Lowerer:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:
                     return found
+            if not self.info.aot and plain and name in ("min", "max") and self.builtin(name) \
+                    and len(node.args) == 2 and not node.keywords \
+                    and not any(isinstance(x, ast.Starred) for x in node.args):
+                found = self.min_max_pair(name, node)
+                if found is not None:
+                    return found
             if plain and len(node.args) == 1 and name == "float" and self.builtin("float"):
                 arg = self.value(node.args[0])
                 if self.numpy and arg.type in (Type.I64, Type.F64):
@@ -6424,6 +6430,28 @@ class _Lowerer:
             kind = ir.CompareKind.LT if name == "min" else ir.CompareKind.GT
             return self.aot_cond(ir.Compare(Type.BOOL, kind, b, a), b, a, node)
         return None
+
+    def min_max_pair(self, name: str, node: ast.Call) -> ir.Expr | None:
+        """`min(a, b)` / `max(a, b)` of two native ints or two native floats (extension mode, #661), as CPython's
+        min_max runs it: the first argument, replaced by the second when the second compares strictly smaller
+        (min) or larger (max), so a tie and a NaN keep the first. Lowered before the statement:
+        `t = a; if b < t: t = b` (`>` for max), `a` and `b` each evaluated once, in order. None (nothing lowered,
+        the call stays the object call it was) for any other operand types."""
+        if not self.hoist_ok:
+            return None                 # an earlier part of the statement must run first
+        mark, temps = len(self.pre), dict(self.temps)
+        a = self.value(node.args[0])
+        b = self.value(node.args[1])
+        if a.type != b.type or a.type not in (Type.I64, Type.F64, Type.INT):
+            del self.pre[mark:]
+            self.temps = temps
+            return None
+        if not _trivial(b):
+            b = self.temp(b)
+        t = self.temp(a)
+        kind = ir.CompareKind.LT if name == "min" else ir.CompareKind.GT
+        self.pre.append(ir.If(ir.Compare(Type.BOOL, kind, b, t), (ir.Assign(t.name, b),)))
+        return t
 
     def once(self, e: ir.Expr, node: ast.AST, hoist_ok: bool) -> ir.Expr:
         """`e` where it is used twice: evaluated once, into a temporary when it is not trivial. `hoist_ok`

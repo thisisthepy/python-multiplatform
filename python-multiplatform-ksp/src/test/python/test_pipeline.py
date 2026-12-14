@@ -51,6 +51,34 @@ def test_scalar_module_compiles_and_matches_cpython(write, tmp_path):
     assert compiled.__typedpython_deopts__ >= 1
 
 
+MIN_MAX = """\
+
+
+@compiled
+def clamp(x: int, lo: int, hi: int) -> int:
+    return max(lo, min(x, hi))
+
+
+@compiled
+def fclamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(x, hi))
+"""
+
+
+def test_two_argument_min_and_max_compile(write, tmp_path):
+    """#661: the first argument, replaced only by a strictly smaller (larger) second, as CPython's min_max."""
+    path = write("mm.py", MIN_MAX)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"clamp", "fclamp"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for args in ((5, 0, 3), (-2, 0, 3), (2, 0, 3), (2**70, 0, 2**80), (-2**70, -2**65, 0)):
+        assert compiled.clamp(*args) == ref.clamp(*args)
+    nan = float("nan")
+    for args in ((nan, 0.0, 1.0), (0.5, nan, 1.0), (-0.0, 0.0, 1.0), (0.0, -0.0, 1.0), (2.0, 0.0, 1.0)):
+        assert repr(compiled.fclamp(*args)) == repr(ref.fclamp(*args)), args
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 
