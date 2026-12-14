@@ -556,6 +556,33 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         tuple_groups = split.groups
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
                                                     **rewritten.problems, **vartuple_problems}
+    else:
+        # #659: the extension mode takes the comprehension rewrite too (sum, min, max, any, all, sorted and the
+        # comprehensions comprehensions.py turns into the loops they mean); the AOT mode's other passes stay its own
+        every = [(s.name, s) for s in tree.body if isinstance(s, ast.FunctionDef)]
+        every += [(f"{c.name}.{m.name}", m) for c in tree.body if isinstance(c, ast.ClassDef)
+                  for m in c.body if isinstance(m, ast.FunctionDef)]
+        if_hoists = comprehensions.hoist_inline(every)
+        comp_sites = comprehensions.sites(every)
+        if comp_sites:
+            comp_types = {}
+            loop_types = {}
+            typed_by_span = [h.whole for h in if_hoists] + [h.arg for h in if_hoists if h.arg is not None] \
+                + [n for h in if_hoists for n, _ in h.loads.values()]
+            early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types, typed_by_span, loop_types)
+            for h in if_hoists:
+                whole = h.whole_type(loop_types)
+                if whole is not None:
+                    comp_types[(id(h.comp), "<whole>")] = whole
+                for v, (n, item) in h.loads.items():
+                    got = loop_types.get(id(n))
+                    if got is not None and item:
+                        got = loops._element(got, n)
+                    if got is not None:
+                        comp_types[(id(h.comp), v)] = got
+            rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
+                                               classes=comprehensions.program_classes(tree))
+            early_kinds, tuple_problems = rewritten.kinds, dict(rewritten.problems)
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
     skipped.update(class_skips)
@@ -1936,6 +1963,18 @@ class _Lowerer:
         }
         # Locals bound by a loop over an object (`for t in obj`, an object range): always objects.
         self.iter_vars = {n for n, bs in self.bindings.items() if any(b.how == "for" for b in bs)}
+        # ... but not a name only ever bound by `for v in xs` over a native list (for_list binds its element)
+        over_lists: dict[str, Type | None] = {}
+        for st in rebinding._own_statements(self.fn):
+            if isinstance(st, ast.For) and not _is_range_call(st.iter):
+                elem = _array_elem(self.arrays[st.iter.id]) if isinstance(st.iter, ast.Name) \
+                    and st.iter.id in self.arrays and isinstance(st.target, ast.Name) else None
+                for n in ast.walk(st.target):
+                    if isinstance(n, ast.Name):
+                        over_lists[n.id] = elem if over_lists.get(n.id, elem) == elem else None
+        # (name -> the element type every loop that binds it binds)
+        self.list_loop_vars = {n: t for n, t in over_lists.items() if t is not None}
+        self.iter_vars -= set(self.list_loop_vars)
         self.iter_vars |= self.obj_ranges
         # Locals only ever assigned by plain `=` / `+=` statements (never a loop target): their
         # interval is the join of what is assigned to them (found_bounds, widened across rounds).
@@ -2215,6 +2254,9 @@ class _Lowerer:
         if not distinct and name in self.iter_vars:
             self.types[name] = Type.OBJ   # what a loop over an object binds: an object
             return Type.OBJ
+        if not distinct and name in self.list_loop_vars:
+            self.types[name] = self.list_loop_vars[name]    # what a loop over a native list binds: its element
+            return self.types[name]
         if not distinct:
             raise Skip(self.bindings[name][0].line, f"no type is known for local `{name}`")
         if len(distinct) > 1:
@@ -6162,6 +6204,14 @@ class _Lowerer:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:
                     return found
+            if not self.info.aot and getattr(node, "tp_fabs", False) and self.builtin("abs"):
+                # #659: the comparison of magnitudes in the compensated float sum comprehensions.py writes; the
+                # value never leaves that comparison, so a numpy scalar's own abs() type is not observable
+                mark = len(self.pre)
+                x = self.value(node.args[0])
+                if x.type == Type.F64:
+                    return ir.MathCall(Type.F64, ir.MathFunc.FABS, (x,))
+                del self.pre[mark:]
             if plain and len(node.args) == 1 and name == "float" and self.builtin("float"):
                 arg = self.value(node.args[0])
                 if self.numpy and arg.type in (Type.I64, Type.F64):

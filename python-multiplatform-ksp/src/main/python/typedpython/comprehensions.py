@@ -1259,7 +1259,10 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
             head = [ast.AnnAssign(target=store(acc), annotation=annotation, value=copy.deepcopy(start), simple=1),
                     ast.AnnAssign(target=store(lo), annotation=ast.Name(id="float", ctx=ast.Load()),
                                   value=ast.Constant(0.0), simple=1)]
-            absolute = lambda e: ast.Call(func=load("abs"), args=[e], keywords=[])     # noqa: E731
+            def absolute(e: ast.expr) -> ast.Call:
+                c = ast.Call(func=load("abs"), args=[e], keywords=[])
+                c.tp_fabs = True        # type: ignore[attr-defined]  (#659: only compared, see frontend.py)
+                return c
             plus = lambda a, b: ast.BinOp(left=a, op=ast.Add(), right=b)              # noqa: E731
             minus = lambda a, b: ast.BinOp(left=a, op=ast.Sub(), right=b)             # noqa: E731
             v = site.comp.elt.id if isinstance(site.comp.elt, ast.Name) else None   # type: ignore[union-attr]
