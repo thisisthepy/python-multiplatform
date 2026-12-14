@@ -1975,6 +1975,9 @@ class _Lowerer:
         # (name -> the element type every loop that binds it binds)
         self.list_loop_vars = {n: t for n, t in over_lists.items() if t is not None}
         self.iter_vars -= set(self.list_loop_vars)
+        # #667: extension mode, a list local made only by `[]` (or bound from another such name): a real list object,
+        # as the loops comprehensions.py writes build it with `.append`; its operations are the object's own
+        self.obj_lists = set() if info.aot else self._find_obj_lists()
         self.iter_vars |= self.obj_ranges
         # Locals only ever assigned by plain `=` / `+=` statements (never a loop target): their
         # interval is the join of what is assigned to them (found_bounds, widened across rounds).
@@ -2118,6 +2121,33 @@ class _Lowerer:
                     for n in ast.walk(target):
                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                             add(n.id, stmt.lineno, "assign")
+
+    def _find_obj_lists(self) -> set[str]:
+        """Names every binding of which is `[]` (with or without an annotation) or another such name."""
+        values: dict[str, list[ast.expr | None]] = {}
+        for stmt in rebinding._own_statements(self.fn):
+            if stmt is self.fn:
+                continue
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                values.setdefault(stmt.target.id, []).append(stmt.value if stmt.value is not None else ast.List(elts=[]))
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                values.setdefault(stmt.targets[0].id, []).append(stmt.value)
+            else:
+                for target in _binding_targets(stmt):
+                    for n in ast.walk(target):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            values.setdefault(n.id, []).append(None)
+        found = {n for n, vs in values.items() if n not in self.params and n not in self.local_arrays}
+        changed = True
+        while changed:
+            changed = False
+            for n in list(found):
+                ok = all((isinstance(v, ast.List) and not v.elts) or (isinstance(v, ast.Name) and v.id in found)
+                         for v in values[n])
+                if not ok:
+                    found.discard(n)
+                    changed = True
+        return found
 
     def _find_local_arrays(self) -> dict[str, Type]:
         """Locals created by `list(range(n))`, `[v] * n` or `src[:]` (src an array). Every binding
@@ -2264,6 +2294,13 @@ class _Lowerer:
             raise Skip(where, f"local `{name}` is given values of types "
                               + " and ".join(f"`{k}`" for k in distinct))
         kind = distinct[0]
+        if name in getattr(self, "obj_lists", ()):
+            self.types[name] = Type.OBJ         # #667: a list object (see `obj_lists`)
+            return Type.OBJ
+        lv = getattr(self, "list_loop_vars", {}).get(name)
+        if lv is not None and kind == {Type.I64: "int", Type.F64: "float", Type.BOOL: "bool"}.get(lv):
+            self.types[name] = lv               # #667: what a loop over a native list binds is its element
+            return lv
         if kind in ARRAY_KIND or kind.startswith(("list[float]", "list[int]")):
             raise Skip(kinds[0][0], f"local `{name}: {kind}`: a list local is a native array only "
                                     "when created by `list(range(n))`, `[v] * n` or `src[:]`")
@@ -2373,6 +2410,14 @@ class _Lowerer:
         if isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Constant):
                 return []  # a docstring or a bare literal: no effect
+            v = node.value
+            if not self.info.aot and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) \
+                    and v.func.attr == "append" and isinstance(v.func.value, ast.Name) \
+                    and v.func.value.id in self.obj_lists and len(v.args) == 1 and not v.keywords \
+                    and not isinstance(v.args[0], ast.Starred):
+                value = self.boxed(self.value(v.args[0]), v.args[0])     # #667: PyList_Append on a list made here
+                self.impure = True
+                return self.take() + [ir.ObjListAppend(ir.Local(Type.OBJ, v.func.value.id), value)]
             if self.info.aot and _is_print_call(node.value) and self.builtin("print"):
                 return self.print_stmt(node.value)
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \

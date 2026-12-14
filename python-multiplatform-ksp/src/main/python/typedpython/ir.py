@@ -930,6 +930,16 @@ class FieldSet(Stmt):
 
 
 @dataclass(frozen=True)
+class ObjListAppend(Stmt):
+    """`xs.append(value)` (extension mode, #667) where `xs` is a local bound only by `[]` (an exact list this
+    function made, `frontend.obj_lists`) and `value` is OBJ (a scalar arrives through Box): PyList_Append, which
+    runs no Python code. An effect (the list may have been passed on), never a deopt."""
+
+    obj: Expr
+    value: Expr
+
+
+@dataclass(frozen=True)
 class StoreItem(Stmt):
     """`obj[index] = value` on OBJ operands. CPython evaluates the value first, then the container,
     then the index: the back end evaluates them in that order (the three operands are expressions
