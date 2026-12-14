@@ -1594,6 +1594,14 @@ class _FnGen:
     def fail(self) -> None:
         self.emit("{ tp_rc = -1; goto tp_exit; }")
 
+    def st_Raise(self, s: ir.Raise) -> None:
+        """#663: the error a builtin raises where comprehensions.py wrote its loop (`min()` / `max()` of an empty
+        iterable): the builtin exception with CPython's fixed message, then the error exit."""
+        if s.obj is not None or s.value is not None or s.kind != "ValueError":
+            raise CGenError(f"{self.f.name}: the extension back end raises only a builtin's fixed ValueError")
+        self.emit(f"PyErr_SetString(PyExc_ValueError, {c_string(s.message)});")
+        self.fail()
+
     # ownership helpers, the only places that create or drop references (see module docstring)
 
     def _own_new(self, call: str) -> str:

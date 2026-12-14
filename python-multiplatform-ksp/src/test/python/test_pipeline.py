@@ -178,6 +178,44 @@ def test_sum_and_any_compile_in_the_extension_mode(write, tmp_path):
         assert compiled.any_negative(fs) == ref.any_negative(fs)
 
 
+MIN_MAX_LIST = """\
+
+
+@compiled
+def largest(xs: list[int]) -> int:
+    return max(xs)
+
+
+@compiled
+def smallest(xs: list[float]) -> float:
+    m = min(xs)
+    return m
+
+
+@compiled
+def largest_or(xs: list[int]) -> int:
+    return max(xs, default=-1)
+"""
+
+
+def test_min_and_max_of_a_list_compile_and_raise_as_cpython(write, tmp_path):
+    """#663: min(xs) / max(xs) keep the first of equal items, and of an empty list raise CPython's ValueError."""
+    path = write("mml.py", MIN_MAX_LIST)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"largest", "smallest", "largest_or"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([3, 9, 2, 9], [2**70, 1], [-5]):
+        assert compiled.largest(xs) == ref.largest(xs)
+    nan = float("nan")
+    for fs in ([1.0, -0.0, 0.0], [0.0, -0.0], [nan, 1.0], [1.0, nan, 0.5]):
+        assert repr(compiled.smallest(fs)) == repr(ref.smallest(fs)), fs
+    assert compiled.largest_or([]) == ref.largest_or([]) == -1
+    for f, name in ((compiled.largest, "max"), (compiled.smallest, "min")):
+        with pytest.raises(ValueError, match=rf"^{name}\(\) iterable argument is empty$"):
+            f([])
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 
