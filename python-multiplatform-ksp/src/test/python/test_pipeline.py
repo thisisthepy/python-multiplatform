@@ -51,6 +51,47 @@ def test_scalar_module_compiles_and_matches_cpython(write, tmp_path):
     assert compiled.__typedpython_deopts__ >= 1
 
 
+SWAP = """\
+
+
+@compiled
+def fib(n: int) -> int:
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+
+@compiled
+def swapped(x: float, y: float) -> float:
+    p, q = x, y
+    p, q = q, p
+    return p * 10.0 + q
+"""
+
+
+def test_a_name_tuple_is_bound_from_a_display_values_first(write, tmp_path):
+    """`a, b = b, a + b`: every value first, then the names, as CPython runs it (#655)."""
+    path = write("swap.py", SWAP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"fib", "swapped"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for n in (0, 1, 2, 30, 92, 200):                     # 93 and up pass i64
+        assert compiled.fib(n) == ref.fib(n)
+    assert compiled.swapped(1.5, 2.0) == ref.swapped(1.5, 2.0) == 21.5
+
+
+@pytest.mark.parametrize("body, why", [
+    ("    t = (1, 2)\n    a, b = t\n    return a\n", "tuple display is not supported"),
+    ("    a, a = 1, 2\n    return a\n", "binds a name twice"),
+])
+def test_other_tuple_unpackings_stay_interpreted(write, tmp_path, body, why):
+    path = write("other.py", "@compiled\ndef f() -> int:\n" + body)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert "f" in result.skipped and why in result.skipped["f"], result.skipped
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 
