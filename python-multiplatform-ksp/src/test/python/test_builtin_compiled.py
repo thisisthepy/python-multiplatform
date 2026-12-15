@@ -67,7 +67,7 @@ def installed():
     subprocess.run(["uv", "build", "--wheel", "--out-dir", str(wheels), str(PROJECT)],
                    check=True, capture_output=True)
     wheel = next(wheels.glob("typedpython-*.whl"))
-    subprocess.run(["uv", "venv", "--python", "3.13", str(root)], check=True, capture_output=True)
+    subprocess.run(["uv", "venv", "--python", "3.14", str(root)], check=True, capture_output=True)
     python = root / "Scripts" / "python.exe" if sys.platform == "win32" else root / "bin" / "python"
     subprocess.run(["uv", "pip", "install", "--python", str(python), "--no-deps", str(wheel)],
                    check=True, capture_output=True)
