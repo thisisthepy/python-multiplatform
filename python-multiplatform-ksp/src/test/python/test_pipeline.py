@@ -135,6 +135,49 @@ def test_other_tuple_unpackings_stay_interpreted(write, tmp_path, body, why):
     assert "f" in result.skipped and why in result.skipped["f"], result.skipped
 
 
+AGGREGATES = """\
+
+
+@compiled
+def isum(xs: list[int]) -> int:
+    return sum(xs)
+
+
+@compiled
+def fsum(xs: list[float]) -> float:
+    return sum(xs, 0.0)
+
+
+@compiled
+def squares(n: int) -> int:
+    return sum(i * i for i in range(n))
+
+
+@compiled
+def any_negative(xs: list[float]) -> bool:
+    return any(x < 0.0 for x in xs)
+"""
+
+
+def test_sum_and_any_compile_in_the_extension_mode(write, tmp_path):
+    """#659: sum() and any() are the loops comprehensions.py writes; a float sum is CPython's compensated sum."""
+    path = write("agg.py", AGGREGATES)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"isum", "fsum", "squares", "any_negative"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    inf, nan = float("inf"), float("nan")
+    for xs in ([], [2**62, 2**62, 1], [3, -4]):
+        assert compiled.isum(xs) == ref.isum(xs)
+    for fs in ([], [0.1] * 10 + [1e100, 1.0, -1e100], [inf, 1.0], [1e308, 1e308], [-0.0], [1e16, 1.0, -1e16]):
+        assert repr(compiled.fsum(fs)) == repr(ref.fsum(fs)), fs
+    assert repr(compiled.fsum([inf, -inf])) == repr(ref.fsum([inf, -inf])) == "nan"
+    assert compiled.fsum([0.1] * 10 + [1e100, 1.0, -1e100]) == 2.0      # a naive loop gives 0.0
+    assert compiled.squares(100) == ref.squares(100)
+    for fs in ([], [1.0, -0.0], [nan], [2.0, -1.0]):
+        assert compiled.any_negative(fs) == ref.any_negative(fs)
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 
