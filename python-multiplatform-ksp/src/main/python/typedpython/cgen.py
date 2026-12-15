@@ -438,6 +438,9 @@ def _exprs_of_stmt(s: ir.Stmt):
         yield s.value
         yield s.obj
         yield s.index
+    elif isinstance(s, ir.ObjListAppend):
+        yield s.obj
+        yield s.value
     elif isinstance(s, ir.ForObj):
         yield s.iter
     elif isinstance(s, ir.ExprStmt):
@@ -1075,7 +1078,7 @@ def _check_function(f: ir.Function, functions: dict[str, ir.Function]) -> None:
     # a store into a local array is not an effect (ir.py "Local arrays"); into a parameter it is
     stores = [s for s in _walk_stmts(f.body)
               if (isinstance(s, ir.StoreIndex) and f.locals.get(s.array) not in ir.ARRAYS)
-              or isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ForObj))]
+              or isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ForObj, ir.ObjListAppend))]
     if f.pure and (effects or stores):
         what = type(effects[0]).__name__ if effects else type(stores[0]).__name__
         raise CGenError(f"{f.name}: marked pure but contains an effect ({what})")
@@ -2835,7 +2838,7 @@ class _FnGen:
         Assign of a name the statement's continuation receives (the per-statement rule)."""
         if isinstance(s, ir.StoreIndex):
             return s.array not in self.local_arrays
-        if isinstance(s, (ir.FieldSet, ir.StoreItem)):
+        if isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ObjListAppend)):
             return True
         if any(isinstance(e, ir.Call) and self.mg.functions[e.function].pure is not True
                for e in resume.own_exprs(s)):
@@ -2901,6 +2904,13 @@ class _FnGen:
             # #391: written through at once on free-threaded builds (program order for readers that
             # take no lock), marked dirty for the write-back with a GIL (runtime/API.md)
             self.check(f"{_ARRAY_PFX[at]}_st({ptr}, {slot}, {v})")
+
+    def st_ObjListAppend(self, s: ir.ObjListAppend) -> None:
+        o = self._obj_operand(s.obj, "ObjListAppend")             # `xs.append`, then the value (CALL order)
+        v = self._obj_operand(s.value, "ObjListAppend value")
+        self.emit(f"tp_s = PyList_Append({o}, {v});")
+        self._own_release(o, v)
+        self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
 
     def st_StoreItem(self, s: ir.StoreItem) -> None:
         v = self._obj_operand(s.value, "StoreItem value")          # STORE_SUBSCR: value, container, index

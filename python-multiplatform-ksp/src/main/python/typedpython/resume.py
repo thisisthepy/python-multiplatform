@@ -246,6 +246,7 @@ _LOWERED_FROM = {
     ir.StoreIndex: (ast.Assign, ast.AnnAssign, ast.AugAssign),
     ir.FieldSet: (ast.Assign, ast.AnnAssign, ast.AugAssign),
     ir.StoreItem: (ast.Assign, ast.AnnAssign, ast.AugAssign),
+    ir.ObjListAppend: (ast.Expr,),
     ir.ExprStmt: (ast.Expr,),
     ir.Return: (ast.Return,),
     ir.If: (ast.If, ast.While),

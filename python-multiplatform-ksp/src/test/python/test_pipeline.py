@@ -216,6 +216,55 @@ def test_min_and_max_of_a_list_compile_and_raise_as_cpython(write, tmp_path):
             f([])
 
 
+LIST_COMPS = """\
+
+
+@compiled
+def squares(n: int) -> list[int]:
+    return [i * i for i in range(n)]
+
+
+@compiled
+def evens(xs: list[int]) -> list[int]:
+    out = [x for x in xs if x % 2 == 0]
+    return out
+
+
+@compiled
+def scaled(xs: list[float], k: float) -> list[float]:
+    return [x * k for x in xs]
+
+
+@compiled
+def pairs_sum(n: int) -> list[int]:
+    return [i + j for i in range(n) for j in range(i)]
+"""
+
+
+def test_list_comprehensions_build_real_lists(write, tmp_path):
+    """#667: a comprehension's list is a list object, appended to by PyList_Append; each call makes a new one."""
+    path = write("lc.py", LIST_COMPS)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"squares", "evens", "scaled", "pairs_sum"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for n in (0, 1, 6):
+        assert compiled.squares(n) == ref.squares(n)
+        assert compiled.pairs_sum(n) == ref.pairs_sum(n)
+    for xs in ([], [1, 2, 2**70, 4, 7]):
+        assert compiled.evens(xs) == ref.evens(xs)
+    assert repr(compiled.scaled([1.5, -0.0, 2.0], 2.0)) == repr(ref.scaled([1.5, -0.0, 2.0], 2.0))
+    a, b = compiled.squares(3), compiled.squares(3)
+    assert type(a) is list and a == b and a is not b
+
+
+def test_other_methods_of_a_list_object_keep_cpython_behaviour(write, tmp_path):
+    path = write("other.py", "@compiled\ndef f(n: int) -> int:\n    xs: list[int] = []\n"
+                             "    xs.append(n)\n    xs.insert(0, n)\n    return len(xs)\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert pipeline.load(result).f(4) == 2
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 

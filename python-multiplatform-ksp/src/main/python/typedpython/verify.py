@@ -382,7 +382,7 @@ from .ir import (
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
 from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
-from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
+from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, ObjListAppend, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
 from .ir import ListSort, ListSortKeyed, TupleLock
@@ -446,7 +446,7 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
                     GetItem, Contains, NewList, NewDict, Format, BuildString})
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
-                    FieldSet, StoreItem, ForObj})
+                    FieldSet, StoreItem, ForObj, ObjListAppend})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
 RAISE_KINDS = frozenset(aotexc.RAISABLE)
 # ... and those the extension back end raises with a fixed message (cgen.py `st_Raise`, #663)
@@ -3600,6 +3600,14 @@ class _Checker:
             self.proved(obj, s.cls, f"FieldSet {s.cls}.{s.field}")
         self.effects.append(f"FieldSet .{s.field} (a store)")
         self.opens.append(f"FieldSet .{s.field}")      # dropping the old value may run its __del__
+        return dataclasses.replace(s, obj=obj, value=value), state
+
+    def s_ObjListAppend(self, s: ObjListAppend, state: _State):
+        if not isinstance(s.obj, Local):
+            self.error(STRUCTURE, "ObjListAppend of other than a local list")
+        obj = self.obj_operand(s.obj, state, "list of ObjListAppend")
+        value = self.obj_operand(s.value, state, "value of ObjListAppend")
+        self.effects.append("ObjListAppend (changes a list)")      # (PyList_Append runs no Python code: not open)
         return dataclasses.replace(s, obj=obj, value=value), state
 
     def s_StoreItem(self, s: StoreItem, state: _State):
