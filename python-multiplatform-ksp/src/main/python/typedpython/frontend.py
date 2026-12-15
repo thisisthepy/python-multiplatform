@@ -2363,7 +2363,7 @@ class _Lowerer:
             return [ir.Break()]
         if isinstance(node, ast.Continue):
             return [ir.Continue()]
-        if self.info.aot and isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
+        if isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
             kind, message = node.tp_builtin_raise                           # type: ignore[attr-defined]
             return [ir.Raise(kind, message)]   # tier S2c: the error a builtin raises, made by a rewrite of the AST
         if self.info.aot and isinstance(node, ast.Raise):

@@ -449,6 +449,8 @@ _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, B
                     FieldSet, StoreItem, ForObj})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
 RAISE_KINDS = frozenset(aotexc.RAISABLE)
+# ... and those the extension back end raises with a fixed message (cgen.py `st_Raise`, #663)
+_EXT_RAISE_KINDS = frozenset({"ValueError"})
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
 _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
@@ -3101,7 +3103,9 @@ class _Checker:
 
     def stmt(self, s: object, state: _State) -> tuple[ir.Stmt, _State]:
         cls = type(s)
-        if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS):
+        # #663: the extension mode raises a builtin's fixed error too (`min()` of an empty iterable), nothing else
+        ext_raise = cls is Raise and s.obj is None and s.value is None and s.kind in _EXT_RAISE_KINDS  # type: ignore[attr-defined]
+        if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS) and not ext_raise:
             self.error(UNKNOWN, f"statement node {cls.__name__} is not defined by ir")
             return s, state  # type: ignore[return-value]
         return getattr(self, "s_" + cls.__name__)(s, state)
