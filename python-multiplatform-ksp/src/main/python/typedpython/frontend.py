@@ -5378,9 +5378,7 @@ class _Lowerer:
             node = ast.copy_location(ast.For(target=node.target, iter=name, body=node.body, orelse=node.orelse,
                                              type_comment=None), node)
         if isinstance(node.iter, ast.Name) and node.iter.id in self.arrays:
-            if self.info.aot:
-                return self.for_list(node)
-            raise self.array_misuse(node.iter.id, node.iter)
+            return self.for_list(node)
         if not (_is_range_call(node.iter) and self.builtin("range")):
             if self.info.aot:
                 found = self.for_dict(node)                                 # tier S2b

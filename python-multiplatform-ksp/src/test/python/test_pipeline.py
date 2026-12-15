@@ -51,6 +51,49 @@ def test_scalar_module_compiles_and_matches_cpython(write, tmp_path):
     assert compiled.__typedpython_deopts__ >= 1
 
 
+LOOP = """\
+
+
+@compiled
+def total(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+
+
+@compiled
+def positive_sum(xs: list[float]) -> float:
+    s = 0.0
+    for x in xs:
+        if x < 0.0:
+            continue
+        s += x
+    return s
+"""
+
+
+def test_a_for_loop_over_a_list_parameter_compiles(write, tmp_path):
+    """`for x in xs` over a `list[int]` / `list[float]` parameter, as CPython's list iterator runs it."""
+    path = write("loop.py", LOOP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"total", "positive_sum"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([], [3, -1, 7], [2**62, 2**62, 5]):       # the last passes i64
+        assert compiled.total(xs) == ref.total(xs)
+    assert compiled.positive_sum([1.5, -2.0, 0.25]) == ref.positive_sum([1.5, -2.0, 0.25]) == 1.75
+
+
+def test_a_for_loop_over_a_local_list_compiles(write, tmp_path):
+    """A local list is iterated the same way (it was refused as an escape before)."""
+    path = write("local.py", "@compiled\ndef f(n: int) -> int:\n    x: list[int] = list(range(n))\n"
+                             "    s = 0\n    for v in x:\n        s += v * v\n    return s\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert "f" in {f.name for f in result.module.functions}, result.skipped
+    assert pipeline.load(result).f(10) == interpreted(path).f(10) == 285
+
+
 SWAP = """\
 
 

@@ -989,7 +989,6 @@ def test_slice_copy_of_a_local_and_of_a_parameter(tmp_path):
     ("returned", "return x", "return x"),
     ("passed to a call", "print(x)\n    return 0", "print(x)"),
     ("compared", "return x == y", "x == y"),
-    ("iterated over", "for v in x:\n        pass\n    return 0", "x"),
     ("sliced other than [:]", "w = x[1:]\n    return 0", "x[1:]"),
     ("appended to", "x.append(1)\n    return 0", "x.append(1)"),
     ("aliased", "w = x\n    return 0", "w = x"),
