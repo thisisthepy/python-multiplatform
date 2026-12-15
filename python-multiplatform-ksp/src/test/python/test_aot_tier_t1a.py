@@ -739,13 +739,15 @@ if __name__ == "__main__":
 """,
 }
 # sha256 of the C the AOT mode generated for these programs before T1a (commit ca2288cd), on the benchmark sources and above
+# (fannkuch, nbody and spectral_norm: refreshed when narrow versions were added, #443, aot/narrow.py; none has a thread;
+# binary_trees and fannkuch again with #443: a temporary instance released after its statement, `%` by an int64 divisor)
 PINNED = {
     "ints": "203c5a57421f758f32c4c24e400a776813605ea6e724d9e32ca6f2cab4e3b9d0",
     "uncaught": "944945913016d61ca9dc688e84bcaedf44ce629c13d56e26176f341155c7f7f7",
-    "binary_trees": "90fcbd85eb0f39f815038873b0ae933fbcda72d9b8dd7e7d73f96193e9543d1e",
-    "nbody": "3a598cb873728d11a96f44511e471309ba4af6740a4404c9d4b5c3c0990bfe50",
-    "fannkuch": "d7c3742a02ee59cd320bcb2b0528aa8f3f90f417476fabbcb298455c6742eadb",
-    "spectral_norm": "ae171a258bb319c03d7327ada324aed47b94bc3b94381e585f96bc51136a9276",
+    "binary_trees": "6473eeec1b46bf3c733a3bce93b63d1257313b1039d0e4317f3b56a30de1f3b6",
+    "nbody": "e229ede6ef3140954bef8b5d7839770a170adcf7ad8dad421e3f2322fedbc17d",
+    "fannkuch": "86dcecbbd70c5b778e2b1afff56a01352c99fdc31cc0bc33da872b64665ae449",
+    "spectral_norm": "e4ead7bb929a6e85dddaad198b4e1cc6f374272a994410a6153c80c2eb5e9fc0",
 }
 
 
@@ -772,9 +774,10 @@ def test_lock_only_program_does_not_define_threads(tmp_path: Path):
 # --- refusals --------------------------------------------------------------------------------------------------------
 
 THREAD_API = [
-    ("rlock", "def main() -> None:\n    lk = threading.RLock()\n"),
+    # (tier T1e accepts RLock, Condition, Semaphore, BoundedSemaphore and Barrier; test_aot_tier_t1e.py)
+    ("timer", "def main() -> None:\n    lk = threading.Timer(1.0, print)\n"),
     ("current_thread", "def main() -> None:\n    t = threading.current_thread()\n"),
-    ("from_condition", "def main() -> None:\n    pass\n", "from threading import Condition\n"),
+    ("from_local", "def main() -> None:\n    pass\n", "from threading import local\n"),
     ("enumerate", "def main() -> None:\n    print(threading.enumerate())\n"),
     ("subclass", "class W(threading.Thread):\n    pass\n\n\ndef main() -> None:\n    pass\n"),
     ("daemon_store", "def f() -> None:\n    pass\n\n\ndef main() -> None:\n    t = threading.Thread(target=f)\n"

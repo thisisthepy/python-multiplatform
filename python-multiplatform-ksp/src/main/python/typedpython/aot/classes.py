@@ -309,6 +309,8 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
         for fd in decl.field_decls:
             if fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None and fd.cls in classes:
                 edges[cname].add(fd.cls)        # (OBJ_LIST: the list's items, review B4: containers in the type graph)
+            elif fd.type is Type.DICT and (vc := ir.dict_vcls(fd.kinds)) is not None and vc in classes:
+                edges[cname].add(vc)            # (#443: the values of a dict of instances, B4 `dict[K, V] -> V`)
 
     sccs = _tarjan_scc(list(classes.keys()), edges)
     findings: list[Finding] = []

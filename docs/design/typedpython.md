@@ -1187,6 +1187,33 @@ release store(`Python/structmember.c:326`). 그래서 인터프리터에서 다�
     낸다. 변형 지점 `cgen._poll_epoch_check` 를 끄면 (b) 의 다시 묶는 경우가 15.0 을 내고(예외를 잃음) (c) 가 끝나지
     않는다. 이 글을 쓴 에이전트는 컴파일이 필요한 시험을 돌리지 않았다(AGENTS.md 10).
 
+#### 자. 속도와 결정: nbody (#41, 2026-12-13)
+
+**출처.** 리더 결정 (2026-12-13, 리더): #41 의 nbody 기준("CPython 대비 10배 이상, 또는 기록된 결정")을 **기록된
+결정**으로 닫는다. 아래 수치는 측정이고, 원인은 생성 C 를 읽어 확인했다.
+
+- **측정** (Mac mini 단독, 시작 부하 0.80, 11쌍 교대,
+  `benchmarks/typedpython/results/2026-12-13-irackui-Macmini.local-m41-quiet-window.json`): nbody 는 CPython 대비
+  2.66배(2.10~2.69). 같은 실행에서 spectral-norm 45.78배, fannkuch-redux 14.67배.
+- **원인: 동작 동일성 (3.15t, 리스트 매개변수 세 개 이상).** `advance`, `energy`, `offset_momentum` 은 컴파일된다. 그러나
+  리스트가 7개, 7개, 4개라 (d2) 경로로 내려간다. 생성 C 의 안쪽 루프는 원소를 읽을 때마다 `tp_list_ld_f64`
+  (`PyList_GetItemRef`, 참조 수 증감, `PyFloat` 언박싱)를 부르고, 저장할 때마다 `PyFloat` 를 새로 만들어
+  `PyList_SetItem`(그 리스트의 critical section)으로 넣는다. 인터프리터가 하는 일을 원소마다 그대로 하므로 어떤 CPython
+  interleaving 과도 같지만, 배열로 한 번에 복사해 오는 경로(리스트 하나, 둘)의 속도는 나오지 않는다.
+- **공개 API 의 한계.** 세 개 이상의 리스트를 copy-in 부터 write-back 까지 한 단계로 묶으려면 모두를 잠가야 하는데, 공개
+  critical section API 는 객체 둘까지만 잠근다(가.2, `Include/critical_section.h`: "This API does not provide a way to
+  lock more than two objects at once"). `ob_mutex` 직접 사용은 건전하지 않거나 문서가 금한다(나.). 이 범위 안에서 리스트
+  경로를 10배로 올리는 방법은 찾지 못했다.
+- **결정.** 3.15t 에서 리스트 세 개 이상을 쓰는 수치 루프는 약 2.7배다. 수치 배열은 `array.array("d")`(버퍼)로 쓴다:
+  원소가 제자리의 double 이라 위 단계가 없다. 같은 nbody 를 문장 그대로 두고 컨테이너만 바꾼
+  `benchmarks/typedpython/variants/nbody_array.py` 가 벤치마크 표에 nbody 와 나란히 실린다. 참고 측정(2026-12-13, 부하
+  1.1, 3회, 조용한 구간 아님): 컴파일된 array 변형 0.116초, CPython 의 리스트 nbody 4.98초(43배), CPython 의 array 변형
+  8.39초(72배), 컴파일된 리스트 nbody 1.83초. 출력은 넷 다 같다(이 수치는 프로세스 안에서 `main()` 만 잰 것이다).
+- **조용한 구간 측정 (항목 1b, 2026-12-13 18:01~18:08, Mac mini 단독, 시작 부하 0.94, 11쌍 교대, 커밋 678caee1,
+  `benchmarks/typedpython/results/2026-12-13-irackui-Macmini.local-m41-quiet-window-run2.json`)**: 컴파일된 array 변형은
+  CPython 의 리스트 nbody 대비 **34.19배**(8.77~34.49), CPython 의 array 변형 대비 57.78배(57.28~58.22). 프로세스 시작을
+  포함한 전체 실행 시간의 비다. 같은 실행에서 리스트 nbody 는 2.66배로 첫 측정과 같았다.
+
 ### 4.4 Kotlin 경계의 직접 호출
 
 이 플랫폼에서만 가능한 이점이다.
@@ -1227,6 +1254,14 @@ IDE·타입 체커가 찾는 자리(pythonx-compose 배포본)에 설치돼야 �
   규칙에 있고, 도우미 한 곳에 모아 두어 대상 판별이 한 줄(`#if`)로 드러난다. N-9 의 의미(찢어진 값 없음)는 유지된다.
 - **측정** (`benchmarks/typedpython/results/2026-10-25-buffer-vec-scale.txt`): scale 커널, 인라인 어셈블리 도우미로 로드 약 9 에서 평범한 접근 대비
   atomic 스칼라 1.25배, 새 경로(정밀 메모리 피연산자, 4원소 언롤) 0.94배.
+- **조용한 구간 측정과 결정 (#41 항목 4, 2026-12-13)**: Mac mini 단독, 시작 부하 0.80, 11라운드
+  (`benchmarks/typedpython/results/2026-12-13-irackui-Macmini.local-m41-quiet-window.json`). 평범한 접근 대비 시간비는
+  벡터 경로 1.773, atomic 스칼라 2.510 이고, 벡터는 atomic 스칼라의 0.705 다. 위 10-25 측정(로드 약 9)의 0.94 는 재현되지
+  않았다. #274 의 규칙("벡터가 평범한 접근의 10% 이내가 아니거나 atomic 스칼라보다 빠르지 않으면 되돌린다")을 글자대로
+  적용하면 되돌림이지만, **벡터 경로를 유지한다 (리더 결정, 2026-12-13)**. 근거: 규칙의 취지는 느린 경로를 되돌리는
+  것인데, 되돌리면 남는 것은 atomic 스칼라 경로라 같은 커널이 1.42배 느려진다(2.510 / 1.773). 평범한 접근은 버퍼의
+  기본 경로가 아니다(#149 가 원소 접근을 relaxed atomic 으로 정했고 `-DTP_BUFFER_PLAIN` 은 비교용 빌드다). `quiet_window.py` 의 판정도 이 기준(벡터가 atomic 스칼라보다 빠르면 유지)을
+  쓴다.
 
 ## 5. 등급 2, 별도 언어 없는 커널
 

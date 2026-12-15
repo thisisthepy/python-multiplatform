@@ -410,14 +410,24 @@ tasks.named("check") { dependsOn(verifyPluginRuntimeClasspath) }
 
 tasks.test {
     useJUnitPlatform()
-    inputs.files(walkerFixtureJar).withPropertyName("walkerFixtureJar").withPathSensitivity(PathSensitivity.NAME_ONLY)
-    // Resolved here rather than inside the test so the test never has to know a repository, a
-    // coordinate or a cache layout -- it reads one system property holding one path.
-    systemProperty("python.multiplatform.walkerFixtureJar", walkerFixtureJar.singleFile.absolutePath)
-    inputs.files(walkerFixtureKlib).withPropertyName("walkerFixtureKlib").withPathSensitivity(PathSensitivity.NAME_ONLY)
-    systemProperty("python.multiplatform.walkerFixtureKlib", walkerFixtureKlib.singleFile.absolutePath)
-    inputs.files(walkerFixtureComposeKlib).withPropertyName("walkerFixtureComposeKlib").withPathSensitivity(PathSensitivity.NAME_ONLY)
-    systemProperty("python.multiplatform.walkerFixtureComposeKlib", walkerFixtureComposeKlib.singleFile.absolutePath)
+    // One path per fixture, resolved when the test starts rather than while this task is configured:
+    // Gradle 9 refuses to resolve a configuration there ("Resolution of the configuration
+    // ':python-multiplatform-gradle-plugin:walkerFixtureJar' was attempted without an exclusive lock",
+    // run 48998047131). The test still never has to know a repository, a coordinate or a cache layout:
+    // it reads one system property holding one path.
+    val fixtures: Map<String, FileCollection> = mapOf(
+        "walkerFixtureJar" to walkerFixtureJar,
+        "walkerFixtureKlib" to walkerFixtureKlib,
+        "walkerFixtureComposeKlib" to walkerFixtureComposeKlib,
+    )
+    for ((name, files) in fixtures) {
+        inputs.files(files).withPropertyName(name).withPathSensitivity(PathSensitivity.NAME_ONLY)
+    }
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            fixtures.map { (name, files) -> "-Dpython.multiplatform.$name=${files.singleFile.absolutePath}" }
+        },
+    )
 }
 
 apply(from = rootDir.resolve("../gradle/central-publishing.gradle.kts"))

@@ -29,7 +29,7 @@ class Node(var ref: PyObject? = null) {
  * Same shape as [Node], but deliberately never registered with [ClassLookup]. It is the negative
  * control for [CycleCollectionTest.testCycleCollectionByGC]: without a registration `tp_traverse`
  * reports nothing, so the collector cannot see the loop and the handle survives. Named to match
- * `nativeTest`'s `UnregisteredCycleNode` / `androidInstrumentedTest`'s `UnregisteredAndroidCycleNode`.
+ * `nativeTest`'s `UnregisteredCycleNode` / `androidDeviceTest`'s `UnregisteredAndroidCycleNode`.
  */
 class UnregisteredNode {
     var ref: PyObject? = null
@@ -47,7 +47,7 @@ class UnregisteredNode {
  * Without it, "the handle was released after a `threading.Thread` ran `gc.collect()`" would only
  * show that the release happened -- not that the Panama upcall stub survived being entered from a
  * thread the JVM has never seen, which is the case this repository's `commonTest/README.md`
- * records as untested for this platform. Mirrors `androidInstrumentedTest`'s `TraverseThreadProbe`
+ * records as untested for this platform. Mirrors `androidDeviceTest`'s `TraverseThreadProbe`
  * (`Thread.currentThread()`, not a `pthread_t`) since both are JVM-hosted.
  */
 object TraverseThreadProbe {
@@ -93,7 +93,7 @@ object TraverseThreadProbe {
  * `PyGILState_Ensure` with a `Py_DecRef` owed for some earlier test's leftover proxy -- can land in.
  * Landing there removes a reference from the proxy type between a test's two readings, and the test
  * then reports a `tp_dealloc` imbalance that does not exist, exactly as `643eaed9` (`nativeTest`)
- * and the `androidInstrumentedTest` copy both hit. [disposeProxy] and [settleJvmFinalisation] are
+ * and the `androidDeviceTest` copy both hit. [disposeProxy] and [settleJvmFinalisation] are
  * this file's copies of that fix, ported rather than newly designed.
  */
 class CycleCollectionTest {
@@ -157,7 +157,7 @@ class CycleCollectionTest {
     /**
      * Drops the last reference to a proxy *now*, instead of leaving it to `java.lang.ref.Cleaner`.
      *
-     * Ported from `nativeTest`/`androidInstrumentedTest`'s `disposeProxy`. Every test below that
+     * Ported from `nativeTest`/`androidDeviceTest`'s `disposeProxy`. Every test below that
      * closes a cycle ends with the proxy held by a [Node] and by nothing else. Once [tearDown] drops
      * the handle table's root, that node is JVM garbage, and the `Py_DecRef` its [PyObject] owes is
      * scheduled by the shared [java.lang.ref.Cleaner] (`PyAutoCloseable.desktop.kt`) and run on its
@@ -175,7 +175,7 @@ class CycleCollectionTest {
      * The backstop for [disposeProxy]: it makes a test's opening reading independent of whatever any
      * earlier test happened to leave owing. **Must not be called while this thread holds the GIL** --
      * the Cleaner thread can only take it if this one has let go, exactly as in `nativeTest`'s
-     * `settleKotlinFinalisation` and `androidInstrumentedTest`'s `settleJvmFinalisation`.
+     * `settleKotlinFinalisation` and `androidDeviceTest`'s `settleJvmFinalisation`.
      *
      * @return how far the count moved while settling -- 0 once every test disposes of its own proxy.
      */

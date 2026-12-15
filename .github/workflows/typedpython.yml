@@ -192,6 +192,10 @@ jobs:
           distribution: 'zulu'
           cache: 'gradle'
 
+      # The fork's Compose Gradle plugins 1.13.0-rc01-ext.2 are not on Maven Central (#349).
+      - name: Compose plugins to mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       # The JDK 25 toolchain native-image comes from, found by Gradle's toolchain resolution.
       - name: Setup Liberica NIK 25
         uses: graalvm/setup-graalvm@v1

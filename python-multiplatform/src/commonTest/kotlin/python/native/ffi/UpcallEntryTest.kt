@@ -18,7 +18,7 @@ import kotlin.test.assertTrue
  * result back.
  *
  * This used to be four near-identical copies -- `nativeTest` (iOS + androidNative),
- * `androidInstrumentedTest`, `wasmJsTest` and `desktopTest`'s `UpcallArgumentsTest` -- kept in sync
+ * `androidDeviceTest`, `wasmJsTest` and `desktopTest`'s `UpcallArgumentsTest` -- kept in sync
  * by hand. What varied between them was never the marshalling (that is `commonMain`'s
  * `UpcallTrampoline`, already covered by `UpcallTrampolineTest`, which drives it from Kotlin
  * directly) but only *how a name becomes a callable Python can hold*: a `PyMethodDef` bootstrap on
@@ -29,7 +29,7 @@ import kotlin.test.assertTrue
  *
  * What is deliberately *not* here: [python.native.ffi.UpcallRawEntryPointTest]'s check that the
  * raw `pm_upcall_*` addresses are callable as C functions (native/androidNative-only -- there is no
- * comparable raw address on the other three targets), and the androidInstrumentedTest-only check
+ * comparable raw address on the other three targets), and the androidDeviceTest-only check
  * that an upcall from a `threading.Thread` reaches Kotlin on a pthread ART has never attached
  * (`UpcallThreadAttachTest` -- every other target reaches Kotlin without a runtime boundary at all,
  * so that scenario does not exist for them).

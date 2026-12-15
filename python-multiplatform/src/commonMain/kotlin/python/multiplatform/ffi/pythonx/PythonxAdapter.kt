@@ -46,7 +46,7 @@ import python.multiplatform.reflection.UpcallTable
  * The same reason [python.multiplatform.ffi.upcall.PythonProxySource] gives, and §2.5 restates for
  * this layer specifically: **there is no resource path to put a `.py` on that works everywhere.**
  * Kotlin/Native has no `getResourceAsStream`, and `sys.path` on iOS, androidNative and wasm points
- * into the per-platform CPython trees under `src/nativeInterop/cinterop/lib/...`. `Python3.exec`
+ * into the per-platform CPython trees the build downloads. `Python3.exec`
  * works on all five today and nothing else does.
  *
  * [python.multiplatform.env.PythonPayload] has since solved *half* of this, and the half it solved

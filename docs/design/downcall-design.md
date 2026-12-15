@@ -635,17 +635,17 @@ platform X" had no single table to read.
 | `commonTest/.../overhead/BenchmarkTest.kt` | `commonTest` | Pointer boxing, raw refcount churn, string marshalling (`PyUnicode_FromString`/`AsUTF8`, three lengths), integer marshalling, `PyObject` wrapper cost, `PyObject_GetAttrString` | compiles for all six run paths below; **confirmed green** on desktop / iosSimulatorArm64 / wasmJsNode when the table was first cut; reaches androidInstrumented and androidNativeArm64/X64 through the same `commonTest` dependency edge but neither ran here (no emulator this session) |
 | `desktopTest/.../DesktopOverheadBenchmark.kt` | `desktopTest` | Panama transition cost (`PyList_Size` net of a pure-Kotlin floor); the string-marshalling-share-of-`exec` test is `@Ignore`d (destabilises the interpreter, see the file's own comment) | desktop only |
 | `wasmJsTest/.../WasmMarshallingOverheadTest.kt` | `wasmJsTest` | `internedUtf8` vs `scratchUtf8` vs the old malloc/copy/free route, at two string lengths, both standalone and through a real `PyObject_GetAttrString` | wasmJs only |
-| `androidInstrumentedTest/.../JniOverheadBenchmark.kt` | `androidInstrumentedTest` | JNI calling-convention transition cost: ordinary / `@FastNative` / `@CriticalNative`, on a trivial echo and on `PyList_Size` | Android/ART only, needs a device or emulator |
-| `androidInstrumentedTest/.../CompositionBenchmark.kt` | `androidInstrumentedTest` | Per-call crossings vs one composed `artMain` call, for `getAttr` and `list → array`, plus a direct-buffer marshalling variant | Android/ART only, needs a device or emulator |
+| `androidDeviceTest/.../JniOverheadBenchmark.kt` | `androidDeviceTest` | JNI calling-convention transition cost: ordinary / `@FastNative` / `@CriticalNative`, on a trivial echo and on `PyList_Size` | Android/ART only, needs a device or emulator |
+| `androidDeviceTest/.../CompositionBenchmark.kt` | `androidDeviceTest` | Per-call crossings vs one composed `artMain` call, for `getAttr` and `list → array`, plus a direct-buffer marshalling variant | Android/ART only, needs a device or emulator |
 
 Two more files live next to these and share the word "overhead" or "Upcall" in their name but are
 **not** downcall benchmarks, noted here only so a future reader does not double-count them:
 `commonTest/.../reflection/UpcallOverheadTest.kt` prices the upcall dispatch table
-(`UpcallTable.resolve` vs a cached handle), and `androidInstrumentedTest/.../UpcallOverheadTest.kt`
+(`UpcallTable.resolve` vs a cached handle), and `androidDeviceTest/.../UpcallOverheadTest.kt`
 prices the Android upcall attach. Both are upcall-side and already covered by `upcall.md`.
 
 `BenchmarkTest` reaches every one of the six execution paths KGP registers for this module
-(`desktopTest`, `iosSimulatorArm64Test`, `iosX64Test`, `wasmJsNodeTest`, `androidInstrumentedTest`/
+(`desktopTest`, `iosSimulatorArm64Test`, `iosX64Test`, `wasmJsNodeTest`, `androidDeviceTest`/
 `connectedAndroidTest`, `androidNativeArm64Test`+`androidNativeX64Test`) because it sits in
 `commonTest`, which every one of those depends on transitively. It is confirmed to run, not just
 compile, on three of the six this pass: desktop, the iOS simulator, and wasmJs (see Validation

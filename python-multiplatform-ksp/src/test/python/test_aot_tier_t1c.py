@@ -330,7 +330,9 @@ def test_dict_iteration_against_a_mutating_thread(tmp_path: Path):
 
 
 def test_dict_racy_read_modify_write_is_bounded(tmp_path: Path):
-    """`d[k] += 1` without a lock is a read and a write: updates may be lost, never invented."""
+    """`d[k] += 1` without a lock is a read and a write: updates may be lost, never invented. A thread can store a value
+    read before another thread's whole run, so the total can fall far below one thread's 1000 (seen locally: 495, and
+    in CI 48728141886 on Windows); the least total of 4 x 1000 such updates is 2, the same bound as t1b's list test."""
     outcome_lines(tmp_path, """
         def bump(d: dict[str, int]) -> None:
             for _ in range(1000):
@@ -346,8 +348,8 @@ def test_dict_racy_read_modify_write_is_bounded(tmp_path: Path):
                 t.start()
             for t in ts:
                 t.join()
-            print(d["n"] >= 1000 and d["n"] <= 4000)
-    """, lambda line: line == "True")
+            print(d["n"])
+    """, lambda line: 2 <= int(line) <= 4000)
 
 
 # --- shared set -----------------------------------------------------------------------------------------------------

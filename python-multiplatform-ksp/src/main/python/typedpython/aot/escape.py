@@ -31,7 +31,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-from typedpython.aotthreads import ARGS, EVENT, LOCK, QUEUE_FAMILIES, THREAD
+from typedpython.aotthreads import ARGS, EVENT, LOCK, QUEUE_FAMILIES, SYNC_CLASSES, THREAD
 
 MUTANT_NOTHING_SHARED = False           # test hook: the analysis answers "nothing is shared" (a mutant the tests must catch)
 MAIN_FN = "__tp_main"                   # frontend.AOT_ENTRY: the `if __name__ == "__main__":` block
@@ -61,8 +61,8 @@ class Site:
         if self.kind == "Queue":                       # `_tp_Queue_int` -> `Queue()`
             what = (self.cls or "_tp_Queue").split("_")[2] + "()"
         else:
-            what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event"}.get(self.kind,
-                                                                                                          self.kind)
+            what = {"inst": f"{self.cls}(...)", "Lock": "Lock", "Thread": "Thread", "Event": "Event",
+                    "Sync": (self.cls or "_tp_Sync")[len("_tp_"):] + "()"}.get(self.kind, self.kind)
         return f"{self.target} = {what}" if self.target else what
 
 
@@ -204,7 +204,7 @@ class _Analysis:
                 return self.bind_call(n, self.fns[n], list(e.args))
             if n in self.classes:
                 kind = "Lock" if n == LOCK else "Thread" if n == THREAD else "Event" if n == EVENT else \
-                    "Queue" if _is_queue(n) else "inst"
+                    "Sync" if n in SYNC_CLASSES else "Queue" if _is_queue(n) else "inst"
                 s = self.new_site(e, kind, n)
                 site = {s}
                 init = f"{n}.__init__"
@@ -239,7 +239,7 @@ class _Analysis:
             args = list(e.args)
             for cn, m in self.methods.get(name, []):
                 # (#443 T1d: a queue's methods too, so an item `put` reaches the queue's list and is shared with it, R4)
-                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread", "Event", "Queue")
+                mine = {s for s in recv if self.sites[s].kind in ("inst", "Lock", "Thread", "Event", "Queue", "Sync")
                         and self.sites[s].cls == cn}
                 if mine:
                     out |= self.bind_call(f"{cn}.{name}", m, args, mine)
@@ -465,7 +465,7 @@ class _Analysis:
         res = Result(sites=self.sites, threads=bool(self.info))
         shared = res.shared
         for s in self.sites:
-            if s.kind in ("Lock", "Thread", "Event", "Queue"):
+            if s.kind in ("Lock", "Thread", "Event", "Queue", "Sync"):
                 shared[s.id] = f"R3: a {s.kind} is shared by every thread that holds it ({_where(s)})"
         for site, call, fn in self.carriers:
             info = self.info.get(site.cls or "")

@@ -1127,11 +1127,15 @@ def test_slot_order_is_the_one_of_cpython_itself():
 
 def test_programs_without_a_finalizer_generate_the_c_they_did_before():
     """An empty DelSet changes nothing: the generated C of the benchmarks hashes to what it did before PR-D1a (recorded
-    from the emitter at the parent commit; refresh the table only with a deliberate emitter change)."""
+    from the emitter at the parent commit; refresh the table only with a deliberate emitter change). Refreshed for
+    binary_trees_region, fannkuch, nbody, spectral_norm and wordfreq when narrow versions were added (#443,
+    aot/narrow.py): each has a function with a big-integer parameter, which now has a second version. Refreshed for
+    binary_trees (a temporary instance is released after its statement) and for fannkuch and wordfreq (`%` by an int64
+    divisor is an int64) with #443, test_aot_statement_temporaries.py and test_aot_mod_int64.py."""
     golden = {
-        "binary_trees.py": "90fcbd85eb0f39f8", "binary_trees_region.py": "ba2a77706aa05e2d", "empty.py": "ee9d06054211aded",
-        "fannkuch.py": "d7c3742a02ee59cd", "hello.py": "bd35074c36beb90d", "nbody.py": "3a598cb873728d11",
-        "spectral_norm.py": "ae171a258bb319c0", "wordfreq.py": "9218974b460b2f7d",
+        "binary_trees.py": "6473eeec1b46bf3c", "binary_trees_region.py": "b007f68bbeef7cc8", "empty.py": "ee9d06054211aded",
+        "fannkuch.py": "86dcecbbd70c5b77", "hello.py": "bd35074c36beb90d", "nbody.py": "e229ede6ef314095",
+        "spectral_norm.py": "e4ead7bb929a6e85", "wordfreq.py": "20637a2f0e3e10d2",
     }
     for name, want in golden.items():
         c = aot.generate(REPO / "benchmarks" / "typedpython" / "py" / name)

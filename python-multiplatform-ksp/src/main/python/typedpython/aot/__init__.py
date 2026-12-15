@@ -104,7 +104,8 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         def emit_fn(proved, program):
             module = proved if keep is None else dataclasses.replace(
                 proved, functions=tuple(f for f in proved.functions if f.name in keep))
-            explain.append(rep_mod.infer(module, strict=strict_int).explain(program, exports=shown))
+            explain.append(rep_mod.infer(module, strict=strict_int, closed=program.main is not None)
+                           .explain(program, exports=shown))
             return "", []
     elif explain_alloc_out is not None:
         from typedpython.aot import alloc as alloc_mod
@@ -113,7 +114,7 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         from typedpython.aot.rep import TAGGED
 
         def emit_fn(proved, program):
-            reps = rep_mod.infer(proved, strict=strict_int)
+            reps = rep_mod.infer(proved, strict=strict_int, closed=program.main is not None)
             tagged_fields = {k for k, v in reps.field_reps.items() if v == TAGGED}
             class_lines = {c.name: c.lineno for c in program.classes}
             cls_analysis = classes_mod.analyze_classes(proved, program.rel, class_lines, tagged_fields)
@@ -155,7 +156,7 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
         from typedpython.aot import rep as rep_mod
         from typedpython.aot.rep import TAGGED
 
-        reps = rep_mod.infer(proved, strict=strict_int)
+        reps = rep_mod.infer(proved, strict=strict_int, closed=program.main is not None)
         tagged_fields = {k for k, v in reps.field_reps.items() if v == TAGGED}
         cls_analysis = classes_mod.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes},
                                                    tagged_fields)

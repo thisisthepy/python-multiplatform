@@ -34,7 +34,7 @@ package python.multiplatform.ffi.upcall
  * because desktop reaches its resolver through `ctypes.CFUNCTYPE(c_long, c_char_p)` and `c_char_p`
  * refuses a `str` outright. `nativeMain`'s `pmResolveMethod` had already been taught both spellings
  * for exactly that reason; the ART shim had not, and nothing had ever asked it to -- the only caller
- * it had, `androidInstrumentedTest`'s `bindUpcallOrNull`, passes a `str`.
+ * it had, `androidDeviceTest`'s `bindUpcallOrNull`, passes a `str`.
  *
  * The note could not have found that, because it was written from reading and the second half only
  * exists at run time. It took an emulator, which is the same shape of gap this file exists to close.

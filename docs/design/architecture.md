@@ -249,11 +249,11 @@ of the object model's life.
 **Low-level** tests call EmbedAPI functions one at a time: does this function return what its C
 counterpart returns, does it report failure the documented way, does it leave the reference
 count where it found it. `commonTest/.../python/native/ffi/EmbedApiLowLevelTest.kt` and, on
-Android, everything under `androidInstrumentedTest` that reaches through `bindings`.
+Android, everything under `androidDeviceTest` that reaches through `bindings`.
 
 **Assembled** tests call `Python3` and the object model as an application would.
 `commonTest/.../python/multiplatform/ffi/**` and
-`androidInstrumentedTest/.../assembled/AssembledApiTest.kt`.
+`androidDeviceTest/.../assembled/AssembledApiTest.kt`.
 
 ### Why both, everywhere
 

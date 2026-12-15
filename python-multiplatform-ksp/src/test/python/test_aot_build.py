@@ -1677,6 +1677,7 @@ def test_a_big_capable_list_is_created_stored_read_and_released_at_the_cleanup_p
 
         if __name__ == "__main__":
             print(f(4))
+            print(f(3037000500))    # its square is beyond int64: in a whole program `n * n` is proved otherwise
         """))
     [body] = re.findall(r"^static int tpf_f\([^)]*\)\n\{.*?^\}", c, flags=re.S | re.M)
     assert "tpa_int_list *v_a" in body
@@ -2512,7 +2513,7 @@ REJECTED = {
     "print keyword": ("def f() -> None:\n    print(1, file=None)\n", ("aot/print-keyword", 2, "file")),
     "print as a value": ("def f() -> None:\n    x = print(1)\n", ("aot/print-use", 2, "print")),
     "class with base": ("class C(int):\n    pass\n", ("aot/class", 1, "C")),
-    "unknown builtin": ("def f(x: float) -> int:\n    return round(x)\n", ("aot/builtin", 2, "round")),
+    "unknown builtin": ("def f(x: float) -> int:\n    return hash(x)\n", ("aot/builtin", 2, "hash")),
     "int with base": ("def f() -> int:\n    return int('5', 16)\n", ("aot/builtin", 2, "int")),
     "math attribute": ("import math\ndef f() -> float:\n    return math.foo\n", ("aot/attribute", 3, "foo")),
     "math function": ("import math\ndef f(x: float) -> float:\n    return math.gamma(x)\n",

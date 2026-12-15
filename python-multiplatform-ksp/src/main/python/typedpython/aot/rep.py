@@ -28,8 +28,9 @@ representation for the whole function. An expression is RAW only when it is one 
   * a conditional expression whose two branches are both RAW;
   * `+ - *` and unary minus that the IR marks `proven` AND that the sound re-proof (below) proves AND whose operands
     are all RAW;
-  * `//` by a constant other than -1 of a RAW operand, and `%` of two RAW operands (the result lies between zero and
-    the divisor); a `//` by -1 or by a variable is TAGGED (INT64_MIN // -1 is 2**63).
+  * `//` by a constant other than -1 of a RAW operand, and `%` by a RAW divisor (the result lies between zero and
+    the divisor, so it is an int64 whatever the left operand is: `(s * 48271) % 2147483647` is RAW although the
+    product is not proved); a `//` by -1 or by a variable is TAGGED (INT64_MIN // -1 is 2**63).
 
 Everything else is TAGGED: the result of an operation that is not proved, of any operation with a TAGGED operand,
 `int(sys.argv[i])`, an int read from a dict or bound by a loop over one (tier S2b: a dict holds its ints as
@@ -56,6 +57,12 @@ proved operation whose operands are RAW (int64 by the induction) and whose inter
 What this cannot find: it treats every name as one representation for the whole function, so a counter that is RAW
 for its first thousand iterations is TAGGED from the start (speed, never exactness); and the re-proof proves less
 than the default mode's rules where a fact needs a TAGGED value's int64 range (`if lo < hi` above).
+
+A whole program (`infer(..., closed=True)`, an executable; #443, design typedpython-aot.md 5.1; agent proposal, not
+owner-confirmed). The re-proof then reads the interval of an int parameter from its call sites, and `+ - *` and unary
+minus are RAW when it proves them under those intervals, marked `proven` by the front end or not (`promoted`; the
+back end emits such an operation as a proved one). The induction above is unchanged: a promoted operation is a
+proved operation. A library build infers without it, so nothing there changes.
 
 Lists of ints (#465; static classification: leader decision 2026-11-16, not owner-confirmed; the rules and their
 wording are agent proposals, not owner-confirmed). Every `list[int]` name of the program (a local, a parameter, the
@@ -196,9 +203,14 @@ class ListGroup:
 class Representation:
     """The result of `infer`: the representation of every int of every function."""
 
-    def __init__(self, module: ir.Module, strict: bool = False) -> None:
+    def __init__(self, module: ir.Module, strict: bool = False, closed: bool = False,
+                 seeds: dict[tuple[str, str], tuple] | None = None) -> None:
+        self.seeds = seeds
         self.module = module
         self.strict = strict
+        # the module is a whole program (an executable, not a library): the sound re-proof may then read the interval
+        # of a parameter from its call sites (verify.sound_proofs "Parameter intervals")
+        self.closed = closed
         self.fns = {f.name: f for f in module.functions}
         self.reps = {f.name: FunctionReps(name=f.name) for f in module.functions}
         self.field_reps: dict[tuple[str, str], str] = {}
@@ -559,8 +571,21 @@ class Representation:
     # -- the rule
 
     def proved(self, e: ir.Expr) -> bool:
-        """`e` is marked `proven` and the sound re-proof proves it too."""
-        return bool(getattr(e, "proven", False)) and self.proofs.get(id(e), False)
+        """`e` is marked `proven` and the sound re-proof proves it too. In a whole program (`closed`) the re-proof's
+        word is enough for `+ - *` and unary minus: it reads the parameter intervals, which the front end, proving
+        one function at a time, could not (`promoted`)."""
+        if self.proofs.get(id(e), False):
+            return bool(getattr(e, "proven", False)) or self.promoted(e)
+        return False
+
+    def promoted(self, e: ir.Expr) -> bool:
+        """An int `+ - *` or unary minus the front end left unmarked and the re-proof of a whole program proves: the
+        back end emits it as it emits a `proven` one."""
+        if not self.closed or self.strict or getattr(e, "proven", True) or not self.proofs.get(id(e), False):
+            return False
+        if isinstance(e, ir.BinOp):
+            return e.op in (ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL)
+        return isinstance(e, ir.UnaryOp) and e.op is ir.UnaryOpKind.NEG
 
     def _of(self, r: FunctionReps, e: ir.Expr) -> str:
         if getattr(e, "type", None) is not Type.I64:
@@ -600,9 +625,11 @@ class Representation:
             return TAGGED
         if isinstance(e, ir.BinOp):
             a, b = self._of(r, e.left), self._of(r, e.right)
+            k = e.op
+            if k is ir.BinOpKind.MOD and b == RAW:
+                return RAW                                 # between zero and the int64 divisor, whatever the left operand is
             if a == TAGGED or b == TAGGED:
                 return TAGGED
-            k = e.op
             if k in (ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL, ir.BinOpKind.LSHIFT):
                 return RAW if self.proved(e) else TAGGED
             if k in (ir.BinOpKind.MOD, ir.BinOpKind.AND, ir.BinOpKind.OR, ir.BinOpKind.XOR, ir.BinOpKind.RSHIFT):
@@ -630,7 +657,7 @@ class Representation:
         while True:
             # the re-proof under the representation as it stands, then raise what it no longer proves; again until
             # a re-proof raises nothing (a representation only goes up, so this ends)
-            self.proofs = verify.sound_proofs(self.module, self)
+            self.proofs = verify.sound_proofs(self.module, self, closed=self.closed, seeds=self.seeds)
             raised = False
             changed = True
             while changed:
@@ -741,7 +768,10 @@ class Representation:
         return changed
 
 
-def infer(module: ir.Module, *, strict: bool = False) -> Representation:
+def infer(module: ir.Module, *, strict: bool = False, closed: bool = False,
+          seeds: dict[tuple[str, str], tuple] | None = None) -> Representation:
     """The representations of every int of `module`. (The int parameters of a library export also arrive from
-    outside as int64, which is RAW, so they raise nothing: only the call sites inside the module do.)"""
-    return Representation(module, strict)
+    outside as int64, which is RAW, so they raise nothing: only the call sites inside the module do.) `closed`: the
+    module is an executable's whole program, never a library's functions (an export is entered from outside); every
+    caller that infers for one build passes the same value, so they all see one representation."""
+    return Representation(module, strict, closed, seeds)

@@ -51,6 +51,133 @@ def test_scalar_module_compiles_and_matches_cpython(write, tmp_path):
     assert compiled.__typedpython_deopts__ >= 1
 
 
+LOOP = """\
+
+
+@compiled
+def total(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+
+
+@compiled
+def positive_sum(xs: list[float]) -> float:
+    s = 0.0
+    for x in xs:
+        if x < 0.0:
+            continue
+        s += x
+    return s
+"""
+
+
+def test_a_for_loop_over_a_list_parameter_compiles(write, tmp_path):
+    """`for x in xs` over a `list[int]` / `list[float]` parameter, as CPython's list iterator runs it."""
+    path = write("loop.py", LOOP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"total", "positive_sum"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([], [3, -1, 7], [2**62, 2**62, 5]):       # the last passes i64
+        assert compiled.total(xs) == ref.total(xs)
+    assert compiled.positive_sum([1.5, -2.0, 0.25]) == ref.positive_sum([1.5, -2.0, 0.25]) == 1.75
+
+
+def test_a_for_loop_over_a_local_list_compiles(write, tmp_path):
+    """A local list is iterated the same way (it was refused as an escape before)."""
+    path = write("local.py", "@compiled\ndef f(n: int) -> int:\n    x: list[int] = list(range(n))\n"
+                             "    s = 0\n    for v in x:\n        s += v * v\n    return s\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert "f" in {f.name for f in result.module.functions}, result.skipped
+    assert pipeline.load(result).f(10) == interpreted(path).f(10) == 285
+
+
+SWAP = """\
+
+
+@compiled
+def fib(n: int) -> int:
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+
+@compiled
+def swapped(x: float, y: float) -> float:
+    p, q = x, y
+    p, q = q, p
+    return p * 10.0 + q
+"""
+
+
+def test_a_name_tuple_is_bound_from_a_display_values_first(write, tmp_path):
+    """`a, b = b, a + b`: every value first, then the names, as CPython runs it (#655)."""
+    path = write("swap.py", SWAP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"fib", "swapped"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for n in (0, 1, 2, 30, 92, 200):                     # 93 and up pass i64
+        assert compiled.fib(n) == ref.fib(n)
+    assert compiled.swapped(1.5, 2.0) == ref.swapped(1.5, 2.0) == 21.5
+
+
+@pytest.mark.parametrize("body, why", [
+    ("    t = (1, 2)\n    a, b = t\n    return a\n", "tuple display is not supported"),
+    ("    a, a = 1, 2\n    return a\n", "binds a name twice"),
+])
+def test_other_tuple_unpackings_stay_interpreted(write, tmp_path, body, why):
+    path = write("other.py", "@compiled\ndef f() -> int:\n" + body)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert "f" in result.skipped and why in result.skipped["f"], result.skipped
+
+
+AGGREGATES = """\
+
+
+@compiled
+def isum(xs: list[int]) -> int:
+    return sum(xs)
+
+
+@compiled
+def fsum(xs: list[float]) -> float:
+    return sum(xs, 0.0)
+
+
+@compiled
+def squares(n: int) -> int:
+    return sum(i * i for i in range(n))
+
+
+@compiled
+def any_negative(xs: list[float]) -> bool:
+    return any(x < 0.0 for x in xs)
+"""
+
+
+def test_sum_and_any_compile_in_the_extension_mode(write, tmp_path):
+    """#659: sum() and any() are the loops comprehensions.py writes; a float sum is CPython's compensated sum."""
+    path = write("agg.py", AGGREGATES)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"isum", "fsum", "squares", "any_negative"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    inf, nan = float("inf"), float("nan")
+    for xs in ([], [2**62, 2**62, 1], [3, -4]):
+        assert compiled.isum(xs) == ref.isum(xs)
+    for fs in ([], [0.1] * 10 + [1e100, 1.0, -1e100], [inf, 1.0], [1e308, 1e308], [-0.0], [1e16, 1.0, -1e16]):
+        assert repr(compiled.fsum(fs)) == repr(ref.fsum(fs)), fs
+    assert repr(compiled.fsum([inf, -inf])) == repr(ref.fsum([inf, -inf])) == "nan"
+    assert compiled.fsum([0.1] * 10 + [1e100, 1.0, -1e100]) == 2.0      # a naive loop gives 0.0
+    assert compiled.squares(100) == ref.squares(100)
+    for fs in ([], [1.0, -0.0], [nan], [2.0, -1.0]):
+        assert compiled.any_negative(fs) == ref.any_negative(fs)
+
+
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
     path = write("mixed.py", SCALAR + """
 

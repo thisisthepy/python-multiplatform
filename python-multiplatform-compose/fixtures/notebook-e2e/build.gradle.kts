@@ -57,10 +57,7 @@ kotlin {
                 implementation(compose.foundation)
                 implementation(compose.material3)
                 implementation(compose.ui)
-                implementation(libs.compose.material.icons.core.get().toString()) {
-                    exclude(group = "org.jetbrains.compose.runtime")
-                    exclude(group = "org.jetbrains.compose.ui")
-                }
+                implementation(libs.compose.material.icons.core)
                 // The fork's design systems (issue #408): `pythonx.compose.material3` puts
                 // `org.thisisthepy.compose.material3` in front of `androidx.compose.material3`, and
                 // `pythonx.compose.<name>` is each of these (pythonx-compose `pythonx-map.toml`).
@@ -275,7 +272,20 @@ if (composeExtendedVersion != null && (composeExtendedMavenLocal || composeExten
         }
     }
 }
-val e2eNativeRuntime: Configuration = configurations.getByName("desktopTestRuntimeClasspath").copyRecursive().apply {
+// A configuration of its own that extends desktopTestRuntimeClasspath and repeats its attributes,
+// not `copyRecursive()`: on Gradle 9.5.0 the copy ends evaluating this project in a StackOverflowError
+// inside Gradle's composite dependency sets (#349).
+val e2eNativeRuntime: Configuration = configurations.create("e2eNativeRuntime").apply {
+    val source = configurations.getByName("desktopTestRuntimeClasspath")
+    extendsFrom(source)
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    attributes {
+        for (key in source.attributes.keySet()) {
+            @Suppress("UNCHECKED_CAST")
+            attribute(key as Attribute<Any>, source.attributes.getAttribute(key)!!)
+        }
+    }
     resolutionStrategy.eachDependency {
         if (composeExtendedVersion != null && "${requested.group}:${requested.name}" in composeExtendedModules) {
             val targetGroup = requested.group

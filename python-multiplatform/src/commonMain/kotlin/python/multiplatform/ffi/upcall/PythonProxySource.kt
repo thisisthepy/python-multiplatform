@@ -30,7 +30,7 @@ import python.multiplatform.reflection.UpcallTable
  *
  * 1. **There is no resource path to put a `.py` on that works everywhere.** Kotlin/Native has no
  *    `getResourceAsStream`, and the interpreter's `sys.path` on iOS, androidNative and wasm points
- *    at the per-platform CPython trees under `src/nativeInterop/cinterop/lib/...`. `Python3.exec`
+ *    at the per-platform CPython trees the build downloads. `Python3.exec`
  *    already works on all five.
  *
  *    This reason used to end "...is a per-platform packaging problem this repository has not solved

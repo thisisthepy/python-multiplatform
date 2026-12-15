@@ -9,6 +9,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
 import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.platform.WindowInfo
@@ -78,24 +79,30 @@ internal class InputMethodScene(
         }
     }
 
+    // Compose 1.13 takes the recomposer from outside the scene (`ImageComposeScene` builds one the same
+    // way) and splits `render(canvas, nanoTime)` into `performFrame`, `measureAndLayout` and `draw`.
+    private val frameRecomposer = FrameRecomposer(Dispatchers.Unconfined)
+
     val scene: ComposeScene = CanvasLayersComposeScene(
+        frameRecomposer,
         Density(1f),
         LayoutDirection.Ltr,
         IntSize(width, height),
-        Dispatchers.Unconfined,
         context,
     )
 
     private val surface = Surface.makeRasterN32Premul(width, height)
 
     init {
-        scene.setContent(content)
+        scene.setContent(content = content)
     }
 
     /** `ImageComposeScene.render()`'s body: clear, draw the scene at time zero, snapshot. */
     fun render(): Image {
         surface.canvas.clear(0)
-        scene.render(surface.canvas.asComposeCanvas(), 0L)
+        frameRecomposer.performFrame(0L)
+        scene.measureAndLayout()
+        scene.draw(surface.canvas.asComposeCanvas())
         return surface.makeImageSnapshot()
     }
 
@@ -125,6 +132,7 @@ internal class InputMethodScene(
 
     override fun close() {
         scene.close()
+        frameRecomposer.close()
         surface.close()
     }
 }

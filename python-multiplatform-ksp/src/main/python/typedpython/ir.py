@@ -104,14 +104,27 @@ ROW_TYPE = {Type.LIST_LIST: Type.I64_ARRAY, Type.F64_LIST_LIST: Type.F64_ARRAY, 
 # it was first inserted with); a value is an int (tagged), a float, a bool, a str or `str | None` (NULL for None), or a
 # dict, whose own kinds stand in the value's place: `dict[str, dict[int, int]]` is (STR, (I64, I64)). (A dict held by a
 # dict cannot hold that dict back, its type is a part of the outer type: no cycle, so plain reference counts free it.)
-DictKinds = tuple[Type, "Type | DictKinds"]
+@dataclass(frozen=True)
+class Inst:
+    """The value type of a dict whose values are instances of the compiled class `cls` (`dict[K, C]`, #443): it stands
+    in the value's place of the kinds, as a dict's own kinds do for a dict held as a value. Never None."""
+
+    cls: str
+
+
+DictKinds = tuple[Type, "Type | DictKinds | Inst"]
 DICT_KEYS = (Type.I64, Type.STR, Type.BOOL, Type.BYTES)        # (#443 S2: bytes, held as a str, printed as bytes)
 DICT_VALUES = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.BYTES)
 
 
 def dict_vtype(v: "Type | DictKinds") -> Type:
     """The type of a value of a dict whose values are `v` (DICT for a dict held as a value)."""
-    return Type.DICT if isinstance(v, tuple) else v
+    return Type.DICT if isinstance(v, tuple) else Type.OBJ if isinstance(v, Inst) else v
+
+
+def dict_vcls(k: object) -> str | None:
+    """The class of the values of the dict of kinds `k` (`dict[K, C]`), else None."""
+    return k[1].cls if isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], Inst) else None
 
 
 def good_dict_kinds(k: object, top: bool = True) -> bool:
@@ -121,7 +134,7 @@ def good_dict_kinds(k: object, top: bool = True) -> bool:
     return (isinstance(k, tuple) and len(k) == 2
             and (k[0] in DICT_KEYS or (isinstance(k[0], tuple) and len(k[0]) >= 1
                                        and all(t in DICT_KEYS for t in k[0])))
-            and (k[1] in DICT_VALUES or (top and k[1] is Type.NONE)
+            and (k[1] in DICT_VALUES or (top and (k[1] is Type.NONE or isinstance(k[1], Inst)))
                  or (isinstance(k[1], tuple) and good_dict_kinds(k[1], top=False))))
 
 
@@ -395,6 +408,10 @@ class MathFunc(Enum):
     # tuples are ordered at a float position. False, or the program stops when both are NaN (CPython's answer then
     # depends on whether they are one float object, which an AOT program does not track; tuples.py)
     NAN_PAIR = "_tp_nan_pair"
+    # #443, AOT mode only, never a `math` attribute: the built-in `round(x)` of a float (an int, ties to even) and
+    # `round(x, n)` with a constant n >= 0 (a float, the correctly rounded decimal, as CPython's float.__round__)
+    ROUND = "_tp_round"
+    ROUND_N = "_tp_round_n"
 
 
 @dataclass(frozen=True)
@@ -1144,6 +1161,9 @@ class SysExit(Stmt):
     written to standard error, status 1) or None."""
 
     code: Expr | None = None
+    # tier S3e: CPython's `str` of the SystemExit where the code does not give it: `""` (no argument), `"None"` (`raise
+    # SystemExit(None)`), `"bool"` (a bool code, `'True'` / `'False'`); None: the code's own text
+    text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1514,12 +1534,14 @@ class DictDisplay(Expr):
 class DictGet(Expr):
     """`dict[key]` (`default` None, `get` False: KeyError(repr(key)) when absent), `dict.get(key, default)` (`get`
     True), or `dict.get(key)` of a dict of str or `str | None` (`get` True, `default` None: type STR_OPT, None when
-    absent). Type: the dict's value type (STR_OPT for a `get` without a default)."""
+    absent). Type: the dict's value type (STR_OPT for a `get` without a default). `cls` (#443): the class of the values
+    of a dict of instances (type OBJ; a `get` without a default is None when absent)."""
 
     dict: Expr
     key: Expr
     default: Expr | None = None
     get: bool = False
+    cls: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1545,6 +1567,7 @@ class DictPop(Expr):
     dict: Expr
     key: Expr
     default: Expr | None = None
+    cls: str | None = None              # (#443: the class of the values of a dict of instances)
 
 
 @dataclass(frozen=True)
@@ -1554,6 +1577,7 @@ class DictSetDefault(Expr):
     dict: Expr
     key: Expr
     default: Expr
+    cls: str | None = None              # (#443: the class of the values of a dict of instances)
 
 
 @dataclass(frozen=True)

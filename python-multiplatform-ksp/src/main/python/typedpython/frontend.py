@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotexc, aotthreads, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -170,7 +170,20 @@ DICT_METHOD_NAMES = frozenset({"get", "pop", "popitem", "setdefault", "copy", "k
                                "clear"})
 
 
-def _dict_kinds(kind: str) -> "ir.DictKinds | None":
+# #443: the names of the program's classes whose instances a dict may hold as values (`dict[K, C]`), set by `_classes`
+# for an AOT program (as aotthreads.SPELLED is): `_dict_kinds` reads an annotation's text, which does not say what is
+# a class.
+_DICT_CLASSES: set[str] = set()
+
+
+def _dict_value_class(val: str) -> "ir.Inst | None":
+    name = val.strip().strip("'\"")
+    if "." in name and name.rsplit(".", 1)[1] in _DICT_CLASSES:
+        name = name.rsplit(".", 1)[1]              # (Pyrefly spells an inferred class with its module)
+    return ir.Inst(name) if name in _DICT_CLASSES else None
+
+
+def _dict_kinds(kind: str, top: bool = True) -> "ir.DictKinds | None":
     """AOT mode, tier S2b: the key and value types of a `dict[K, V]` annotation or inferred type (K int, str or bool;
     V int, float, bool, str or `str | None`), else None."""
     k = _aot_kind(kind).strip()
@@ -190,7 +203,8 @@ def _dict_kinds(kind: str) -> "ir.DictKinds | None":
         return None
     kt = _DICT_KEY_KIND.get(key) or _tuple_key_kinds(key)
     vt = _DICT_VALUE_KIND.get(val) or (Type.STR_OPT if val.replace(" ", "") in _OPT_STR_SPELLINGS else None) \
-        or _dict_kinds(val)                                             # (a dict as a value)
+        or _dict_kinds(val, top=False) \
+        or (_dict_value_class(val) if top else None)                    # (a dict as a value; #443: an instance)
     return (kt, vt) if kt is not None and vt is not None else None
 
 
@@ -273,7 +287,8 @@ def _dict_list_kinds(kind: str) -> "ir.DictKinds | None":
     (#443 T1d: also of a `list[set[T]]`, a list of sets, whose kinds are a set's, `ir.is_set`)."""
     k = _aot_kind(kind).strip()
     m = re.fullmatch(r"(?:typing\.)?(?:list|List)\[(.+)\]", k)
-    return _dict_or_set_kinds(m.group(1)) if m is not None else None
+    kinds = _dict_or_set_kinds(m.group(1)) if m is not None else None
+    return None if kinds is not None and isinstance(kinds[1], ir.Inst) else kinds    # (#443: not as a list's items yet)
 
 
 def _dict_name(kinds: "ir.DictKinds") -> str:
@@ -289,7 +304,7 @@ def _kname(k: "Type | tuple[Type, ...]") -> str:
 
 def _vname(v: "Type | ir.DictKinds") -> str:
     """The name of the value type `v` of a dict (a dict's own kinds for a dict held as a value)."""
-    return _dict_name(v) if isinstance(v, tuple) else TYPE_NAME[v]
+    return _dict_name(v) if isinstance(v, tuple) else v.cls if isinstance(v, ir.Inst) else TYPE_NAME[v]
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)   # AOT mode: the `tpa_str_list` types (S1b, S2a, #443)
 # AOT mode, tier S2a: the list methods called as statements (they return None)
 LIST_STMT_METHODS = frozenset({"append", "insert", "extend", "clear", "reverse", "remove"})
@@ -345,6 +360,7 @@ MATH_ARITY = {
     ir.MathFunc.HYPOT: 2, ir.MathFunc.POW: 2, ir.MathFunc.COPYSIGN: 2, ir.MathFunc.FMOD: 2,
     ir.MathFunc.ISNAN: 1, ir.MathFunc.ISINF: 1, ir.MathFunc.ISFINITE: 1,
     ir.MathFunc.FLOOR: 1, ir.MathFunc.CEIL: 1, ir.MathFunc.TRUNC: 1, ir.MathFunc.NAN_PAIR: 2,
+    ir.MathFunc.ROUND: 1, ir.MathFunc.ROUND_N: 2,
 }
 _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.SQRT, ir.MathFunc.EXP, ir.MathFunc.LOG, ir.MathFunc.SIN,
@@ -352,7 +368,7 @@ _DEFAULT_MATH_FUNCS = frozenset({
     ir.MathFunc.HYPOT,
 })
 _MATH_BOOL_FUNCS = frozenset({ir.MathFunc.ISNAN, ir.MathFunc.ISINF, ir.MathFunc.ISFINITE})
-_MATH_INT_FUNCS = frozenset({ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC})
+_MATH_INT_FUNCS = frozenset({ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC, ir.MathFunc.ROUND})
 _MATH_CONSTS = {
     "pi": 3.141592653589793,
     "e": 2.718281828459045,
@@ -398,13 +414,14 @@ def _src(node: ast.AST) -> str:
 OPTIONAL_MARK = "(aot/optional)"
 
 
-def _optional(line: int, node: ast.AST, cls: str | None = None) -> Skip:
+def _optional(line: int, node: ast.AST, cls: str | None = None, expr: bool = False) -> Skip:
     """AOT mode, tier S2a: a `str | None` value used where a str is needed, or a `C | None` value whose field or
     method is used, with no test before it that proves it is not None (design 4.3.2). The marker makes the finding
     `aot/optional` (aot/__init__.py)."""
     what = (f"a `{cls} | None` value whose field or method is used" if cls is not None
             else "a `str | None` value used where a str is needed")
-    return Skip(line, f"`{_src(node)}` is {what}, and nothing before it proves it is not None {OPTIONAL_MARK}: test "
+    first = f"bind it to a name (`x = {_src(node)}`) and test " if expr else "test "
+    return Skip(line, f"`{_src(node)}` is {what}, and nothing before it proves it is not None {OPTIONAL_MARK}: {first}"
                       "`is not None` first (`if x is not None:`, or an `if x is None:` branch that leaves)")
 
 
@@ -469,10 +486,13 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
+        aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)
         aot_asserts(tree)
         aotexc.desugar(tree)                    # tier S3d: user exception classes (the program check reports refusals)
+        aotwith.finish(tree)                    # tier S3e: the class tests of `__exit__`
         aot_exceptions(tree)
         for fn in tree.body:                    # the error a generated search helper raises is a builtin one (ir.Raise)
             if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_tpeq_"):
@@ -524,7 +544,8 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         # ... and a list comprehension that is an operand of a zip() / reversed() loop is bound to a hidden name first
         comp_sites += loops.hold_comprehensions(every, early_kinds, loop_types, comp_types)
         loops.hold_slices(every, early_kinds, loop_types)   # ... and a slice of a list a `for` loop iterates
-        rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types)
+        rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
+                                           classes=comprehensions.program_classes(tree))
         # ... and a loop over enumerate() / zip() is the loop it means (typedpython/loops.py), comprehensions' included
         loop_types.update(rewritten.held)    # (the hidden name an inner comprehension was bound to)
         rewritten.kinds, loop_problems = loops.rewrite(every, rewritten.kinds, loop_types)
@@ -535,6 +556,33 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         tuple_groups = split.groups
         early_kinds, tuple_problems = split.kinds, {**split.problems, **range_problems, **loop_problems,
                                                     **rewritten.problems, **vartuple_problems}
+    else:
+        # #659: the extension mode takes the comprehension rewrite too (sum, min, max, any, all, sorted and the
+        # comprehensions comprehensions.py turns into the loops they mean); the AOT mode's other passes stay its own
+        every = [(s.name, s) for s in tree.body if isinstance(s, ast.FunctionDef)]
+        every += [(f"{c.name}.{m.name}", m) for c in tree.body if isinstance(c, ast.ClassDef)
+                  for m in c.body if isinstance(m, ast.FunctionDef)]
+        if_hoists = comprehensions.hoist_inline(every)
+        comp_sites = comprehensions.sites(every)
+        if comp_sites:
+            comp_types = {}
+            loop_types = {}
+            typed_by_span = [h.whole for h in if_hoists] + [h.arg for h in if_hoists if h.arg is not None] \
+                + [n for h in if_hoists for n, _ in h.loads.values()]
+            early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types, typed_by_span, loop_types)
+            for h in if_hoists:
+                whole = h.whole_type(loop_types)
+                if whole is not None:
+                    comp_types[(id(h.comp), "<whole>")] = whole
+                for v, (n, item) in h.loads.items():
+                    got = loop_types.get(id(n))
+                    if got is not None and item:
+                        got = loops._element(got, n)
+                    if got is not None:
+                        comp_types[(id(h.comp), v)] = got
+            rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
+                                               classes=comprehensions.program_classes(tree))
+            early_kinds, tuple_problems = rewritten.kinds, dict(rewritten.problems)
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
     skipped.update(class_skips)
@@ -1156,6 +1204,11 @@ def _classes(
         if isinstance(node, ast.ClassDef)
         and (aot or any(isinstance(d, ast.Name) and d.id == "compiled" for d in node.decorator_list))
     }
+    _DICT_CLASSES.clear()
+    if aot:
+        # (a class with a base is an exception class, a `_tp` class one the emitter writes natively: neither is a value)
+        _DICT_CLASSES.update(node.name for node in tree.body if isinstance(node, ast.ClassDef) and not node.bases
+                             and not node.name.startswith("_tp"))
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -1380,7 +1433,13 @@ def _aot_unqualified(kind: str, classes: dict[str, ir.ClassDecl]) -> str:
 _THREAD_SPELLED = {"Thread": "_tp_Thread", "Lock": "_tp_Lock", "lock": "_tp_Lock", "threading.Thread": "_tp_Thread",
                    "threading.Lock": "_tp_Lock", "_thread.lock": "_tp_Lock",
                    "LockType": "_tp_Lock", "_thread.LockType": "_tp_Lock",      # (the spelling before Python 3.13)
-                   "Event": "_tp_Event", "threading.Event": "_tp_Event"}      # (tier T1c: Event)
+                   "Event": "_tp_Event", "threading.Event": "_tp_Event",      # (tier T1c: Event)
+                   # tier T1e: how the type checker spells the other primitives
+                   "RLock": "_tp_RLock", "threading.RLock": "_tp_RLock", "_thread.RLock": "_tp_RLock",
+                   "Condition": "_tp_Condition", "threading.Condition": "_tp_Condition",
+                   "Semaphore": "_tp_Semaphore", "threading.Semaphore": "_tp_Semaphore",
+                   "BoundedSemaphore": "_tp_BoundedSemaphore", "threading.BoundedSemaphore": "_tp_BoundedSemaphore",
+                   "Barrier": "_tp_Barrier", "threading.Barrier": "_tp_Barrier"}
 
 
 def _class_of(kind: str, classes: dict[str, ir.ClassDecl]) -> tuple[str, bool] | None:
@@ -1904,6 +1963,18 @@ class _Lowerer:
         }
         # Locals bound by a loop over an object (`for t in obj`, an object range): always objects.
         self.iter_vars = {n for n, bs in self.bindings.items() if any(b.how == "for" for b in bs)}
+        # ... but not a name only ever bound by `for v in xs` over a native list (for_list binds its element)
+        over_lists: dict[str, Type | None] = {}
+        for st in rebinding._own_statements(self.fn):
+            if isinstance(st, ast.For) and not _is_range_call(st.iter):
+                elem = _array_elem(self.arrays[st.iter.id]) if isinstance(st.iter, ast.Name) \
+                    and st.iter.id in self.arrays and isinstance(st.target, ast.Name) else None
+                for n in ast.walk(st.target):
+                    if isinstance(n, ast.Name):
+                        over_lists[n.id] = elem if over_lists.get(n.id, elem) == elem else None
+        # (name -> the element type every loop that binds it binds)
+        self.list_loop_vars = {n: t for n, t in over_lists.items() if t is not None}
+        self.iter_vars -= set(self.list_loop_vars)
         self.iter_vars |= self.obj_ranges
         # Locals only ever assigned by plain `=` / `+=` statements (never a loop target): their
         # interval is the join of what is assigned to them (found_bounds, widened across rounds).
@@ -1923,6 +1994,7 @@ class _Lowerer:
         self.types: dict[str, Type] = {}
         self.list_cls: dict[str, str] = {}      # AOT mode, tier S2a: the element class of an OBJ_LIST local
         self.loop_cls: dict[str, str] = {}      # ... and of the variable of a loop over one
+        self.temp_cls: dict[str, str] = {}      # #443: ... and of a hidden temporary that holds an instance
         self.dict_locals: dict[str, ir.DictKinds] = {}     # AOT mode, tier S2b: the kinds of every DICT local
         self.view_locals: dict[str, str] = {p.name: p.view for p in sig.params   # ... and the view ("keys", ...)
                                             if isinstance(p, ir.Param) and p.view}  # of a DICT local that is one
@@ -2182,6 +2254,9 @@ class _Lowerer:
         if not distinct and name in self.iter_vars:
             self.types[name] = Type.OBJ   # what a loop over an object binds: an object
             return Type.OBJ
+        if not distinct and name in self.list_loop_vars:
+            self.types[name] = self.list_loop_vars[name]    # what a loop over a native list binds: its element
+            return self.types[name]
         if not distinct:
             raise Skip(self.bindings[name][0].line, f"no type is known for local `{name}`")
         if len(distinct) > 1:
@@ -2241,6 +2316,8 @@ class _Lowerer:
             self.dict_locals[name] = self.kinds_of(value, self.current)      # tier S2b
         elif value.type is Type.DICT_LIST:
             self.dict_locals[name] = self.list_kinds_of(value, self.current)
+        elif value.type is Type.OBJ and self.info.aot and (cls := self.cls_of_expr(value)) is not None:
+            self.temp_cls[name] = cls           # #443: `xs[i] = C(...)`, `d[k] = C(...)`: the temporary is a C
         self.pre.append(ir.Assign(name, value))
         return ir.Local(value.type, name)
 
@@ -2514,6 +2591,25 @@ class _Lowerer:
             key = self.dict_key(self.key_value(target.slice, kt), kt, target.slice, insert=True)
             self.impure = True
             return self.take() + [ir.DictStore(d, key, value)]
+        if self.info.aot and isinstance(target, ast.Subscript) and self.array_field(target.value) is not None:
+            # #443: `obj.nums[i] = v` (and a slice) of a list[int] / list[float] field. CPython evaluates v, then
+            # obj.nums, then i: the value is held first unless it is a name or a constant, then the field's list
+            vnode = value_node
+            if not isinstance(value_node, (ast.Name, ast.Constant)):
+                held_v = self.value(value_node)
+                if held_v.type not in ir.SCALARS:
+                    raise Skip(line, f"`{_src(node)}`: the value stored into an item of a list field is an int, a "
+                                     f"float or a bool, not {TYPE_NAME.get(held_v.type, held_v.type.value)}")
+                if not _trivial(held_v):
+                    held_v = self.temp(held_v)
+                    vnode = ast.copy_location(ast.Name(id=held_v.name, ctx=ast.Load()), value_node)
+                self.hoist_ok = True                            # (the value is bound: what follows runs after it)
+            fld = self.held_field(target.value)                 # type: ignore[arg-type]
+            pre = self.take()
+            store = ast.copy_location(ast.Assign(targets=[ast.copy_location(ast.Subscript(
+                value=ast.copy_location(ast.Name(id=fld, ctx=ast.Load()), target.value), slice=target.slice,
+                ctx=ast.Store()), target)], value=vnode), node)
+            return pre + self.stmt(store)
         if self.info.aot and isinstance(target, ast.Subscript) and self.row_of(target.value) is not None:
             # tier S2c: `m[i][j] = v` (and `m[i][a:b] = ...`): the row `m[i]` held in a hidden name, then the store
             # into it (CPython evaluates v, then m[i], then j: m and i are names or constants here)
@@ -2608,8 +2704,43 @@ class _Lowerer:
                 return self.dict_method_stmt(value_node, target)               # tier S2b
             if self.info.aot:
                 return self.aot_unpack(target, value_node, node)
-            raise Skip(line, "tuple unpacking is not supported")
+            return self.display_unpack(target, value_node, node)
         raise _unsupported(target)
+
+    def display_unpack(self, target: ast.Tuple | ast.List, value_node: ast.expr, node: ast.stmt) -> list[ir.Stmt]:
+        """`a, b = x, y`: names bound from a display of the same length, as CPython runs it: every value
+        first, left to right, then the names, left to right (so `a, b = b, a + b` reads the old `a` and `b`).
+        Each value is coerced to its name's type, as `a = x` is; no tuple object is made. Anything else
+        (a starred name, a target that is not a plain scalar name, a value that is not a display of the
+        same length) is refused."""
+        line = node.lineno
+        if not isinstance(value_node, (ast.Tuple, ast.List)):
+            raise Skip(line, "tuple unpacking is only supported from a display of the same length (`a, b = x, y`)")
+        if len(target.elts) != len(value_node.elts) or any(isinstance(e, ast.Starred)
+                                                            for e in (*target.elts, *value_node.elts)):
+            raise Skip(line, f"`{_src(node)}`: the names and the values differ in number, or one is starred")
+        names: list[str] = []
+        for e in target.elts:
+            if not isinstance(e, ast.Name):
+                raise Skip(line, f"the target `{_src(e)}` of a tuple unpacking must be a name")
+            if e.id in self.arrays or e.id in self.local_arrays:
+                raise Skip(line, f"`{e.id}` is a list; a tuple unpacking binds scalar names only")
+            names.append(e.id)
+        if len(set(names)) != len(names):
+            raise Skip(line, f"`{_src(target)}` binds a name twice")
+        held: list[tuple[str, ir.Expr]] = []
+        for name, elt in zip(names, value_node.elts):
+            value = self.value(elt)
+            t = self.local_type(name, line)
+            if t == Type.INT and value.type == Type.OBJ:
+                raise _ObjInt(name)         # fed from an object: the local stays one (SPEC N-13)
+            value = self.coerce(value, t, elt, f"local `{name}`")
+            held.append((name, value if isinstance(value, ir.Const) else self.temp(value)))
+        out = self.take()
+        for name, value in held:
+            self.note_assign(name, value)
+            out.append(ir.Assign(name, value))
+        return out
 
     # --- AOT mode: native lists as values, tuples, formatted print arguments ---
 
@@ -2626,6 +2757,7 @@ class _Lowerer:
         `CopyArray`, `ListDisplay` or a `Call` of a program function; else Skip."""
         line = node.lineno
         elem = _array_elem(want)
+        node = self.fields_held(node)
         if isinstance(node, ast.Name):
             if node.id not in self.arrays:
                 raise Skip(line, f"`{_src(node)}` is not a list, but {what} is {TYPE_NAME[want]}")
@@ -2856,7 +2988,7 @@ class _Lowerer:
             kt, vt = self.kinds_of(value, node.value)
             self.not_set((kt, vt), node, "a set is not subscriptable (TypeError in CPython)")
             return ir.DictGet(ir.dict_vtype(vt), value, self.dict_key(self.key_value(node.slice, kt), kt, node.slice,
-                                                                      insert=False))
+                                                                      insert=False), cls=ir.dict_vcls((kt, vt)))
         if value.type is Type.DICT_LIST:                      # tier S2b: a dict of a list of dicts
             if isinstance(node.slice, ast.Slice):
                 raise Skip(line, f"the slice `{_src(node)}` of a list of dicts is not in the AOT mode yet")
@@ -3172,9 +3304,12 @@ class _Lowerer:
 
     def field_decl_of(self, node: ast.Attribute) -> ir.FieldDecl | None:
         """The declaration of `name.field` of a compiled class (None for anything else; nothing is lowered)."""
-        if not (isinstance(node.value, ast.Name) and self.is_local(node.value.id)):
+        if not isinstance(node.value, ast.Name):
+            cls = self.obj_node_cls(node.value)         # #443: `xs[i].field`, `a.b.field` (lowered, then undone)
+        elif not self.is_local(node.value.id):
             return None
-        cls, _ = self.cls_of_name(node.value.id)
+        else:
+            cls, _ = self.cls_of_name(node.value.id)
         if cls is None:
             return None
         return next((f for f in getattr(self.info.classes[cls], "field_decls", ()) if f.name == node.attr), None)
@@ -3302,21 +3437,108 @@ class _Lowerer:
 
     def unrowed(self, node: ast.expr) -> ast.expr:
         """Tier S2c: `m[i]` of a list[list[int]] read where a list[int] name is read (`m[i][j]`, `len(m[i])`,
-        `print(m[i])`, `m[i].append(v)`) is a hidden name holding the row, bound first."""
+        `print(m[i])`, `m[i].append(v)`) is a hidden name holding the row, bound first. #443: so is `obj.nums` of a
+        list[int] / list[float] / list[bool] field (`o.nums[i]`, `len(o.nums)`, `sum(o.nums)`, `o.nums.pop()`)."""
+        def is_held(x: ast.expr) -> bool:
+            return self.row_of(x) is not None or self.array_field(x) is not None
+
         def held(x: ast.expr) -> ast.expr:
-            return ast.copy_location(ast.Name(id=self.held_row(x), ctx=ast.Load()), x)  # type: ignore[arg-type]
+            name = self.held_row(x) if self.row_of(x) is not None else self.held_field(x)  # type: ignore[arg-type]
+            return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), x)
         if self.row_of(node) is not None:
             return held(node)
-        if isinstance(node, ast.Subscript) and self.row_of(node.value) is not None:
+        if isinstance(node, ast.Subscript) and is_held(node.value):
             return ast.copy_location(ast.Subscript(value=held(node.value), slice=node.slice, ctx=node.ctx), node)
-        if isinstance(node, ast.Call) and (any(self.row_of(a) is not None for a in node.args) or (
-                isinstance(node.func, ast.Attribute) and self.row_of(node.func.value) is not None)):
+        if isinstance(node, ast.Call) and (any(is_held(a) for a in node.args) or (
+                isinstance(node.func, ast.Attribute) and is_held(node.func.value))):
             func = node.func
-            if isinstance(func, ast.Attribute) and self.row_of(func.value) is not None:
+            if isinstance(func, ast.Attribute) and is_held(func.value):
                 func = ast.copy_location(ast.Attribute(value=held(func.value), attr=func.attr, ctx=func.ctx), func)
-            args = [held(a) if self.row_of(a) is not None else a for a in node.args]
+            args = [held(a) if is_held(a) else a for a in node.args]
             return ast.copy_location(ast.Call(func=func, args=args, keywords=node.keywords), node)
         return node
+
+    def fields_held(self, node: ast.expr) -> ast.expr:
+        """#443: the operands of a list-making expression that are list[int] / list[float] fields (`o.nums[1:]`,
+        `o.nums + xs`, `o.nums * 2`, `list(o.nums)`, `sorted(o.nums)`) become hidden names holding the field's list;
+        `node` itself is left as it is (a field bound to a name shares the list)."""
+        def held(x: ast.expr) -> ast.expr:
+            if self.array_field(x) is None:
+                return x
+            return ast.copy_location(ast.Name(id=self.held_field(x), ctx=ast.Load()), x)  # type: ignore[arg-type]
+        if not self.info.aot:
+            return node
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice) and self.array_field(node.value) is not None:
+            return ast.copy_location(ast.Subscript(value=held(node.value), slice=node.slice, ctx=node.ctx), node)
+        if isinstance(node, ast.BinOp) and (self.array_field(node.left) is not None
+                                            or self.array_field(node.right) is not None):
+            return ast.copy_location(ast.BinOp(left=held(node.left), op=node.op, right=held(node.right)), node)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("list", "sorted") \
+                and any(self.array_field(a) is not None for a in node.args):
+            return ast.copy_location(ast.Call(func=node.func, args=[held(a) for a in node.args],
+                                              keywords=node.keywords), node)
+        return node
+
+    def array_field(self, node: ast.expr) -> Type | None:
+        """#443: the type of `obj.field` when it is a list[int], list[float] or list[bool] field (nothing is
+        lowered), else None."""
+        if not (self.info.aot and isinstance(node, ast.Attribute)):
+            return None
+        if isinstance(node.value, ast.Name) and not self.is_local(node.value.id):
+            return None
+        fd = self.field_decl_of(node)
+        return fd.type if fd is not None and fd.type in ir.ARRAYS else None
+
+    def quiet_field(self, node: ast.Attribute) -> bool:
+        """`obj.nums` may be read before the operands that precede it in its statement: reading it runs no program
+        code and cannot fail (the object is a name or a chain of fields of names), and nothing in the statement's own
+        expressions calls a program function, a method of a class or a constructor, the only code that can rebind a
+        field while the statement runs."""
+        obj = node.value
+        while isinstance(obj, ast.Attribute):
+            obj = obj.value
+        if not isinstance(obj, ast.Name):
+            return False
+        st = self.current
+        if isinstance(st, (ast.If, ast.While)):
+            roots: list[ast.AST] = [st.test]
+        elif isinstance(st, ast.For):
+            roots = [st.iter]
+        elif isinstance(st, ast.stmt) and not hasattr(st, "body"):
+            roots = [st]
+        else:
+            return False
+        methods = {name.split(".", 1)[1] for name in self.env if "." in name}
+        if methods & {"__eq__", "__del__"}:
+            return False        # (a list search calls `__eq__`, a release runs `__del__`: program code with no call)
+        for root in roots:
+            for n in ast.walk(root):
+                if not isinstance(n, ast.Call):
+                    continue
+                f = n.func
+                if isinstance(f, ast.Name) and (f.id in self.env or f.id in self.info.classes or self.is_local(f.id)):
+                    return False
+                if isinstance(f, ast.Attribute) and f.attr in methods:
+                    return False
+                if not isinstance(f, (ast.Name, ast.Attribute)):
+                    return False
+        return True
+
+    def held_field(self, node: ast.Attribute) -> str:
+        """`obj.nums` held in a hidden list name: the field's own list (shared, as CPython's reference is), so a store
+        through the name is a store into the field's list."""
+        if not self.hoist_ok and not self.quiet_field(node):
+            # (the hidden name is bound before the statement: a call lowered earlier in it could rebind the field, and
+            # CPython reads the field after that call)
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}` cannot be held in a temporary here (part of the statement before it must run "
+                       f"first); bind the list to a name in a statement of its own (`x = {_src(node)}`)")
+        fg = self.field_get(node)
+        assert fg is not None and fg.type in ir.ARRAYS
+        self.hoist_ok = True        # (reading the field runs no program code: a later field may be held too)
+        held = self.temp(fg)
+        self.arrays[held.name] = fg.type
+        return held.name
 
     def row_of(self, node: ast.expr) -> tuple[str, ast.expr] | None:
         """`m[i]` of a list[list[int]] name (not a slice): (m, i)."""
@@ -3463,6 +3685,15 @@ class _Lowerer:
         exact kinds, dicts are invariant)."""
         if isinstance(vt, tuple):
             return self.dict_coerce(e, vt, node, "a value of this dict")
+        if isinstance(vt, ir.Inst):                 # #443: an instance of the dict's class, as an item of a list[C] is
+            if e.type is not Type.OBJ or self.cls_of_expr(e) != vt.cls:
+                raise Skip(node.lineno, f"`{_src(node)}` is not known to be a `{vt.cls}` instance (the values of this "
+                                        f"dict are `{vt.cls}` instances only)")
+            if isinstance(e, ir.Const) or (isinstance(e, ir.Local) and self.cls_optional(e.name)
+                                           and e.name not in self.not_none):
+                raise Skip(node.lineno, f"`{_src(node)}` may be None, and the values of this dict are `{vt.cls}` "
+                                        "instances (test it against None first)")
+            return e
         if e.type is vt:
             return e
         if vt is Type.STR_OPT and (e.type is Type.STR or (isinstance(e, ir.Const) and e.value is None)):
@@ -3492,7 +3723,26 @@ class _Lowerer:
     def view_repr(self, node: ast.expr) -> ir.Expr | None:
         """The repr of a view (`dict_keys([...])`), made where it is used (print, str, repr, an f-string); else None."""
         found = self.view_of(node)
+        if found is not None and found[0] != "keys":
+            self.no_inst_repr(self.view_kinds(found[1]), node)
         return None if found is None else ir.DictViewStr(Type.STR, found[0], self.view_dict(found[1]))
+
+    def no_inst_repr(self, kinds: ir.DictKinds, node: ast.AST) -> None:
+        """#443: refuse the repr of the values of a dict of instances (what a list of instances is refused for)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: the repr of a {_dict_name(kinds)} shows each `{cls}` instance with its address "
+                       f"(`<__main__.{cls} object at 0x...>`), which no two runs share: print the fields (aot/repr)")
+
+    def inst_identity(self, kinds: ir.DictKinds, node: ast.AST, what: str) -> None:
+        """#443: `what` compares the values of a dict of instances: by identity, as CPython does for a class with no
+        `__eq__`; refused for a class that defines one (the comparison would have to call it)."""
+        cls = ir.dict_vcls(kinds)
+        if cls is not None and f"{cls}.__eq__" in self.env:
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}`: {what} compares `{cls}` instances, and `{cls}` defines `__eq__`: an AOT program "
+                       "calls `__eq__` for a search of a list of instances only (aot/eq)")
 
     def view_contains(self, node: ast.Compare) -> ir.Expr | None:
         """`x in d.keys()`, `x in d.values()`, `(k, v) in d.items()` (and `not in`), the left operand first; None when
@@ -3512,6 +3762,7 @@ class _Lowerer:
         if vt is Type.F64 or (isinstance(vt, tuple) and ir.dict_has_float(vt)):
             raise Skip(line, f"`{_src(node)}`: searching values of float tests each by identity first in CPython (a "
                              "NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(kinds, node, "the search")
         if view == "values":
             value = self.dict_value_of(node.left, vt)
             return ir.DictHasValue(Type.BOOL, value, self.view_dict(dnode), negate)
@@ -3533,6 +3784,7 @@ class _Lowerer:
         """The repr of a dict or a list of dicts (`ir.DictStr`); a set's is refused (its order is its table's)."""
         if e.type is Type.DICT:
             self.not_set(self.kinds_of(e, node), node, f"the repr of a set lists it in its table's order {SET_ORDER}")
+            self.no_inst_repr(self.kinds_of(e, node), node)
         if e.type is Type.DICT_LIST:                        # #443 T1d: and so does a list of sets
             self.not_set(self.list_kinds_of(e, node), node,
                          f"the repr of a set lists it in its table's order {SET_ORDER}")
@@ -3588,6 +3840,9 @@ class _Lowerer:
         if isinstance(v, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a dict of dicts are unhashable (CPython raises TypeError "
                              "when a set operator makes the set), which an AOT program does not reproduce")
+        if isinstance(v, ir.Inst):
+            raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
+                             "program (a tuple holds ints, strs and bools, not instances)")
         if v is Type.STR_OPT or v is Type.BYTES or k is Type.BYTES or isinstance(k, tuple):
             raise Skip(line, f"`{_src(node)}`: the items of a {_dict_name(kinds)} are not a set of tuples in an AOT "
                              "program yet (a tuple holds ints, strs and bools)")
@@ -3651,6 +3906,7 @@ class _Lowerer:
                 raise Skip(line, f"`{_src(node)}`: comparing the items of dicts of float tests each pair of values by "
                                  "identity first in CPython (a NaN equals itself there), which an AOT program does "
                                  "not have (aot/identity)")
+            self.inst_identity(ka, node, "the comparison of the items")
             return ir.DictCompare(Type.BOOL, self.view_dict(fl[1]), self.view_dict(fr[1]), op == "!=")
         a, b = self.keys_operands(node, left, right, "a comparison")
         return ir.SetCompare(Type.BOOL, op, a, b)
@@ -3779,6 +4035,7 @@ class _Lowerer:
         if ir.dict_has_float(ka):
             raise Skip(line, f"`{_src(node)}`: comparing dicts of float tests each pair of values by identity first in "
                              "CPython (a NaN equals itself there), which an AOT program does not have (aot/identity)")
+        self.inst_identity(ka, node, "the comparison of the dicts")
         return ir.DictCompare(Type.BOOL, a, b, isinstance(node.ops[0], ast.NotEq))
 
     def dict_method_expr(self, func: ast.Attribute, node: ast.Call) -> ir.Expr:
@@ -3804,7 +4061,10 @@ class _Lowerer:
                 raise Skip(line, "get() takes one or two arguments")
             key = self.dict_key(self.key_value(args[0], kt), kt, args[0], insert=False)
             if len(args) == 2:
-                return ir.DictGet(ir.dict_vtype(vt), d, key, self.dict_value_of(args[1], vt), get=True)
+                return ir.DictGet(ir.dict_vtype(vt), d, key, self.dict_value_of(args[1], vt), get=True,
+                                  cls=ir.dict_vcls((kt, vt)))
+            if isinstance(vt, ir.Inst):             # #443: `C | None`, None when the key is absent
+                return ir.DictGet(Type.OBJ, d, key, None, get=True, cls=vt.cls)
             if vt not in (Type.STR, Type.STR_OPT):
                 raise Skip(line, f"`{_src(node)}` is None when the key is absent, and the values of this dict are "
                                  f"{_vname(vt)}: give a default (`.get(k, default)`)")
@@ -3816,7 +4076,7 @@ class _Lowerer:
             dflt = self.dict_value_of(args[1], vt) if len(args) == 2 else None
             self.impure = True
             self.hoist_ok = False
-            return ir.DictPop(ir.dict_vtype(vt), d, key, dflt)
+            return ir.DictPop(ir.dict_vtype(vt), d, key, dflt, cls=ir.dict_vcls((kt, vt)))
         assert m == "setdefault"
         if len(args) == 1 and vt is Type.STR_OPT:
             args = [*args, ast.copy_location(ast.Constant(value=None), node)]
@@ -3827,7 +4087,7 @@ class _Lowerer:
         dflt = self.dict_value_of(args[1], vt)
         self.impure = True
         self.hoist_ok = False
-        return ir.DictSetDefault(ir.dict_vtype(vt), d, key, dflt)
+        return ir.DictSetDefault(ir.dict_vtype(vt), d, key, dflt, cls=ir.dict_vcls((kt, vt)))
 
     def dict_method_stmt(self, call: ast.Call, target: ast.Tuple | ast.List | None = None) -> list[ir.Stmt]:
         """`d.update(other)` (a dict of the same kinds), `d.clear()` and `d.popitem()` as statements, and
@@ -3930,11 +4190,18 @@ class _Lowerer:
                 if isinstance(want, tuple):
                     self.dict_locals[var] = want
             self.check_bound(var, t, want, f"this loop over a {_dict_name(kinds)}", line)
+            if isinstance(want, ir.Inst):           # #443: the value variable of a loop over a dict of instances
+                if self.cls_of_name(var)[0] not in (None, want.cls):
+                    raise Skip(line, f"loop variable `{var}` is not a `{want.cls}`, but this loop over a "
+                                     f"{_dict_name(kinds)} binds `{want.cls}` instances")
+                self.loop_cls[var] = want.cls
         pre = self.take()
         killed = _stored_names(node.body) | set(names)
         head = {k: v for k, v in self.refined.items() if k not in killed}
         self.refined = head
         self.not_none -= killed
+        if isinstance(kinds[1], ir.Inst) and value_var is not None:
+            self.not_none.add(value_var)            # a value of a dict of instances is never None
         body = self.block(node.body)
         self.refined = dict(head)
         self.not_none -= killed
@@ -3965,9 +4232,11 @@ class _Lowerer:
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute)):
             return None
         fg = self.field_get(func.value)
-        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS):
+        if fg is None or fg.type not in (Type.OBJ_LIST, *STR_LISTS, Type.DICT_LIST, *ir.LIST_LISTS, *ir.ARRAYS):
             return None
         held = self.temp(fg)
+        if fg.type in ir.ARRAYS:
+            self.arrays[held.name] = fg.type        # #443: `self.nums.append(v)` of a list[int] field
         if fg.type is Type.OBJ_LIST:
             self.list_cls[held.name] = self.list_cls_of(fg, func.value)
         new_func = ast.copy_location(ast.Attribute(value=ast.copy_location(ast.Name(id=held.name, ctx=ast.Load()),
@@ -4102,6 +4371,8 @@ class _Lowerer:
         str and the repr of a list are the same text (tier S2a). None for anything else."""
         if self.info.aot and isinstance(node, ast.Name) and node.id in self.arrays:
             return ir.ListStr(Type.STR, node.id)
+        if self.array_field(node) is not None:
+            return ir.ListStr(Type.STR, self.held_field(node))  # #443: `print(obj.nums)`  # type: ignore[arg-type]
         if self.info.aot and self.row_of(node) is not None \
                 and ir.ROW_TYPE[self.list_type(self.row_of(node)[0])] not in STR_LISTS:  # (a str row: a value)
             return ir.ListStr(Type.STR, self.held_row(node))     # tier S2c: `print(m[i])`, the row
@@ -4164,6 +4435,8 @@ class _Lowerer:
             return e.cls
         if isinstance(e, ir.ObjListIndex):
             return e.cls
+        if isinstance(e, (ir.DictGet, ir.DictPop, ir.DictSetDefault)) and e.type is Type.OBJ:
+            return e.cls                            # #443: a value of a dict of instances
         if isinstance(e, ir.ListPop) and e.type is Type.OBJ:
             return self.obj_list_cls(e.array)
         if isinstance(e, ir.FieldGet) and e.type is Type.OBJ:
@@ -4278,6 +4551,9 @@ class _Lowerer:
         func = node.func
         assert isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
         array, m, args, line = func.value.id, func.attr, node.args, node.lineno
+        if m == "extend" and len(args) == 1 and self.array_field(args[0]) is not None:
+            # #443: `a.extend(obj.nums)`: the field's list, held in a hidden name
+            args = [ast.copy_location(ast.Name(id=self.held_field(args[0]), ctx=ast.Load()), args[0])]  # type: ignore[arg-type]
         want = {"append": 1, "insert": 2, "extend": 1, "clear": 0, "reverse": 0, "remove": 1}[m]
         if node.keywords or len(args) != want:
             raise Skip(line, f"`{_src(node)}`: list.{m}() takes {want} positional argument(s) in an AOT program")
@@ -4524,6 +4800,8 @@ class _Lowerer:
     def cls_of_name(self, name: str) -> tuple[str | None, bool]:
         """(compiled class the name is declared to hold, whether its exact type is proved)."""
         classes = self.info.classes
+        if name in self.temp_cls:
+            return self.temp_cls[name], True        # #443: a hidden temporary bound once to an instance
         if name in self.loop_cls:
             return self.loop_cls[name], True        # tier S2a: the variable of a loop over a list[C]
         if name in self.params:
@@ -4575,10 +4853,109 @@ class _Lowerer:
         self.check_not_none(node.value.id, cls, node.value)
         return ir.Local(Type.OBJ, node.value.id), cls, exact
 
+    def obj_expr_target(self, node: ast.Attribute) -> tuple[ir.Expr, str] | None:
+        """AOT mode (#443): (object, class) for `<expr>.field` where the object is not a name: an item of a list of
+        instances, a value of a dict of instances, a field that holds an instance, a call that returns one. None when
+        the expression is not an instance of a class with that field. An object that may be None is refused: a name
+        can be tested against None first, an expression cannot."""
+        if not self.info.aot or isinstance(node.value, ast.Name):
+            return None
+        if not isinstance(node.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            return None
+        if isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) \
+                and not self.is_local(node.value.value.id):
+            return None                              # (`sys.argv.x`, `math.pi.x`: not an object of the program)
+        saved = self.snapshot()
+        obj = self.value(node.value)
+        cls = self.cls_of_expr(obj) if obj.type is Type.OBJ else None
+        if cls is None or cls not in self.info.classes or node.attr not in self.info.classes[cls].fields:
+            self.restore(saved)
+            return None
+        if self.may_be_none(obj):
+            raise _optional(node.lineno, node.value, cls, expr=True)
+        return obj, cls
+
+    def reaches_finalizer(self, cls: str) -> bool:
+        """AOT mode: `cls` defines `__del__` or reaches a class that does through a field (the emitter's DelSet,
+        aot/classes.py): an instance of it is released at the point CPython releases it."""
+        seen: set[str] = set()
+        todo = [cls]
+        while todo:
+            c = todo.pop()
+            decl = self.info.classes.get(c)
+            if decl is None or c in seen:
+                continue
+            seen.add(c)
+            if decl.has_del:
+                return True
+            todo.extend(f.cls for f in decl.field_decls if getattr(f, "cls", None))
+        return False
+
+    def no_finalizer_temp(self, cls: str, node: ast.AST, what: str) -> None:
+        if self.reaches_finalizer(cls):
+            raise Skip(getattr(node, "lineno", 0),
+                       f"`{_src(node)}` is {what} of an instance of `{cls}` that no name holds, and `{cls}` has or "
+                       "reaches a finalizer: the point where CPython releases such a temporary is kept only for a "
+                       "name (aot/del-shape): bind it to a name first")
+
+    def snapshot(self) -> tuple:
+        """What lowering an expression may add to (hidden temporaries and the statements that bind them), so a
+        lowering made only to learn a type can be undone (`restore`)."""
+        return (list(self.pre), dict(self.temps), dict(self.temp_cls), dict(self.dict_locals), self.impure,
+                self.hoist_ok, dict(self.list_cls), self.view_call_ok)
+
+    def restore(self, saved: tuple) -> None:
+        self.pre[:] = saved[0]
+        for mine, old in ((self.temps, saved[1]), (self.temp_cls, saved[2]), (self.dict_locals, saved[3]),
+                          (self.list_cls, saved[6])):
+            mine.clear()
+            mine.update(old)
+        self.impure, self.hoist_ok, self.view_call_ok = saved[4], saved[5], saved[7]
+
+    def obj_node_cls(self, node: ast.expr) -> str | None:
+        """AOT mode (#443): the class of the instance the expression `node` (not a name) evaluates to, learned by
+        lowering it and undoing that; None when it is not an instance."""
+        if not self.info.aot or not isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+            return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and not self.is_local(node.value.id):
+            return None
+        saved = self.snapshot()
+        try:
+            e = self.value(node)
+            return self.cls_of_expr(e) if e.type is Type.OBJ else None
+        except Skip:
+            return None
+        finally:
+            self.restore(saved)
+
+    def may_be_none(self, e: ir.Expr) -> bool:
+        """AOT mode: the instance expression `e` (not a name) can be None: a `C | None` field, `d.get(k)` with no
+        default, a call of a function declared `-> C | None`, None itself."""
+        if isinstance(e, ir.Const):
+            return True
+        if isinstance(e, ir.Local):
+            return self.cls_optional(e.name) and e.name not in self.not_none
+        if isinstance(e, ir.FieldGet):
+            fd = next((f for f in self.info.classes[e.cls].field_decls if f.name == e.field), None)
+            return fd is None or fd.optional
+        if isinstance(e, ir.DictGet):
+            return e.get and e.default is None
+        if isinstance(e, ir.Call):
+            callee = self.env.get(e.function)
+            return callee is None or bool(getattr(callee, "return_optional", True))
+        if isinstance(e, ir.Cond):
+            return self.may_be_none(e.then) or self.may_be_none(e.orelse)
+        return not isinstance(e, (ir.New, ir.ObjListIndex, ir.DictPop, ir.DictSetDefault, ir.ListPop))
+
     def field_get(self, node: ast.Attribute) -> ir.Expr | None:
         found = self.field_target(node)
         if found is None:
-            return None
+            through = self.obj_expr_target(node)
+            if through is None:
+                return None
+            obj_e, cls_e = through
+            fd = next((f for f in self.info.classes[cls_e].field_decls if f.name == node.attr), None)
+            return ir.FieldGet(fd.type if fd is not None else Type.OBJ, obj_e, cls_e, node.attr)
         obj, cls, exact = found
         if self.info.aot:
             decl = self.info.classes[cls]
@@ -4597,13 +4974,54 @@ class _Lowerer:
     def field_set(self, target: ast.Attribute, value_node: ast.expr) -> list[ir.Stmt] | None:
         found = self.field_target(target)
         if found is None:
-            return None
+            return self.field_set_through(target, value_node)
         obj, cls, exact = found
         if self.info.aot:
+            return self.field_store(obj, cls, target, value_node)
+        if not exact:
+            raise Skip(target.lineno, f"`{_src(target)} = ...`: the exact type of `{obj.name}` is "
+                                      f"not proved to be `{cls}`, and a store cannot be guarded by "
+                                      "a deopting check")
+        value = self.boxed(self.value(value_node), value_node)
+        self.impure = True
+        return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
+
+    def field_set_through(self, target: ast.Attribute, value_node: ast.expr) -> list[ir.Stmt] | None:
+        """AOT mode (#443): `<expr>.field = value` where the object is not a name (`xs[i].f = v`, `a.b.f = v`). CPython
+        evaluates the value, then the object: the value is held in a hidden temporary unless it is a name or a
+        constant, then the object is lowered."""
+        cls = self.obj_node_cls(target.value)
+        if cls is None or target.attr not in self.info.classes[cls].fields:
+            return None
+        hold = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.STR_OPT, Type.OBJ, Type.DICT)
+
+        def held(value: ir.Expr) -> ir.Expr:
+            if _trivial(value):
+                return value
+            if value.type not in hold:
+                raise Skip(target.lineno, f"`{_src(target)} = {_src(value_node)}` stores a "
+                                          f"{TYPE_NAME.get(value.type, value.type.value)} into a field of an object "
+                                          "that is not a name: bind the object to a name first")
+            return self.temp(value)
+
+        stmts = self.field_store(None, cls, target, value_node, held)
+        return stmts
+
+    def field_store(self, obj: ir.Expr | None, cls: str, target: ast.Attribute, value_node: ast.expr,
+                    held=None) -> list[ir.Stmt]:
+        """AOT mode: `obj.field = value` of the class `cls`; `obj` None: the object is `target.value`, lowered after
+        the value (which `held` keeps)."""
+        if True:
             decl = self.info.classes[cls]
             fd = next((f for f in decl.field_decls if f.name == target.attr), None)
             if fd is not None and fd.type in ir.ARRAYS:
                 value = self.array_expr(value_node, fd.type, f"field `{cls}.{target.attr}`")
+                if not isinstance(value, ir.Local):
+                    # #443: a list made here (`self.nums = []`, `[a, b]`, `[0] * n`, `xs[:]`) is held in a hidden list
+                    # name, then stored (a list is made only as the value of a binding to a list name)
+                    made = self.temp(value)
+                    self.arrays[made.name] = fd.type
+                    value = ir.Local(fd.type, made.name)
             elif fd is not None and fd.type is Type.OBJ_LIST and isinstance(value_node, ast.List) \
                     and not value_node.elts:
                 value = ir.ObjListDisplay(Type.OBJ_LIST, fd.cls, ())       # tier S2a: `self.items = []`
@@ -4620,17 +5038,18 @@ class _Lowerer:
                                          f"field `{cls}.{target.attr}`")
             else:
                 value = self.value(value_node)
-                if fd is not None and fd.type == Type.F64 and value.type == Type.I64:
-                    value = ir.ToFloat(Type.F64, value)
+                if fd is not None and fd.type == Type.F64 and value.type in (Type.I64, Type.INT, Type.BOOL):
+                    # (before #443 the int was converted, and `print(o.ratio)` wrote 2.0 where CPython writes 2)
+                    raise Skip(target.lineno, f"`{_src(value_node)}` is {TYPE_NAME[value.type]}, but the field "
+                                              f"`{cls}.{target.attr}` is float (CPython keeps an int there, it does "
+                                              "not convert it to float): write a float (`2.0`, `float(n)`)")
+            if obj is None:
+                value = held(value)
+                through = self.obj_expr_target(target)
+                assert through is not None and through[1] == cls
+                obj = through[0]
             self.impure = True
             return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
-        if not exact:
-            raise Skip(target.lineno, f"`{_src(target)} = ...`: the exact type of `{obj.name}` is "
-                                      f"not proved to be `{cls}`, and a store cannot be guarded by "
-                                      "a deopting check")
-        value = self.boxed(self.value(value_node), value_node)
-        self.impure = True
-        return self.take() + [ir.FieldSet(obj, cls, target.attr, value)]
 
     def arg_proved(self, e: ir.Expr, p: ir.Param) -> bool:
         """The argument `e` is certainly accepted by the callee's entry guard for `p.cls`."""
@@ -4751,9 +5170,42 @@ class _Lowerer:
             result = self.coerce(result, elem, node, f"`{array}: {TYPE_NAME[self.arrays[array]]}`")
             self.store_effect(array)
             return self.take() + [ir.StoreIndex(array, index, result)]
+        if self.info.aot and isinstance(target, ast.Attribute):
+            return self.aug_field(node, target, op)
         if isinstance(target, ast.Attribute):
             raise Skip(line, f"assignment to attribute `{_src(target)}` is not supported")
         raise _unsupported(target)
+
+    def aug_field(self, node: ast.AugAssign, target: ast.Attribute, op) -> list[ir.Stmt]:
+        """AOT mode (#443): `obj.field op= v` of an int, float or str field: the object once, the field read, then
+        `v`, the operation and the store, as CPython (LOAD_ATTR before the value, STORE_ATTR after)."""
+        line = node.lineno
+        found = self.field_target(target)
+        obj: ir.Expr
+        if found is not None:
+            obj, cls = found[0], found[1]
+            self.check_not_none(obj.name, cls, target.value)
+        else:
+            through = self.obj_expr_target(target)
+            if through is None:
+                raise Skip(line, f"`{_src(target)}` is not a field of a compiled class's instance")
+            obj, cls = through
+            if not isinstance(obj, ir.Local):
+                self.no_finalizer_temp(cls, target.value, "the object of an augmented assignment")
+                obj = self.temp(obj)
+        fd = next((f for f in self.info.classes[cls].field_decls if f.name == target.attr), None)
+        if fd is None or fd.type not in (Type.I64, Type.F64, Type.STR):
+            what = TYPE_NAME.get(fd.type, fd.type.value) if fd is not None else "object"
+            raise Skip(line, f"`{_src(node)}`: an augmented assignment to a field is of an int, a float or a str "
+                             f"field, and `{cls}.{target.attr}` is a {what}: write `x = {_src(target)}`, change `x`")
+        self.impure = True
+        self.hoist_ok = False
+        load = self.temp(ir.FieldGet(fd.type, obj, cls, target.attr))
+        result = self.arith(op, load, self.sub(node.value), node, inplace=True)
+        if result.type is not fd.type:
+            raise Skip(line, f"`{_src(node)}` makes a {TYPE_NAME.get(result.type, result.type.value)}, and the field "
+                             f"`{cls}.{target.attr}` is a {TYPE_NAME.get(fd.type, fd.type.value)}")
+        return self.take() + [ir.FieldSet(obj, cls, target.attr, result)]
 
     def for_object(self, node: ast.For, call: ast.Call | None = None) -> list[ir.Stmt]:
         """`for t in obj` / `for a, b in obj` (ir.ForObj); `call` is an object-bounded `range(...)`."""
@@ -4962,10 +5414,13 @@ class _Lowerer:
         line = node.lineno
         if node.orelse:
             raise Skip(line, "`for ... else` is not supported")
+        if self.array_field(node.iter) is not None:
+            # #443: `for x in obj.nums` of a list[int] field: the loop is over the field's list, held in a hidden name
+            name = ast.copy_location(ast.Name(id=self.held_field(node.iter), ctx=ast.Load()), node.iter)  # type: ignore[arg-type]
+            node = ast.copy_location(ast.For(target=node.target, iter=name, body=node.body, orelse=node.orelse,
+                                             type_comment=None), node)
         if isinstance(node.iter, ast.Name) and node.iter.id in self.arrays:
-            if self.info.aot:
-                return self.for_list(node)
-            raise self.array_misuse(node.iter.id, node.iter)
+            return self.for_list(node)
         if not (_is_range_call(node.iter) and self.builtin("range")):
             if self.info.aot:
                 found = self.for_dict(node)                                 # tier S2b
@@ -5373,9 +5828,12 @@ class _Lowerer:
                                  f"len() (in `{_src(where)}`)")
 
     def array_of(self, node: ast.Subscript) -> tuple[str, Type]:
-        if not (isinstance(node.value, ast.Name) and node.value.id in self.arrays):
+        if self.array_field(node.value) is not None:
+            name = self.held_field(node.value)              # #443: `obj.nums[i]` of a list[int] field  # type: ignore[arg-type]
+        elif not (isinstance(node.value, ast.Name) and node.value.id in self.arrays):
             raise Skip(node.lineno, f"subscript `{_src(node)}` of an object is not supported")
-        name = node.value.id
+        else:
+            name = node.value.id
         return name, {Type.F64_ARRAY: Type.F64, Type.BOOL_ARRAY: Type.BOOL}.get(self.arrays[name], Type.I64)
 
     def index(self, node: ast.expr) -> ir.Expr:
@@ -5566,6 +6024,19 @@ class _Lowerer:
                                         "(aot/identity)")
             return ir.ListCompare(Type.BOOL, COMPARE[type(node.ops[0])], a, b)
         if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
+                and self.array_field(node.comparators[0]) is not None:
+            # #443: `v in obj.nums` of a list[int] field: v first (CPython), then the field's list in a hidden name
+            lnode = node.left
+            hoist_ok = self.hoist_ok
+            if not isinstance(lnode, (ast.Name, ast.Constant)):
+                lv = self.value(lnode)
+                if lv.type in ir.SCALARS and not _trivial(lv) and hoist_ok:
+                    lnode = ast.copy_location(ast.Name(id=self.temp(lv).name, ctx=ast.Load()), node.left)
+                    self.hoist_ok = True                        # (the value is bound: the field is read after it)
+            fld = ast.copy_location(ast.Name(id=self.held_field(node.comparators[0]), ctx=ast.Load()),  # type: ignore[arg-type]
+                                    node.comparators[0])
+            return self.compare(ast.copy_location(ast.Compare(left=lnode, ops=node.ops, comparators=[fld]), node), cond)
+        if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
                 and isinstance(node.comparators[0], ast.Name) and self.is_list_name(node.comparators[0].id):
             # tier S2a: `v in a` / `v not in a` of a list[int] / list[str] (a list of float: aot/identity)
             name = node.comparators[0].id
@@ -5707,6 +6178,7 @@ class _Lowerer:
                 k.arg is None for k in node.keywords):
             raise Skip(line, f"`*`/`**` arguments in `{_src(node)}` are not supported")
         func = node.func
+        self.fill_method_args(node)
         plain = not node.keywords
 
         if isinstance(func, ast.Name):
@@ -5732,6 +6204,14 @@ class _Lowerer:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:
                     return found
+            if not self.info.aot and getattr(node, "tp_fabs", False) and self.builtin("abs"):
+                # #659: the comparison of magnitudes in the compensated float sum comprehensions.py writes; the
+                # value never leaves that comparison, so a numpy scalar's own abs() type is not observable
+                mark = len(self.pre)
+                x = self.value(node.args[0])
+                if x.type == Type.F64:
+                    return ir.MathCall(Type.F64, ir.MathFunc.FABS, (x,))
+                del self.pre[mark:]
             if plain and len(node.args) == 1 and name == "float" and self.builtin("float"):
                 arg = self.value(node.args[0])
                 if self.numpy and arg.type in (Type.I64, Type.F64):
@@ -5961,6 +6441,28 @@ class _Lowerer:
                 return self.view_truth(args[0])
             x = self.value(args[0])
             return self.truth(x, args[0])
+        if self.info.aot and name == "round" and self.builtin("round") and not self.is_local("round"):
+            # #443: round(x) of a float is an int (ties to even); round(x, n), n a constant >= 0, the float CPython
+            # gives (the correctly rounded decimal); of an int both are the int itself
+            if node.keywords or len(args) not in (1, 2):
+                raise Skip(line, "round() takes a number, and optionally a number of digits given by position")
+            digits = None
+            if len(args) == 2:
+                d = args[1]
+                if not (isinstance(d, ast.Constant) and type(d.value) is int and 0 <= d.value <= 30):
+                    raise Skip(line, f"`{_src(node)}`: the number of digits of round() is an int constant from 0 to 30 "
+                                     "in an AOT program (a negative or computed number of digits is not built)")
+                digits = d.value
+            x = self.value(args[0])
+            if x.type == Type.I64:
+                return x
+            if x.type != Type.F64:
+                raise Skip(line, f"`{_src(node)}`: round() of a {TYPE_NAME.get(x.type, x.type.value)} is not in the AOT "
+                                 "mode (an int or a float)")
+            self.hoist_ok = False
+            if digits is None:
+                return ir.MathCall(Type.I64, ir.MathFunc.ROUND, (x,))
+            return ir.MathCall(Type.F64, ir.MathFunc.ROUND_N, (x, ir.Const(Type.F64, float(digits))))
         if name == "abs" and self.builtin("abs"):
             if len(args) != 1:
                 raise Skip(line, "abs() takes one argument")
@@ -6132,6 +6634,9 @@ class _Lowerer:
         (`CallObject(GetAttr(obj, m), args)`, CPython's own lookup, which finds the descriptor the
         module installed) lowers the call, decided before any argument is lowered. A callee with
         entry globals is left to the generic path too (its guard reads would need the caller's)."""
+        self.fill_method_args(node)
+        if self.info.aot and not isinstance(func.value, ast.Name):
+            return self.method_call_through(func, node)
         if (self.impure_mode and not self.info.aot) \
                 or not (isinstance(func.value, ast.Name) and self.is_local(func.value.id)):
             return None
@@ -6174,24 +6679,82 @@ class _Lowerer:
                       for p, e, a in zip(callee.params, args, [func] + list(node.args)))
         return ir.Call(callee.returns, f"{cls}.{func.attr}", typed)
 
+    def fill_method_args(self, node: ast.Call) -> None:
+        """AOT mode (#443): a call of a method of a class of the program that omits an argument with a default or
+        names its arguments is rewritten to positional arguments (aotargs.method_args), now that the receiver's class
+        is known. `self.m(...)`, functions and constructors were rewritten before any pass."""
+        func = node.func
+        if self.info.aot and isinstance(func, ast.Name) and func.id in aotargs.SIGS and not self.is_local(func.id):
+            # (a call a later pass wrote, `key(item)` of `sorted(xs, key=f)`: the calls in the source were rewritten)
+            why = aotargs.method_args(node, func.id)
+            if why is not None:
+                raise Skip(node.lineno, f"{why} (aot/keyword)")
+            return
+        if not (self.info.aot and isinstance(func, ast.Attribute) and aotargs.SIGS):
+            return
+        if not any(owner.endswith("." + func.attr) for owner in aotargs.SIGS):
+            return
+        if isinstance(func.value, ast.Name):
+            cls = self.cls_of_name(func.value.id)[0] if self.is_local(func.value.id) else None
+        else:
+            cls = self.obj_node_cls(func.value)
+        if cls is None:
+            return
+        why = aotargs.method_args(node, f"{cls}.{func.attr}")
+        if why is not None:
+            raise Skip(node.lineno, f"{why} (aot/keyword)")
+
+    def method_call_through(self, func: ast.Attribute, node: ast.Call) -> ir.Expr | None:
+        """AOT mode (#443): `<expr>.m(args)` where the receiver is an instance that is not a name (`xs[i].m()`,
+        `d[k].m()`, `a.b.m()`, `make().m()`). The receiver is evaluated once, before the arguments, and held in a
+        hidden temporary; then as `method_call`. None when the receiver is not an instance with that method."""
+        if not any(f"{c}.{func.attr}" in self.env for c in self.info.classes):
+            return None
+        cls = self.obj_node_cls(func.value)
+        callee = self.env.get(f"{cls}.{func.attr}") if cls is not None else None
+        if cls is None or callee is None or callee.owner != cls or len(node.args) != len(callee.params) - 1:
+            return None
+        if callee.return_view is not None and not self.view_call_ok:
+            assert callee.return_kinds is not None
+            raise Skip(node.lineno, _view_misuse(f"`{_src(node)}`", callee.return_view, callee.return_kinds))
+        self.view_call_ok = False
+        obj = self.value(func.value)
+        if self.may_be_none(obj):
+            raise _optional(node.lineno, func.value, cls, expr=True)
+        if not isinstance(obj, ir.Local):
+            self.no_finalizer_temp(cls, func.value, "the receiver of a method call")
+        # (no hidden name: the receiver is the call's first argument, evaluated where CPython evaluates it, after
+        # the operands lowered before it in the statement)
+        self.hoist_ok = False
+        args = [obj] + [self.dict_arg(p, a, f"{cls}.{func.attr}") for p, a in zip(callee.params[1:], node.args)]
+        if not callee.pure:
+            self.impure = True
+        if callee.may_deopt:
+            self.deopts = True
+        return ir.Call(callee.returns, f"{cls}.{func.attr}", tuple(args))
+
     def aot_sys_exit(self, node: ast.Call) -> list[ir.Stmt]:
         return self.aot_exit(node.args, node.lineno)
 
-    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int) -> list[ir.Stmt]:
-        """`sys.exit(arg)` and `raise SystemExit(arg)`."""
+    def aot_exit(self, args: list[ast.expr] | tuple[ast.expr, ...], line: int, raised: bool = False) -> list[ir.Stmt]:
+        """`sys.exit(arg)` and `raise SystemExit(arg)`. Tier S3e: `text` is CPython's `str` of the instance where it
+        differs from the status's decimal (`sys.exit()` and `sys.exit(None)` are `SystemExit()`, `''`; `raise
+        SystemExit(None)` keeps the None, `'None'`; a bool is `'True'` / `'False'`), read by an `__exit__`."""
         if not args:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "")]
         if len(args) != 1:
             raise Skip(line, "sys.exit() takes at most one argument")
         arg = args[0]
         if isinstance(arg, ast.Constant) and arg.value is None:
-            return [ir.SysExit(None)]
+            return [ir.SysExit(None, "None" if raised else "")]
         val = self.value(arg)
-        if val.type == Type.BOOL:
+        boolean = val.type == Type.BOOL
+        if boolean:
             val = ir.BoolToInt(Type.I64, val)
         if val.type not in (Type.I64, Type.STR):
             raise Skip(line, f"sys.exit() expects an int, a str or None, not {TYPE_NAME[val.type]} (aot/exc-type)")
-        return self.take() + [ir.SysExit(val)]            # (tier S3a: a str is written to standard error, status 1)
+        # (tier S3a: a str is written to standard error, status 1)
+        return self.take() + [ir.SysExit(val, "bool" if boolean else None)]
 
     def aot_raise(self, node: ast.Raise) -> list[ir.Stmt]:
         """Tier S3a (design 4.3.3): `raise C`, `raise C()` and `raise C(arg)` of a built-in exception class of
@@ -6221,7 +6784,7 @@ class _Lowerer:
                 raise Skip(line, "`raise` of an exception the handler does not hold (aot/exc-use)")
             return [ir.Reraise(*held)]
         if form.cls == "SystemExit":
-            return self.aot_exit(form.args, line)
+            return self.aot_exit(form.args, line, raised=True)
         arg = form.args[0] if form.args else None
         val = None
         raw = False
@@ -6343,8 +6906,8 @@ class _Lowerer:
             func = ir.MathFunc(attr)
         except ValueError:
             return None
-        if func is ir.MathFunc.NAN_PAIR:
-            return None                         # (#443 T1d: the tuple pass's own, not an attribute of `math`)
+        if func in (ir.MathFunc.NAN_PAIR, ir.MathFunc.ROUND, ir.MathFunc.ROUND_N):
+            return None                         # (#443: the tuple pass's own and `round`, not attributes of `math`)
         if not self.info.aot and func not in _DEFAULT_MATH_FUNCS:
             return None
         if len(node.args) != MATH_ARITY[func]:

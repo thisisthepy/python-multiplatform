@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotexc, aotthreads, frontend
+from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -67,6 +67,10 @@ def _is_view_call(a: ast.expr | None) -> bool:
     """`x.keys()`, `x.values()` or `x.items()` with no argument (#443 S2: a dict view's use as list() / dict() takes)."""
     return isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in ("keys", "values", "items") \
         and not a.args and not a.keywords
+
+
+# #443: (class, field) of the fields annotated with a tuple type, filled when a program's classes are read.
+_TUPLE_FIELDS: set[tuple[str, str]] = set()
 
 
 @dataclass
@@ -155,6 +159,10 @@ class _Checker:
         self.field_list_class: dict[tuple[str, str], str] = {}     # tier S2a: (class, list field) -> element class
         self.field_dict_lists: set[tuple[str, str]] = set()         # tier S2b: (class, list-of-dicts field)
         self.list_classes: dict[str, str] = {}             # tier S2a: list[C] names of the function -> C
+        # #443: the same for dict[K, C]: names of the function, functions returning one, fields -> C
+        self.dict_classes: dict[str, str] = {}
+        self.func_return_dict_class: dict[str, str] = {}
+        self.field_dict_class: dict[tuple[str, str], str] = {}
         self.method_return_class: dict[tuple[str, str], str] = method_return_class or {}
         self.field_class: dict[tuple[str, str], str] = field_class or {}
         self.consts = program.consts
@@ -174,6 +182,7 @@ class _Checker:
         self.exc_names = []
         self.var_classes = {}
         self.list_classes = {}
+        self.dict_classes = {}
         self.tuple_classes, self.list_tuple_classes = {}, {}
         if node is not None:
             self.signature(node, is_method=is_method)
@@ -188,6 +197,9 @@ class _Checker:
                     lcls = _list_class_name(arg.annotation, self.class_names)
                     if lcls is not None:
                         self.list_classes[arg.arg] = lcls       # tier S2a
+                    dcls = _dict_class_name(arg.annotation, self.class_names)
+                    if dcls is not None:
+                        self.dict_classes[arg.arg] = dcls       # #443
                     self.note_tuple(arg.arg, arg.annotation)
         else:
             self.shadow = set()
@@ -225,6 +237,10 @@ class _Checker:
             recv = self.var_classes.get(e.value.id)
             if recv is not None:
                 return self.field_list_class.get((recv, e.attr))        # a list field
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv = self._infer_expr_class(e.value)                      # #443: `xs[i].items`, `a.b.items`
+            if recv is not None:
+                return self.field_list_class.get((recv, e.attr))
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             if e.func.id == "sorted" and e.args and "sorted" not in self.shadow:
                 return self._infer_list_class(e.args[0])                # tier S2c: sorted(xs, key=k) of a list[C]
@@ -233,6 +249,25 @@ class _Checker:
             found = {self._infer_expr_class(x) for x in e.elts}
             if len(found) == 1 and None not in found:
                 return next(iter(found))
+        return None
+
+    def _infer_dict_class(self, e: ast.expr) -> str | None:
+        """#443: the value class C of a dict[K, C] expression (a name, a field, a call of a function returning one,
+        `d.copy()`, `dict(d)`)."""
+        if isinstance(e, ast.Name):
+            return self.dict_classes.get(e.id)
+        if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
+            recv = self.var_classes.get(e.value.id)
+            return self.field_dict_class.get((recv, e.attr)) if recv is not None else None
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv = self._infer_expr_class(e.value)                      # #443: `xs[i].table`, `a.b.table`
+            return self.field_dict_class.get((recv, e.attr)) if recv is not None else None
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
+            if e.func.id == "dict" and len(e.args) == 1 and "dict" not in self.shadow:
+                return self._infer_dict_class(e.args[0])
+            return self.func_return_dict_class.get(e.func.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "copy":
+            return self._infer_dict_class(e.func.value)
         return None
 
     def note_tuple(self, name: str, ann: ast.expr | None) -> None:
@@ -253,6 +288,9 @@ class _Checker:
             return self.tuple_classes.get(e.id)
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
             return self.func_return_tuple.get(e.func.id)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "popitem" and not e.args \
+                and (dcls := self._infer_dict_class(e.func.value)) is not None:
+            return (None, dcls)                     # #443: `k, v = d.popitem()` of a dict[K, C]
         if isinstance(e, ast.Tuple):
             got = tuple(self._infer_expr_class(x) for x in e.elts)
             return got if any(got) else None
@@ -272,11 +310,16 @@ class _Checker:
             got = self.tuple_classes[e.value.id]                     # #443 S2 step B: `t[k]` of a tuple
             return got[e.slice.value] if -len(got) <= e.slice.value < len(got) else None
         if isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
-            return self._infer_list_class(e.value)            # tier S2a: an element of a list[C]
+            # tier S2a: an element of a list[C]; #443: a value of a dict[K, C]
+            return self._infer_list_class(e.value) or self._infer_dict_class(e.value)
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "pop":
             lc = self._infer_list_class(e.func.value)
             if lc is not None:
                 return lc
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in ("get", "pop", "setdefault"):
+            dc = self._infer_dict_class(e.func.value)           # #443: a value of a dict[K, C] (`get(k)`: or None)
+            if dc is not None:
+                return dc
         if isinstance(e, ast.Name):
             return self.var_classes.get(e.id)
         if isinstance(e, ast.Call):
@@ -284,14 +327,28 @@ class _Checker:
                 if e.func.id in self.class_names:
                     return e.func.id
                 if e.func.id in ("min", "max") and len(e.args) == 1 and e.func.id not in self.shadow:
-                    return self._infer_list_class(e.args[0])            # tier S2c: min(xs, key=k) of a list[C]
+                    a0 = e.args[0]
+                    if isinstance(a0, (ast.GeneratorExp, ast.ListComp)) and len(a0.generators) == 1 \
+                            and isinstance(a0.elt, ast.Name) and isinstance(a0.generators[0].target, ast.Name) \
+                            and a0.elt.id == a0.generators[0].target.id:
+                        return self._infer_list_class(a0.generators[0].iter)    # #443: `min(x for x in xs if c, key=k)`
+                    return self._infer_list_class(a0)                   # tier S2c: min(xs, key=k) of a list[C]
                 return self.func_return_class.get(e.func.id)
             if isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name):
                 recv_cls = self.var_classes.get(e.func.value.id)
                 if recv_cls is not None:
                     return self.method_return_class.get((recv_cls, e.func.attr))
+            if isinstance(e.func, ast.Attribute) and isinstance(e.func.value, (ast.Subscript, ast.Attribute, ast.Call)) \
+                    and e.func.attr not in ("get", "pop", "setdefault"):
+                recv_cls = self._infer_expr_class(e.func.value)         # #443: `a.b.m()`, `xs[i].m()`
+                if recv_cls is not None and (recv_cls, e.func.attr) in self.method_return_class:
+                    return self.method_return_class[(recv_cls, e.func.attr)]
         if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
             recv_cls = self.var_classes.get(e.value.id)
+            if recv_cls is not None:
+                return self.field_class.get((recv_cls, e.attr))
+        if isinstance(e, ast.Attribute) and isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            recv_cls = self._infer_expr_class(e.value)          # #443: `a.b.c`, `xs[i].next`
             if recv_cls is not None:
                 return self.field_class.get((recv_cls, e.attr))
         if isinstance(e, ast.IfExp):
@@ -322,8 +379,8 @@ class _Checker:
             return                          # #443 S2 step C: tuple[T, ...] (typedpython/vartuples.py)
         elif allow_tuple and _is_tuple_annotation(ann, self.class_names):
             return
-        elif _is_dict_annotation(ann):
-            return                          # tier S2b: dict[K, V]
+        elif _is_dict_annotation(ann, self.class_names):
+            return                          # tier S2b: dict[K, V] (#443: V a compiled class)
         elif _is_set_annotation(ann):
             return                          # tier S2b: set[T]
         elif _is_dict_list_annotation(ann):
@@ -348,7 +405,11 @@ class _Checker:
         if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg:
             self.rep.error(fn, "aot/parameters", fn.name, "only plain positional parameters are supported")
         if a.defaults or any(d is not None for d in a.kw_defaults):
-            self.rep.error(fn, "aot/parameters", fn.name, "default parameter values are outside the first AOT step")
+            # (#443: constant defaults were written into the calls and removed by aotargs; what is left is not one)
+            self.rep.error(fn, "aot/parameters", fn.name,
+                           "a default parameter value is a constant in an AOT program (an int, a float, a str, a bool "
+                           "or None): CPython evaluates a default once and every call shares that one object (use "
+                           "None and make the value in the body); a user exception class takes no default")
         for idx, arg in enumerate(a.args):
             if is_method and idx == 0:
                 if arg.annotation is not None:
@@ -413,6 +474,9 @@ class _Checker:
                 lcls = self._infer_list_class(s.value)
                 if lcls is not None:
                     self.list_classes[s.targets[0].id] = lcls       # tier S2a
+                dcls = self._infer_dict_class(s.value)
+                if dcls is not None:
+                    self.dict_classes[s.targets[0].id] = dcls       # #443
                 cls = self._infer_expr_class(s.value)
                 if cls is not None:
                     self.var_classes[s.targets[0].id] = cls
@@ -432,6 +496,11 @@ class _Checker:
                 lcls = _list_class_name(s.annotation, self.class_names)
                 if lcls is not None:
                     self.list_classes[s.target.id] = lcls        # tier S2a
+                dcls = _dict_class_name(s.annotation, self.class_names)
+                if dcls is not None:
+                    self.dict_classes[s.target.id] = dcls        # #443
+                else:
+                    self.dict_classes.pop(s.target.id, None)
             if s.value is not None and not (isinstance(s.value, ast.List) and not s.value.elts
                                             and (_is_str_list_annotation(s.annotation)
                                                  or _is_tuple_list_annotation(s.annotation, self.class_names)
@@ -447,7 +516,9 @@ class _Checker:
                     self.expr(s.value)          # (`x: list[str] = []`: an empty list of str, tier S1b; of int, float and
                 #                             tuples, tier S2a)
         elif isinstance(s, ast.AugAssign):
-            if not (isinstance(s.target, ast.Name) or self.subscript_target(s.target)) \
+            if isinstance(s.target, ast.Attribute) and isinstance(s.op, _BIN_OPS) and self.attribute_target(s.target):
+                pass                            # #443: `obj.field op= v` (the front end checks the field's type)
+            elif not (isinstance(s.target, ast.Name) or self.subscript_target(s.target)) \
                     or not isinstance(s.op, _BIN_OPS):
                 self.rep.error(s, "aot/assign", "augmented assignment",
                                f"the augmented assignment `{ast.unparse(s)}` is outside the first AOT step")
@@ -493,6 +564,12 @@ class _Checker:
         elif isinstance(s, ast.FunctionDef):
             self.rep.error(s, "aot/statement", "nested def", "a function defined inside a function is a closure, "
                            "outside the first AOT step")
+        elif isinstance(s, ast.With):
+            self.rep.error(s, "aot/with", "with", "`with` takes an instance of a context manager class of the program (a "
+                           "class with `__enter__` and `__exit__`) whose class is known from the program text: `C(...)`, a "
+                           "name or field annotated `C`, or a call annotated `-> C` (tier S3e)")
+            for b in s.body:
+                self.stmt(b)
         else:
             kind = _STATEMENT_NAMES.get(type(s).__name__, type(s).__name__)
             self.rep.error(s, "aot/statement", kind, f"a `{kind}` statement is outside the first AOT step")
@@ -577,6 +654,13 @@ class _Checker:
 
     def attribute_target(self, t: ast.expr) -> bool:
         """`name.field`: a store into a compiled class field."""
+        if isinstance(t, ast.Attribute) and isinstance(t.value, (ast.Subscript, ast.Attribute, ast.Call)):
+            cls = self._infer_expr_class(t.value)       # #443: `xs[i].f = v`, `a.b.f = v`
+            if cls is not None and t.attr in self.class_fields.get(cls, ()) \
+                    and (cls, t.attr) not in _TUPLE_FIELDS:
+                self.expr(t.value)
+                return True
+            return False
         if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)):
             return False
         cls = self.var_classes.get(t.value.id)
@@ -605,6 +689,13 @@ class _Checker:
             lcls = self._infer_list_class(it)
             if lcls is not None and isinstance(s.target, ast.Name):
                 self.var_classes[s.target.id] = lcls        # tier S2a: the variable of a loop over a list[C]
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and it.func.attr in ("values", "items") \
+                    and not it.args and (dcls := self._infer_dict_class(it.func.value)) is not None:
+                # #443: the value variable of a loop over the values or the items of a dict[K, C]
+                vt = s.target if it.func.attr == "values" else (
+                    s.target.elts[1] if isinstance(s.target, ast.Tuple) and len(s.target.elts) == 2 else None)
+                if isinstance(vt, ast.Name):
+                    self.var_classes[vt.id] = dcls
             if isinstance(it, ast.Name) and it.id in self.list_tuple_classes:
                 if isinstance(s.target, ast.Tuple):         # #443 S2 step B: `for x, m in ps`
                     self.unpack_classes(s.target, self.list_tuple_classes[it.id])
@@ -785,6 +876,13 @@ class _Checker:
                 cls = self.var_classes.get(e.value.id)
                 if cls is not None and e.attr in self.class_fields.get(cls, ()):
                     return
+            elif isinstance(e.value, (ast.Subscript, ast.Attribute, ast.Call)):
+                # #443: a field of an instance that is not a name (`xs[i].f`, `d[k].f`, `a.b.f`, `make().f`)
+                cls = self._infer_expr_class(e.value)
+                if cls is not None and e.attr in self.class_fields.get(cls, ()) \
+                    and (cls, e.attr) not in _TUPLE_FIELDS:
+                    self.expr(e.value)
+                    return
             self.rep.error(e, "aot/attribute", e.attr, f"the attribute access `{ast.unparse(e)}` is outside the AOT mode "
                            "(`sys.argv`, `sys.maxsize`, `math` constants, and compiled class fields only)")
         elif isinstance(e, ast.IfExp):
@@ -888,6 +986,24 @@ class _Checker:
 
     def call(self, c: ast.Call) -> None:
         f = c.func
+        if getattr(c, "tp_args_refused", False):        # #443: aotargs reported this call; its arguments are checked
+            for a in c.args:
+                self.expr(a)
+            for k in c.keywords:
+                self.expr(k.value)
+            return
+        if isinstance(f, ast.Attribute) and aotargs.SIGS:
+            # #443: a method of a class of the program called with a default omitted or with keywords: positional now
+            rcls = self.var_classes.get(f.value.id) if isinstance(f.value, ast.Name) else self._infer_expr_class(f.value)
+            if rcls is not None and f"{rcls}.{f.attr}" in aotargs.SIGS:
+                why = aotargs.method_args(c, f"{rcls}.{f.attr}")
+                if why is not None:
+                    self.rep.error(c, "aot/keyword", f.attr, why)
+                    return
+        if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
+            for a in c.args:
+                self.expr(a)
+            return
         if isinstance(f, ast.Name) and f.id in (aotexc.SETARGS, aotexc.EXC_TAKE):     # tier S3d: written by aotexc.desugar
             for a in c.args[2:] if f.id == aotexc.SETARGS else ():
                 self.expr(a)
@@ -1052,6 +1168,11 @@ class _Checker:
                 for a in c.args[1:]:
                     self.expr(a)
                 return
+            elif n == "round" and n not in self.shadow:
+                # #443. Not in BUILTINS_USED: a program that defines its own `round` compiles as it did, and its
+                # calls never reach here. A keyword is the keyword finding; the front end checks the digits.
+                if not c.keywords and len(c.args) not in (1, 2):
+                    self.rep.error(c, "aot/call", n, "round() takes a number, and optionally a number of digits")
             elif hasattr(builtins, n) or n not in self.consts:
                 self.rep.error(f, "aot/builtin", n, f"the call of `{n}` is not provided in the first AOT step "
                                "(the program's functions, float, math functions and print)")
@@ -1089,6 +1210,10 @@ class _Checker:
               and f.value.id in self.var_classes
               and f.attr in self.class_methods.get(self.var_classes[f.value.id], ())):
             pass
+        elif (isinstance(f, ast.Attribute) and isinstance(f.value, (ast.Subscript, ast.Attribute, ast.Call))
+              and (rcls := self._infer_expr_class(f.value)) is not None
+              and f.attr in self.class_methods.get(rcls, ())):
+            self.expr(f.value)                  # #443: a method of an instance that is not a name (`xs[i].m()`)
         elif isinstance(f, ast.Attribute) and f.attr in ("encode", "decode") and not (
                 isinstance(f.value, ast.Name) and f.value.id in ("sys", "math", "time") and f.value.id not in self.shadow):
             if not isinstance(f.value, ast.Name):
@@ -1180,6 +1305,24 @@ DICT_METHODS = frozenset({"get", "setdefault", "pop", "popitem", "keys", "values
                           "issubset", "issuperset", "isdisjoint"})
 
 
+def _dict_class_name(ann: ast.expr | None, class_names) -> str | None:
+    """#443: C of a `dict[K, C]` annotation of a compiled class, else None."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("dict", "Dict")
+            and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2
+            and _is_dict_annotation(ann, class_names)):
+        return None
+    v = ann.slice.elts[1]
+    name = v.value if isinstance(v, ast.Constant) else v.id if isinstance(v, ast.Name) else None
+    return name if isinstance(name, str) and name in class_names else None
+
+
 def _list_class_name(ann: ast.expr | None, class_names) -> str | None:
     """Tier S2a: C of a `list[C]` annotation of a compiled class, else None."""
     if ann is None or not _is_class_list_annotation(ann, class_names):
@@ -1216,8 +1359,9 @@ def _is_optional_str_annotation(ann: ast.expr) -> bool:
     return text in ("str|None", "None|str", "Optional[str]", "typing.Optional[str]")
 
 
-def _is_dict_annotation(ann: ast.expr) -> bool:
-    """`dict[K, V]` with K int, str or bool and V int, float, bool, str or `str | None` (tier S2b)."""
+def _is_dict_annotation(ann: ast.expr, class_names=frozenset()) -> bool:
+    """`dict[K, V]` with K int, str or bool and V int, float, bool, str or `str | None` (tier S2b), or a compiled
+    class of `class_names` (#443: instances as values, at the top only)."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
             ann = ast.parse(ann.value, mode="eval").body
@@ -1235,6 +1379,9 @@ def _is_dict_annotation(ann: ast.expr) -> bool:
     return (isinstance(k, ast.Name) and k.id in ("int", "str", "bool", "bytes")
             and ((isinstance(v, ast.Name) and v.id in ("int", "float", "bool", "str", "bytes"))
                  or _is_optional_str_annotation(v)
+                 or (isinstance(v, ast.Name) and v.id in class_names and not v.id.startswith("_tp"))
+                 or (isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value in class_names
+                     and not v.value.startswith("_tp"))
                  or _is_dict_annotation(v)))         # (a dict as a value: tier S2b)
 
 
@@ -1383,11 +1530,16 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
+        rep.error(line, rule, name, message)
+    for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
+        rep.error(line, rule, name, message)
     th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
     for line, rule, name, message in th.findings:
         rep.error(line, rule, name, message)
     for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
         rep.error(line, rule, name, message)
+    aotwith.finish(tree)                                       # tier S3e: the class tests of `__exit__`
     program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
                       uses_threading=th.used)
 
@@ -1531,6 +1683,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
     class_names = {c.name for c in program.classes}
     class_arity: dict[str, int] = {}
     class_fields: dict[str, set[str]] = {}
+    _TUPLE_FIELDS.clear()
     class_methods: dict[str, set[str]] = {}
     method_return_class: dict[tuple[str, str], str] = {}
     field_class: dict[tuple[str, str], str] = {}
@@ -1569,8 +1722,13 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
             class_arity[c.name] = sum(1 for st in c.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name))
         class_fields[c.name] = fields
         class_methods[c.name] = methods
+        for st in ast.walk(c):                      # #443: tuple fields are split by name (tuples.py), not chained
+            if isinstance(st, ast.AnnAssign) and "tuple" in ast.unparse(st.annotation):
+                t = st.target
+                _TUPLE_FIELDS.add((c.name, t.id if isinstance(t, ast.Name) else getattr(t, "attr", "")))
     func_return_class: dict[str, str] = {}
     func_return_list_class: dict[str, str] = {}
+    func_return_dict_class: dict[str, str] = {}
     for f in program.functions:
         rcls = _extract_class_name(f.returns, class_names)
         if rcls is not None:
@@ -1578,6 +1736,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         lcls = _list_class_name(f.returns, class_names)
         if lcls is not None:
             func_return_list_class[f.name] = lcls          # tier S2a: a function returning list[C]
+        dcls = _dict_class_name(f.returns, class_names)
+        if dcls is not None:
+            func_return_dict_class[f.name] = dcls          # #443: a function returning dict[K, C]
     func_return_tuple = {f.name: t for f in program.functions
                          if (t := _tuple_classes(f.returns, class_names)) is not None}
     arity = {f.name: len(f.args.args) for f in program.functions}
@@ -1588,6 +1749,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                        method_return_class=method_return_class,
                        field_class=field_class)
     checker.func_return_list_class = func_return_list_class      # tier S2a
+    checker.func_return_dict_class = func_return_dict_class      # #443
     checker.func_return_tuple = func_return_tuple                # #443 S2 step B
     for c in program.classes:
         for st in c.body:
@@ -1595,10 +1757,14 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                 lc = _list_class_name(st.annotation, class_names)
                 if lc is not None:
                     checker.field_list_class[(c.name, st.target.id)] = lc
+                dc = _dict_class_name(st.annotation, class_names)
+                if dc is not None:
+                    checker.field_dict_class[(c.name, st.target.id)] = dc      # #443
                 if _is_dict_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))
                 elif ast.unparse(st.annotation).replace(" ", "") in ("list[str]", "list[list[int]]", "list[list[float]]",
-                                                                      "list[list[str]]"):
+                                                                      "list[list[str]]", "list[int]", "list[float]",
+                                                                      "list[bool]"):
                     checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1c: `self.names = []` (the front end types it)
                 elif _is_str_list_annotation(st.annotation):
                     checker.field_dict_lists.add((c.name, st.target.id))     # #443 T1d: list[bytes], list[str | None]

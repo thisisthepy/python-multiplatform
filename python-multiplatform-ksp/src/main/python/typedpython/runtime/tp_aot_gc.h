@@ -357,6 +357,69 @@ static TPA_UNUSED int tpa_obj_list_alloc_gc(int64_t n, tpa_obj_fn ret, tpa_obj_f
     return 0;
 }
 
+#if defined(TP_AOT_DICT_H)
+/* #443: a dict whose values are instances of a cyclic-capable class is a tracked object, as a list of them is: the
+ * collector's header, then the `tpa_dict_obj` (whose first field is the dict's count: the common prefix
+ * `tpa_gc_object`). `traverse` visits the live values; `clear` is the dict's clear (the table detached, then the
+ * references released in entry order), after which step 4 frees the block. */
+typedef struct tpa_gc_dict {
+    tpa_gc_head gc;
+    tpa_dict_obj o;
+} tpa_gc_dict;
+
+#define TPA_GC_DICT_OF(dp) ((tpa_gc_dict *)(void *)((char *)(dp) - offsetof(tpa_gc_dict, o)))
+
+static void tpa_gc_dict__traverse(tpa_gc_head *h, tpa_gc_visit visit, void *arg)
+{
+    tpa_dict *d = &((tpa_gc_dict *)(void *)h)->o.d;
+    int64_t i;
+    for (i = 0; i < d->nentries; i++) {
+        if (d->e[i].live && d->e[i].value != 0) {
+            visit((tpa_gc_head *)(uintptr_t)d->e[i].value, arg);
+        }
+    }
+}
+
+static void tpa_gc_dict__clear(tpa_gc_head *h)
+{
+    tpa_dict_clear(&((tpa_gc_dict *)(void *)h)->o.d);
+}
+
+static const tpa_gc_type tpa_gc_dict__type = {tpa_gc_dict__traverse, tpa_gc_dict__clear};
+
+static void tpa_gc_dict__free(tpa_dict *d)
+{
+    tpa_gc_dict *b = TPA_GC_DICT_OF(d);
+    tpa_gc_untrack(&b->gc);
+    free(b);
+}
+
+static int tpa_gc_dict__like(const tpa_dict_obj *o, tpa_dict **out);
+
+static TPA_UNUSED int tpa_dict_new_obj_gc(int kk, int64_t presize, tpa_obj_fn ret, tpa_obj_fn rel, tpa_dict **out)
+{
+    tpa_gc_dict *b = (tpa_gc_dict *)calloc(1, sizeof(tpa_gc_dict));
+    if (b == NULL) {
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    tpa_dict_obj__init(&b->o, kk, ret, rel);
+    if (tpa_dict__presize(&b->o.d, presize)) {
+        free(b);
+        return -1;
+    }
+    b->o.like = tpa_gc_dict__like;
+    b->o.free_self = tpa_gc_dict__free;
+    tpa_gc_track(&b->gc, &tpa_gc_dict__type);
+    *out = &b->o.d;
+    return 0;
+}
+
+static int tpa_gc_dict__like(const tpa_dict_obj *o, tpa_dict **out)
+{
+    return tpa_dict_new_obj_gc(TPA__DKK(&o->d), 0, o->ret, o->rel, out);
+}
+#endif
+
 /* The safepoint: called by the generated `tpa_cls_<C>_new` of a cyclic-capable class before it allocates. */
 static inline void tpa_gc_safepoint(void)
 {

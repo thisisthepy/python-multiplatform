@@ -58,6 +58,7 @@ from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
 from typedpython.aot import delplan
+from typedpython.aot import narrow as narrow_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -65,17 +66,18 @@ from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
 from typedpython.aotthreads import QUEUE_EXC_NAMES
+from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
 
 CTYPE = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "int"}
 # tier T1d: the methods of a queue class the emitter writes (aotthreads.py `_Q_NATIVES`)
 _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wait_s", "_tp_notify", "_tp_notify_all", "_tp_now",
-                   "_tp_sq_timeout"})
+                   "_tp_sq_timeout", "_tp_notify_n"})
 # a native list type -> (the runtime's name for it, its element's C type, its element type)
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event", "queue")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+_NAT = ("lock", "thread", "event", "queue", "cond")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
 #                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
@@ -254,12 +256,21 @@ class _Gen:
     def __init__(self, module: ir.Module, program: Program, strict: bool = False,
                  alloc_plan: AllocPlan | None = None) -> None:
         self.list_elem_classes: set[str] = set()      # tier S2a: element classes of the lists of instances made
-        self.module = module
         self.program = program
         self.strict = strict
-        self.reps = rep_mod.infer(module, strict=strict)
+        # Narrow versions (aot/narrow.py): an executable without threads, not in strict mode (nothing is TAGGED there),
+        # and not where the caller planned the allocations of the module as it was
+        self.versions: dict[str, str] = {}
+        if program.main is not None and not strict and alloc_plan is None and not getattr(program, "threads", None):
+            module, self.reps, self.versions = narrow_mod.expand(module)
+        else:
+            self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
+        self.module = module
         self.fns = {f.name: f for f in module.functions}
-        self.bodies = program.bodies()
+        self.bodies = dict(program.bodies())
+        for name, version in self.versions.items():
+            if name in self.bodies:
+                self.bodies[version] = self.bodies[name]
         self.findings: list[Finding] = []
         self.chunks: list[str] = []
         self.argv_int = False           # some function reads `int(sys.argv[i])`: the entry point must keep the arguments whole
@@ -288,8 +299,12 @@ class _Gen:
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
         self.del_set: frozenset[str] = self.cls_analysis.del_set        # PR-D1a: empty for most programs, C unchanged then
+        self.user_exc = any(c.is_exc for c in module.classes)             # tier S3d: the program has user exception classes
         if self.del_set:
             self.unwind_exit = True     # PR-D1b: `sys.exit` is a SystemExit that unwinds, so the frames it keeps are released
+            self.uses_str = True        # the entry's `tpa_exit_pending` is in tp_aot_str.h (a program with no str value too)
+        # tier S3e: an `__exit__` may read the SystemExit, so its record keeps CPython's `str` of the code, not the status
+        self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
 
     def del_class(self, cls: str | None) -> bool:
@@ -322,16 +337,24 @@ class _Gen:
         n = f.name
         sig = self.signature(f)
         lock = "tpa_lock *l = (tpa_lock *)v_self->nat;"
+        rec = n.startswith("_tp_RLock.")                 # tier T1e: an RLock is the Lock's block made recursive
+        if rec:
+            n = "_tp_Lock." + n.split(".", 1)[1]
+        cond = "((tpa_cond *)v_self->nat)"
+        if n.startswith("_tp_Condition."):               # tier T1e: a Condition's lock methods are its lock's
+            m = n.split(".", 1)[1]
+            if m in ("acquire", "try_acquire", "release", "locked", "_tp_acquire_t"):
+                n = "_tp_Lock." + m
+                lock = f"tpa_lock *l = {cond}->lk;"
         if n == "_tp_Lock.__init__":
-            body = ["v_self->nat = tpa_lock_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
-                    "return 0;"]
+            body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
         elif n == "_tp_Lock.acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 1);", "return 0;"]
         elif n == "_tp_Lock.try_acquire":
             body = [lock, "*out = tpa_lock_acquire(l, 0);", "return 0;"]
         elif n == "_tp_Lock.release":
-            body = [lock, 'if (tpa_lock_release(l) != 0) { return tpa_raise(TPA_RuntimeError, "release unlocked lock"); }',
-                    "return 0;"]
+            body = [lock, "return tpa_lock_release_raise(l);"]
         elif n == "_tp_Lock.locked":
             body = [lock, "*out = tpa_lock_locked(l);", "return 0;"]
         elif n == "_tp_Lock._tp_acquire_t":          # tier T1d: acquire(blocking, timeout), CPython's checks in the runtime
@@ -345,6 +368,25 @@ class _Gen:
                     'if (r == -1) { return tpa_raise(TPA_RuntimeError, "cannot join thread before it is started"); }',
                     'if (r == -2) { return tpa_raise(TPA_RuntimeError, "cannot join current thread"); }',
                     "if (r != 0) { return tpa_timeout_raise(-2 - r); }", "return 0;"]
+        elif n == "_tp_Condition._tp_bind_new":        # tier T1e: Condition() makes its own RLock
+            body = ["v_self->nat = tpa_cond_new(NULL);", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
+                    "return 0;"]
+        elif n in ("_tp_Condition._tp_bind_lock", "_tp_Condition._tp_bind_rlock"):
+            body = ["v_self->nat = tpa_cond_new((tpa_lock *)v_lk->nat);",
+                    'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
+        elif n == "_tp_Condition.wait":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 0, 0.0, &got) != 0) {{ return -1; }}", "*out = got;", "return 0;"]
+        elif n == "_tp_Condition._tp_wait_t":
+            body = ["int got = 0;", f"if (tpa_cond_wait({cond}, 1, v_timeout, &got) != 0) {{ return -1; }}", "*out = got;",
+                    "return 0;"]
+        elif n == "_tp_Condition.notify":
+            body = [f"return tpa_cond_notify({cond}, 1);"]
+        elif n == "_tp_Condition._tp_notify_n":
+            body = [f"return tpa_cond_notify({cond}, v_n);"]
+        elif n == "_tp_Condition.notify_all":
+            body = [f"return tpa_cond_notify({cond}, INT64_MAX);"]
+        elif n == "_tp_Condition._tp_now":
+            body = ["*out = tpa_mono_s();", "return 0;"]
         elif n == "_tp_Event.__init__":                # tier T1c: threading.Event (tp_aot_thread.h)
             body = ["v_self->nat = tpa_event_new();", 'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     "return 0;"]
@@ -376,6 +418,7 @@ class _Gen:
                 "_tp_wait_s": [f"return tpa_qmon_wait_s({q}, v_c, v_s, v_check ? 1 : 0);"],
                 "_tp_notify": [f"tpa_qmon_notify({q}, v_c);", "return 0;"],
                 "_tp_notify_all": [f"tpa_qmon_notify_all({q}, v_c);", "return 0;"],
+                "_tp_notify_n": [f"tpa_qmon_notify_n({q}, v_c, v_n);", "return 0;"],      # tier T1e
                 "_tp_now": ["*out = tpa_mono_s();", "return 0;"],
                 "_tp_sq_timeout": ["int nz = 0;", "if (tpa_sq_timeout(v_timeout, &nz) != 0) { return -1; }", "*out = nz;",
                                    "return 0;"],
@@ -711,7 +754,15 @@ class _Gen:
             mc = mangle(decl.name)
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) TPA_UNUSED;")
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if (p != NULL) {{ TPA_RC_INC(p); }} }}")
-            out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+            if decl.is_exc or decl.native in _NAT or decl.name in self.del_set:
+                out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+            else:
+                # The count is taken down in line, and only an object whose count reached zero pays a call (`_dead`):
+                # most releases of a program leave the object alive (a field store, a name going out of use).
+                out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
+                out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
+                out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) "
+                           f"{{ if (p != NULL && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
@@ -729,6 +780,8 @@ class _Gen:
                     out.append("    tpa_event_free(p->nat);")
                 elif decl.native == "queue":
                     out.append("    tpa_qmon_free(p->nat);")
+                elif decl.native == "cond":
+                    out.append("    tpa_cond_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
                 for fd in decl.field_decls:
@@ -762,11 +815,10 @@ class _Gen:
             trash = any(fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None for fd in decl.field_decls)
             if trash:
                 out.append(f"static void tpa_cls_{mc}_drop(void *v);")
-            out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p)")
+            out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
             out.append("{")
             if tf is not None:
-                out.append("    while (p != NULL) {")
-                out.append("        if (!TPA_RC_DEC_IS_ZERO(p)) return;")
+                out.append("    for (;;) {")
                 if self.gc_class(decl.name):
                     out.append("        tpa_gc_untrack(&p->gc);")
                 if trash:
@@ -780,10 +832,9 @@ class _Gen:
                 if trash:
                     out.append("        tpa_trash_leave();")
                 out.append("        p = next;")
+                out.append("        if (p == NULL || !TPA_RC_DEC_IS_ZERO(p)) return;")
                 out.append("    }")
             else:
-                out.append("    if (p == NULL) return;")
-                out.append("    if (!TPA_RC_DEC_IS_ZERO(p)) return;")
                 if self.gc_class(decl.name):
                     out.append("    tpa_gc_untrack(&p->gc);")
                 if trash:
@@ -827,10 +878,13 @@ class _Gen:
         out.append("{")
         out.append(f"    tpa_cls_{mc} *p = (tpa_cls_{mc} *)h;")
         edges = [fd for fd in decl.field_decls
-                 if fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None and self.gc_class(fd.cls)]
+                 if (fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None and self.gc_class(fd.cls))
+                 or (fd.type is Type.DICT and (vc := ir.dict_vcls(fd.kinds)) is not None and self.gc_class(vc))]
         for fd in edges:
             mf = mangle(fd.name)
-            if fd.type is Type.OBJ_LIST:        # tier S2a: a list of a cyclic-capable class is tracked (tp_aot_gc.h)
+            if fd.type is Type.DICT:            # #443: a dict of a cyclic-capable class is tracked (tp_aot_gc.h)
+                out.append(f"    if (p->f_{mf} != NULL) visit(&TPA_GC_DICT_OF(p->f_{mf})->gc, arg);")
+            elif fd.type is Type.OBJ_LIST:        # tier S2a: a list of a cyclic-capable class is tracked (tp_aot_gc.h)
                 out.append(f"    if (p->f_{mf} != NULL) visit(&TPA_GC_LIST_OF(p->f_{mf})->gc, arg);")
             else:
                 out.append(f"    if (p->f_{mf} != NULL) visit(&p->f_{mf}->gc, arg);")
@@ -1206,6 +1260,7 @@ class _Fin:
     needs: set[str] = dataclasses.field(default_factory=set)
     kp: str = ""            # PR-D1b: the pending exception's keep record while the `finally` block runs, and the handled pointer saved
     saved: str = ""
+    obj: str = ""           # tier S3d: the pending exception's object (a user exception class instance) while the block runs
 
     @property
     def catch(self) -> str:
@@ -1263,8 +1318,11 @@ class _Fn:
         self.tagged_slots: list[str] = []        # TAGGED temporaries: released at the cleanup point
         self.str_slots: list[str] = []           # `char *` temporaries (a formatted TAGGED int): freed there too
         self.obj_slots: list[tuple[str, str]] = []   # (cls, slot_name) class temporaries: released at cleanup
+        self.stmt_oslots: list[tuple[str, str]] = []  # the class temporaries the statement being emitted wrote (no finalizer)
+        self.stmt_omark = 0                           # where the innermost statement's part of `stmt_oslots` starts
         self.list_slots: list[tuple[str, str]] = []  # (kind, slot_name) retained mutable list field reads
         self.pystr_slots: list[str] = []         # tier S1: `tpa_str *` temporaries, each owns its value; released at cleanup
+        self.excobj_slots: list[str] = []        # tier S3d: exception objects a `finally` holds; released at cleanup
         self.objlist_slots: list[str] = []       # tier S2a: `tpa_obj_list *` temporaries, released at cleanup
         self.strlist_slots: list[str] = []       # tier S1b: `tpa_str_list *` temporaries, the same
         self.dict_slots: list[str] = []          # tier S2b: `tpa_dict *` temporaries, the same
@@ -1619,6 +1677,8 @@ class _Fn:
         self.obj_slots.append((cls, t))
         if cls in self.g.del_set:
             self.dslots.append((cls, t))
+        else:
+            self.stmt_oslots.append((cls, t))
         return t
 
     def dlslot(self, cls: str) -> str:
@@ -1688,6 +1748,8 @@ class _Fn:
             return callee.return_cls if callee is not None else None
         if isinstance(e, ir.ObjListIndex):
             return e.cls
+        if isinstance(e, (ir.DictGet, ir.DictPop, ir.DictSetDefault)):
+            return e.cls                            # #443: a value of a dict of instances
         if isinstance(e, ir.ListPop):
             return self.dlist_name(e.array) and self.f.list_classes.get(e.array) or next(
                 (p.cls for p in self.f.params if isinstance(p, ir.Param) and p.name == e.array), None)
@@ -2054,6 +2116,11 @@ class _Fn:
         if isinstance(vt, tuple):
             found = self.dict_of(e, "a dict value")
             return self.word(f"(tpa_dw)(uintptr_t)({found[0] if found is not None else 'NULL'})")
+        if isinstance(vt, ir.Inst):                 # #443: an instance, borrowed (its slot or its name holds it)
+            if e.type is not Type.OBJ or self.expr_class(e) != vt.cls:
+                self.bad("aot/type", "dict", f"a value of a dict of `{vt.cls}` is not known to be a `{vt.cls}` instance")
+                return "0"
+            return self.word(f"(tpa_dw)(uintptr_t)({self.ev(e)})")
         if vt is Type.I64:
             return self.word(f"(tpa_dw)({self.tagged(e)})")
         if vt is Type.F64:
@@ -2064,17 +2131,24 @@ class _Fn:
             return self.word(f"(tpa_dw)(uintptr_t)({self.str_value(e, 'a dict value')})")
         return self.word(f"(tpa_dw)(uintptr_t)({self.opt_str_value(e, 'a dict value')})")
 
-    def dict_out_g(self, e: ir.Expr, d: str, t: Type, call: str, fallible: bool = True) -> str:
+    def dict_out_g(self, e: ir.Expr, d: str, t: Type, call: str, fallible: bool = True, cls: str | None = None) -> str:
         """`dict_out` under the lock of the dict `e` (C `d`) when another thread may reach it (tier T1c)."""
         lk = self.lk_dict(e, d)
         if lk is None:
-            return self.dict_out(t, call, fallible)
+            return self.dict_out(t, call, fallible, cls)
         with self.guard(lk):
-            return self.dict_out(t, call, fallible)
+            return self.dict_out(t, call, fallible, cls)
 
-    def dict_out(self, t: Type, call: str, fallible: bool = True) -> str:
-        """The value a dict call writes as a new reference to the word `@`, held by a slot of type `t`."""
-        if t is Type.I64:
+    def dict_out(self, t: Type, call: str, fallible: bool = True, cls: str | None = None) -> str:
+        """The value a dict call writes as a new reference to the word `@`, held by a slot of type `t` (`cls`, #443:
+        the class of an instance, type OBJ)."""
+        if t is Type.OBJ:
+            if cls is None:
+                return self.bad("aot/type", "dict", "the class of a value of a dict of instances is not known")
+            slot = self.oslot(cls)
+            self.emit(f"tpa_cls_{mangle(cls)}_release({slot}); {slot} = NULL;")
+            conv = f"({self.g.cls_ptr(cls).strip()})(uintptr_t)w_"
+        elif t is Type.I64:
             slot = self.tslot()
             self.emit(f"tpa_int_clear(&{slot});")
             conv = "(tpa_int)w_"
@@ -2104,12 +2178,21 @@ class _Fn:
         (BUILD_MAP n), a longer one starts empty (BUILD_MAP 0, MAP_ADD); every chunk after the first is merged into the
         first (DICT_UPDATE). So a later loop that changes the dict sees CPython's layout."""
         kk = "TPA_DK_TUP" if isinstance(kinds[0], tuple) else DICT_KK[kinds[0]]
-        vk = DICT_VK[ir.dict_vtype(kinds[1])]
+        vcls = ir.dict_vcls(kinds)
+        if vcls is not None and vcls in self.g.del_set:
+            self.bad("aot/del-container-op", "dict", f"a dict of `{vcls}`, a class with a finalizer (or one that holds "
+                     "one): only a list of instances releases in a measured order (D1c)")
+            return
+        vk = None if vcls is not None else DICT_VK[ir.dict_vtype(kinds[1])]
         chunks = [words[i:i + 17] for i in range(0, len(words), 17)] or [[]]
         for ci, chunk in enumerate(chunks):
             into = target if ci == 0 else self.dslot()
             presize = len(chunk) if len(chunk) <= 15 else 0
-            self.emit(f"if (tpa_dict_new({kk}, {vk}, {presize}, &{into})) {self.fail()}")
+            if vcls is not None:                    # #443: a dict of instances; tracked when the class is cyclic-capable
+                new = "tpa_dict_new_obj_gc" if self.g.gc_class(vcls) else "tpa_dict_new_obj"
+                self.emit(f"if ({new}({kk}, {presize}, {self.obj_fns(vcls)}, &{into})) {self.fail()}")
+            else:
+                self.emit(f"if (tpa_dict_new({kk}, {vk}, {presize}, &{into})) {self.fail()}")
             for kw, kb, vw in chunk:
                 self.emit(f"if (tpa_dict_setitem({into}, {kw}, {kb}, {vw})) {self.fail()}")
             if ci:
@@ -2260,9 +2343,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if not e.get:
-            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_getitem({d}, {kw}, {kb}, @)", cls=e.cls)
         dflt = "0" if e.default is None else self.value_word(e.default, vt)      # (no default: None, a NULL str)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False)
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_get({d}, {kw}, {dflt}, @)", fallible=False, cls=e.cls)
 
     def ev_DictContains(self, e: ir.DictContains) -> str:
         kinds = self.dict_kinds(e.dict)
@@ -2294,9 +2377,9 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         if e.default is None:
-            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)")
+            return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 0, 0, @)", cls=e.cls)
         dv = self.value_word(e.default, vt)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {dv}, @)")
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_pop({d}, {kw}, {kb}, 1, {dv}, @)", cls=e.cls)
 
     def ev_DictSetDefault(self, e: ir.DictSetDefault) -> str:
         found = self.dict_of(e.dict, "the dict of setdefault()")
@@ -2305,7 +2388,7 @@ class _Fn:
         d, (kt, vt) = found
         kw, kb = self.key_word(e.key, kt)
         dv = self.value_word(e.default, vt)
-        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {dv}, @)")
+        return self.dict_out_g(e.dict, d, e.type, f"tpa_dict_setdefault({d}, {kw}, {kb}, {dv}, @)", cls=e.cls)
 
     def ev_DictCopy(self, e: ir.DictCopy) -> str:
         found = self.dict_of(e.value, "the dict copied")
@@ -2432,6 +2515,12 @@ class _Fn:
             self.emit(f"{v} = tpa_dict_to_f64({w});")
         elif t is Type.DICT:
             self.emit(f"tpa_dict_release({v}); {v} = (tpa_dict *)(uintptr_t){w};")
+        elif t is Type.OBJ:                          # #443: a value of a dict of instances, a new reference
+            cls = self.f.local_classes.get(var, (None, False))[0]
+            if cls is None:
+                self.bad("aot/type", var, f"the class of `{var}`, bound to a value of a dict of instances, is not known")
+                return False
+            self.emit(f"tpa_cls_{mangle(cls)}_release({v}); {v} = ({self.g.cls_ptr(cls).strip()})(uintptr_t){w};")
         else:
             self.emit(f"{v} = (int){w};")
         return True
@@ -3487,7 +3576,7 @@ class _Fn:
             if self.rep(e) == TAGGED:
                 return self.fallible_int(f"tpa_int_neg({self.tagged(e.operand)}, @)")
             v = self.ev(e.operand)
-            if e.proven:
+            if e.proven or self.g.reps.promoted(e):
                 return f"tpa_pneg_i64({v})"
             return self.unproven(e, "aot/int-unproven", "-", ast.USub, "")
         if e.op is ir.UnaryOpKind.INVERT and t is Type.I64:
@@ -3591,7 +3680,7 @@ class _Fn:
             return self.bad("aot/operator", sym, f"the int operator `{sym}` is outside the first AOT step")
         if k in (ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL):
             a, b = self.ev(e.left), self.ev(e.right)
-            if not e.proven:
+            if not e.proven and not self.g.reps.promoted(e):
                 return self.unproven(e, "aot/int-unproven", sym, _AST_OP[k], "")
             name = {"+": "add", "-": "sub", "*": "mul"}[sym]
             return f"tpa_p{name}_i64({a}, {b})"
@@ -3607,6 +3696,8 @@ class _Fn:
             return self.fallible("int64_t", f"tpa_plshift_i64({a}, {b}, @)")
         if k is ir.BinOpKind.MOD:
             # the result lies between 0 and the divisor, so it always fits in 64 bits (not marked `proven`)
+            if self.rep(e.left) == TAGGED:                  # any int modulo an int64: an int64 (aot/rep.py)
+                return self.fallible("int64_t", f"tpa_int_mod_i64({self.tagged(e.left)}, {self.ev(e.right)}, @)")
             return self.fallible("int64_t", f"tpa_mod_i64({self.ev(e.left)}, {self.ev(e.right)}, @)")
         if k is ir.BinOpKind.FLOORDIV:
             r = e.right
@@ -3626,7 +3717,9 @@ class _Fn:
             return f"tpa_math_{e.func.value}({args[0]})"
         if e.func is ir.MathFunc.NAN_PAIR:
             return f"tpa_nan_pair({args[0]}, {args[1]})"     # #443 T1d: two ordered tuples (tuples.py)
-        if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC):
+        if e.func is ir.MathFunc.ROUND_N:
+            self.g.uses_str = True          # (#443: round(x, n) reads its decimal back with tp_aot_str.h's strtod)
+        if e.func in (ir.MathFunc.FLOOR, ir.MathFunc.CEIL, ir.MathFunc.TRUNC, ir.MathFunc.ROUND):
             return self.fallible_int(f"tpa_math_{e.func.value}({args[0]}, @)")
         return self.fallible("double", f"tpa_math_{e.func.value}({', '.join(args)}, @)")
 
@@ -3811,7 +3904,10 @@ class _Fn:
             self.emit(f"tpa_int_list_init({t}, {i}, {v});" if kind == "int" else f"{t}->d[{i}] = {v};")
         return t
 
-    def call_args(self, callee: ir.Function, e: ir.Call) -> list[str] | None:
+    def call_args(self, callee: ir.Function, e: ir.Call, narrow: bool = False) -> list[str] | None:
+        """The C arguments of the call `e` of `callee`. `narrow`: `callee` is a narrow version entered without a test
+        (the re-proof proves every int argument inside the narrow bound), so a TAGGED argument is a small int and is
+        passed as its value."""
         if len(callee.params) != len(e.args):
             self.bad("aot/type", e.function, f"the arguments of `{e.function}` do not match its parameters")
             return None
@@ -3844,6 +3940,8 @@ class _Fn:
                 self.bad("aot/type", e.function, f"the arguments of `{e.function}` do not match its parameter types")
             elif self.g.tagged_param(callee, p):
                 out.append(self.tagged(a))                 # a RAW value is converted; the callee borrows the argument
+            elif narrow and a.type is Type.I64 and self.rep(a) == TAGGED:
+                out.append(f"tpa_int_small_value({self.ev(a)})")
             else:
                 out.append(self.ev(a))
                 if a.type is Type.I64 and self.rep(a) == TAGGED:
@@ -3858,6 +3956,9 @@ class _Fn:
         callee = self.g.fns.get(e.function)
         if callee is None or e.redo:
             return self.bad("aot/call", e.function, f"the call of `{e.function}` has no AOT form")
+        version = self.narrow_version(callee)
+        if version is not None:
+            return self.narrow_call(callee, version, e)
         args = self.call_args(callee, e)
         if args is None:
             return "0"
@@ -3907,6 +4008,76 @@ class _Fn:
             return t
         return self.bad("aot/call", e.function, f"`{e.function}` returns a tuple, which only `a, b = {e.function}(...)` "
                         "can use")
+
+    def narrow_version(self, callee: ir.Function) -> ir.Function | None:
+        """The narrow version of `callee` (aot/narrow.py) a call can enter: its list parameters are of the kinds the
+        callee's are, and it owns the parameters the callee owns."""
+        version = self.g.fns.get(self.g.versions.get(callee.name, ""))
+        if version is None or len(version.params) != len(callee.params):
+            return None
+        for p, q in zip(callee.params, version.params):
+            if isinstance(p, ir.ArrayParam) and self.g.array_kind(callee.name, p.name, p.type) \
+                    != self.g.array_kind(version.name, q.name, q.type):
+                return None
+            if self.g.del_owned_param(callee, p) != self.g.del_owned_param(version, q):
+                return None
+        return version
+
+    def narrow_call(self, callee: ir.Function, version: ir.Function, e: ir.Call) -> str:
+        """A call of a function that has a narrow version. Proved inside the bound: the narrow version's call. Else
+        the int arguments are tested: all inside, the narrow version with their values; otherwise the function as it
+        was. The result has the representation the caller expects, the function's own."""
+        wide_tagged = callee.returns is Type.I64 and self.g.reps.returns(callee.name) == TAGGED
+        narrow_tagged = version.returns is Type.I64 and self.g.reps.returns(version.name) == TAGGED
+        t = "0"
+        outs: list[tuple[bool, str]] = []
+        if callee.returns is not Type.NONE:
+            if wide_tagged:
+                t = self.tslot()
+                self.emit(f"tpa_int_clear(&{t});")
+            else:
+                t = self.tmp(CTYPE[callee.returns])
+            outs = [(wide_tagged, t)]
+        self.narrow_enter(callee, version, e, outs, [narrow_tagged])
+        return t
+
+    def narrow_enter(self, callee: ir.Function, version: ir.Function, e: ir.Call, outs: list[tuple[bool, str]],
+                     thin_tagged: list[bool]) -> bool:
+        """The call itself. `outs`: where the function writes each result and whether that result is TAGGED (the slots
+        are emptied by the caller); `thin_tagged`: whether the narrow version's result is. A result the narrow version
+        returns as an int64 where the function returns a TAGGED one is converted."""
+        proved = self.g.reps.proofs.get(id(e), False)
+        args = self.call_args(version if proved else callee, e, narrow=proved)
+        if args is None:
+            return False
+        ints = [i for i, p in enumerate(callee.params) if isinstance(p, ir.Param) and p.type is Type.I64]
+        if proved:
+            tests, values = [], args
+        else:
+            values = list(args)
+            tests = []
+            for i in ints:
+                if self.g.tagged_param(callee, callee.params[i]):
+                    tests.append(f"tpa_int_is_narrow({args[i]})")
+                    values[i] = f"tpa_int_small_value({args[i]})"
+                else:
+                    tests.append(f"tpa_i64_is_narrow({args[i]})")
+        wide, thin = f"tpf_{mangle(callee.name)}", f"tpf_{mangle(version.name)}"
+        out = ["&" + t for _, t in outs]
+        thin_out = list(out)
+        after = ""
+        for i, ((is_tagged, t), thin_is) in enumerate(zip(outs, thin_tagged)):
+            if is_tagged and not thin_is:
+                v = self.tmp("int64_t")
+                thin_out[i] = "&" + v
+                after += f" if (tpa_int_from_i64({v}, &{t})) {self.fail()}"
+        enter = f"if ({thin}({', '.join(values + thin_out)})) {self.fail()}{after}"
+        if proved:
+            self.emit(enter)
+        else:
+            self.emit(f"if ({' && '.join(tests)}) {{ {enter} }} "
+                      f"else {{ if ({wide}({', '.join(args + out)})) {self.fail()} }}")
+        return True
 
     def ev_ArgvInt(self, e: ir.ArgvInt) -> str:
         """`int(sys.argv[i])`: the value is any int CPython parses, so it is TAGGED. Strict mode: not proved to stay
@@ -4068,6 +4239,9 @@ class _Fn:
         if self.g.del_set:
             fin.kp = self.tmp("tpa_keep *", "NULL")
             fin.saved = self.tmp("tpa_keep *", "NULL")
+        if self.g.user_exc:             # tier S3d: the object goes with the class and text (no user class: the C is as it was)
+            fin.obj = self.tmp("void *", "NULL")
+            self.excobj_slots.append(fin.obj)
         self.emit(f"{fin.pend} = 0;")
         self.push_scope("fin", fin)
         self.push_catch(fin.catch)
@@ -4084,6 +4258,8 @@ class _Fn:
             if fin.kp:
                 self.emit(f"{fin.kp} = tpa_keep_take();")           # PR-D1b: the exception, and its frames, pass the block
             self.emit(f"if (tpa_exc_bind(&{fin.text}, &{fin.cls}, &{fin.argk}, &{fin.rtext})) {self.fail()}")
+            if fin.obj:
+                self.emit(f"tpa_exc_obj_release({fin.obj}); {fin.obj} = tpa_exc_take_obj();")
         self.emit(f"{fin.fin}:;")
         if fin.kp:
             self.emit(f"{fin.saved} = tpa_handled; if ({fin.pend} == {PEND_EXC}) {{ tpa_handled = {fin.kp}; }}")
@@ -4109,6 +4285,8 @@ class _Fn:
             self.emit(f"if ({fin.pend} == {PEND_EXC}) {{")
             self.depth += 1
             self.emit(f"tpa_exc_reraise({fin.cls}, {fin.argk}, {fin.text}, {fin.rtext});")
+            if fin.obj:
+                self.emit(f"tpa_exc_set_obj({fin.obj}); tpa_exc_obj_release({fin.obj}); {fin.obj} = NULL;")
             if fin.kp:
                 self.emit(f"tpa_keep_put({fin.kp}); {fin.kp} = NULL;")
             self.emit(self.fail())
@@ -4239,7 +4417,23 @@ class _Fn:
         the cleanup points. The record holds the exit status as decimal text (argk 5) or, for `sys.exit("message")`, the
         message (argk 6); the entry turns it into the status (`tpa_exit_pending`)."""
         self.g.uses_str = True
-        if s.code is None:
+        if self.g.exit_text and s.code is None:
+            # tier S3e: the record keeps CPython's `str` of the instance (`''`, `'None'`, `'True'`, the code's exact decimal);
+            # the status is read from it when the program ends (`tpa_exit_status_of`)
+            self.emit(f'tpa_raise(TPA_SystemExit, "{s.text or ""}");')
+            self.emit("tpa_exc.argk = 5;")
+        elif self.g.exit_text and s.code.type is not Type.STR:
+            if s.text == "bool":
+                v = self.ev(s.code.operand if isinstance(s.code, ir.BoolToInt) else s.code)
+                self.emit(f'tpa_raise(TPA_SystemExit, ({v}) ? "True" : "False");')
+                self.emit("tpa_exc.argk = 5;")
+            elif self.rep(s.code) == TAGGED:
+                t = self.pstr(f"tpa_str_from_int({self.ev(s.code)}, @)")
+                self.emit(f"tpa_raise_str(TPA_SystemExit, {t});")
+                self.emit("tpa_exc.argk = 5;")
+            else:
+                self.emit(f"tpa_raise_exit_i64({self.ev(s.code)});")
+        elif s.code is None:
             self.emit('tpa_raise(TPA_SystemExit, "0");')
             self.emit("tpa_exc.argk = 5;")
         elif s.code.type is Type.STR:
@@ -4288,9 +4482,11 @@ class _Fn:
         if self.tgroups:
             self.col_op_check(s)
         mark = len(self.dslots)
+        omark = len(self.stmt_oslots)
         fails = self.fails
         top, cur = self.nest == 0, self.cur
         self.nest += 1
+        outer_omark, self.stmt_omark = self.stmt_omark, omark
         try:
             if isinstance(s, _LOOPS):
                 self.push_scope("loop", None)
@@ -4302,6 +4498,15 @@ class _Fn:
                 m(s)
         finally:
             self.nest -= 1
+            self.stmt_omark = outer_omark
+        if len(self.stmt_oslots) > omark:
+            if self.scalar_statement(s) and not self.found:
+                # An instance a call or a constructor gave this statement, and nothing holds once the statement is over
+                # (the statement binds a number, or nothing): CPython drops it here, so the memory goes back here and not
+                # at the end of the function. A statement that binds or stores a reference keeps the slot as before.
+                for cls, t in self.stmt_oslots[omark:]:
+                    self.emit(f"tpa_cls_{mangle(cls)}_release({t}); {t} = NULL;")
+            del self.stmt_oslots[omark:]
         if top and self.f.name == MAIN and self.g.del_set:
             self.top.append((s, cur, self.fails > fails))
         if len(self.dslots) > mark:
@@ -4311,6 +4516,16 @@ class _Fn:
                 del self.dslots[mark:]
             else:
                 self.flush_dslots(mark)                  # PR-D1a: an unused result is released right after its statement
+
+    def scalar_statement(self, s: ir.Stmt) -> bool:
+        """`s` is one simple statement whose value is a number, a bool or nothing: an assignment to such a name, or an
+        expression statement of such a value. No name and no container can hold a reference this statement made."""
+        scalar = (Type.I64, Type.F64, Type.BOOL)
+        if isinstance(s, ir.Assign):
+            return not s.unbind and self.types.get(s.target) in scalar and s.value.type in scalar
+        if isinstance(s, ir.ExprStmt):
+            return s.value.type in (*scalar, Type.NONE)
+        return False
 
     def block(self, ss) -> None:
         self.depth += 1
@@ -4401,6 +4616,15 @@ class _Fn:
 
     def st_Assign(self, s: ir.Assign) -> None:
         want = self.types.get(s.target)
+        if s.unbind and s.target.startswith(HIDDEN_WITH):
+            # tier S3e: the hidden manager of a `with` is let go right after `__exit__` (CPython pops it from its stack);
+            # nothing is read from it later, so the place (a `finally`, a loop) needs no check; a value with no finalizer
+            # in it needs no release before the function's end, and its C is as it was
+            if self.g.del_class(self.target_class(s.target)):
+                self.assign_del(s)
+            elif self.dlist_name(s.target):
+                self.assign_del_list(s)
+            return
         if s.unbind:
             self.check_unbind(s)
             if self.found:
@@ -5611,6 +5835,12 @@ class _Fn:
             val = self.ev(s.value)
             if not self.no_region(s.value, "a return"):
                 return
+            if any(t == val for _, t in self.stmt_oslots[self.stmt_omark:]):
+                # the value is the temporary a call or a constructor of this statement just filled: the caller takes
+                # the reference the temporary holds (no retain here and no release at the cleanup point)
+                self.emit(f"*out = {val}; {val} = NULL;")
+                self.leave()
+                return
             tmp = self.tmp(self.g.cls_ptr(cls), "NULL")
             self.emit(f"{tmp} = {val};")
             self.emit(f"tpa_cls_{mc}_retain({tmp});")
@@ -5764,7 +5994,10 @@ class _Fn:
             self.bad("aot/call", call.function, f"the call of `{call.function}` has no AOT form")
             return
         kinds = self.g.tuple_kinds(callee)
-        args = self.call_args(callee, call)
+        version = self.narrow_version(callee)           # aot/narrow.py: a tuple of scalars only
+        if version is not None and (kinds is None or len(kinds) != len(s.targets) or any(k not in CTYPE for k in kinds)):
+            version = None
+        args = self.call_args(callee, call) if version is None else []
         if kinds is None or args is None or len(kinds) != len(s.targets):
             self.bad("aot/type", call.function, f"`{call.function}` does not return a tuple of {len(s.targets)} scalars")
             return
@@ -5789,7 +6022,12 @@ class _Fn:
         for is_tagged, t in outs:
             if is_tagged:
                 self.emit(f"tpa_int_clear(&{t});")
-        self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
+        if version is not None:
+            thin = [k is Type.I64 and self.g.reps.element(version.name, i) == TAGGED for i, k in enumerate(kinds)]
+            if not self.narrow_enter(callee, version, call, outs, thin):
+                return
+        else:
+            self.emit(f"if (tpf_{mangle(call.function)}({', '.join(args + ['&' + t for _, t in outs])})) {self.fail()}")
         for i, (target, k, (is_tagged, t)) in enumerate(zip(s.targets, kinds, outs)):
             if self.types.get(target) is not k:
                 self.bad("aot/type", target, f"`{target}` is not a {k.value}, which `{call.function}` returns there")
@@ -5870,6 +6108,17 @@ class _Fn:
                      "bool, None, list[float], list[int], compiled class and a tuple of ints, floats and bools)")
         for p in f.entry_globals:
             self.bad("aot/global", p.name, f"the module global `{p.name}` is read at entry, which has no AOT form")
+        if self.g.del_set:
+            # tier S3e: a manager (or `as` value) a `with` holds in a hidden local is emptied right after `__exit__`, where
+            # CPython pops it from its stack (the `del` aotwith.py writes); a hidden value with no such point is refused
+            dropped = {n.target for st in f.body for n, _ in rep_mod.walk_stmts(st) if isinstance(n, ir.Assign) and n.unbind}
+            held = [(name, c) for name, (c, _) in f.local_classes.items() if c in self.g.del_set]
+            held += [(name, c) for name, c in f.list_classes.items() if c in self.g.del_set]
+            for name, c in held:
+                if name.startswith(HIDDEN_WITH) and name not in dropped:
+                    self.bad("aot/with-del", c, f"the `as` value of class `{c}` (which has or holds an object with "
+                             "`__del__`) held for a target that is not a name would be released at the end of the function, "
+                             "not at its store as in CPython")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
@@ -6003,6 +6252,8 @@ class _Fn:
             releases.append(f"    free({n});")
         for n in self.pystr_slots:
             releases.append(f"    tpa_str_release({n});")
+        for n in self.excobj_slots:
+            releases.append(f"    tpa_exc_obj_release({n});")
         for n in self.strlist_slots:
             releases.append(f"    tpa_str_list_release({n});")
         for n in self.objlist_slots:
@@ -6079,7 +6330,8 @@ class _Fn:
         if not names:
             return []
         if f.name == MAIN:
-            if not self.main_globals_unbound([n for n, _ in names]):
+            # (a hidden `with` local is no global of CPython's: it is emptied right after `__exit__`)
+            if not self.main_globals_unbound([n for n, _ in names if not n.startswith(HIDDEN_WITH)]):
                 return []
             order = [n for n, _ in names]        # (at most one is bound where the entry can fail: the order is moot)
         else:

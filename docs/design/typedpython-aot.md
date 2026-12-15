@@ -542,6 +542,189 @@ where the type is known), `append`, `insert`, `pop`, `extend`, `clear`, `reverse
 `xs[i] = d`, `xs[i][k] = v`, `len`, `for d in xs` and the repr. Searching one (`in`, `index`, `count`, `remove`) compares
 dicts by value with an identity test first, as CPython does (#443 S2, agent proposal, not owner-confirmed: `tpa_dict_list_*` in runtime/tp_aot_dict.h, each pair by identity, then dict_equal); `==` and `!=` of two lists of dicts of the same kinds likewise. Refused with the reason: dicts with float values (aot/identity), and ordering two lists of dicts (CPython's TypeError).
 
+**Instances as dict values (#443 S2b; agent proposal, the leader approved the step on 2026-12-13, not
+owner-confirmed).** `dict[K, C]`, C a compiled class and K any key type above. The paragraph "dict and set (S2b)" says
+"V any S2 type"; this is the part of it that was not built, and `lru_cache`, the second object-heavy benchmark of
+decision D9, needs it (`dict[int, Node]`).
+
+- *Layout.* A value word is the instance's pointer, value kind `TPA_DV_OBJ`, one reference per stored word. The dict
+  is a `tpa_dict_obj`: the `tpa_dict` first (so every dict function takes it, and the layout of every other dict is
+  unchanged), then the class's retain and release functions, as a `tpa_obj_list` has them, and the function that frees
+  the block. A value is never None (`dict[K, C | None]` is refused: `aot/type`).
+- *The collector (B4).* The type graph gets the edge `dict[K, C] -> C`. When C is cyclic-capable the dict is a tracked
+  object, as a list of C is (`tpa_gc_dict`: the collector's header, then the `tpa_dict_obj`; `traverse` visits the
+  live values, `clear` is `tpa_dict_clear`). So `self.table: dict[int, Node]` in a class that a `Node` can reach is a
+  cycle the collector finds. A dict of an acyclic class is counted only.
+- *Operations.* `{}` where the type is known and displays of instances, `d[k]` (a new reference, never None;
+  `KeyError`), `d[k] = v`, `del d[k]`, `k in d`, `d.get(k)` (type `C | None`, as `get` of a dict of str gives `str |
+  None`), `d.get(k, default)`, `d.pop(k)` and `d.pop(k, default)`, `d.setdefault(k, default)`, `len`, truth,
+  `clear()`, `copy()` / `dict(d)` (a dict of the same sort, tracked when d is), `update` from a dict of the same
+  type, `popitem()` (unpacked into two names), and loops over the dict, `keys()`, `values()` and `items()` (the value
+  variable is a C local that is never None). A field or method of a value is used through a name (`x = d[k]`, then
+  `x.count`) or directly (`d[k].count`, the next paragraph). Locals, parameters, returns, and fields of classes.
+- *The hidden temporary of a constructor call* (`d[k] = C(...)`; the value is evaluated before the dict and the key,
+  so it is held in a temporary) now records its class. `xs[i] = C(...)` of a list of instances used the same
+  temporary and failed with `` `_tp0` has the type obj `` before this step; it compiles now.
+- *The order references are released in* is the dict's own (2026-11-25): a replaced value after the new one is stored,
+  a deleted value after its key, `clear()` and the last release in entry order.
+- *Refused, each with its reason.* `print`, `str`, `repr` and f-strings of the dict or of its `values()` / `items()`
+  view (an instance prints its address, `<__main__.C object at 0x...>`, which no two runs share: the refusal a list
+  of instances has); `==` / `!=` of two such dicts, `x in d.values()` and `(k, v) in d.items()` when C defines
+  `__eq__` (the list search calls `__eq__` through generated helpers; the dict comparison has none yet), and by
+  identity otherwise; a class with a finalizer (`aot/del-container-op`, as every container but a list of instances);
+  set operators on `items()` (an instance is not a set element); an exception class or a `threading` object as the
+  value; `dict[K, C | None]`; a `dict[K, C]` as a parameter or the result of an exported function of a library
+  (`aot/export`; inside the library it compiles); a dict of instances as a value of another dict or as an item of a
+  list.
+- *Threads.* A `dict[K, C]` of an acyclic class may be shared between threads, as a list of instances may (4.4.1):
+  every operation runs under the dict's lock, and a value read is retained there. Of a cyclic-capable class it is
+  `aot/thread-cycle`, like any instance of one (the collector belongs to one thread). A program in which four threads
+  store into, read, pop from and copy one dict runs clean under ThreadSanitizer (2026-12-13, macOS arm64, one run).
+- *Tests.* `test_aot_dict_instances.py`.
+
+**A field of an instance that is not a name (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 the AOT
+mode read an attribute of a name only: `xs[i].count`, `d[k].count`, `a.b.c` and `make().count` were `aot/attribute`,
+a method call on them `aot/call`, and `obj.count += 1` was `aot/assign` even for a name (`self.count += by`). A
+program had to bind every intermediate object to a name, which ordinary Python does not do.
+
+- *Read.* `<expr>.field` where `<expr>` is an item of a list of instances, a value of a dict of instances, a field
+  that holds an instance, or a call that returns one, to any depth. It is the `FieldGet` a name has, with the
+  expression as its object: the verifier and the emitter took any object operand already.
+- *Store.* `<expr>.field = v`. CPython evaluates the value, then the object, then stores (`pick(xs, 1).count =
+  val(5)` prints `val 5` before `pick 1`): the value is held in a hidden temporary unless it is a name or a constant,
+  then the object is lowered.
+- *Method call.* `<expr>.m(args)`: the receiver once, before the arguments, held in a hidden temporary that records
+  its class.
+- *`obj.field op= v`* of an int, float or str field, through a name or an expression: the object once, the field
+  read, then `v`, the operation and the store (LOAD_ATTR before the value, STORE_ATTR after). A field of another type
+  is refused with the reason (`x = obj.items`, then change `x`).
+- *Container fields through a chain* (`r.nodes[1].tags.append(x)`, `r.by_key[2].table["x"] += 2`, `for t in
+  r.nodes[1].tags`) are the operations a `name.field` container has: the lookup of a field's declaration follows the
+  chain.
+- *The class of the expression* is not derived by a second set of rules: the front end lowers the expression, reads
+  the class of the result and undoes the lowering (`obj_node_cls`, `snapshot` / `restore`: the hidden temporaries
+  and the statements that bind them). The program check (`aot/program.py`) has its own name-to-class inference; it
+  follows the same chains (`_infer_expr_class`, `_infer_list_class`, `_infer_dict_class`).
+- *An object that may be None is refused* (`aot/optional`): a `C | None` field (`a.next.key`), `d.get(k)` with no
+  default, a call of a function declared `-> C | None`. A name can be tested against None first, an expression
+  cannot, so the message says to bind it to a name and test. Without this the read would crash where CPython raises
+  AttributeError.
+- *A class with a finalizer.* A field read or stored through a call result releases the temporary where CPython does
+  (the emitter's PR-D1a path for a temporary object: `make("tmp").name` prints `make tmp`, `del tmp 0`, `tmp`). A
+  method call or `op=` on a temporary of a class that has or reaches a finalizer needs a hidden temporary whose slot
+  order CPython does not define, and is refused with that reason; through a name both compile.
+- *An int stored into a float field is refused* (`self.ratio = 2`, `xs[0].ratio = 2`). Before this step the store
+  converted the int, and `print(o.ratio)` wrote `2.0` where CPython writes `2`: a float local and a float parameter
+  refused the int already, the field did not.
+- *Checked (2026-12-13, macOS arm64).* Five programs print what CPython prints, also when built with ASan and UBSan;
+  a ring of nodes built and walked through chains leaves `remaining=0` with the default trigger and with
+  `-DTPA_GC_STRESS`; four threads reading and writing fields through chains report no ThreadSanitizer warning (one
+  run).
+- *Tests.* `test_aot_attribute_chains.py`.
+
+**A list of numbers held by a field (#443; agent proposal, not owner-confirmed).** A `list[int]`, `list[float]` or
+`list[bool]` is a native array that the front end knows by NAME (4.3.2, S2a): a field of that type could be bound to
+a name (`ns = o.nums`) and bound from one, and nothing else. `o.nums[i]`, `len(o.nums)`, `o.nums.append(v)`, `for x
+in o.nums` and `print(o.nums)` were refused, and `self.nums = []` or `[key]` reported an internal
+`verify/array-escape`.
+
+- *The field's list is held in a hidden list name* wherever a list name is read (`held_field`): a subscript (read,
+  store, `op=`, slice), `len`, `sum`, `min`, `max`, `in`, a method, a loop, `print`, `sorted`, an operand of `+` and
+  `*`, the argument of `extend`. The hidden name shares the list, as CPython's reference does: nothing is copied,
+  and a store through it is a store into the field's list. It is the device a row of a list of lists already uses
+  (`held_row`).
+- *A list made in place* as the field's value (`self.nums = []`, `[a, b]`, `[0.5] * 2`, `xs[:]`) is bound to a hidden
+  list name first, then stored: the verifier allows a list to be made only as the value of a binding to a list name.
+- *Order.* The hidden name is bound before its statement, so the field is read at that point. That is CPython's
+  order when nothing before the field in the statement can rebind it or be seen to run before it:
+  the statement's first operand; or the object is a name or a chain of fields of names (reading it runs no code and
+  cannot fail) and the statement's expressions call no program function, method or constructor, and the program has
+  no `__eq__` and no `__del__` (code that runs with no call written). A stored value and a searched value are bound
+  first (`pick(bs, 0).nums[val(0)] = val(3)` prints `val 3`, `pick 0`, `val 0`). Any other statement is refused with
+  the reason and the rewrite (`x = o.nums` in a statement of its own): `print(a.swap(), a.nums)` prints the list
+  `swap()` stored in CPython, and would print the old one here.
+- *Checked (2026-12-13, macOS arm64).* Two programs covering the uses, aliasing, a field rebound in a method and the
+  order print what CPython prints, also with ASan and UBSan; a cyclic pair holding such lists leaves `remaining=0`
+  with the default trigger and with `-DTPA_GC_STRESS`; four threads storing into, appending to and measuring the
+  list fields of one object report no ThreadSanitizer warning (one run).
+- *Tests.* `test_aot_number_list_fields.py`.
+
+**Defaults and keyword arguments (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 a `def` with a
+default was `aot/parameters` and every keyword argument of a program function `aot/keyword`. The compiled call is a
+direct call with every argument in its parameter's position, so the source is made to say that before any other pass
+reads it (`typedpython/aotargs.py`, called where `aotwith.desugar` is: the program check, the front end, the
+readiness check): each call of a program function, a constructor or a method is rewritten to positional arguments,
+a missing argument filled with the default, and the defaults are removed from the `def`. The program check, the
+front end, the verifier and the emitter are unchanged.
+
+- *A default is a constant*: an int, a float, a str, a bytes, a bool, None, or a negative number. CPython evaluates a
+  default once, when the `def` runs, and every call that omits the argument gets that one object; for a constant that
+  is the same as writing it at the call. `[]`, `{}`, a name or a call is `aot/parameters` (the function is left as
+  written and the program check refuses it): one list shared by every call is what writing `[]` at each call would
+  not be.
+- *A user exception class is left as written* (`aot/exc-init`, `aot/exc-args` as before): `E()` and `E(1)` differ in
+  `e.args`, and a keyword is not part of it, so filling a default or moving a keyword would change what `str(e)`
+  prints.
+- *Order.* CPython evaluates positional arguments left to right, then keyword values in the order they are written;
+  the rewritten call evaluates in parameter order. They agree when the keywords are written in parameter order, or
+  when of every two values that change places one is a constant. Otherwise `aot/keyword`, with the order to write.
+- *A method call needs the receiver's class.* `self.m(...)` inside the class is rewritten by the pass. Any other
+  receiver is rewritten where its class is known: the program check and the front end call `aotargs.method_args`
+  with the class they inferred. So a class may define `get(self, key, default=7)` beside a real `dict.get(k)`: the
+  dict call gains nothing.
+- *Calls another pass writes* take the defaults too: the tuple of `Thread(target=f, args=(...))` is completed, and
+  the `key(item)` call of `sorted(xs, key=f)` is filled when the front end lowers it.
+- *Refused when compiled, where CPython raises TypeError when the call runs*: an unknown keyword, an argument given
+  twice, a missing argument. One finding per call.
+- *Not built*: keyword-only and positional-only parameters, `*args`, `**kwargs` (the program check refuses them as
+  before); keyword arguments of built-in methods beyond the ones each tier lists; a default on a lambda.
+- *A library* (`aot-lib`): an exported function's C signature has every parameter; a default is a property of the
+  Python calls inside the library. Not run for this step.
+- *Checked (2026-12-13, macOS arm64).* Four programs (every form with the order printed, an ordinary inventory
+  program, a thread target, a key function) print what CPython prints, the first two also with ASan and UBSan.
+- *Tests.* `test_aot_defaults_keywords.py`.
+
+**round() (#443; agent proposal, not owner-confirmed).** Until 2026-12-13 every call of `round` was `aot/builtin`.
+
+- *`round(x)` of a float* is an int: the nearest, a tie to the even one (`round(0.5)` is 0, `round(1.5)` is 2), as
+  CPython's `float.__round__` with no digits. NaN is ValueError and an infinity OverflowError, with CPython's texts:
+  the conversion `math.floor` uses.
+- *`round(x, n)`*, n an int constant from 0 to 30, is a float: CPython writes x with n digits after the point,
+  correctly rounded from its exact binary value, and reads the text back. The runtime does the same two steps
+  (`tpa_format_f64_fixed`, which an f-string's `{x:.2f}` already uses, then `strtod`), so `round(2.675, 2)` is 2.67
+  and `round(1.005, 2)` is 1.0, as in CPython. A NaN, an infinity and a zero come back as they are.
+- *`round` of an int* is the int.
+- *The IR* is two `MathFunc` members that are never attributes of `math` (`_tp_round`, `_tp_round_n`), so the
+  verifier and the emitter treat the first as they treat `math.floor`.
+- *A program that defines its own `round`*, or has a local of that name, compiles as before: `round` is not added
+  to the names a program may not rebind.
+- *Not built*: a negative number of digits (CPython rounds to tens: another algorithm), a computed number of digits,
+  `round` of a bool, `ndigits=` as a keyword, `round(x, None)`.
+- *Checked (2026-12-13, macOS arm64).* 22 written values at 0 to 30 digits, and 4000 generated values (decimal ties
+  as written, exact binary ties, large and small magnitudes) at 0, 1, 2, 3, 7 and 12 digits: the same output as
+  CPython 3.15, also when built with ASan and UBSan.
+- *Tests.* `test_aot_round.py`.
+
+**min() and max() of instances, by a key (#443; agent proposal, not owner-confirmed).** `min(xs, key=k)` and
+`max(xs, key=k)` are the loop they mean (typedpython/comprehensions.py): the key of each item as it is read, the
+item kept with its key, replaced by a strictly smaller (larger) key, so the first of equal keys stays. Until
+2026-12-13 the loop started from a placeholder of the items' type (0, 0.0, "", False, a tuple of them), and an
+instance of a program class has none, so `min(items, key=by_price)` was refused.
+
+- *The best item so far is `C | None`*, None until the first item; `if best is None` is the test that was "no item
+  seen yet", and the ValueError of an empty iterable (`min() iterable argument is empty`) is raised on it. The
+  target is bound to it after that test, where it is a `C`.
+- *Where*: the positions the loop already had: the whole value of an assignment (annotated or not) or of a
+  `return`; the iterable a list, a list comprehension or a generator.
+- *Refused, with the reason*: a class with a `__del__`, or one whose fields name such a class. The loop keeps the
+  best item in a hidden name until the function returns; CPython would run the `__del__` where the program's own
+  last name lets go. `default=` with instances, and `min(xs)` with no key (an instance has no order here).
+- *Not built* (as before, for every item type): `min(xs, key=k)` as an operand of a larger expression
+  (`min(xs, key=k).name`, an argument of `print`) when the key is a lambda.
+- *Checked (2026-12-13, macOS arm64).* One program (function and lambda keys of float, int and str, equal keys, a
+  generator, a comprehension, a return, an empty iterable) prints what CPython prints, also with ASan and UBSan.
+- *Tests.* `test_aot_min_max_key_instances.py`.
+
 A list of instances of a class with a user `__eq__` (#443 S2, agent proposal, not owner-confirmed) is searched (`in`,
 `not in`, `index`, `count`, `remove`) and compared (`==`, `!=` of two such lists) as CPython does (Objects/listobject.c,
 `PyObject_RichCompareBool(item, x, Py_EQ)`): each pair is identical (`item is x`, equal with no call) or `item.__eq__(x)`
@@ -763,7 +946,7 @@ Design for PR-S3 (agent proposal, written 2026-12-05; **not owner-confirmed**, l
   `with_traceback`, `add_note` / `__notes__`, `e.__class__` assignment, `sys.exc_info`, `traceback`, `warnings`.
 - `with`: refused (`aot/with`, as the other statements of section 4.3). There are no context managers in the provided
   library, and a user one needs `__enter__` / `__exit__` plus the suppression rule; a later step may add them on top
-  of this design.
+  of this design (it did: PR-S3e, section 4.3.4).
 - Refused because the program could observe what AOT does not do (principle 1): a bare `except:` and `except
   BaseException` (they also catch `KeyboardInterrupt`, which AOT never raises, D4 and section 7: `aot/exc-base`),
   `except RecursionError` (recursion runs to the C stack limit, D4: `aot/exc-recursion`), `except SystemExit` (v1,
@@ -1096,6 +1279,229 @@ under ASan on every program; the failure-injection run above.
 8. `RecursionError`: proposed refused as an `except` target (D4(4)); an uncaught deep recursion stays a crash.
 9. Order of the 1.0 work: S3a to S3d before `__del__` and T1 (leader's order), and whether the library boundary needs
    `SystemExit` support at all (proposed no).
+#### 4.3.4 Design for PR-S3e: user context managers
+
+Design (agent proposal, written 2026-12-11; **not owner-confirmed**). Decision 4 of section 4.3.3 left `with` and user
+context managers to "a separate later step"; this is that step. Today the AOT mode accepts only `with lock:` of a
+`threading.Lock` (tier T1b, a desugaring in `aotthreads.py`) and refuses every other `with` (`aot/statement` in the build,
+`aot/with` in `aot-check`).
+
+**What CPython does (measured on 3.15.0rc1t, macOS arm64).**
+
+1. *Lookup on the type.* `with m:` evaluates `m`, then looks up `__exit__` and `__enter__` on `type(m)` (an instance
+   attribute is not used). A missing method is `TypeError: 'C' object does not support the context manager protocol
+   (missed __exit__ method)` (or `__enter__`); with both missing the message names `__exit__`. The context expression has
+   already been evaluated; nothing is called.
+2. *`as`.* The target is bound to the result of `__enter__()`. The store happens inside the protected region: a failing
+   store (`as (a, b)` of a 3-tuple) is an exception the manager's `__exit__` sees and may suppress. Without `as`, the
+   result is dropped at once (a `__del__` of it runs before the body).
+3. *Several items.* `with A() as a, B() as b:` and the parenthesised form are `with A() as a: with B() as b:`: the second
+   expression is evaluated after the first `__enter__`, the exits run in reverse order, and a failure of the second item
+   (its expression, a missing method, its `__enter__`) is an exception inside the first, so the first `__exit__` sees it.
+4. *`__exit__`'s arguments.* `(type(e), e, e.__traceback__)` for an exception `e` raised in the body, `(None, None, None)`
+   on every other way out: the end of the body, `return` (after the return value is computed), `break`, `continue`.
+5. *Suppression.* The result of `__exit__` is tested for truth (`1`, `[0]` suppress, `0`, `0.0`, `''`, `[]`, `None` do
+   not). A suppressed exception ends the `with` statement normally; execution goes on after it.
+6. *An exception in `__exit__`* replaces the one being handled (it becomes the new one's `__context__`). Uncaught, the last
+   stderr line is the new exception's (`RuntimeError: from exit`), status 1. With no exception pending it simply propagates.
+7. *`sys.exit` inside the body* raises `SystemExit`, which `__exit__` receives (`SystemExit(3)`, `str` `'3'`; `sys.exit()`
+   gives `SystemExit()`, `str` `''`), and which a truthy result suppresses (the program goes on and ends with status 0).
+8. *`finally`.* A `finally` around the `with` runs after `__exit__`; a `try/finally` inside the body runs before it.
+9. *Lifetimes (D1).* The manager is held on the value stack, not in a slot: after `__exit__` returns, the manager's last
+   reference goes at once (a `__del__` of the manager runs right after `__exit__`, before the next statement, also on a
+   `return` through the `with`). The `__enter__` result bound with `as` lives in its slot like any local.
+10. `issubclass(None, C)` is `TypeError: issubclass() arg 1 must be a class`; `isinstance(None, C)` is False.
+
+**The subset (accepted).**
+
+- `with E:`, `with E as t:`, several items and the parenthesised form, in any function, method, the entry block and an
+  `aot-lib` export, any nesting with `try` / `except` / `finally`, loops, `return`, `break`, `continue`, `raise` and
+  `sys.exit` inside the body.
+- `E` is an instance of a compiled class `C` of the program that defines `__enter__` and `__exit__` in its own body (a
+  context manager class). The class of `E` is read from the program text where it gives it (`C(...)`, a name annotated
+  `C` (parameter or local) or assigned only `C(...)` or calls annotated `-> C`, `self.f` / `x.f` of a field annotated `C`,
+  a call of a function or method annotated `-> C`), and otherwise inferred by Pyrefly (a loop variable over a list of
+  managers, a list item `ms[i]`, an unannotated local assigned from such a value). An expression whose class is neither
+  is `aot/with` (in a program that imports `threading` the statement is left to T1b, so a context expression that is not
+  a `Lock` stays the type error it is today).
+- A compiled class `C` that lacks `__enter__` or `__exit__`: the expression is evaluated and CPython's `TypeError` above is
+  raised, with the same text.
+- `def __enter__(self) -> T:` with no other parameter, any body; `T` is the type of the `as` target.
+- `def __exit__(self, exc_type, exc, tb) -> bool:` or `-> None:` (any parameter names, any annotations, which are not
+  read; or `def __exit__(self, *args)` whose tuple is not used). The three parameters are not values of the AOT mode;
+  inside the body each may only be used as follows, and the rest is `aot/with-exit`:
+  - `exc_type is None`, `exc_type is not None`, the same for `exc` and `tb` (and `None is x`);
+  - `exc_type is C` / `is not C` / `== C` / `!= C` for a built-in exception class of the table or a user exception class;
+  - `issubclass(exc_type, C)` and `issubclass(exc_type, (C1, C2))` (a `TypeError` as CPython when `exc_type` is None);
+  - `isinstance(exc, C)` and `isinstance(exc, (C1, C2))` (False when `exc` is None);
+  - `str(exc)`, `f"{exc}"` (no format spec, `!s` allowed), `exc` as an argument of `print` (`'None'` when there is no
+    exception), also of a `SystemExit` (`''` for `sys.exit()`, the code's decimal, `'True'`, the message);
+  - `repr(exc)` and `f"{exc!r}"` (`'None'` when there is no exception), `type(exc).__name__` and
+    `type(exc).__qualname__` (`'NoneType'` when there is none);
+  - `exc_type.__name__` and `exc_type.__qualname__` where an exception is known to be present: inside `if X is not None:`
+    (or the `else` of `if X is None:`), after `if X is None: return ...` (or `raise`, `break`, `continue`), after
+    `X is not None and` in a condition, or under a class test that holds only for an exception, for `X` any of the three
+    parameters. Elsewhere `exc_type` may be None, for which CPython raises `AttributeError`, a class outside the AOT
+    exception table: `aot/with-exit`.
+  `exc.args`, fields of `exc`, other attributes (`exc_type.__doc__`), `raise exc`, storing or passing any of the three,
+  and assigning to them are `aot/with-exit`. A return annotation other than `bool` or `None` is `aot/with-exit` (the
+  result is tested for truth: a `bool` directly, `None` never suppresses).
+- A direct call of `x.__enter__()` or `x.__exit__(...)` by the program is `aot/with-exit` (the methods are renamed).
+
+**How it is compiled (a desugaring, `typedpython/aotwith.py`, like T1b's).** It runs on the parsed module before the T1b
+and S3d desugarings, in the program check, `aot-check` and the front end. `__enter__` becomes the plain method
+`_tp_cm_enter`; `__exit__` becomes `_tp_cm_exit(self, _tp_xk: int, _tp_xs: str)`, where `_tp_xk` is the class id of the
+exception (0 for none) and `_tp_xs` its `str` text, and the uses above are rewritten to tests on them (the class tests
+become id range tests after the S3d ids are assigned, as `isinstance(e, C)` of a handler does). In a program whose
+`__exit__` reads them, every `_tp_cm_exit` also takes `_tp_xr: str` (the repr, `'None'` for no exception) and `_tp_xn:
+str` (the class name), which the handler computes as an `except ... as e` handler does for `repr(e)` and
+`type(e).__name__`. One item becomes
+
+```python
+_tp_wm1: C = E
+t = _tp_wm1._tp_cm_enter()          # a target that is not a plain name: held, then stored inside the try
+_tp_wh1: bool = False
+try:
+    try:
+        BODY
+    except BaseException as _tp_wx1:  # internal only: also SystemExit
+        _tp_wh1 = True
+        if not _tp_wm1._tp_cm_exit(<class id of _tp_wx1>, <text of _tp_wx1>):
+            raise
+finally:
+    if not _tp_wh1:
+        _tp_wm1._tp_cm_exit(0, "")
+```
+
+which is CPython's own lowering of `with` (PEP 343) in the S3 subset: the handler and the `finally` are the S3b and S3c
+machinery, so `return`, `break`, `continue`, a pending return value, the unwinding `SystemExit` (a program with a
+`with` has a `finally`, so `sys.exit` unwinds as in S3c), a re-raise keeping the class, text and object of the exception,
+an exception from `__exit__` replacing the pending one, and the D1b frame groups and context chain all come from code that
+is already tested. The handler that catches every class is generated only here (`except BaseException` stays refused in
+programs). A `-> None` `__exit__` is called as a statement and the handler always re-raises.
+
+**`__del__` (D1).** CPython holds the manager on the value stack, so its last reference goes right after `__exit__`
+returns (fact 9). In a program that defines `__del__` anywhere, the desugaring empties the hidden local at that point:
+the statements above (from `__enter__` on) go inside one more `try` whose `finally` is `del _tp_wm1`, so the manager is
+released after `__exit__` on every way out (the end of the body, an exception passed on or suppressed, `return`,
+`break`, `continue`, `sys.exit`, an exception from `__exit__`), and also when `__enter__` raises; a class without the
+protocol is `_tp_wm1: C = E`, `del _tp_wm1`, then the `TypeError`. An `as` target that is not a plain name goes through
+the hidden `_tp_wv1`, whose store is `try: t = _tp_wv1` / `finally: del _tp_wv1` (CPython's store consumes the value even
+when it fails, before `__exit__` runs). The `del` of a hidden name is not the program's `del x` (PR-D1a): the emitter
+releases the value if its class is in `DelSet` and writes nothing otherwise, so it is allowed in a `try` and a loop and
+the name is never read again. What keeps the manager alive in CPython keeps it here too: an `as` name bound to it
+(`__enter__` returning `self`), another name or a field, and the frame of `__enter__` or `__exit__` in the traceback of an
+exception they raise (D1b's frame groups hold their `self` until the handler ends). Everything else (an object with
+`__del__` bound by `as` to a name, created in the body, kept by the frames an exception through the `with` passes) follows
+from the desugaring, whose release points are CPython's. A program without `__del__` gets no `del` (no `DelSet`, nothing to
+observe), so its C is as before.
+
+**Threads.** `with lock:` of T1b is unchanged and so is its generated C: the S3e desugaring takes only the statements
+whose context expression is a context manager class of the program, and leaves the others to T1b. A program with no
+`with` of a user class generates the C it generated before.
+
+**Refusals.** `aot/with` (the class of the context expression is neither known from the program text nor inferred as a
+compiled context manager class: `with 5:`, `with xs:`, `with open(...)`), `aot/with-exit` (the rules of `__exit__` above,
+a direct call of the renamed methods, an `__enter__` with parameters), `aot/with-del` (only an `as` target that is not a
+name whose `__enter__` returns something other than a class instance, such as a list, holding objects with `__del__`: that
+hidden value has no release point at its store), `aot/with-contextlib` (`contextlib`, `@contextmanager`: a generator
+context manager needs generators, which the AOT mode does not have), `aot/async` (`async with`, unchanged: no event loop).
+
+**Tests (`test_aot_tier_s3e.py`).** Differential against CPython 3.15t (status, stdout bytes, last stderr line), red first
+(every program refused before S3e): enter and exit order, `as` binding, several items and the parenthesised form with a
+failing second item, each `__exit__` argument form, suppression by `True` and `False`, `-> None`, an exception in
+`__exit__` (caught and uncaught), `return` with a value, `break`, `continue` through a `with`, `sys.exit` inside the body
+(propagated and suppressed), `finally` inside and around, nesting with `try`, a failing `as` store, missing
+`__enter__` / `__exit__`, `issubclass` / `isinstance` / `is` / `str` of the exception for built-in and user exception
+classes, a `__del__` object bound by `as` and one kept by an exception that passes through, `with lock:` and a user
+manager in one threaded program, an `aot-lib` export; each refusal with its rule and line; ASan (`TP_SANITIZE=1`) on the
+corpus; the generated C of the T1b corpus and of a program without `with` unchanged.
+
+**Decisions this step needs (agent proposal).**
+
+1. The manager lives to the end of the function (refused with `__del__`, fact 9) rather than dying right after
+   `__exit__`. Proposed: accept, refusal for `DelSet` managers; a later step may release it at CPython's point.
+   *Lifted on 2026-12-11* under the team rule "never cut scope out of 1.0" (leader's instruction): the manager is released
+   at CPython's point (`__del__` (D1) above).
+2. `str(exc)` inside `__exit__` only in programs that never raise `SystemExit` (the exit status record cannot give
+   CPython's `str` of `sys.exit()`'s argument). Proposed: accept as written. *Lifted on 2026-12-11* (same rule): the
+   record keeps CPython's text (S3e as built).
+3. The class of the context expression is resolved from the program text (annotations), not from inferred types.
+   Proposed: accept; an unannotated local assigned from something else needs an annotation. *Lifted on 2026-12-11* (same
+   rule): Pyrefly's inference is read where the text does not give the class.
+4. `contextlib.contextmanager` stays refused (no generators in the AOT mode).
+
+**S3e as built (agent proposal, not owner-confirmed; `typedpython/aotwith.py`, `test_aot_tier_s3e.py`).** What landed, and where
+it differs from the text above (each difference keeps CPython's behaviour or refuses):
+
+- *Desugaring.* As designed, in two phases: `aotwith.desugar` (before T1b and S3d, in the program check, `aot-check` and the
+  front end) rewrites the statements and the two methods; `aotwith.finish` (after S3d assigned the user exception ids) turns the
+  class test markers of `_tp_cm_exit` into id range tests. The generated handler is marked `tp_with_all`, which
+  `aotexc.classify_except` reads as `BaseException` (the only place that class is caught); the marker calls `_tp_exc_cls(e)` and
+  `_tp_exc_text(e)` become the handler's hidden class id and text locals (`aotexc._Rewrite`).
+- *`issubclass(exc_type, C)`* is `_tp_wtype(k) != 0 and <range test>`, where the generated module function `_tp_wtype` raises
+  CPython's `TypeError: issubclass() arg 1 must be a class` for no exception (a chained comparison around a call is not
+  lowered, so the check is its own operand). `str(exc)` is `"None" if k == 0 else text`.
+- *`as` targets.* A name, a fixed tuple of names or a field is stored right after `__enter__`, outside the protected region:
+  in the AOT mode that store cannot fail (the tuple shape and the field are checked when the program is built), so this is
+  CPython's order. A target with a subscript (whose store can raise) goes through the hidden local `_tp_wvN` annotated with
+  `__enter__`'s return type and is stored inside the region, so `__exit__` sees its failure; it needs that annotation
+  (`aot/with-exit` otherwise). A name target takes `__enter__`'s return annotation (it is not probed for inference).
+- *Inferred classes.* Where the text does not give the class of a context expression, `aotwith._infer` asks Pyrefly, the
+  source of the local kinds the rest of the AOT mode reads: on a copy of the module each such expression becomes
+  `with (_tp_wpN := E):` with a load of `_tp_wpN` first in the body, and the type Pyrefly reports at that load counts when
+  it is a compiled context manager class of the program (`_tp_with_probe.C`; a union such as `C | None` does not). One run
+  per program text (cached in the process, so the program check, `aot-check` and the front end share it), only in a
+  program that has a context manager class and a `with` the text does not resolve; without Pyrefly nothing is inferred
+  and the statement is refused as before. Tested: a loop variable over a list of managers, `ms[i]`, `ms[len(ms) - 1]`, a
+  local assigned a list item, an unannotated local assigned a call, a tuple unpacked from a call, and a loop variable
+  beside `with lock:` in a threaded program (which `aot-check` still reports as pending tier T, as every `threading`
+  program).
+- *Several items.* `with a, b:` is split into nested statements only when one of its items is a manager of the program; a
+  statement with only locks is left whole for T1b, so its C is unchanged (tested against the C with S3e switched off).
+- *Function ends.* A function whose last statement is a `with` whose body returns still needs a `return` after it: the front
+  end sees the path where `__exit__` suppresses, on which CPython returns None.
+- *`__del__`.* The hidden manager is released right after `__exit__` as described in `__del__` (D1) above (the `del` is
+  written only in a program that defines `__del__`; the emitter releases a hidden name of a `DelSet` class, or a list of
+  them, and writes nothing for any other). In the entry block the hidden names are not module globals for PR-D1d's
+  shutdown rule, and a failing frame keeps them in its frame group only while they are bound. Measured on CPython 3.15t and
+  tested: the end of the body, suppression (the exception and the frames it kept go first, then the manager), an exception
+  passed on (the manager goes before the outer handler runs, the frames of the body after it), `return`, `break`,
+  `continue`, nested items, `sys.exit` suppressed and passed on, the entry block, an `as` name bound to the manager, a
+  manager held by a name or a field, `__enter__` and `__exit__` raising (their frame keeps `self` until the handler ends),
+  a class without `__exit__`, and a failing `as xs[n]` store (the value goes before `__exit__`). `aot/with-del` remains only
+  for a hidden `as` value that is not a class instance (a list, say) holding such objects. The body's finalizers, an `as`
+  value with `__del__` and the frames kept by an exception that `__exit__` suppresses come out in CPython's order (tested).
+- *The text of a SystemExit.* In a program with a context manager class (`emit.exit_text`), `sys.exit` and `raise
+  SystemExit` keep CPython's `str` of the instance in the record (argk 5): `''` for `sys.exit()`, `sys.exit(None)`, `raise
+  SystemExit` and `SystemExit()`, `'None'` for `raise SystemExit(None)`, `'True'` / `'False'` for a bool, the exact decimal
+  of an int (`tpa_raise_exit_i64`, a big int through `tpa_str_from_int`); a message is argk 6 as before. The status is
+  read from that text when the program ends (`tpa_exit_status_of` in the runtime, which replaces `atoi` for every
+  program: `''`, `'None'`, `'False'` 0, `'True'` 1, an int its low 32 bits, past 64 bits -1, as CPython's
+  `PyLong_AsLong`), so the old decimal-status records give the same status as before. `repr` of a SystemExit is
+  `SystemExit()`, `SystemExit(3)`, `SystemExit('message')` (`tpa_exc_repr` quotes argk 6 as argk 1). Programs without a
+  context manager class keep their C.
+- *`repr` and the class name.* `repr(exc)` and `f"{exc!r}"` read `_tp_xr`; `type(exc).__name__` / `__qualname__` is
+  `"NoneType" if k == 0 else _tp_xn`; `exc_type.__name__` / `__qualname__` is `_tp_xn` where `_ExitRewrite` knows an
+  exception is present (the guards in the subset) and `aot/with-exit` elsewhere. The texts are those of a handler's
+  `repr(e)` and `type(e).__name__` (`tpa_exc_repr`, `tpa_exc_type_name`): built-in classes, user exception classes (bare
+  names, their qualified names are the same at module level, the only place a class is defined) and SystemExit, tested
+  against CPython for raised and runtime errors.
+- *Refusal codes.* `aot/with` in the build (was `aot/statement` "with") and in `aot-check` for a statement S3e does not take,
+  `aot/with-exit`, `aot/with-del`, `aot/with-contextlib` (an `import contextlib` / `from contextlib import ...` also keeps its
+  `aot/import`). An exception class used as a manager stays `aot/with` (its dunders are S3d's `aot/exc-override`).
+- *Fix found on the way.* A user exception object (S3d) passing a `finally` block (S3c) was raised again with its class and
+  text only, so an outer handler read its fields through NULL. The `finally` path now keeps the object in a `void *` local
+  (released at cleanup) and puts it back; a program without user exception classes generates the C it did before. Red test
+  `test_a_user_exception_keeps_its_object_through_a_finally` in `test_aot_tier_s3d.py`.
+- *Sanitizers.* `test_aot_tier_s3e.py` runs under ASan and UBSan (`TP_SANITIZE=1`) except the library test, which needs the
+  ASan runtime preloaded into the interpreter (Linux CI only).
+- *Not done (refused, with the reason).* `contextlib` (`aot/with-contextlib`: a generator context manager needs generators,
+  which the AOT mode does not have), `async with` (`aot/async`: no event loop), `exc_type.__name__` where `__exit__` may
+  run with no exception (`aot/with-exit`: CPython's `AttributeError` is not in the AOT exception table), a hidden `as`
+  value that is not a class instance holding objects with `__del__` (`aot/with-del`), a context expression whose class
+  Pyrefly does not infer as a context manager class of the program (`aot/with`).
+
 ### 4.4 Tier T, threads
 
 Sections 4.4.1 (the design of PR-T1) and 7 (the model).
@@ -1945,6 +2351,207 @@ T1a/T1c refusals (`join(timeout)`, `acquire(timeout=)`, `Event.wait(timeout)`). 
     (stress), `test_list_of_optional_str_field` and the float tuple order tests (s2a), `test_list_of_sets_local_and_field`
     and its refusals (s2b), `test_list_of_bytes_field_and_item_store` (s2c); each red first.
 
+#### 4.4.3 Design for PR-T1e: RLock, Condition, Semaphore, BoundedSemaphore, Barrier
+
+Design for T1e (agent proposal, written 2026-12-11; **not owner-confirmed**, leader review pending). T1 decision 2 (section
+4.4.1) asked which synchronisation primitives beyond `Lock`, `Event` and (T1d) `queue` are in 1.0. T1e adds the five that
+are left in `threading` and that a program with threads reaches for next. Facts below were measured on CPython 3.15.2
+free-threaded (the release the CI runs) and checked against 3.15.0rc1t (macOS arm64); where the two differ the text says so.
+
+**CPython facts the output must match.**
+
+- *Types and names.* `RLock` is `_thread.RLock`; `Condition`, `Semaphore`, `BoundedSemaphore` and `Barrier` are classes of
+  `threading`, written in Python. `threading.BrokenBarrierError` derives from `RuntimeError`; an uncaught one prints the
+  final line `threading.BrokenBarrierError` (its `str` is empty), and `type(e).__name__` is `BrokenBarrierError`.
+- *RLock.* `acquire(blocking=True, timeout=-1)` is `Lock.acquire` with the owner's re-entry: the same thread acquires again
+  without waiting and must release once for each acquire. The conversions and their errors are those of `Lock.acquire`
+  (T1d): `ValueError("can't specify a timeout for a non-blocking call")`, `ValueError('timeout value must be a
+  non-negative number')` for a negative timeout other than -1, `ValueError('Invalid value NaN (not a number)')`,
+  `OverflowError('timestamp out of range for C PyTime_t')`, and `acquire(timeout=None)` is a `TypeError`. `release()` of a
+  lock that is free, or held by another thread, is `RuntimeError('cannot release un-acquired lock')` (a plain `Lock`
+  says `release unlocked lock` and may be released by any thread). `locked()` is True while any thread holds it.
+- *Condition(lock=None).* With no lock it makes an `RLock`; the lock given must be a `Lock` or an `RLock`. Its `acquire`,
+  `release` and `locked` are the lock's, and `with cond:` is `with lock:` (the `as` target is True).
+  - `wait(timeout=None)` first checks the lock is owned: for an RLock, by the calling thread; for a Lock, by anybody
+    (`_is_owned` tries `acquire(False)`). Else `RuntimeError('cannot wait on un-acquired lock')`. `notify` and `notify_all`
+    say `cannot notify on un-acquired lock`. `wait_for` calls its predicate first, so it raises the `wait` error only when
+    the predicate is false.
+  - `wait` releases the lock completely (an RLock at any recursion depth) and takes it back with the depth restored,
+    also when it raises. It returns True when it was notified, False on a timeout. A timeout <= 0 does not block and
+    gives False; a NaN is `ValueError('Invalid value NaN (not a number)')` and +inf or 1e300 is `OverflowError('timestamp
+    out of range for C PyTime_t')` (**3.15.2**: 3.15.0rc1 gives False for NaN and, in the loops below, spins), after the
+    lock was released and taken again.
+  - `notify(n=1)` wakes at most n waiters in the order they began to wait and is a no-op for n <= 0 or no waiter;
+    `notify_all()` wakes all. A notified waiter is not guaranteed to run before another thread takes the lock.
+  - `wait_for(predicate, timeout=None)` is the loop `result = predicate(); while not result: (timeout: endtime on the first
+    pass, waittime = endtime - monotonic() later, break when <= 0); wait(waittime); result = predicate()` and returns the
+    last result.
+- *Semaphore(value=1) and BoundedSemaphore(value=1).* A negative value is `ValueError('semaphore initial value must be >=
+  0')`. `acquire(blocking=True, timeout=None)`: `blocking=False` with a timeout (even 0) is `ValueError("can't specify
+  timeout for non-blocking acquire")`; it returns True after taking one unit, False when the value is 0 and it is not
+  blocking or the timeout has passed. A negative timeout is a timeout of 0. The waits are `Condition.wait`'s, so NaN and
+  huge timeouts raise as above, only when it would wait. `release(n=1)`: n < 1 is `ValueError('n must be one or more')`;
+  it adds n and wakes n waiters. `BoundedSemaphore.release` of more than the initial value is `ValueError('Semaphore
+  released too many times')` (checked before the value is changed, after the n check). `with sem:` acquires and releases
+  (the `as` target is True). No `Semaphore` has a maximum other than the bounded one.
+- *Barrier(parties, action=None, timeout=None).* `parties < 1` is `ValueError('parties must be >= 1')`. `wait(timeout=None)`
+  (None: the barrier's timeout) returns the arrival index 0..parties-1 (the thread that trips the barrier gets
+  parties-1); the thread that trips it first runs `action()` while holding the barrier's lock; an exception of the action
+  breaks the barrier and propagates from that thread's `wait`. A timeout (<= 0 included, also the barrier's own) breaks
+  the barrier and raises `BrokenBarrierError` in the waiter; every other waiter of that generation gets
+  `BrokenBarrierError` too, and so does every later `wait` until `reset()`. `abort()` breaks it; `reset()` makes waiting
+  threads raise and returns it to the initial state. `parties`, `n_waiting` (0 unless filling) and `broken` are read
+  without a lock. A NaN is the `ValueError` above (the barrier is not broken by it).
+
+**Accepted subset.**
+
+1. `import threading` with `threading.RLock`, `Condition`, `Semaphore`, `BoundedSemaphore`, `Barrier`,
+   `BrokenBarrierError`, and the same names from `from threading import ...`, also as annotations (`threading.RLock`,
+   `threading.Condition`, ...).
+2. Constructors: `RLock()`; `Condition()` and `Condition(lock)`, where `lock` is an expression of known class `Lock` or
+   `RLock` (a name, parameter, field or call whose annotation or constructor says it; the class is read the way T1d reads a
+   queue's); `Semaphore()`, `Semaphore(v)`, `BoundedSemaphore(...)` with an `int` `v`; `Barrier(parties)`,
+   `Barrier(parties, action, timeout)` and keywords, with `action` the name of a module-level function of no parameters and
+   `timeout` a number or None. Each is a value like a `Lock`: a local, a parameter, a field, a list element, a module slot, a
+   `Thread` argument.
+3. Methods:
+   - RLock: `acquire()`, `acquire(blocking)`, `acquire(blocking, timeout)` and keywords (as `Lock`), `release()`, `locked()`,
+     `with`.
+   - Condition: `acquire`/`release`/`locked`/`with` as its lock; `wait()`, `wait(timeout)`; `wait_for(pred)`,
+     `wait_for(pred, timeout)` where `pred` is the name of a module-level function of no parameters returning a bool (it
+     reads module slots, T1b); `notify()`, `notify(n)`, `notify_all()`.
+   - Semaphore, BoundedSemaphore: `acquire()`, `acquire(blocking)`, `acquire(blocking, timeout)` with a `float`, `int` or
+     None timeout and keywords; `release()`, `release(n)`; `with`.
+   - Barrier: `wait()`, `wait(timeout)`; `abort()`; `reset()`; `parties`, `n_waiting`, `broken`.
+4. `except threading.BrokenBarrierError`, the bare name, and `except RuntimeError` (it is one); `except Exception`.
+
+**How it is built.**
+
+- *RLock* shares `tpa_lock` (tp_aot_thread.h) with `Lock`: the block gains `owner` (a per-thread address, the thread-local
+  `tpa_tid`) and `count`, used only when it was made recursive. `_tp_RLock` is a compiled native class like `_tp_Lock`;
+  the acquire path is the T1d one with the predicate "free, or owned by me".
+- *Condition* is a native class over `tpa_cond`: a mutex, a FIFO list of waiter records (each its own condition variable,
+  on the waiter's stack), and a counted reference to the lock's `tpa_lock` (the block is reference-counted, so a
+  `Condition(lock)` keeps it alive without the compiled object). `wait` appends its record, releases the lock completely
+  (saving the depth), waits for its record to be notified or the deadline (T1d's monotonic deadline), takes itself off the
+  list if it timed out, and takes the lock back with the depth restored, also on an error. `notify(n)` marks and signals
+  the first n records. The timeout conversion and its errors are `Condition.wait`'s of 3.15.2 (`tpa_timeout_ns`,
+  `tpa_timeout_max_ok`).
+  - `wait_for(pred, t)` is desugared to a generated module function that holds the CPython loop and calls `pred`; the
+    module slots `pred` reads travel as its extra parameters, exactly as T1b does for a thread target.
+- *Semaphore, BoundedSemaphore, Barrier* are compiled prelude classes over `tpa_qmon`, as the queue classes are, whose
+  methods follow threading.py line by line. A wait is `tpa_qmon_wait_s` (the same conversions as `Condition.wait`); a
+  `release(n)` signals n times (the waiters re-check their predicate). `BrokenBarrierError` is a prelude exception class of S3d
+  with the qualified name `threading.BrokenBarrierError` and the base `RuntimeError`. A Barrier's `action` is held as the
+  number of the function in a generated dispatcher method (a program has no function values).
+- *Sharing and escape.* A new kind of site, `Sync`, stands for all five: shared by every thread that holds it (R3), a Thread
+  argument or element like a `Lock`. Their own state is guarded by their own mutex, not by stripe locks.
+- *Lock rules.* No container lock is held across a wait of these classes; a Barrier's action runs with the barrier's mutex
+  held (as CPython holds the condition lock), the order being the barrier's mutex, then a container lock if the action
+  uses one, as a queue's monitor and its list. The T1c lint scans the new runtime functions.
+
+**Refusals.**
+
+- `aot/thread-api`:
+  - A subclass of one of the five, `notifyAll`, `Condition.wait_for` with anything but a module-level function name
+    (a lambda makes a closure, which the AOT mode does not have), `Condition(x)` where `x` is not known to be a `Lock`
+    or `RLock`, `acquire(timeout=None)` of an RLock.
+  - The internals `_lock`, `_cond`, `_value`, `_waiters`, `_is_owned`, `_release_save`, `_acquire_restore`, `_state`,
+    `_count`, `_parties`, `_initial_value`.
+  - A Barrier `action` that is not the name of a module-level function of no parameters, or that reads a module slot (a
+    method cannot take a slot as a parameter).
+- `aot/thread-args`: the wrong number of arguments of a constructor or a method.
+- `aot/library-thread`, `aot/thread-platform`: as every other threads class.
+- Everything T1a to T1d refuses stays refused.
+
+**Tests.**
+
+- `test_aot_tier_t1e.py`: differential (`threaded_diff`) for each primitive: errors and messages, re-entry and depth of an
+  RLock across `wait`, producer/consumer on a Condition with `wait`, `wait_for`, `notify(n)`, `notify_all`, semaphores as
+  a bounded pool and as a gate, a Barrier with and without an action, abort, reset, a timeout breaking the barrier, every
+  uncaught line, the refusals, and the lint of the new runtime functions. Timeouts and NaN behaviour by outcome predicates
+  checked against 3.15.2 (NaN tests skipped on a CPython without the 3.15.2 check, as T1d).
+- `test_aot_threads_stress_t1e.py`: outcome-set predicates for a counter under an RLock with re-entry, a Condition-based
+  bounded buffer, a semaphore pool never above its size, a barrier over many generations, and a `notify_all` storm. It runs
+  plain, with `TP_SANITIZE=1` and `TP_SANITIZE=thread`, as T1d's does.
+- MinGW compiles the new runtime (`test_threaded_c_compiles_for_windows_with_mingw`).
+
+**Decisions this step needs (agent proposal).**
+
+1. Are the five classes in 1.0? Proposed yes: they need one native block (`tpa_lock` extended), one new native object
+   (`tpa_cond`) and prelude classes over the existing monitor.
+2. A `wait_for` predicate is the name of a module-level function (no lambda: the AOT mode has no closures). Proposed yes.
+3. A Barrier `action` the same, and it may not read a module slot. Proposed yes; lifting needs slots for methods.
+4. Wake order of several waiters: FIFO for `Condition` as CPython; none promised for the rest. Proposed yes.
+5. One PR (T1e) on top of S3e and T1d.
+
+- **T1e as built (agent proposal, not owner-confirmed; `test_aot_tier_t1e.py`, `test_aot_threads_stress_t1e.py`).** What
+  landed, and where it differs from the design above. (The stress file is named after the existing ones, `threads_stress`,
+  not `tier_stress`.)
+  - *Lock block*: `tpa_lock` is now counted (`rc`) and holds `rec`, `owner` and `count`; `_tp_RLock` is a native class with
+    the Lock's methods over the same block (`tpa_lock_new(1)`), `release` of a block that is free or owned by another thread
+    says `cannot release un-acquired lock` for an RLock and `release unlocked lock` for a Lock (`tpa_lock_release_raise`).
+    The owner is the address of a thread-local byte (`tpa_tid`). `locked()` is True while any thread holds it, as CPython's.
+  - *Condition*: `tpa_cond` (mutex, FIFO of stack-allocated waiter records with their own condition variables, a counted
+    reference to the lock block). `Condition()` makes its own RLock block; `Condition(lock)` (and `lock=`, `None`) binds the
+    block of a Lock or an RLock whose class the desugar reads off the annotations (`_tp_cond_new`, `_tp_cond_lock`,
+    `_tp_cond_rlock` of the prelude; the native class has one body for both). Its `acquire`, `release`, `locked` and `with`
+    are the lock's. `wait` follows threading.py, including the NaN, +inf and 1e300 errors only after the lock was released and
+    taken back. `notify(n)` and `notify_all` check ownership first (`cannot notify on un-acquired lock`).
+  - *wait_for*: a generated module function per (predicate, timed) holds the loop and calls the predicate inline; the module
+    slots the predicate reads are its extra parameters and the call site passes them (`slots()` counts a `wait_for(pred)` as a
+    call of `pred`, so the caller gets the slot parameters too). The predicate is a module-level function of no parameters that
+    returns `bool` (annotated), else `aot/thread-api`; a lambda is refused (with `aot/expression`, as everywhere).
+  - *Semaphore, BoundedSemaphore, Barrier*: compiled prelude classes over `tpa_qmon` as designed (`Semaphore` and
+    `BoundedSemaphore` are two classes, not a subclass). `release(n)` signals n times, or broadcasts for n > 64
+    (`tpa_qmon_notify_n`). `BrokenBarrierError` is `_tp_BrokenBarrierError(RuntimeError)` with the qualified name
+    `threading.BrokenBarrierError`; `Barrier._release` has CPython's bare `except:` (it is also taken for `SystemExit`), which
+    the compiler accepts only for the generated handler of a `with` and for this one (`tp_with_all`). The `action` is a
+    number held in the barrier and a generated dispatcher method calls the function.
+  - *Receivers*: the class of the receiver of `acquire(...)`, `release(n)`, `wait(...)`, `notify(n)` is read off the
+    annotations as T1d reads a queue's. This step extends that reading to `p = C(...)` for a class of the program, a function
+    annotated `-> C`, and `sem = p.sem` through a field. A semaphore's arguments mean something else than a lock's
+    (`timeout=None` is allowed, a negative timeout is 0), so in a program that has a semaphore a receiver of unknown class is
+    `aot/thread-api` (a list element `ss[0].acquire(False)` is one); without a semaphore, a receiver of unknown class is
+    treated as a lock as before.
+  - *Differences from CPython that no program can see*: a `Condition.wait` takes itself off the waiter list before it takes
+    the lock back (CPython after), so a `notify` that races a timeout is not lost to a waiter that is about to return False;
+    a notified waiter always returns True. `Condition.wait` returns whether it was notified, as CPython.
+  - *Barrier reads*: `n_waiting` and `broken` take the barrier's mutex (CPython reads them without a lock). The action runs
+    with the mutex held, as CPython runs it holding the condition's lock, so a read of either that the action can reach (a
+    function it calls, a method of a class it calls) would wait for ever here and answer there: `aot/thread-api` (checked by
+    name over the calls of the program). A store to `parties`, `n_waiting` or `broken` is `aot/thread-api` (CPython:
+    AttributeError). An `action` that reads a module slot is `aot/thread-args` (a method cannot take a slot).
+  - *Refusals added*: `notifyAll` (it warns), the internals of the five (`_lock`, `_cond`, `_value`, `_waiters`, `_is_owned`,
+    `_release_save`, `_acquire_restore`, `_state`, `_count`, `_parties`, `_initial_value`, `_action`, `_timeout`, ...) unless a
+    class of the program defines the name, a `Condition(x)` of an `x` whose class is not known, `wait_for` of anything but a
+    `-> bool` module function, `acquire(timeout=None)` of an RLock, a `Barrier` action that is not a no-parameter module
+    function.
+  - *Found on the way*: an unannotated local bound to a prelude class in a prelude function (`c = _tp_Condition()`) left the
+    front end unable to type the sibling locals of every function that also used a Lock (`x = lk.acquire()` became `obj`,
+    `aot/type`): the prelude functions annotate their local (`test_condition_unowned_errors_and_timeouts`, red first).
+  - *NaN*: as T1d, CPython 3.15.0rc1 spins on a NaN timeout of a `Condition` wait (a Semaphore, Condition or Barrier test with
+    it would not return), 3.15.2 raises `ValueError`; the NaN tests carry `needs_nan_check` (skipped before 3.15.2).
+  - *Tests*: `test_aot_tier_t1e.py` (34 tests: 30 on 3.15.0rc1t with the four NaN tests skipped, 34 on 3.15.2t; the errors,
+    messages and uncaught lines of each primitive differential against CPython, RLock depth across `wait`, `wait_for` of a
+    module function over a module slot, `notify(n)`, a barrier with and without an action, its timeout, abort and reset,
+    the primitives as fields, list elements and slots, the refusals, the MinGW compile, the lint of the new runtime
+    functions, and a program naming none of the five generating none of their C) and `test_aot_threads_stress_t1e.py` (six
+    invariant programs: RLock re-entry, a Condition buffer, timed waits racing notifies, a semaphore pool, 400 barrier
+    generations, a `notify_all` storm; plain, `TP_SANITIZE=1` and `TP_SANITIZE=thread` all pass). The T1a refusal list moved
+    its `RLock` and `Condition` rows to `Timer` and `local`.
+  - *Not done*: `Condition.wait_for` of a lambda or of a function with parameters, `Timer`, `local`, `current_thread`,
+    `get_ident`, `Semaphore` subclasses; `repr` of the five.
+
+**Open decisions for the leader (T1e).**
+
+1. A `wait_for` predicate and a Barrier `action` are module-level functions (no lambda: the AOT mode has no closures). An
+   `action` cannot read a module slot, because it is called from a method. Lifting that means passing the slots to the
+   Barrier's constructor and keeping them in it: not done, proposed later if a program needs it.
+2. In a program with a semaphore, an `acquire(...)` or `release(n)` on a receiver of unknown class is refused (the same text
+   means two things). The alternative is to give every receiver a class from Pyrefly's inference, as S3e does for `with`.
+3. `n_waiting` and `broken` take the mutex (above). A lock-free read would need atomic fields in the barrier.
+
 ### 4.5 Provided standard library
 
 Principle: a provided module is written in the accepted subset itself wherever possible, so it goes
@@ -2077,6 +2684,170 @@ environment variable; the provided `sys` has no such function and the executable
 so an AOT program always runs with 4300. A program that calls `sys.set_int_max_str_digits` is a compile
 error, and a program that relies on the option or the environment variable computes something else
 under CPython than as an AOT binary: that is a stated limit of the mode, not an accepted difference.
+
+### 5.1 Parameter intervals and narrow versions (#443; agent proposal, leader-approved 2026-12-13, built: #637, #638)
+
+**What it is for.** Section 9.2 records spectral-norm at about 9 times Rust's time after the runtime's fast paths
+were inlined. The rest is arithmetic that is TAGGED although every value in it is small. Three builds of the same
+program on the Mac mini (macOS arm64, Apple clang 21, n = 2000, user time, one run each, the machine not quiet):
+
+| Build | What the representation inference sees | Time |
+|---|---|---|
+| as written, `n = int(sys.argv[1])` | `n`, `i`, `j` and `eval_a`'s parameters TAGGED | 1.38 s |
+| `n = 2000` in the source | `i`, `j` and `eval_a`'s parameters RAW, `eval_a`'s arithmetic TAGGED: every operand is converted with `tpa_int_from_i64` first | 2.16 s |
+| `n = 2000`, `eval_a` written into the two loops by hand | the same, but the C compiler sees the whole expression | 0.46 s |
+| Rust | `usize` | 0.15 s |
+
+The second row is slower than the first: a RAW parameter is "any int64" to the sound re-proof (`verify.sound_proofs`),
+so `i + j` is not proved and the body is TAGGED arithmetic on values converted from RAW at every use. Two things are
+missing, and they are independent.
+
+**(1) Parameter intervals from the call sites.** Today the re-proof gives a RAW parameter the interval of int64. The
+proposal: the interval of a parameter is the join of the intervals of the arguments at every call site of the
+program (an export of a library keeps int64, since a caller outside is not seen). It is one more component of the
+fixpoint `aot/rep.py` already runs: intervals start empty (no call seen), a call site widens the callee's parameter
+interval, and the re-proof of the callee runs again when an interval changed. Termination needs a widening, because
+an interval can grow for ever through recursion (`f(n + 1)`): after a fixed number of growths of one parameter (3 is
+enough for the usual patterns) the bound that grew goes to the int64 bound, which is what it is today. Soundness is
+by the same induction as the RAW names: every value that reaches the parameter at run time is the value of an
+argument expression whose interval was proved to hold of unbounded ints. Function returns get the same treatment
+(the join of the intervals of the `return` expressions). With this alone the second row becomes fully RAW:
+`i` and `j` are in `[0, 2000)`, so `(i + j) * (i + j + 1) // 2 + i + 1` is proved.
+
+**(2) Narrow versions for values the program reads.** `int(sys.argv[1])` has no interval, and no analysis gives it
+one. The proposal: a function with at least one TAGGED int parameter gets a second version, the narrow version, in
+which those parameters are RAW with the interval `[-2**30, 2**30]`. At a call site with TAGGED arguments the generated
+code tests each of them against that interval (one comparison of the word for a small int) and calls the narrow
+version when all are inside, the general version otherwise. Inside a narrow version a call whose arguments are proved
+inside the interval calls the callee's narrow version directly. For spectral-norm, `main` tests `n` once per call of
+`mul_atav`; inside, `i` and `j` are in `[0, 2**30)`, and with (1) `eval_a`'s narrow version proves its expression,
+whose largest intermediate value is below `2**62`.
+
+- *Why `2**30`.* The bound decides only which version runs, never what is computed. `2**30` is the largest power
+  of two for which the product of two sums of two such values stays inside int64, the commonest shape of index
+  arithmetic. A program whose values are larger runs the general version, as today.
+- *What a narrow version may differ in.* Nothing that can be observed: both versions are compiled from the same IR
+  by the same rules, and the narrow one only has more operations proved. Its returns are converted to the
+  representation the call site expects (a RAW return of the narrow version and a TAGGED one of the general version
+  are the same int).
+- *Size.* A narrow version is emitted only when it has at least one operation RAW that the general version has
+  TAGGED, and never for a function the `@realtime` rules or a library export name. The size ratio of section 9 is
+  measured before and after; the aim there is the owner's, so a program that grows by more than the measured gain
+  justifies is a reason to restrict the rule (for example to functions that contain a loop).
+- *Lists.* An index is still checked where the list's length is not related to the bound (`v[j]` with `j < n`: the
+  length of `v` is `n` only in `main`). That check is one comparison and is left as it is.
+
+**Order.** (1) first, on its own: it changes no generated function's shape, only which operations are RAW, and the
+existing differential tests (`test_aot_int.py` and the tier tests, which compare every program with CPython) cover
+it. (2) after it, with tests that run each program on both sides of the bound and at the bound itself
+(`2**30`, `2**30 + 1`, `-2**30`, `-2**30 - 1`, a value beyond int64) and compare with CPython.
+
+**(1) as built** (`verify.sound_proofs(closed=True)`, `aot/rep.py` `promoted`, `test_aot_param_intervals.py`;
+agent proposal, not owner-confirmed).
+
+- *Passes go down, not up.* The first pass assumes what the re-proof always assumed (a parameter is any int64, or
+  unbounded). Each further pass takes the joins of the argument intervals the pass before computed. Every pass is
+  sound on its own: if every parameter value lies inside what a pass assumed, every interval it computed holds, so
+  every argument lies inside the joins. So there is no widening and the number of passes (at most 6) only decides
+  how much is found. The price: a recursive parameter is not narrowed (`tri(n - 1)` under `n > 0` lowers the bound
+  by one per pass). A fixpoint that climbs from the first call would find it; not built.
+- *Which functions.* An executable only (`Program.main` is set; a library's exports are entered from outside). A
+  module-level function that some `Call` names and whose every `Call` node the walk read. Not a method (entered by
+  dispatch, by `New`, by a thread's start, by a finalizer), not the entry. A parameter the body may rebind is left
+  out: the test is that its name is not carried by any node of the body other than a read.
+- *Unmarked operations.* The front end marks `proven` one function at a time, so it never marked `i + j` in
+  `eval_a`. In a whole program the re-proof also tries the unmarked `+ - *` and unary minus, and the back end emits
+  one it proves as it emits a marked one. Under `TP_CHECK_PROVEN` (the sanitizer job) such an operation that
+  overflows stops the program, as a marked one does.
+- *Measured* (Mac mini, n = 2000, user time, one run each, not quiet): the `n = 2000` build of the table above goes
+  from 2.16 s to 0.19 s (Rust 0.15 s); its `eval_a` is machine arithmetic. The build as written
+  (`n = int(sys.argv[1])`) is unchanged at 1.38 s: that is (2).
+- *Found on the way.* A value read from the command line and then guarded (`if 0 <= n < 1000: sq(n)`) has a known
+  interval at the call, but `n` is a TAGGED name, so the parameter is TAGGED and the callee's arithmetic with it.
+  Passing such an argument as an int64 (it is proved to fit) would make the callee RAW without a second version;
+  it is a smaller step than (2) and is not built.
+
+**(2) measured before building** (Mac mini, clang, load about 4.7, one run each; `wide` is the benchmark as
+written, `const` has its size fixed in the source, which is what a narrow version can reach at best):
+
+| benchmark | wide, user | const, user | wide `__text` | const `__text` | `tpa_int_` uses wide / const |
+|---|---|---|---|---|---|
+| spectral-norm 2000 | 1.46 s | 0.16 s | 27,116 B | 13,044 B | 84 / 0 |
+| fannkuch 10 | 0.34 s | 0.37 s | 16,740 B | 10,792 B | 92 / 89 |
+| nbody 500000 | 0.05 s | 0.05 s | 22,944 B | 14,536 B | 15 / 0 |
+
+- Only spectral-norm gains from the parameter alone: up to 9 times. fannkuch does not, and nbody has nothing to
+  gain. (This note first said fannkuch's big-integer uses were list and tuple elements. That was written without
+  reading the generated C and was wrong; "fannkuch" below has what the C shows.)
+- Size: a build with both versions holds at most the code of both, so for spectral-norm at most 40,160 B of code
+  against 27,116 B (+48 %); less if only the functions whose representation differs get a second version. The
+  stripped file is 84,088 B today.
+- A third build, with the size reduced by `% 1073741824` in the source, changed nothing (1.45 s): the name read from
+  the command line is TAGGED, so a narrow version has to take its parameter as an int64 after the test. That
+  conversion at the call is the whole of (2); there is no smaller step that gains anything here.
+
+**(2) as built** (`aot/narrow.py`, `aot/emit.py` `narrow_call`, `test_aot_narrow_versions.py`; agent proposal,
+leader approved because behaviour is unchanged).
+
+- *What is added.* For a function with a TAGGED int parameter, a copy of its IR named `<name>__narrow` whose int
+  parameters are int64 values inside [-2**30, 2**30]. Nothing in the IR calls it; the back end enters it from a call
+  of the function.
+- *How a call enters it.* Where the re-proof proves every int argument inside the bound (`sound_proofs` records
+  that for the `Call` node), the call is the narrow version's, with no test: this is how a narrow version calls the
+  next one in a loop. Anywhere else the call tests its int arguments (`tpa_int_is_narrow`, `tpa_i64_is_narrow`) and
+  enters the narrow version when all are inside, the function as it was otherwise.
+- *Why it is the same program.* The copy is the same text under a stronger assumption, which every entry
+  establishes. An operation the re-proof does not prove inside 64 bits under that assumption is big-integer
+  arithmetic in the copy as well (`x * x * x` for an `x` up to 2**30).
+- *Which functions.* Only those with a TAGGED int parameter (a function whose parameters are all int64 already is
+  left alone, which is the "only where the representation differs" of the approval). Module-level, not the entry,
+  returning nothing, a float, a bool or an int; an executable without threads, not strict mode. A copy whose int
+  parameter is still TAGGED after the inference (the body assigns it a big value) is dropped.
+- *Measured* (Mac mini, clang, alternating runs, user time): spectral-norm 2000 as written 1.33 s to 0.15 s (Rust
+  0.15 s on this machine in 9.2), code 27,116 B to 28,328 B (+4.5 %), stripped file 84,088 B to 84,096 B. nbody
+  5,000,000 steps 0.49 s to 0.47 s (one narrow version, of `advance`). fannkuch 10 unchanged, no narrow version.
+- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; a program with threads (the
+  thread-escape analysis names functions by their source name); the bound is one number for every parameter.
+
+**fannkuch** (leader approved (a) and (b): behaviour unchanged). What the generated C of the size-constant build
+showed: the counter `r` was a big integer, and with it `count` (it stores `r`) and the `i` of
+`for i in range(r)`, the loop that rotates `perm1`. `r` changes by `r -= 1` under `while r != 1` and by `r += 1`
+after `if r == n: return`; neither comparison bounds it, so neither operation was proved. And `fannkuch` returns a
+tuple, so it had no narrow version and `n` itself was a big integer in the build as written.
+
+- *(a)* A function that returns a tuple of scalars gets a narrow version too; `a, b = f(...)` enters it the way a
+  call does, converting an element the narrow version returns as an int64 where the function returns a big one.
+- *(b)* A fact of the re-proof (`verify.py` `index_fact`): when the store `a[i] = v` has completed, `i` was inside
+  [-len(a), len(a) - 1], and a length is at most 2**62. Where the index is a local, or a local plus or minus a
+  constant, that bounds the local until it is assigned again, like the fact a comparison gives. So after
+  `count[r - 1] = r` the `r -= 1` cannot leave 64 bits, and after `count[r] -= 1` neither can `r += 1`. The fact is
+  not carried into an `except` handler (the store may not have completed) or out of a branch.
+- *Measured* (Mac mini, clang, fannkuch 10, five runs each, load about 9): as it was 0.32 to 0.35 s, now 0.27 s,
+  Rust 0.26 to 0.30 s. Code 16,740 B to 20,856 B (+25 %, the second version), stripped file 67,368 B both.
+- *Still big integers in the narrow version:* `flips`, `checksum`, `perm_count`, `max_flips` (accumulators nothing
+  bounds) and the elements of `count` (`count[r] -= 1` has no lower bound an interval can see).
+
+**Not proposed.** Switching versions in the middle of a function (the default mode's deoptimisation has an
+interpreter to fall back to; here both versions would need the same frame layout). Per-path representations of one
+name (`aot/rep.py` "What this cannot find").
+
+**Modulo by an int64 divisor (#443; agent proposal, not owner-confirmed).** `x % d` lies between zero and `d`, so
+when `d` is an int64 the result is an int64 whatever `x` is. The representation rule (`aot/rep.py`) therefore makes
+`%` RAW when its divisor is RAW, also when the left operand is TAGGED: `(s * 48271) % 2147483647` is RAW although the
+product is not proved, and so are the names it flows into (`s`, and `a = s % KEYS`, `key = a * b // KEYS` after it).
+The operation itself is unchanged: the left operand is computed as any int, and `tpa_int_mod_i64` (tp_aot_int.h)
+takes the modulo, in int64 arithmetic when the left operand fits and through the big-integer division otherwise. A
+zero divisor raises ZeroDivisionError as before.
+
+- *Checked (2026-12-14, macOS arm64).* One program (a 200-bit left operand by 97, -97, 2**63 - 1 and its negative, a
+  divisor that is a variable, the product of two 200-bit values, `-(2**63) % -1`, a zero divisor) prints what CPython
+  prints, also with ASan and UBSan. In lru-cache and wordfreq the state, the two draws and the key are RAW now.
+- *Measured (2026-12-14, macOS arm64, a shared machine, five runs each, not a quiet window).* lru-cache at
+  2,000,000: 0.29 s before, 0.27 to 0.28 s after. wordfreq at 2,000,000: 0.42 to 0.43 s before, 0.40 to 0.41 s after
+  (best runs). Small: what remains in both is the dictionary, the counts and, in `next_state`, the product, which
+  is still computed as any int because the interval of a call result is not read yet.
+- *Tests.* `test_aot_mod_int64.py`.
+
 
 ## 6. Objects and memory (N-17 items 2 and 4)
 
@@ -2212,6 +2983,58 @@ review 2026-11-20, not owner-confirmed).
     self-referential `Node` accepted; mutable self-referential class rejected with `aot/cycle-possible`;
     `__init__` `self` escape rejected; `aot-lib` mutable class rejected with `aot/library-mutable-class`).
   - `aot-check` sync: `binary_trees.py` reports 0 blocking findings.
+
+**Temporaries of a statement (#443; agent proposal, not owner-confirmed).** An instance a call or a constructor
+gives is held in a temporary of the function. For a class with no finalizer that temporary used to be released when it
+was next written or when the function returned, so `stretch = check(make(depth))` kept the whole tree until `main`
+returned. It is now released right after its statement when the statement cannot have kept a reference: an assignment
+of an int, a float or a bool to a name of that type, or an expression statement of such a value or of None. CPython
+drops the instance at the same place. A statement that binds or stores a reference (`kept = make(n)`,
+`first = make(3).first()`) and the header of an `if`, a `while` or a `for` are as they were; a callee that keeps its
+argument (an append to a list) holds its own count. Classes with a finalizer already had their own rule (6.3.4).
+
+- *Measured (2026-12-14, macOS arm64).* binary-trees at depth 16: peak resident memory 18.3 MiB before, 9.9 MiB
+  after (Rust 5.5 MiB; a node is 24 bytes here, with its count, and 16 there). CPU time is unchanged (0.55 s).
+- *Where the rest of the CPU gap is (hand-edited copies of the generated C, same machine).* A hand-written C program
+  with a count in each node takes 0.34 s, without one 0.28 s (Rust 0.26 s). Of the 0.20 s above that floor: the
+  temporaries and the single cleanup point of `make` 0.08 s, moving the arguments into the constructor and the
+  result out of the function instead of a retain and a release each 0.04 s, the tagged depth and count 0.04 s, the
+  deferred-release counter 0.01 s. None of these is built.
+- *Checked.* One program (a call argument, two arguments, a method and a field of a temporary, a comparison, an
+  augmented assignment, an expression statement, the body of a `for`, the conditions of an `if` and a `while`, a big
+  integer result, an instance a list keeps, an instance a name keeps) prints what CPython prints, also with ASan and
+  UBSan.
+- *Tests.* `test_aot_statement_temporaries.py`.
+
+
+**Ownership of instances, step 1 (#443; agent proposal, leader-approved 2026-12-14).** For a class with no
+finalizer (a class with one keeps the rules of 6.3.4), two changes to the generated C. Neither changes what a program
+does: the order in which such instances are freed cannot be observed.
+
+- *A returned temporary is moved.* When the value of a `return` is the temporary a call, a constructor or a field
+  read of that statement just filled, the caller takes the reference the temporary holds: `*out = t; t = NULL;`.
+  Before, the value was retained for the caller and the temporary released at the cleanup point. A returned name (a
+  parameter, a local) is retained as before: the name keeps its own reference until the function ends.
+- *The release is in line.* `tpa_cls_C_release` takes the count down in line and calls `tpa_cls_C_dead` only when it
+  reached zero; `_dead` holds what the release did from there (leave the collector's list, the deferred-release
+  counter, the fields, `free`, the loop down the tail field). Most releases of a program leave the object alive (a
+  field store, a temporary of a field read), and they no longer pay a call.
+- *The convention as it stands after this step.* A parameter is borrowed. A call result, a constructor result and a
+  field read are owned by the temporary that receives them. A returned value is a reference the caller owns. A
+  temporary is released when it is next written, after a statement that binds only a number (above), or at the
+  cleanup point. Step 2 (not built) lets a constructor take over an argument that `__init__` stores once.
+- *Not built, on purpose.* Skipping the release of the old value at the first store of a field in `__init__`, and
+  the clearing of a temporary before its only write: with the release in line each is one test of a pointer.
+- *Measured (2026-12-14, macOS arm64, instructions retired, since another session's build shared the machine).*
+  binary-trees at depth 16: 8,180 M before, 7,670 M after (a hand-written C program with a count: 5,600 M).
+  lru-cache at 2,000,000: 2,970 M before, 2,630 M after.
+- *Checked.* One program (a returned constructor, call, parameter, local and field, a recursive builder, a method
+  that returns a new instance, a cycle the collector frees, a list field) prints what CPython prints, also with ASan
+  and UBSan; so do binary_trees, binary_trees_region and lru_cache.
+- *Also fixed here.* A program whose only class has a finalizer and that has no str value did not compile: the
+  entry calls `tpa_exit_pending`, which is in tp_aot_str.h, and that header was not included.
+- *Tests.* `test_aot_instance_moves.py`.
+
 
 ### 6.3.2 Tier O step 2 (PR-O2): virtual objects, scope regions, cycle collector, and acyclic `__del__`
 
@@ -2710,8 +3533,9 @@ where it differs from the design above. Every choice marked "recommended" there 
   `co_varnames` is `aot/del-slot-order`.
 - *Release points.* A temporary holding an instance is moved into its consumer (call argument, constructor argument, binding,
   field store, return), released at once after an identity test, or released at the end of its statement (an unused result). The
-  front end already refuses an attribute or a method call on a call result or a constructor (`aot/attribute`, `aot/call`), so no
-  other temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
+  front end refuses a method call and an augmented assignment on a call result or a constructor of such a class (4.3.2, "A field of
+  an instance that is not a name"; a field read or store of one is the temporary the emitter releases at once), so no other
+  temporary exists; any other shape of an instance expression is `aot/del-shape`. A failure releases the temporaries of its
   statement, newest first, before a handler runs or the frame is handed over.
 - *`__init__` of a class in DelSet* must be the trivial one (`trivial_init`: each field stored once from the parameter of its
   slot), else `aot/del-field-order`: an `__init__` that can fail half way would run `__del__` on a half built object, whose
@@ -3051,6 +3875,12 @@ for it is an index arena (`Vec<Node>` with integer links) or `Rc<RefCell<..>>`; 
 the faster one is "the best safe Rust". It needs tiers O and S. A dispatch-heavy program (richards) is
 a later addition once inheritance exists.
 
+**Measured today by `run.py aot-measure`** (the CI artifact `typedpython-aot-measure-ubuntu`): empty, hello, nbody,
+spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wordfreq (tier S: str and a dict).
+`lru-cache` (`py/lru_cache.py`) followed the same day, once a dict could hold instances (4.3.2): its Rust column is
+the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
+with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
+
 **Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
 before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
 can be recorded first so the targets are concrete.
@@ -3086,6 +3916,49 @@ Note on `max_rss_bytes` in this run: every child reported 38,531,072 B (37,628 K
 parent Python process's own resident set inherited across `fork` before `exec` under Linux
 `os.wait4(..., ru_maxrss)`. A follow-up should measure child RSS via `/usr/bin/time -f %M` or
 `posix_spawn` so the child's own RSS is isolated from the harness process.
+
+### 9.2 Measurements with the child's own RSS (shared CI runner, 2026-12-13)
+
+Recorded from CI run `49032781844` (artifact `typedpython-aot-measure-ubuntu`), after the harness measured each
+child's own peak RSS (#488, the follow-up 9.1 asks for). Shared GitHub Actions runner: ratios to Rust only.
+
+- **Commit**: `4c53577e04bdc4472d282b10733302f1ce26346c`
+- **Runner image**: `ubuntu26 20261129.15.1`
+- **CPU**: `AMD EPYC 9V45 96-Core Processor`
+- **Toolchains**: `Python 3.15.3`, `rustc 1.100.1 (20ddd0171 2026-11-25)` (`--release`, LTO, stripped), `repeat=3`
+
+| Benchmark | Size | AOT stripped | Rust stripped | Size ratio (AOT/Rust) | AOT RSS | Rust RSS | CPython RSS | RSS ratio (AOT/Rust) | Wall ratio (AOT/Rust) |
+|---|---|---|---|---|---|---|---|---|---|
+| `empty` | - | 14,464 B | 287,648 B | 0.050x | 1,416 KiB | 1,872 KiB | 19,312 KiB | 0.756x | 0.789x |
+| `hello` | - | 14,464 B | 290,928 B | 0.050x | 1,412 KiB | 1,892 KiB | 19,196 KiB | 0.746x | 0.859x |
+| `nbody` | 200000 | 47,304 B | 317,800 B | 0.149x | 1,444 KiB | 2,004 KiB | 20,244 KiB | 0.721x | 3.222x |
+| `spectral-norm` | 400 | 55,496 B | 317,384 B | 0.175x | 1,820 KiB | 2,044 KiB | 19,936 KiB | 0.890x | 10.782x |
+| `fannkuch-redux` | 9 | 39,112 B | 295,848 B | 0.132x | 1,440 KiB | 1,916 KiB | 19,464 KiB | 0.752x | 2.684x |
+
+The three programs print the same text in all three columns. Size and baseline memory, the owner's aim, are below
+Rust's on every row. The CPU column is left out: the runs are tens of milliseconds and the harness reads CPU time in
+10 ms steps, so only the wall ratio says anything, and on a shared runner not much.
+
+**Why spectral-norm is 10 times Rust's time, and what was done.** `n = int(sys.argv[1])` is any integer, so `n`, the
+two loop variables and everything `eval_a` computes are TAGGED (`aot/rep.py`): every `+`, `*` and `//` is a
+small-int test with a big-integer path behind it, where Rust computes in `usize`. That part is the price of exact
+ints and stays. The other part was not: at `-O2` Clang inlined the big-integer code into `tpa_int_add`,
+`tpa_int_floordiv` and their like, found them too large to inline, and called them from the inner loop (a profile of
+the run shows `tpa_int_add` on top). The slow paths are now `TPA_COLD` (out of line) and the fast paths `TPA_INLINE`
+(`runtime/tp_aot.h`). Measured on the Mac mini (macOS arm64, Apple clang 21, user time, one run each, the machine
+not quiet, load about 3.5, so these are not a recorded measurement in the sense of AGENTS.md):
+
+| Benchmark | Argument | Before | After | Rust | Stripped size before | after |
+|---|---|---|---|---|---|---|
+| `spectral-norm` | 2000 | 3.65 s | 1.38 s | 0.15 s | 84,064 B | 84,080 B |
+| `fannkuch-redux` | 10 | 0.61 s | 0.34 s | not run | 67,352 B | 67,368 B |
+| `nbody` | 2000000 | 0.26 s | 0.24 s | not run | 83,944 B | 67,448 B |
+
+What is left of the gap on spectral-norm (about 9 times) is the TAGGED arithmetic itself and that Rust vectorises
+the division. Closing it needs a representation that proves `i` and `j` inside 64 bits when `n` came from the command
+line (for example a version of the loop guarded by a test of `n` at run time); it is not designed here.
+(Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
+the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
 ## 10. Decisions
 
@@ -3147,9 +4020,10 @@ no behaviour and reports every construct of a program that would be an AOT compi
 
 ## 11. What this note does not establish
 
-- No size, memory or time number for AOT exists. That the kernel tier lands near Rust is an
-  expectation from the runtime it links (a C entry point, checked arithmetic, formatting), not an
-  observation.
+- When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
+  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
+  scaling, and a recorded number for the object-heavy benchmark `lru_cache` (in the repository and in `aot-measure`
+  since 2026-12-13; its first CI artifact is the record).
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown

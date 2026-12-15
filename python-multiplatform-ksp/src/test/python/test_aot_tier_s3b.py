@@ -694,7 +694,7 @@ REFUSED = [
     (T + "    except s:\n        y = 0\n    return y\n", "aot/exc-type", 5),
     (T + "    except (ValueError, s):\n        y = 0\n    return y\n", "aot/exc-type", 5),
     (T + "    except* ValueError:\n        y = 0\n    return y\n", "aot/statement", 3),
-    ("    with open('x') as fh:\n        pass\n    return 0\n", "aot/statement", 2),
+    ("    with open('x') as fh:\n        pass\n    return 0\n", "aot/with", 2),   # (S3e: a with that is not a manager of the program)
     (T + "    except ValueError as e:\n        y = len(e.args)\n    return y\n", "aot/exc-use", 6),
     (T + "    except ValueError as e:\n        y = e.__traceback__\n    return 0\n", "aot/exc-use", 6),
     (T + "    except ValueError as e:\n        z = e\n    return 0\n", "aot/exc-use", 6),
