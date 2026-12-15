@@ -581,7 +581,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
                     if got is not None:
                         comp_types[(id(h.comp), v)] = got
             rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
-                                               classes=comprehensions.program_classes(tree))
+                                               classes=comprehensions.program_classes(tree), aot=False)
             early_kinds, tuple_problems = rewritten.kinds, dict(rewritten.problems)
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
@@ -6249,6 +6249,15 @@ class _Lowerer:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:
                     return found
+            if not self.info.aot and name == comprehensions.EMPTY_SUM and not node.args:
+                # #671: an empty float sum from the int start 0 is the int 0 (comprehensions.py): the call deopts
+                # and the interpreter redoes it, which a function with an effect cannot do
+                if self.impure_mode:
+                    raise Skip(node.lineno, "an empty sum of floats from the int start 0 is the int 0, which a "
+                                            "float cannot hold, and a function with effects cannot redo the call in "
+                                            "the interpreter: give it a float start, `sum(xs, 0.0)`")
+                self.deopts = True
+                return ir.Unbox(Type.F64, ir.Box(Type.OBJ, ir.Const(Type.I64, 0)))
             if not self.info.aot and plain and name in ("min", "max") and self.builtin(name) \
                     and len(node.args) == 2 and not node.keywords \
                     and not any(isinstance(x, ast.Starred) for x in node.args):
