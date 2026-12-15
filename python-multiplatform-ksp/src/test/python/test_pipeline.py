@@ -135,6 +135,49 @@ def test_other_tuple_unpackings_stay_interpreted(write, tmp_path, body, why):
     assert "f" in result.skipped and why in result.skipped["f"], result.skipped
 
 
+FLOAT_SUM = """\
+
+
+@compiled
+def mean(xs: list[float]) -> float:
+    return sum(xs) / len(xs)
+
+
+@compiled
+def total(xs: list[float]) -> float:
+    return sum(xs)
+"""
+
+
+def _outcome(f, *args):
+    try:
+        return repr(f(*args))
+    except Exception as e:                                  # noqa: BLE001 (CPython's own exception is the result)
+        return f"{type(e).__name__}: {e}"
+
+
+def test_a_float_sum_with_the_default_start_compiles_and_an_empty_one_deopts(write, tmp_path):
+    """#671: the compensated float sum from 0.0; an empty list is CPython's int 0 (a deopt, the interpreter redoes it)."""
+    path = write("fsum.py", FLOAT_SUM)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"mean", "total"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([], [1.5, 2.25], [-0.0], [1e308, 1e308], [0.1] * 10, [float("nan")], [1e16, 1.0, -1e16]):
+        for name in ("mean", "total"):
+            assert _outcome(getattr(compiled, name), list(xs)) == _outcome(getattr(ref, name), list(xs)), (name, xs)
+    assert compiled.total([]) == 0 and type(compiled.total([])) is int
+
+
+def test_extension_mode_reasons_do_not_name_the_aot_mode(write, tmp_path):
+    path = write("aotmsg.py", "@compiled\ndef a(xs: list[float]) -> float:\n    return max(xs, key=lambda v: (v, v))\n"
+                              "\n\n@compiled\ndef b(xs: list[list[int]]) -> list[list[int]]:\n    return sorted(xs)\n"
+                              "\n\n@compiled\ndef d(xs: list[int]) -> int:\n    return min(xs, default=xs[0])\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert set(result.skipped) == {"a", "b", "d"}, result.skipped
+    assert all("AOT" not in why for why in result.skipped.values()), result.skipped
+
+
 AGGREGATES = """\
 
 
