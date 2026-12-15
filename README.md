@@ -121,6 +121,43 @@ async def main():
 Both snippets come from the [`sample/`](sample/) app. The Kotlin package name is the Python module
 name, unchanged.
 
+### TypedPython: compile a Python function
+
+Mark a function `@compiled` and TypedPython builds it into a CPython extension module. The file
+stays plain Python: it runs unchanged without TypedPython, and a function TypedPython cannot
+prove is left interpreted, with the reason printed.
+
+Needs CPython 3.14 or newer and a C compiler (clang, gcc or MSVC). The wheel is on the
+[latest release](https://github.com/thisisthepy/python-multiplatform/releases/latest):
+
+```bash
+uv venv -p 3.14
+uv pip install https://github.com/thisisthepy/python-multiplatform/releases/download/v3.15.0/typedpython-0.1.0-py3-none-any.whl
+```
+
+```python
+# fib.py
+@compiled
+def fib(n: int) -> int:
+    a = 0
+    b = 1
+    for _ in range(n):
+        t = a + b
+        a = b
+        b = t
+    return a
+```
+
+```bash
+typedpython check fib.py           # type-check; exit 1 on an error
+typedpython build --out . fib.py   # writes fib.cpython-314-<platform>.so next to fib.py
+python -c "import fib; print(fib.fib(90))"   # imports the compiled module
+```
+
+`compiled` is a builtin once the wheel is installed, so the file needs no import. `typedpython
+build` prints `no extension (interpreted)` and the line it stopped at when it compiles nothing.
+The design is in [docs/design/typedpython.md](docs/design/typedpython.md).
+
 ### Platform setup
 
 <details>
