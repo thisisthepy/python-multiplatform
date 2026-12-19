@@ -301,10 +301,11 @@ _PYCMP = {ir.CompareKind.EQ: "Py_EQ", ir.CompareKind.NE: "Py_NE", ir.CompareKind
 _I64_OP = {ir.BinOpKind.ADD: "tp_add_i64", ir.BinOpKind.SUB: "tp_sub_i64",
            ir.BinOpKind.MUL: "tp_mul_i64", ir.BinOpKind.FLOORDIV: "tp_floordiv_i64",
            ir.BinOpKind.MOD: "tp_mod_i64", ir.BinOpKind.TRUEDIV: "tp_truediv_i64",
-           ir.BinOpKind.LSHIFT: "tp_lshift_i64", ir.BinOpKind.RSHIFT: "tp_rshift_i64"}
+           ir.BinOpKind.LSHIFT: "tp_lshift_i64", ir.BinOpKind.RSHIFT: "tp_rshift_i64",
+           ir.BinOpKind.POW: "tp_pow_i64"}
 _I64_BITWISE = {ir.BinOpKind.AND: "&", ir.BinOpKind.OR: "|", ir.BinOpKind.XOR: "^"}   # SPEC N-16
 _F64_OP = {ir.BinOpKind.TRUEDIV: "tp_truediv_f64", ir.BinOpKind.FLOORDIV: "tp_floordiv_f64",
-           ir.BinOpKind.MOD: "tp_mod_f64"}
+           ir.BinOpKind.MOD: "tp_mod_f64", ir.BinOpKind.POW: "tp_pow_f64"}
 _NP_I64_OP = {ir.BinOpKind.TRUEDIV: "tp_np_truediv_i64", ir.BinOpKind.FLOORDIV: "tp_np_floordiv_i64",
               ir.BinOpKind.MOD: "tp_np_mod_i64"}
 _NP_F64_CODE = {k: f"TP_NP_{k.name}" for k in (
@@ -438,6 +439,9 @@ def _exprs_of_stmt(s: ir.Stmt):
         yield s.value
         yield s.obj
         yield s.index
+    elif isinstance(s, ir.ObjListAppend):
+        yield s.obj
+        yield s.value
     elif isinstance(s, ir.ForObj):
         yield s.iter
     elif isinstance(s, ir.ExprStmt):
@@ -983,6 +987,7 @@ def generate(module: ir.Module, source_path: Path, display_path: str | None = No
     w("    PyObject *buf_types[5];         /* strong: array.array, numpy.ndarray, np.float64, np.int64, np.bool_ (buffer arrays #149, #220); NULL: not importable */")
     w("    PyObject *mtype;                /* strong: the descriptor type of compiled methods; NULL: none */")
     w(f"    PyObject *mdescrs[{mg.n_methods + 1}];        /* strong: the installed descriptor of each method */")
+    w("    PyObject *math;                 /* strong: the math module captured at init (#673); NULL: none */")
     w("} tp_state;")
     w("")
     w("static const char *const tp_name_strings[] = {")
@@ -1022,6 +1027,8 @@ def generate(module: ir.Module, source_path: Path, display_path: str | None = No
         w(_region_signature(mg.functions[n]) + ";")
     w("")
     w(_TEMPLATE_REDO)
+    if any(f.imports_math for f in module.functions):
+        w(_TEMPLATE_IMPORT_MATH)
     for b in bodies:
         w(b)
     # method table
@@ -1075,7 +1082,7 @@ def _check_function(f: ir.Function, functions: dict[str, ir.Function]) -> None:
     # a store into a local array is not an effect (ir.py "Local arrays"); into a parameter it is
     stores = [s for s in _walk_stmts(f.body)
               if (isinstance(s, ir.StoreIndex) and f.locals.get(s.array) not in ir.ARRAYS)
-              or isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ForObj))]
+              or isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ForObj, ir.ObjListAppend))]
     if f.pure and (effects or stores):
         what = type(effects[0]).__name__ if effects else type(stores[0]).__name__
         raise CGenError(f"{f.name}: marked pure but contains an effect ({what})")
@@ -1594,6 +1601,14 @@ class _FnGen:
     def fail(self) -> None:
         self.emit("{ tp_rc = -1; goto tp_exit; }")
 
+    def st_Raise(self, s: ir.Raise) -> None:
+        """#663: the error a builtin raises where comprehensions.py wrote its loop (`min()` / `max()` of an empty
+        iterable): the builtin exception with CPython's fixed message, then the error exit."""
+        if s.obj is not None or s.value is not None or s.kind != "ValueError":
+            raise CGenError(f"{self.f.name}: the extension back end raises only a builtin's fixed ValueError")
+        self.emit(f"PyErr_SetString(PyExc_ValueError, {c_string(s.message)});")
+        self.fail()
+
     # ownership helpers, the only places that create or drop references (see module docstring)
 
     def _own_new(self, call: str) -> str:
@@ -1831,6 +1846,26 @@ class _FnGen:
         self.emit(f"if ({take_right_if}{t}) {{")
         self.depth += 1
         b = self.ev(e.right)
+        self.emit(f"{t} = {b};")
+        self.depth -= 1
+        self.emit("}")
+        return t
+
+    def ev_Cond(self, e: ir.Cond) -> str:
+        """#677: `then if cond else orelse` of two ints, floats or bools: only the chosen branch is evaluated."""
+        if e.type not in (Type.I64, Type.F64, Type.BOOL) or e.then.type is not e.type \
+                or e.orelse.type is not e.type or e.cond.type is not Type.BOOL:
+            raise CGenError(f"{self.f.name}: Cond of {e.type}")
+        t = self.tmp(_CT[e.type])
+        c = self.ev(e.cond)
+        self.emit(f"if ({c}) {{")
+        self.depth += 1
+        a = self.ev(e.then)
+        self.emit(f"{t} = {a};")
+        self.depth -= 1
+        self.emit("} else {")
+        self.depth += 1
+        b = self.ev(e.orelse)
         self.emit(f"{t} = {b};")
         self.depth -= 1
         self.emit("}")
@@ -2827,7 +2862,7 @@ class _FnGen:
         Assign of a name the statement's continuation receives (the per-statement rule)."""
         if isinstance(s, ir.StoreIndex):
             return s.array not in self.local_arrays
-        if isinstance(s, (ir.FieldSet, ir.StoreItem)):
+        if isinstance(s, (ir.FieldSet, ir.StoreItem, ir.ObjListAppend)):
             return True
         if any(isinstance(e, ir.Call) and self.mg.functions[e.function].pure is not True
                for e in resume.own_exprs(s)):
@@ -2893,6 +2928,13 @@ class _FnGen:
             # #391: written through at once on free-threaded builds (program order for readers that
             # take no lock), marked dirty for the write-back with a GIL (runtime/API.md)
             self.check(f"{_ARRAY_PFX[at]}_st({ptr}, {slot}, {v})")
+
+    def st_ObjListAppend(self, s: ir.ObjListAppend) -> None:
+        o = self._obj_operand(s.obj, "ObjListAppend")             # `xs.append`, then the value (CALL order)
+        v = self._obj_operand(s.value, "ObjListAppend value")
+        self.emit(f"tp_s = PyList_Append({o}, {v});")
+        self._own_release(o, v)
+        self.emit("if (tp_s < 0) { tp_rc = -1; goto tp_exit; }")
 
     def st_StoreItem(self, s: ir.StoreItem) -> None:
         v = self._obj_operand(s.value, "StoreItem value")          # STORE_SUBSCR: value, container, index
@@ -4023,6 +4065,19 @@ class _FnGen:
             L.append("    tp_t->tree_epoch = tp_ge; tp_t->poll_raised = 0;")
         elif hide:
             L.append("    uint64_t tp_te = tp_t->tree_epoch; tp_t->tree_epoch = 0;   /* #414: in no epoch tree */")
+        im = f.imports_math
+        if im:
+            # #673: the body's `import math`, once, after every guard (a deopt before it redoes the whole call,
+            # which imports once). From here every redo is the continuation, which takes this import's result.
+            if not f.pure or f.import_resume is None or arrays or buffers or direct or osr:
+                raise CGenError(f"{f.name}: `import math` in a function that is not pure or holds lists (#673)")
+            L.insert(3, "    PyObject *tp_m = NULL;   /* #673: what the body's `import math` returned */")
+            L.append("    { tp_state *tp_mst = (tp_state *)PyModule_GetState(tp_module);")
+            L.append("      if (tp_mst->builtins == NULL) goto tp_deopt;")
+            L.append("      tp_m = tp_import_math(tp_mst->builtins, PyModule_GetDict(tp_module));")
+            L.append("      if (tp_m == NULL) goto tp_error;")
+            L.append("      if (tp_m != tp_mst->math) goto tp_cont; }")
+        post = len(L)
         # #125: the impl call is one depth segment (tp_runtime.h "Segments"): reset before and after
         L.append("    tp_depth_seg_begin(tp_t);")
         L.append(f"    tp_s = {_ident('tp_impl', f.name)}(tp_module, tp_ts, tp_t{''.join(', ' + a for a in args)});")
@@ -4052,6 +4107,10 @@ class _FnGen:
             L.append("    }")
         if f.pure:
             L.append("    if (tp_s == 1) goto tp_deopt;")
+            if im:
+                L[post:] = [x.replace("goto tp_deopt", "goto tp_cont") for x in L[post:]]
+                L.append("    if (tp_s < 0) goto tp_error;")
+                L.append("    Py_CLEAR(tp_m);")
         else:
             # cgen proved there is no deopting node in an impure function; never redo after effects
             L.append("    if (tp_s == 1) { PyErr_SetString(PyExc_SystemError, "
@@ -4069,6 +4128,8 @@ class _FnGen:
             else:
                 L.append(f"    return {_BOX[f.returns]}(tp_r);")
         L.append("tp_error:")
+        if im:
+            L.append("    Py_XDECREF(tp_m);")
         if has_exits:
             # keep CPython's exception; write-back still runs (partial updates stay visible)
             L.append("    { PyObject *tp_exc = PyErr_GetRaisedException();")
@@ -4082,12 +4143,56 @@ class _FnGen:
         L += exits
         L.append("    if (tp_x < 0) return NULL;")
         L.append(f"    return tp_cg_redo(tp_module, {name_k}, tp_args, tp_nargs, tp_kwnames);")
+        if im:
+            # #673: the rest of the body interpreted, given this call's arguments and the import's result
+            r = f.import_resume
+            L.append("tp_cont:")
+            L.append(f"    {{ PyObject *tp_cf = NULL, *tp_ca[{n + 1}], *tp_cr = NULL;")
+            L.append(f"      int tp_ck = PyDict_GetItemStringRef(PyModule_GetDict(tp_module), {c_string(r.name)}, &tp_cf);")
+            L.append("      if (tp_ck == 0) PyErr_SetString(PyExc_SystemError, \"typedpython: continuation missing\");")
+            L.append("      if (tp_ck > 0) {")
+            for i in range(n):
+                L.append(f"          tp_ca[{i}] = tp_args[{i}];")
+            L.append(f"          tp_ca[{n}] = tp_m;")
+            L.append(f"          tp_cr = PyObject_Vectorcall(tp_cf, tp_ca, {n + 1}, NULL);")
+            L.append("          Py_DECREF(tp_cf); }")
+            L.append("      Py_DECREF(tp_m);")
+            L.append("      return tp_cr; }")
         L.append("}")
         L.append("")
         return "\n".join(L)
 
 
 # --- fixed parts of the module -------------------------------------------------------------------
+
+_TEMPLATE_IMPORT_MATH = r"""
+/* #673: `import math` as the first statement of a compiled function, as CPython's IMPORT_NAME runs it in a
+ * function: `__import__` from the function's builtins (ImportError when missing), called with ("math",
+ * globals, None, None, 0) (a function frame has no locals mapping, so CPython passes None). The default
+ * `__import__` is called as an object too: it imports exactly as PyImport_ImportModuleLevelObject does.
+ * New reference, or NULL with the exception set. */
+static PyObject *tp_import_math(PyObject *builtins, PyObject *globals)
+{
+    PyObject *imp = NULL, *name, *res;
+    int k = PyDict_GetItemStringRef(builtins, "__import__", &imp);
+    if (k < 0) return NULL;
+    if (k == 0) {
+        PyErr_SetString(PyExc_ImportError, "__import__ not found");
+        return NULL;
+    }
+    name = PyUnicode_InternFromString("math");
+    if (name == NULL) { Py_DECREF(imp); return NULL; }
+    {
+        PyObject *zero = PyLong_FromLong(0);
+        PyObject *args[5] = {name, globals, Py_None, Py_None, zero};
+        res = zero == NULL ? NULL : PyObject_Vectorcall(imp, args, 5, NULL);
+        Py_XDECREF(zero);
+    }
+    Py_DECREF(name);
+    Py_DECREF(imp);
+    return res;
+}
+"""
 
 _TEMPLATE_METHOD_TYPE = r'''
 /* Compiled methods (module docstring, "Methods"). The type of the object that replaces a function
@@ -4301,6 +4406,7 @@ def _state_functions(mg: _ModGen) -> str:
         "    Py_VISIT(tp_st->builtins);",
         "    for (i = 0; i < sizeof(tp_st->ints) / sizeof(tp_st->ints[0]); i++) Py_VISIT(tp_st->ints[i]);",
         "    Py_VISIT(tp_st->mtype);",
+        "    Py_VISIT(tp_st->math);",
         "    for (i = 0; i < sizeof(tp_st->mdescrs) / sizeof(tp_st->mdescrs[0]); i++) Py_VISIT(tp_st->mdescrs[i]);",
         "    for (i = 0; i < sizeof(tp_st->buf_types) / sizeof(tp_st->buf_types[0]); i++) Py_VISIT(tp_st->buf_types[i]);",
         "    for (i = 0; i < sizeof(tp_st->names) / sizeof(tp_st->names[0]); i++) Py_VISIT(tp_st->names[i]);",
@@ -4325,6 +4431,7 @@ def _state_functions(mg: _ModGen) -> str:
         "    for (i = 0; i < sizeof(tp_st->gc) / sizeof(tp_st->gc[0]); i++) tp_gcache_clear(&tp_st->gc[i]);",
         "    for (i = 0; i < sizeof(tp_st->mdescrs) / sizeof(tp_st->mdescrs[0]); i++) tp_release(&tp_st->mdescrs[i]);",
         "    tp_release(&tp_st->mtype);",
+        "    tp_release(&tp_st->math);",
         "    for (i = 0; i < sizeof(tp_st->buf_types) / sizeof(tp_st->buf_types[0]); i++) tp_release(&tp_st->buf_types[i]);",
         "    for (i = 0; i < sizeof(tp_st->orig_code) / sizeof(tp_st->orig_code[0]); i++) tp_release(&tp_st->orig_code[i]);",
         "    for (i = 0; i < sizeof(tp_st->names) / sizeof(tp_st->names[0]); i++) tp_release(&tp_st->names[i]);",
@@ -4453,6 +4560,15 @@ def _exec_function(mg: _ModGen) -> str:
         "    tp_res = PyEval_EvalCode(tp_code, tp_dict, tp_dict);",
         "    if (tp_res == NULL) goto tp_done;",
     ]
+    if any(f.imports_math for f in mg.module.functions):
+        # #673: the math module the functions' own `import math` is compared with. Imported without the
+        # builtins' `__import__` (a replaced one is observable); kept only if it is the C module, not an object
+        # put in sys.modules in its place (NULL then: every such call runs its continuation)
+        L += [
+            "    tp_st->math = PyImport_ImportModuleLevel(\"math\", NULL, NULL, NULL, 0);",
+            "    if (tp_st->math == NULL) goto tp_done;",
+            "    if (!PyModule_Check(tp_st->math) || PyModule_GetDef(tp_st->math) == NULL) tp_release(&tp_st->math);",
+        ]
     kinds = {p.buffer for f in mg.module.functions for p in f.params
              if isinstance(p, ir.ArrayParam) and p.buffer}
     # buffer arrays (#149): the exact types the entry guards compare against, taken after the

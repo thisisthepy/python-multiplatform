@@ -402,6 +402,13 @@ class Skip(Exception):
         self.reason = f"line {line}: {message}"
 
 
+def _import_math_first(fn: ast.FunctionDef) -> bool:
+    """#673: the body's first statement is a plain `import math` (no alias, one name) and another follows."""
+    first = fn.body[0] if fn.body else None
+    return isinstance(first, ast.Import) and len(first.names) == 1 and first.names[0].name == "math" \
+        and first.names[0].asname is None and len(fn.body) > 1
+
+
 def _unsupported(node: ast.AST) -> Skip:
     what = UNSUPPORTED.get(type(node).__name__, f"`{type(node).__name__}`")
     return Skip(getattr(node, "lineno", 0), f"{what} is not supported")
@@ -581,7 +588,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
                     if got is not None:
                         comp_types[(id(h.comp), v)] = got
             rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
-                                               classes=comprehensions.program_classes(tree))
+                                               classes=comprehensions.program_classes(tree), aot=False)
             early_kinds, tuple_problems = rewritten.kinds, dict(rewritten.problems)
     class_decls, class_skips = _classes(tree, source, info, aot)
     info.classes = class_decls
@@ -633,7 +640,8 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         name: ir.Function(name=name, params=s.params, returns=s.returns, locals={}, body=(), pure=True,
                     may_deopt=False, source_line=s.node.lineno, owner=s.owner,
                     return_cls=s.return_cls, return_optional=s.return_optional, return_kinds=s.return_kinds,
-                    return_view=s.return_view, tuple_cls=s.tuple_cls)
+                    return_view=s.return_view, tuple_cls=s.tuple_cls,
+                    imports_math=not info.aot and s.owner is None and _import_math_first(s.node))
         for name, s in signatures.items()
     }
     results: dict[str, ir.Function | str] = {}
@@ -1953,6 +1961,9 @@ class _Lowerer:
         self.bindings: dict[str, list[_Binding]] = {}
         self.annotations: dict[str, list[tuple[int, str]]] = {}
         self._collect_bindings()
+        # #673: `import math` first in the body, `math` bound nowhere else: the wrapper imports, the body uses the module
+        self.local_math = not info.aot and sig.owner is None and _import_math_first(self.fn) \
+            and "math" not in self.bindings and "math" not in self.params
         # Local arrays (ir.NewArray / CopyArray): name -> array type; also in `self.arrays`.
         self.local_arrays = self._find_local_arrays_aot() if info.aot else self._find_local_arrays()
         self.arrays.update(self.local_arrays)
@@ -1975,6 +1986,9 @@ class _Lowerer:
         # (name -> the element type every loop that binds it binds)
         self.list_loop_vars = {n: t for n, t in over_lists.items() if t is not None}
         self.iter_vars -= set(self.list_loop_vars)
+        # #667: extension mode, a list local made only by `[]` (or bound from another such name): a real list object,
+        # as the loops comprehensions.py writes build it with `.append`; its operations are the object's own
+        self.obj_lists = set() if info.aot else self._find_obj_lists()
         self.iter_vars |= self.obj_ranges
         # Locals only ever assigned by plain `=` / `+=` statements (never a loop target): their
         # interval is the join of what is assigned to them (found_bounds, widened across rounds).
@@ -2048,6 +2062,17 @@ class _Lowerer:
         pure = not self.impure
         assert pure or not self.deopts or not self.impure_mode, \
             "impure mode emitted a deopting node"
+        if self.local_math and not pure:
+            raise Skip(self.fn.body[0].lineno, "`import math` inside a function is compiled only when the function has "
+                                               "no effect (when the import is not the math module, the rest of the call "
+                                               "runs interpreted); put `import math` at the top of the module")
+        if self.local_math and self.entry_used:
+            raise Skip(self.fn.body[0].lineno, "`import math` inside a function is not compiled with a read of a module "
+                                               f"global (`{next(iter(self.entry_used))}`); put `import math` at the top of "
+                                               "the module")
+        if self.local_math and any(isinstance(p, ir.ArrayParam) for p in self.sig.params):
+            raise Skip(self.fn.body[0].lineno, "`import math` inside a function is not compiled with a list or buffer "
+                                               "parameter; put `import math` at the top of the module")
         n_lists = sum(isinstance(p, ir.ArrayParam) and p.buffer is None for p in params)
         if n_lists > 2 and not self.info.aot:       # (AOT mode: a list is the caller's own array, never copied)
             # Free-threaded CPython (#159): copying lists in needs them locked from copy-in to
@@ -2089,7 +2114,9 @@ class _Lowerer:
             dict_kinds={**{n: k for n, k in self.dict_locals.items() if n in locals_},
                         **{p.name: p.kinds for p in params
                            if isinstance(p, ir.Param) and p.type in (Type.DICT, Type.DICT_LIST)}},
-            return_kinds=self.sig.return_kinds, return_view=self.sig.return_view)
+            return_kinds=self.sig.return_kinds, return_view=self.sig.return_view,
+            imports_math=self.local_math,
+            import_resume=resume.import_math_resume(self.fn, self.sig.qname) if self.local_math else None)
         if self.info.aot:
             return fn       # nothing is redone in an interpreter, so there is no continuation to write
         # SPEC N-8 (#152): a snapshot holder gets a Python continuation per loop (OSR-style exit).
@@ -2118,6 +2145,33 @@ class _Lowerer:
                     for n in ast.walk(target):
                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                             add(n.id, stmt.lineno, "assign")
+
+    def _find_obj_lists(self) -> set[str]:
+        """Names every binding of which is `[]` (with or without an annotation) or another such name."""
+        values: dict[str, list[ast.expr | None]] = {}
+        for stmt in rebinding._own_statements(self.fn):
+            if stmt is self.fn:
+                continue
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                values.setdefault(stmt.target.id, []).append(stmt.value if stmt.value is not None else ast.List(elts=[]))
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                values.setdefault(stmt.targets[0].id, []).append(stmt.value)
+            else:
+                for target in _binding_targets(stmt):
+                    for n in ast.walk(target):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            values.setdefault(n.id, []).append(None)
+        found = {n for n, vs in values.items() if n not in self.params and n not in self.local_arrays}
+        changed = True
+        while changed:
+            changed = False
+            for n in list(found):
+                ok = all((isinstance(v, ast.List) and not v.elts) or (isinstance(v, ast.Name) and v.id in found)
+                         for v in values[n])
+                if not ok:
+                    found.discard(n)
+                    changed = True
+        return found
 
     def _find_local_arrays(self) -> dict[str, Type]:
         """Locals created by `list(range(n))`, `[v] * n` or `src[:]` (src an array). Every binding
@@ -2227,6 +2281,10 @@ class _Lowerer:
                     return found[src]
         raise Skip(line, f"no type is known for local `{name}`")
 
+    def math_module(self) -> bool:
+        """`math` names the math module here: the module's one `import math`, or the function's own (#673)."""
+        return self.local_math or (self.info.stdlib_math and not self.is_local("math"))
+
     def is_local(self, name: str) -> bool:
         return name in self.params or name in self.bindings or name in self.temps
 
@@ -2264,6 +2322,13 @@ class _Lowerer:
             raise Skip(where, f"local `{name}` is given values of types "
                               + " and ".join(f"`{k}`" for k in distinct))
         kind = distinct[0]
+        if name in getattr(self, "obj_lists", ()):
+            self.types[name] = Type.OBJ         # #667: a list object (see `obj_lists`)
+            return Type.OBJ
+        lv = getattr(self, "list_loop_vars", {}).get(name)
+        if lv is not None and kind == {Type.I64: "int", Type.F64: "float", Type.BOOL: "bool"}.get(lv):
+            self.types[name] = lv               # #667: what a loop over a native list binds is its element
+            return lv
         if kind in ARRAY_KIND or kind.startswith(("list[float]", "list[int]")):
             raise Skip(kinds[0][0], f"local `{name}: {kind}`: a list local is a native array only "
                                     "when created by `list(range(n))`, `[v] * n` or `src[:]`")
@@ -2359,11 +2424,13 @@ class _Lowerer:
             return pre + self.stmt(ast.copy_location(ast.Expr(value=call), node))
         if isinstance(node, ast.Pass):
             return []
+        if self.local_math and node is self.fn.body[0]:
+            return []       # #673: `import math`, run by the wrapper (ir.Function.imports_math)
         if isinstance(node, ast.Break):
             return [ir.Break()]
         if isinstance(node, ast.Continue):
             return [ir.Continue()]
-        if self.info.aot and isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
+        if isinstance(node, ast.Raise) and getattr(node, "tp_builtin_raise", None) is not None:
             kind, message = node.tp_builtin_raise                           # type: ignore[attr-defined]
             return [ir.Raise(kind, message)]   # tier S2c: the error a builtin raises, made by a rewrite of the AST
         if self.info.aot and isinstance(node, ast.Raise):
@@ -2373,6 +2440,14 @@ class _Lowerer:
         if isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Constant):
                 return []  # a docstring or a bare literal: no effect
+            v = node.value
+            if not self.info.aot and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) \
+                    and v.func.attr == "append" and isinstance(v.func.value, ast.Name) \
+                    and v.func.value.id in self.obj_lists and len(v.args) == 1 and not v.keywords \
+                    and not isinstance(v.args[0], ast.Starred):
+                value = self.boxed(self.value(v.args[0]), v.args[0])     # #667: PyList_Append on a list made here
+                self.impure = True
+                return self.take() + [ir.ObjListAppend(ir.Local(Type.OBJ, v.func.value.id), value)]
             if self.info.aot and _is_print_call(node.value) and self.builtin("print"):
                 return self.print_stmt(node.value)
             if self.info.aot and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
@@ -5746,8 +5821,8 @@ class _Lowerer:
             if self.info.aot:
                 return self.aot_fstring(node, value=True)
             return self.fstring(node)
-        if isinstance(node, ast.IfExp) and self.info.aot:
-            return self.aot_ifexp(node)
+        if isinstance(node, ast.IfExp):
+            return self.ifexp(node)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)) and self.info.aot:
             raise Skip(line, f"`{_src(node)}`: an AOT program compiles a {UNSUPPORTED[type(node).__name__]} as the "
                              "value of an assignment to a name or of a `return` (tier S2c): bind it to a name first")
@@ -5790,6 +5865,9 @@ class _Lowerer:
 
     def name(self, node: ast.Name) -> ir.Expr:
         name = node.id
+        if name == "math" and self.local_math:
+            raise Skip(node.lineno, "`math` of the `import math` in this function is used as an object: it is compiled "
+                                    "only in calls `math.f(x)` of numbers (or `import math` at the top of the module)")
         if name in self.arrays:
             raise self.array_misuse(name, node)
         if self.is_local(name):
@@ -5848,7 +5926,7 @@ class _Lowerer:
         return e
 
     def binop_kind(self, op: ast.operator, node: ast.AST) -> ir.BinOpKind:
-        if isinstance(op, ast.Pow) and self.info.aot:
+        if isinstance(op, ast.Pow):
             return ir.BinOpKind.POW
         kind = BINOP.get(type(op))
         if kind is None:
@@ -5912,6 +5990,10 @@ class _Lowerer:
             self.deopts = True          # SPEC N-16: an overflow or a negative count deopts
             return ir.BinOp(Type.I64, op, left, right)
         if op == ir.BinOpKind.POW:
+            if not self.info.aot:
+                if self.impure_mode:        # cannot redo the call: CPython's own `**` (#679)
+                    return self.obj_binop(op, left, right, inplace)
+                self.deopts = True          # #679: past i64, a negative exponent, a raise: the interpreter
             if lt == Type.I64 and rt == Type.I64:
                 if isinstance(right, ir.Const) and isinstance(right.value, int) and right.value < 0:
                     return ir.BinOp(Type.F64, op, ir.ToFloat(Type.F64, left), ir.ToFloat(Type.F64, right))
@@ -6204,9 +6286,33 @@ class _Lowerer:
                 found = self.aot_builtin_call(name, node)
                 if found is not None:
                     return found
+            if not self.info.aot and name == comprehensions.EMPTY_SUM and not node.args:
+                # #671: an empty float sum from the int start 0 is the int 0 (comprehensions.py): the call deopts
+                # and the interpreter redoes it, which a function with an effect cannot do
+                if self.impure_mode:
+                    raise Skip(node.lineno, "an empty sum of floats from the int start 0 is the int 0, which a "
+                                            "float cannot hold, and a function with effects cannot redo the call in "
+                                            "the interpreter: give it a float start, `sum(xs, 0.0)`")
+                self.deopts = True
+                return ir.Unbox(Type.F64, ir.Box(Type.OBJ, ir.Const(Type.I64, 0)))
+            if not self.info.aot and plain and name in ("min", "max") and self.builtin(name) \
+                    and len(node.args) == 2 and not node.keywords \
+                    and not any(isinstance(x, ast.Starred) for x in node.args):
+                found = self.min_max_pair(name, node)
+                if found is not None:
+                    return found
             if not self.info.aot and getattr(node, "tp_fabs", False) and self.builtin("abs"):
                 # #659: the comparison of magnitudes in the compensated float sum comprehensions.py writes; the
                 # value never leaves that comparison, so a numpy scalar's own abs() type is not observable
+                mark = len(self.pre)
+                x = self.value(node.args[0])
+                if x.type == Type.F64:
+                    return ir.MathCall(Type.F64, ir.MathFunc.FABS, (x,))
+                del self.pre[mark:]
+            if not self.info.aot and plain and name == "abs" and self.builtin("abs") and not self.numpy \
+                    and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred):
+                # #679: abs() of a float is a float; with a numpy parameter a float may be a numpy scalar,
+                # whose abs() is its own type
                 mark = len(self.pre)
                 x = self.value(node.args[0])
                 if x.type == Type.F64:
@@ -6267,8 +6373,7 @@ class _Lowerer:
                     return ir.MathCall(Type.BOOL, ir.MathFunc.NAN_PAIR, tuple(pair))
 
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
-                and func.value.id == "math" and self.info.stdlib_math \
-                and not self.is_local("math") and plain:
+                and func.value.id == "math" and self.math_module() and plain:
             math = self.math_call(func.attr, node)
             if math is not None:
                 return math
@@ -6323,6 +6428,8 @@ class _Lowerer:
         callee = self.env[name]
         if node.keywords or len(node.args) != len(callee.params):
             return None  # CPython's own TypeError, through the interpreted path
+        if callee.imports_math:
+            return None  # #673: its import runs in its wrapper, so it is called as an object
         if self.info.aot:
             return self.aot_call(name, node, callee, tuple_ok)
         if any(isinstance(p, ir.ArrayParam) for p in callee.params):
@@ -6508,6 +6615,28 @@ class _Lowerer:
             return self.aot_cond(ir.Compare(Type.BOOL, kind, b, a), b, a, node)
         return None
 
+    def min_max_pair(self, name: str, node: ast.Call) -> ir.Expr | None:
+        """`min(a, b)` / `max(a, b)` of two native ints or two native floats (extension mode, #661), as CPython's
+        min_max runs it: the first argument, replaced by the second when the second compares strictly smaller
+        (min) or larger (max), so a tie and a NaN keep the first. Lowered before the statement:
+        `t = a; if b < t: t = b` (`>` for max), `a` and `b` each evaluated once, in order. None (nothing lowered,
+        the call stays the object call it was) for any other operand types."""
+        if not self.hoist_ok:
+            return None                 # an earlier part of the statement must run first
+        mark, temps = len(self.pre), dict(self.temps)
+        a = self.value(node.args[0])
+        b = self.value(node.args[1])
+        if a.type != b.type or a.type not in (Type.I64, Type.F64, Type.INT):
+            del self.pre[mark:]
+            self.temps = temps
+            return None
+        if not _trivial(b):
+            b = self.temp(b)
+        t = self.temp(a)
+        kind = ir.CompareKind.LT if name == "min" else ir.CompareKind.GT
+        self.pre.append(ir.If(ir.Compare(Type.BOOL, kind, b, t), (ir.Assign(t.name, b),)))
+        return t
+
     def once(self, e: ir.Expr, node: ast.AST, hoist_ok: bool) -> ir.Expr:
         """`e` where it is used twice: evaluated once, into a temporary when it is not trivial. `hoist_ok`
         is `self.hoist_ok` from before `e` was lowered (the statement's earlier operands were all trivial)."""
@@ -6522,8 +6651,9 @@ class _Lowerer:
     def aot_cond(self, cond: ir.Expr, then: ir.Expr, orelse: ir.Expr, node: ast.AST) -> ir.Expr:
         return ir.Cond(then.type, cond, then, orelse)
 
-    def aot_ifexp(self, node: ast.IfExp) -> ir.Expr:
-        """`a if c else b` of two scalars of one type (AOT mode). Each branch is lowered under the guard facts
+    def ifexp(self, node: ast.IfExp) -> ir.Expr:
+        """`a if c else b` of two scalars of one type (in the default mode two ints, two floats or two bools, #677;
+        only the chosen branch is evaluated, as in CPython). Each branch is lowered under the guard facts
         its test gives, as an `if` statement's branches are (the verifier does the same)."""
         cond = self.truth(self.sub(node.test), node.test)
         entry = self.refined
@@ -6547,6 +6677,13 @@ class _Lowerer:
                 then = ir.Const(Type.STR_OPT, None)
             if none(orelse) and then.type in (Type.STR, Type.STR_OPT):
                 orelse = ir.Const(Type.STR_OPT, None)
+        if not self.info.aot:
+            if then.type != orelse.type or then.type not in (Type.I64, Type.F64, Type.BOOL):
+                raise Skip(node.lineno, f"the branches of `{_src(node)}` are {TYPE_NAME[then.type]} and "
+                                        f"{TYPE_NAME[orelse.type]}; a conditional expression is compiled when both are "
+                                        "ints, both floats or both bools (CPython keeps each branch's own type: "
+                                        "write `0.0`, not `0`, beside a float)")
+            return ir.Cond(then.type, cond, then, orelse)
         if {then.type, orelse.type} <= {Type.STR, Type.STR_OPT} and then.type != orelse.type:
             return ir.Cond(Type.STR_OPT, cond, then, orelse)             # (the node's type is the wider one)
         if then.type != orelse.type or (then.type not in ir.SCALARS
@@ -6927,6 +7064,9 @@ class _Lowerer:
             return ir.MathCall(Type.F64, func, tuple(
                 ir.ToFloat(Type.F64, e) if e.type == Type.I64 else e for e in args))
         # math's own conversion of an object (or a bool): call `math.<func>` as an object.
+        if self.local_math:
+            raise Skip(node.lineno, f"`{_src(node)}` takes an argument that is not a number: with the `import math` "
+                                    "in this function it is compiled only for int and float arguments")
         self.impure = True
         callee = ir.GetAttr(Type.OBJ, ir.Global(Type.OBJ, "math"), attr)
         return ir.CallObject(Type.OBJ, callee, tuple(self.boxed(e, a)

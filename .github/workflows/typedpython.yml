@@ -14,6 +14,13 @@ on:
         type: boolean
         default: false
 
+env:
+  # Maven Central answers this organisation's runners with 429 at times. Gradle tries a request three
+  # times, a second apart, and then drops the repository for the build; here it tries eight times and
+  # starts four seconds apart (the same values as compose-multiplatform-extended#97).
+  GRADLE_OPTS: >-
+    -Dorg.gradle.internal.repository.max.tentatives=8 -Dorg.gradle.internal.repository.initial.backoff=4000 -Dorg.gradle.internal.network.retry.max.attempts=8 -Dorg.gradle.internal.network.retry.initial.backOff=4000
+
 jobs:
   test:
     # ubuntu and macOS run the whole suite in one job. Windows runs it in six shards: MSVC compilation

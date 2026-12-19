@@ -702,12 +702,13 @@ def program_classes(tree: ast.Module) -> dict[str, bool]:
 
 
 def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kinds: Kinds,
-            types: dict[tuple[int, str], str], classes: dict[str, bool] | None = None) -> Rewrite:
+            types: dict[tuple[int, str], str], classes: dict[str, bool] | None = None, aot: bool = True) -> Rewrite:
     """Rewrite every site in place (see the module docstring). `types`: (id of the comprehension, variable) -> the
     type Pyrefly gives the variable at its probe. `classes`: `program_classes` of the module (#443: min() and max()
     with a key hold an instance of one)."""
-    global _CLASSES
+    global _CLASSES, _AOT
     _CLASSES = classes or {}
+    _AOT = aot
     out = Rewrite({q: {n: list(v) for n, v in d.items()} for q, d in kinds.items()})
     by_function = dict(functions)
     taken = {q: _names(fn) for q, fn in functions}
@@ -740,7 +741,7 @@ def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kin
                                       taken[site.qname], counter)
                 _insert_before_use(new, h, stmts, site.stmt.lineno)
         except _Problem as e:
-            out.problems[site.qname] = f"line {e.line}: {e}"
+            out.problems[site.qname] = f"line {e.line}: {e if _AOT else _extension_wording(str(e))}"
             continue
         _replace(by_function[site.qname], site.stmt, new)
     return out
@@ -872,6 +873,10 @@ def _rewrite_site(site: Site, fn: ast.FunctionDef, kinds: dict[str, list[tuple[i
                     or (len(call.args) == 2 and call.keywords):
                 raise _Problem(line, "sum() takes an iterable and a start in an AOT program")
             start = call.args[1] if len(call.args) == 2 else next((k.value for k in call.keywords), None)
+            elt = comp.elt                                                  # type: ignore[union-attr]
+            # (#671: the items' own type, by their probe, decides the extension mode's float sum)
+            call.tp_float_items = isinstance(elt, ast.Name) \
+                and _base_kind(types.get((id(comp), elt.id))) == "float"     # type: ignore[attr-defined]
             first = comp.generators[0].iter
             simple = lambda e: isinstance(e, (ast.Name, ast.Constant)) or (           # noqa: E731
                 isinstance(e, ast.UnaryOp) and isinstance(e.operand, ast.Constant))
@@ -1035,13 +1040,43 @@ def _reduced_type(call: ast.Call, spelled: str, line: int) -> ast.expr:
     if parts == {"int"}:
         return ast.Name(id="int", ctx=ast.Load())
     if "float" in parts and parts <= {"int", "float"}:
+        if not _AOT and start is None and _float_items(call, line):
+            # #671: the extension mode adds the floats from 0.0, as CPython's float path does after the int start 0,
+            # and an empty iterable (the int 0) deopts: the interpreter redoes the call (see `_reduce`)
+            call.tp_empty_deopt = True                                      # type: ignore[attr-defined]
+            return ast.Name(id="float", ctx=ast.Load())
         if parts != {"float"} or not _float_constant(start):
+            if not _AOT:
+                raise _Problem(line, f"`{ast.unparse(call)}`: with the default int start, a sum is compiled when its "
+                                     "items are a float name (`sum(xs)`, `sum(x for x in xs)`); give it a float start "
+                                     "otherwise, `sum(..., 0.0)`")
             raise _Problem(line, f"`{ast.unparse(call)}`: a sum of floats with the int start 0 is the int 0 when it is "
                                  "empty, which a float cannot hold in an AOT program: give it a float constant start, "
                                  "`sum(xs, 0.0)`")
         return ast.Name(id="float", ctx=ast.Load())
     raise _Problem(line, f"`{ast.unparse(call)}` is a {spelled}: an AOT program compiles sum() of int, float or bool "
                          "items")
+
+
+EMPTY_SUM = "__tp_empty_sum__"   # #671: the value of an empty float sum from the int start (a deopt)
+_AOT = True     # the mode of the current rewrite() (#671: the extension mode deopts an empty float sum)
+
+
+def _extension_wording(why: str) -> str:
+    """#671: a reason written for the AOT mode, as the extension mode's user reads it (that mode compiles a function
+    to a CPython extension; "AOT program" names the other mode)."""
+    import re
+    why = re.sub(r"\bthe AOT mode\b", "TypedPython", why)
+    return re.sub(r"\b[Aa]n AOT program\b", "a compiled function", why)
+
+
+def _base_kind(spelled: str | None) -> str | None:
+    return None if spelled is None else spelled.strip().removeprefix("builtins.")
+
+
+def _float_items(call: ast.Call, line: int) -> bool:
+    """Whether the items of the sum() `call` are floats, as its comprehension variable's probe types them."""
+    return getattr(call, "tp_float_items", False)
 
 
 _ZERO = {"int": 0, "float": 0.0, "str": "", "bool": False}     # a placeholder of each type min() / max() hold
@@ -1256,7 +1291,9 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
             lo, t, x = (_fresh(b, taken, counter, site.qname) for b in ("lo", "t", "x"))
             for n in (t, x):
                 kinds[n] = [(line, "float")]
-            head = [ast.AnnAssign(target=store(acc), annotation=annotation, value=copy.deepcopy(start), simple=1),
+            empty_deopt = getattr(call, "tp_empty_deopt", False)
+            head = [ast.AnnAssign(target=store(acc), annotation=annotation,
+                                  value=ast.Constant(0.0) if empty_deopt else copy.deepcopy(start), simple=1),
                     ast.AnnAssign(target=store(lo), annotation=ast.Name(id="float", ctx=ast.Load()),
                                   value=ast.Constant(0.0), simple=1)]
             def absolute(e: ast.expr) -> ast.Call:
@@ -1280,6 +1317,19 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
             nonzero = ast.Compare(left=load(lo), ops=[ast.NotEq()], comparators=[ast.Constant(0.0)])
             tail = [ast.If(test=ast.BoolOp(op=ast.And(), values=[nonzero, finite]),
                            body=[assign(acc, plus(load(acc), load(lo)))], orelse=[])]
+            if empty_deopt:
+                # #671: CPython's sum of floats from the int start 0: the float path from 0.0 once an item is seen
+                # (the same compensated sum), the int 0 itself when none is. The extension mode cannot hold that
+                # int where the float is, so an empty iterable deopts (EMPTY_SUM, lowered in frontend.py) and the
+                # interpreter redoes the call: `sum([])` is 0, `sum([]) / 0` raises its ZeroDivisionError
+                seen = _fresh("seen", taken, counter, site.qname)
+                kinds[seen] = [(line, "bool")]
+                head.append(ast.AnnAssign(target=store(seen), annotation=ast.Name(id="bool", ctx=ast.Load()),
+                                          value=ast.Constant(False), simple=1))
+                inner = [assign(seen, ast.Constant(True)), *inner]
+                marker = ast.Call(func=load(EMPTY_SUM), args=[], keywords=[])
+                tail.append(ast.If(test=ast.UnaryOp(op=ast.Not(), operand=load(seen)),
+                                   body=[assign(acc, marker)], orelse=[]))
         else:
             head = [ast.AnnAssign(target=store(acc), annotation=annotation,
                                   value=copy.deepcopy(start) if start is not None else ast.Constant(0), simple=1)]

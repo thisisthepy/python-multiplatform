@@ -301,8 +301,9 @@ nothing else (with the flag off every rule above is exactly as it was):
     there is no redo: an int operation not proved to stay inside 64 bits, or an operation the back
     end cannot compute exactly, is the back end's own business (since #462 an unproved int is a big-integer-capable
     value; under `--strict-int` it is the finding `aot/int-unproven`; `aot/call`, ...);
-  * the AOT-only nodes are defined (`ir.py` "AOT-only nodes"): `ReturnTuple`, `Unpack`, `ListDisplay`, `Cond`
-    (checked under the guard facts of its test, as the branches of an `If`), `TupleIndex` (an int index and elements
+  * the AOT-only nodes are defined (`ir.py` "AOT-only nodes"): `ReturnTuple`, `Unpack`, `ListDisplay`, `Cond` of a str
+    or a bytes (an int, float or bool `Cond` is in both modes, #677; checked under the guard facts of its test, as the
+    branches of an `If`), `TupleIndex` (an int index and elements
     of the node's type, tier S2a), `ArgvInt`, `ArgvLen`, and the `FString` argument of a `Print`;
   * a list is a value where `array_value` allows one: the right-hand side of an assignment to a list local
     (a list name or a call that returns a list; the creations go through `allocation`), a `Return` of a
@@ -382,7 +383,7 @@ from .ir import (
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
 from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
-from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, StoreItem
+from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, ObjListAppend, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
 from .ir import ListSort, ListSortKeyed, TupleLock
@@ -444,11 +445,14 @@ class Diagnostic:
 _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToInt, Box, Unbox, MathCall,
                     Call, Global, GetAttr, CallObject, Truth, CompareObj, ObjToFloat, Len, Index,
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
-                    GetItem, Contains, NewList, NewDict, Format, BuildString})
+                    GetItem, Contains, NewList, NewDict, Format, BuildString,
+                    Cond})     # (#677: a conditional expression of two int, float or bool branches)
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
-                    FieldSet, StoreItem, ForObj})
+                    FieldSet, StoreItem, ForObj, ObjListAppend})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
 RAISE_KINDS = frozenset(aotexc.RAISABLE)
+# ... and those the extension back end raises with a fixed message (cgen.py `st_Raise`, #663)
+_EXT_RAISE_KINDS = frozenset({"ValueError"})
 # The statements and expressions only the AOT mode (`verify(m, aot=True)`) accepts. (An `FString` and its
 # `FormatField`s are checked by `s_Print`, which is the only place one may stand.)
 _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, ForStr, Try, ExcBind, Reraise,
@@ -456,7 +460,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
-_AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
+_AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
                         StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay, ListListSlice,
@@ -1497,6 +1501,8 @@ class _Checker:
                                  f"{e.type.value}")
             if lt is Type.I64 and e.op in _I64_DEOPT_OPS and not proven:
                 self.can_deopt = True
+            if lt is Type.F64 and e.op is BinOpKind.POW and not self.aot:
+                self.can_deopt = True       # #679: where CPython raises or gives a complex
             if lt is Type.OBJ:
                 self.effects.append(f"OBJ {e.op.value} (runs user methods)")
                 self.opens.append(f"OBJ {e.op.value} (runs user methods)")
@@ -2162,7 +2168,10 @@ class _Checker:
         orelse = self.expr(e.orelse, state)
         self.dead -= dead
         self.refine, self.facts = entry, base
-        if e.type not in ir.SCALARS and e.type not in (Type.STR, Type.STR_OPT, Type.BYTES):
+        if not self.aot and e.type not in (Type.I64, Type.F64, Type.BOOL):
+            self.error(TYPE, f"a conditional expression is an int, a float or a bool (#677), node says "
+                             f"{getattr(e.type, 'value', e.type)}")
+        elif e.type not in ir.SCALARS and e.type not in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.error(TYPE, f"a conditional expression is a scalar, a str or a bytes, node says "
                              f"{getattr(e.type, 'value', e.type)}")
         else:
@@ -3101,7 +3110,9 @@ class _Checker:
 
     def stmt(self, s: object, state: _State) -> tuple[ir.Stmt, _State]:
         cls = type(s)
-        if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS):
+        # #663: the extension mode raises a builtin's fixed error too (`min()` of an empty iterable), nothing else
+        ext_raise = cls is Raise and s.obj is None and s.value is None and s.kind in _EXT_RAISE_KINDS  # type: ignore[attr-defined]
+        if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS) and not ext_raise:
             self.error(UNKNOWN, f"statement node {cls.__name__} is not defined by ir")
             return s, state  # type: ignore[return-value]
         return getattr(self, "s_" + cls.__name__)(s, state)
@@ -3596,6 +3607,14 @@ class _Checker:
             self.proved(obj, s.cls, f"FieldSet {s.cls}.{s.field}")
         self.effects.append(f"FieldSet .{s.field} (a store)")
         self.opens.append(f"FieldSet .{s.field}")      # dropping the old value may run its __del__
+        return dataclasses.replace(s, obj=obj, value=value), state
+
+    def s_ObjListAppend(self, s: ObjListAppend, state: _State):
+        if not isinstance(s.obj, Local):
+            self.error(STRUCTURE, "ObjListAppend of other than a local list")
+        obj = self.obj_operand(s.obj, state, "list of ObjListAppend")
+        value = self.obj_operand(s.value, state, "value of ObjListAppend")
+        self.effects.append("ObjListAppend (changes a list)")      # (PyList_Append runs no Python code: not open)
         return dataclasses.replace(s, obj=obj, value=value), state
 
     def s_StoreItem(self, s: StoreItem, state: _State):

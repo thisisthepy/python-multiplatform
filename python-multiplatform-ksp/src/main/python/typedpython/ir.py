@@ -214,7 +214,7 @@ class BinOpKind(Enum):
     AND = "&"              # SPEC N-16: I64, INT and OBJ operands
     OR = "|"
     XOR = "^"
-    POW = "**"             # AOT mode (Tier K PR5): I64 and F64 operands
+    POW = "**"             # I64 and F64 operands (AOT Tier K PR5; extension #679), OBJ in an impure function
 
 
 @dataclass(frozen=True)
@@ -926,6 +926,16 @@ class FieldSet(Stmt):
     obj: Expr
     cls: str
     field: str
+    value: Expr
+
+
+@dataclass(frozen=True)
+class ObjListAppend(Stmt):
+    """`xs.append(value)` (extension mode, #667) where `xs` is a local bound only by `[]` (an exact list this
+    function made, `frontend.obj_lists`) and `value` is OBJ (a scalar arrives through Box): PyList_Append, which
+    runs no Python code. An effect (the list may have been passed on), never a deopt."""
+
+    obj: Expr
     value: Expr
 
 
@@ -2125,6 +2135,14 @@ class Function:
     dict_kinds: dict[str, DictKinds] = field(default_factory=dict)
     return_kinds: DictKinds | None = None
     return_view: str | None = None      # a returned view ("keys", ...): the DICT returned is the view's dict
+    # #673: the body starts with `import math` (extension mode, a pure function). The wrapper runs that
+    # import once, through the builtins' `__import__`, right before the impl; the impl uses the math module
+    # natively. When the result is not the math module captured at the extension's init, and on any redo
+    # after the import, the wrapper calls `import_resume` (the body after the import, taking the parameters
+    # and `math`) instead: the import never runs twice. A C-to-C caller calls such a function only as an
+    # object (through its wrapper).
+    imports_math: bool = False
+    import_resume: "Resume | None" = None
 
 
 @dataclass(frozen=True)

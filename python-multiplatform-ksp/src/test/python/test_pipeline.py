@@ -51,6 +51,34 @@ def test_scalar_module_compiles_and_matches_cpython(write, tmp_path):
     assert compiled.__typedpython_deopts__ >= 1
 
 
+MIN_MAX = """\
+
+
+@compiled
+def clamp(x: int, lo: int, hi: int) -> int:
+    return max(lo, min(x, hi))
+
+
+@compiled
+def fclamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(x, hi))
+"""
+
+
+def test_two_argument_min_and_max_compile(write, tmp_path):
+    """#661: the first argument, replaced only by a strictly smaller (larger) second, as CPython's min_max."""
+    path = write("mm.py", MIN_MAX)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"clamp", "fclamp"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for args in ((5, 0, 3), (-2, 0, 3), (2, 0, 3), (2**70, 0, 2**80), (-2**70, -2**65, 0)):
+        assert compiled.clamp(*args) == ref.clamp(*args)
+    nan = float("nan")
+    for args in ((nan, 0.0, 1.0), (0.5, nan, 1.0), (-0.0, 0.0, 1.0), (0.0, -0.0, 1.0), (2.0, 0.0, 1.0)):
+        assert repr(compiled.fclamp(*args)) == repr(ref.fclamp(*args)), args
+
+
 LOOP = """\
 
 
@@ -135,6 +163,49 @@ def test_other_tuple_unpackings_stay_interpreted(write, tmp_path, body, why):
     assert "f" in result.skipped and why in result.skipped["f"], result.skipped
 
 
+FLOAT_SUM = """\
+
+
+@compiled
+def mean(xs: list[float]) -> float:
+    return sum(xs) / len(xs)
+
+
+@compiled
+def total(xs: list[float]) -> float:
+    return sum(xs)
+"""
+
+
+def _outcome(f, *args):
+    try:
+        return repr(f(*args))
+    except Exception as e:                                  # noqa: BLE001 (CPython's own exception is the result)
+        return f"{type(e).__name__}: {e}"
+
+
+def test_a_float_sum_with_the_default_start_compiles_and_an_empty_one_deopts(write, tmp_path):
+    """#671: the compensated float sum from 0.0; an empty list is CPython's int 0 (a deopt, the interpreter redoes it)."""
+    path = write("fsum.py", FLOAT_SUM)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"mean", "total"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([], [1.5, 2.25], [-0.0], [1e308, 1e308], [0.1] * 10, [float("nan")], [1e16, 1.0, -1e16]):
+        for name in ("mean", "total"):
+            assert _outcome(getattr(compiled, name), list(xs)) == _outcome(getattr(ref, name), list(xs)), (name, xs)
+    assert compiled.total([]) == 0 and type(compiled.total([])) is int
+
+
+def test_extension_mode_reasons_do_not_name_the_aot_mode(write, tmp_path):
+    path = write("aotmsg.py", "@compiled\ndef a(xs: list[float]) -> float:\n    return max(xs, key=lambda v: (v, v))\n"
+                              "\n\n@compiled\ndef b(xs: list[list[int]]) -> list[list[int]]:\n    return sorted(xs)\n"
+                              "\n\n@compiled\ndef d(xs: list[int]) -> int:\n    return min(xs, default=xs[0])\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert set(result.skipped) == {"a", "b", "d"}, result.skipped
+    assert all("AOT" not in why for why in result.skipped.values()), result.skipped
+
+
 AGGREGATES = """\
 
 
@@ -176,6 +247,93 @@ def test_sum_and_any_compile_in_the_extension_mode(write, tmp_path):
     assert compiled.squares(100) == ref.squares(100)
     for fs in ([], [1.0, -0.0], [nan], [2.0, -1.0]):
         assert compiled.any_negative(fs) == ref.any_negative(fs)
+
+
+MIN_MAX_LIST = """\
+
+
+@compiled
+def largest(xs: list[int]) -> int:
+    return max(xs)
+
+
+@compiled
+def smallest(xs: list[float]) -> float:
+    m = min(xs)
+    return m
+
+
+@compiled
+def largest_or(xs: list[int]) -> int:
+    return max(xs, default=-1)
+"""
+
+
+def test_min_and_max_of_a_list_compile_and_raise_as_cpython(write, tmp_path):
+    """#663: min(xs) / max(xs) keep the first of equal items, and of an empty list raise CPython's ValueError."""
+    path = write("mml.py", MIN_MAX_LIST)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"largest", "smallest", "largest_or"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for xs in ([3, 9, 2, 9], [2**70, 1], [-5]):
+        assert compiled.largest(xs) == ref.largest(xs)
+    nan = float("nan")
+    for fs in ([1.0, -0.0, 0.0], [0.0, -0.0], [nan, 1.0], [1.0, nan, 0.5]):
+        assert repr(compiled.smallest(fs)) == repr(ref.smallest(fs)), fs
+    assert compiled.largest_or([]) == ref.largest_or([]) == -1
+    for f, name in ((compiled.largest, "max"), (compiled.smallest, "min")):
+        with pytest.raises(ValueError, match=rf"^{name}\(\) iterable argument is empty$"):
+            f([])
+
+
+LIST_COMPS = """\
+
+
+@compiled
+def squares(n: int) -> list[int]:
+    return [i * i for i in range(n)]
+
+
+@compiled
+def evens(xs: list[int]) -> list[int]:
+    out = [x for x in xs if x % 2 == 0]
+    return out
+
+
+@compiled
+def scaled(xs: list[float], k: float) -> list[float]:
+    return [x * k for x in xs]
+
+
+@compiled
+def pairs_sum(n: int) -> list[int]:
+    return [i + j for i in range(n) for j in range(i)]
+"""
+
+
+def test_list_comprehensions_build_real_lists(write, tmp_path):
+    """#667: a comprehension's list is a list object, appended to by PyList_Append; each call makes a new one."""
+    path = write("lc.py", LIST_COMPS)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert {f.name for f in result.module.functions} >= {"squares", "evens", "scaled", "pairs_sum"}, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for n in (0, 1, 6):
+        assert compiled.squares(n) == ref.squares(n)
+        assert compiled.pairs_sum(n) == ref.pairs_sum(n)
+    for xs in ([], [1, 2, 2**70, 4, 7]):
+        assert compiled.evens(xs) == ref.evens(xs)
+    assert repr(compiled.scaled([1.5, -0.0, 2.0], 2.0)) == repr(ref.scaled([1.5, -0.0, 2.0], 2.0))
+    a, b = compiled.squares(3), compiled.squares(3)
+    assert type(a) is list and a == b and a is not b
+
+
+def test_other_methods_of_a_list_object_keep_cpython_behaviour(write, tmp_path):
+    path = write("other.py", "@compiled\ndef f(n: int) -> int:\n    xs: list[int] = []\n"
+                             "    xs.append(n)\n    xs.insert(0, n)\n    return len(xs)\n")
+    result = pipeline.compile_module(path, tmp_path / "out")
+    assert pipeline.load(result).f(4) == 2
 
 
 def test_unsupported_functions_stay_interpreted_with_a_reason(write, tmp_path):
@@ -462,3 +620,239 @@ def test_msvc_fastmath_scope_is_contract_only(write):
     begin = next(l for l in lines[i:] if "define TP_FASTMATH_BEGIN" in l)
     assert "fp_contract(on)" in begin, begin
     assert "float_control" not in begin and "precise" not in begin, begin
+
+
+IMPORT_MATH = """\
+
+
+@compiled
+def dist(x: float, y: float) -> float:
+    import math
+    return math.sqrt(x * x + y * y)
+
+
+@compiled
+def root_of_product(a: int, b: int) -> float:
+    import math
+    c = a * b
+    return math.sqrt(c)
+
+
+@compiled
+def twice(x: float) -> float:
+    return dist(x, x) + dist(x, 0.0)
+
+
+@compiled
+def aliased(x: float) -> float:
+    import math as m
+    return m.sqrt(x)
+
+
+@compiled
+def from_import(x: float) -> float:
+    from math import sqrt
+    return sqrt(x)
+
+
+@compiled
+def as_object(x: float) -> float:
+    import math
+    f = math.sqrt
+    return f(x)
+"""
+
+
+class _FakeMath:
+    @staticmethod
+    def sqrt(v):
+        return ("fake", v)
+
+
+def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp_path, monkeypatch):
+    """#673: `import math` as the first statement of a pure function: the wrapper imports once, the body
+    uses the module natively; any other result of the import, and any redo after it, runs the rest of
+    the body interpreted, so `__import__` is called exactly as often as CPython calls it."""
+    import builtins
+    path = write("imath.py", IMPORT_MATH)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"dist", "root_of_product"} <= names, result.skipped
+    assert {"aliased", "from_import", "as_object"}.isdisjoint(names)
+    assert "used as an object" in result.skipped["as_object"]
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = (("dist", 3.0, 4.0), ("dist", -0.0, 0.0), ("dist", float("nan"), 1.0),
+             ("root_of_product", 3, 12), ("root_of_product", 2 ** 40, 2 ** 40),   # the product deopts (> i64)
+             ("root_of_product", -1, 4), ("twice", 1.5))
+
+    # exactly as many imports as CPython makes: one per call of a function holding the import
+    real = builtins.__import__
+    for name, *args in calls:
+        counts, outs = [], []
+        for m in (compiled, ref):
+            seen = []
+
+            def counting(*a, **k):
+                seen.append(a[0])
+                return real(*a, **k)
+            monkeypatch.setattr(builtins, "__import__", counting)
+            try:
+                outs.append(_outcome(getattr(m, name), *args))
+            finally:
+                monkeypatch.setattr(builtins, "__import__", real)
+            counts.append(len(seen))
+        assert outs[0] == outs[1], (name, args, outs)
+        assert counts[0] == counts[1], (name, args, counts)
+    # an import that is not the math module: the rest of the body runs with it, the import made once
+    for how in ("import", "modules"):
+        counts = []
+        outs = []
+        for m in (compiled, ref):
+            seen = []
+            if how == "import":
+                def fake(*a, **k):
+                    seen.append(a[0])
+                    return _FakeMath if a[0] == "math" else real(*a, **k)
+                monkeypatch.setattr(builtins, "__import__", fake)
+            else:
+                monkeypatch.setitem(sys.modules, "math", _FakeMath)
+            try:
+                outs.append((_outcome(m.dist, 3.0, 4.0), _outcome(m.root_of_product, 2 ** 40, 2 ** 40)))
+            finally:
+                monkeypatch.undo()
+            counts.append(len(seen))
+        assert outs[0] == outs[1] and outs[0][0] == repr(("fake", 25.0)), (how, outs)
+        assert counts[0] == counts[1], (how, counts)
+    # an import that raises: CPython's exception
+    def failing(*a, **k):
+        raise ImportError("no math today")
+    outs = []
+    for m in (compiled, ref):
+        monkeypatch.setattr(builtins, "__import__", failing)
+        try:
+            outs.append(_outcome(m.dist, 3.0, 4.0))
+        finally:
+            monkeypatch.undo()
+    assert outs[0] == outs[1] and "no math today" in outs[0]
+
+
+IFEXP = """\
+
+
+@compiled
+def sign(x: int) -> int:
+    return 1 if x > 0 else -1 if x < 0 else 0
+
+
+@compiled
+def safe_div(a: int, b: int) -> int:
+    return a // b if b != 0 else 0
+
+
+@compiled
+def collatz(n: int) -> int:
+    steps = 0
+    while n != 1:
+        n = n // 2 if n % 2 == 0 else 3 * n + 1
+        steps += 1
+    return steps
+
+
+@compiled
+def fclip(x: float, hi: float) -> float:
+    return hi if x > hi else x
+
+
+@compiled
+def both(a: bool, b: bool) -> bool:
+    return (a if b else not a) and b
+
+
+@compiled
+def mixed(x: float) -> float:
+    return x if x > 0 else 0
+"""
+
+
+def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, tmp_path):
+    """#677: `a if c else b` of two ints, floats or bools: compiled, only the chosen branch evaluated
+    (`safe_div(1, 0)` does not divide), a deopt inside a branch (`3 * n + 1` past i64) redoes the call;
+    branches of two types stay interpreted with a reason."""
+    path = write("ifexp.py", IFEXP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"sign", "safe_div", "collatz", "fclip", "both"} <= names, result.skipped
+    assert "mixed" not in names and "both are ints, both floats or both bools" in result.skipped["mixed"]
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = [("sign", 5), ("sign", -3), ("sign", 0), ("safe_div", 7, 2), ("safe_div", 1, 0),
+             ("safe_div", -7, 2), ("collatz", 27), ("collatz", 1), ("collatz", 2 ** 62 + 1),
+             ("fclip", 3.5, 2.0), ("fclip", float("nan"), 2.0), ("fclip", -0.0, 0.0),
+             ("both", True, True), ("both", False, True), ("both", True, False)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+
+
+POW_ABS = """\
+
+
+@compiled
+def power_sum(n: int) -> int:
+    return sum(k ** 2 for k in range(n))
+
+
+@compiled
+def ipow(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def inv(a: int) -> float:
+    return a ** -1
+
+
+@compiled
+def fpow(x: float, y: float) -> float:
+    r: float = x ** y
+    return r
+
+
+@compiled
+def hypot_abs(x: float, y: float) -> float:
+    return abs(x) + abs(y)
+
+
+@compiled
+def logged(a: int, b: int, out: list[int]) -> int:
+    out[0] = a
+    r: int = a ** b
+    return r
+"""
+
+
+def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
+    """#679: `**` of ints and floats and abs() of a float compile; where CPython leaves i64 or float
+    (a negative exponent, a result past i64, a complex, a raise) the call is redone in the interpreter.
+    A function with effects cannot redo the call: its `**` is CPython's own object (`logged` then stays
+    interpreted, its object result cannot be returned as an int). (The gate types `a ** b` of
+    two names as Any, so the tests bind it to an annotated name.)"""
+    path = write("powabs.py", POW_ABS)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"power_sum", "ipow", "inv", "fpow", "hypot_abs"} <= names, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = [("power_sum", 10), ("power_sum", 0), ("ipow", 3, 4), ("ipow", -2, 63), ("ipow", 2, 63),
+             ("ipow", 10, 30), ("ipow", 2, -1), ("ipow", 0, 0), ("ipow", 0, -1), ("ipow", -1, 2 ** 62),
+             ("inv", 4), ("inv", 0), ("fpow", 2.0, 0.5), ("fpow", -8.0, 1 / 3), ("fpow", 0.0, -1.0),
+             ("fpow", 10.0, 400.0), ("fpow", -2.0, 3.0), ("fpow", float("nan"), 0.0),
+             ("fpow", float("-inf"), 3.0), ("fpow", -0.0, 3.0), ("hypot_abs", -3.5, 2.0),
+             ("hypot_abs", -0.0, float("-inf")), ("hypot_abs", float("nan"), 1.0)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+    for a, b in ((2, 100), (2, -2), (3, 4)):
+        got, want = [0], [0]
+        assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
+        assert got == want == [a]
