@@ -5821,8 +5821,8 @@ class _Lowerer:
             if self.info.aot:
                 return self.aot_fstring(node, value=True)
             return self.fstring(node)
-        if isinstance(node, ast.IfExp) and self.info.aot:
-            return self.aot_ifexp(node)
+        if isinstance(node, ast.IfExp):
+            return self.ifexp(node)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)) and self.info.aot:
             raise Skip(line, f"`{_src(node)}`: an AOT program compiles a {UNSUPPORTED[type(node).__name__]} as the "
                              "value of an assignment to a name or of a `return` (tier S2c): bind it to a name first")
@@ -6638,8 +6638,9 @@ class _Lowerer:
     def aot_cond(self, cond: ir.Expr, then: ir.Expr, orelse: ir.Expr, node: ast.AST) -> ir.Expr:
         return ir.Cond(then.type, cond, then, orelse)
 
-    def aot_ifexp(self, node: ast.IfExp) -> ir.Expr:
-        """`a if c else b` of two scalars of one type (AOT mode). Each branch is lowered under the guard facts
+    def ifexp(self, node: ast.IfExp) -> ir.Expr:
+        """`a if c else b` of two scalars of one type (in the default mode two ints, two floats or two bools, #677;
+        only the chosen branch is evaluated, as in CPython). Each branch is lowered under the guard facts
         its test gives, as an `if` statement's branches are (the verifier does the same)."""
         cond = self.truth(self.sub(node.test), node.test)
         entry = self.refined
@@ -6663,6 +6664,13 @@ class _Lowerer:
                 then = ir.Const(Type.STR_OPT, None)
             if none(orelse) and then.type in (Type.STR, Type.STR_OPT):
                 orelse = ir.Const(Type.STR_OPT, None)
+        if not self.info.aot:
+            if then.type != orelse.type or then.type not in (Type.I64, Type.F64, Type.BOOL):
+                raise Skip(node.lineno, f"the branches of `{_src(node)}` are {TYPE_NAME[then.type]} and "
+                                        f"{TYPE_NAME[orelse.type]}; a conditional expression is compiled when both are "
+                                        "ints, both floats or both bools (CPython keeps each branch's own type: "
+                                        "write `0.0`, not `0`, beside a float)")
+            return ir.Cond(then.type, cond, then, orelse)
         if {then.type, orelse.type} <= {Type.STR, Type.STR_OPT} and then.type != orelse.type:
             return ir.Cond(Type.STR_OPT, cond, then, orelse)             # (the node's type is the wider one)
         if then.type != orelse.type or (then.type not in ir.SCALARS
