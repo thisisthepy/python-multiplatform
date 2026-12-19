@@ -5926,7 +5926,7 @@ class _Lowerer:
         return e
 
     def binop_kind(self, op: ast.operator, node: ast.AST) -> ir.BinOpKind:
-        if isinstance(op, ast.Pow) and self.info.aot:
+        if isinstance(op, ast.Pow):
             return ir.BinOpKind.POW
         kind = BINOP.get(type(op))
         if kind is None:
@@ -5990,6 +5990,10 @@ class _Lowerer:
             self.deopts = True          # SPEC N-16: an overflow or a negative count deopts
             return ir.BinOp(Type.I64, op, left, right)
         if op == ir.BinOpKind.POW:
+            if not self.info.aot:
+                if self.impure_mode:        # cannot redo the call: CPython's own `**` (#679)
+                    return self.obj_binop(op, left, right, inplace)
+                self.deopts = True          # #679: past i64, a negative exponent, a raise: the interpreter
             if lt == Type.I64 and rt == Type.I64:
                 if isinstance(right, ir.Const) and isinstance(right.value, int) and right.value < 0:
                     return ir.BinOp(Type.F64, op, ir.ToFloat(Type.F64, left), ir.ToFloat(Type.F64, right))
@@ -6300,6 +6304,15 @@ class _Lowerer:
             if not self.info.aot and getattr(node, "tp_fabs", False) and self.builtin("abs"):
                 # #659: the comparison of magnitudes in the compensated float sum comprehensions.py writes; the
                 # value never leaves that comparison, so a numpy scalar's own abs() type is not observable
+                mark = len(self.pre)
+                x = self.value(node.args[0])
+                if x.type == Type.F64:
+                    return ir.MathCall(Type.F64, ir.MathFunc.FABS, (x,))
+                del self.pre[mark:]
+            if not self.info.aot and plain and name == "abs" and self.builtin("abs") and not self.numpy \
+                    and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred):
+                # #679: abs() of a float is a float; with a numpy parameter a float may be a numpy scalar,
+                # whose abs() is its own type
                 mark = len(self.pre)
                 x = self.value(node.args[0])
                 if x.type == Type.F64:

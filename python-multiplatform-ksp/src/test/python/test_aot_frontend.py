@@ -611,7 +611,6 @@ DEFAULT_MODE_ROWS = [
     ("def g(n: int) -> list[float]:\n    return [0.0] * n\n\ndef f(n: int) -> float:\n    a = g(n)\n    return a[0]\n",
      "a list local is a native array only when created by"),
     ("def f(n: int) -> float:\n    a = [0.0] * n\n    b = a\n    return b[0]\n", "is used other than by indexing, len()"),
-    ("def f(x: float) -> float:\n    return abs(x)\n", "`abs(x)` is object"),
     ("import sys\ndef f() -> int:\n    return int(sys.argv[1])\n", "`int(sys.argv[1])` is object"),
 ]
 

@@ -1501,6 +1501,8 @@ class _Checker:
                                  f"{e.type.value}")
             if lt is Type.I64 and e.op in _I64_DEOPT_OPS and not proven:
                 self.can_deopt = True
+            if lt is Type.F64 and e.op is BinOpKind.POW and not self.aot:
+                self.can_deopt = True       # #679: where CPython raises or gives a complex
             if lt is Type.OBJ:
                 self.effects.append(f"OBJ {e.op.value} (runs user methods)")
                 self.opens.append(f"OBJ {e.op.value} (runs user methods)")
