@@ -1980,9 +1980,11 @@ class _Lowerer:
             if isinstance(st, ast.For) and not _is_range_call(st.iter):
                 elem = _array_elem(self.arrays[st.iter.id]) if isinstance(st.iter, ast.Name) \
                     and st.iter.id in self.arrays and isinstance(st.target, ast.Name) else None
+                per = self.zip_enumerate_elems(st) if not self.info.aot else None   # #682
                 for n in ast.walk(st.target):
                     if isinstance(n, ast.Name):
-                        over_lists[n.id] = elem if over_lists.get(n.id, elem) == elem else None
+                        e = per.get(n.id) if per is not None else elem
+                        over_lists[n.id] = e if over_lists.get(n.id, e) == e else None
         # (name -> the element type every loop that binds it binds)
         self.list_loop_vars = {n: t for n, t in over_lists.items() if t is not None}
         self.iter_vars -= set(self.list_loop_vars)
@@ -5453,37 +5455,157 @@ class _Lowerer:
         `i = 0; while i < len(a): v = a[i]; i += 1; body` (the index moves before the body, so `continue` keeps it)."""
         line = node.lineno
         assert isinstance(node.iter, ast.Name)
-        array = node.iter.id
         if not isinstance(node.target, ast.Name):
             raise Skip(line, f"loop target `{_src(node.target)}` is not supported (only a name)")
-        var = node.target.id
-        if var in self.arrays or var in self.params:
-            raise Skip(line, f"loop variable `{var}` is a list or a parameter")
-        if array in _stored_names(node.body):
-            # CPython's iterator holds the list it started on; this lowering reads the name at every step
-            raise Skip(line, f"`for {var} in {array}` whose body rebinds `{array}`: CPython keeps iterating the "
-                             "first list, which an AOT program does not hold yet; iterate a copy or another name")
-        elem = _array_elem(self.arrays[array])
-        t = self.types.get(var) or self.local_type(var, line)
-        if t is Type.OBJ:       # nothing but the loop binds it (Pyrefly gives a loop target no type): the element's
-            self.types[var] = t = elem
-        if t != elem:
-            raise Skip(line, f"loop variable `{var}` is {TYPE_NAME.get(t, t.value)}, but a loop over the "
-                             f"{TYPE_NAME[self.arrays[array]]} `{array}` binds {TYPE_NAME[elem]}")
+        return self.indexed_loop(node, [(node.target.id, node.iter.id)], None, 0)
+
+    def zip_enumerate_elems(self, st: ast.For) -> dict[str, Type] | None:
+        """#682: the names `for i, x in enumerate(a)` / `for x, y in zip(a, b)` of list parameters binds, and the type
+        each binds; None when the loop is not of that form."""
+        it, t = st.iter, st.target
+        if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "enumerate")
+                and isinstance(t, ast.Tuple) and all(isinstance(e, ast.Name) for e in t.elts) and it.args):
+            return None
+        arrays = it.args[:1] if it.func.id == "enumerate" else it.args
+        if not all(isinstance(a, ast.Name) and a.id in self.arrays for a in arrays):
+            return None
+        elems = [_array_elem(self.arrays[a.id]) for a in arrays]           # type: ignore[attr-defined]
+        if it.func.id == "enumerate":
+            elems = [Type.I64] + elems
+        if len(elems) != len(t.elts):
+            return None
+        return {e.id: k for e, k in zip(t.elts, elems)}                     # type: ignore[attr-defined]
+
+    def for_zip_enumerate(self, node: ast.For) -> list[ir.Stmt] | None:
+        """#682: `for i, x in enumerate(a[, start])` and `for x, y in zip(a, b[, c])` of list parameters, the loop
+        CPython's iterators run: one hidden index, every length read again before every step, zip stopping at the
+        first list that ends (in a pure function the lists cannot change in the loop). None: not this form."""
+        it, line = node.iter, node.lineno
+        if not (isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in ("zip", "enumerate")
+                and self.builtin(it.func.id) and not it.keywords
+                and not any(isinstance(a, ast.Starred) for a in it.args)):
+            return None
+        kind = it.func.id
+        arrays = it.args[:1] if kind == "enumerate" else it.args
+        if not arrays or not all(isinstance(a, ast.Name) and a.id in self.arrays for a in arrays):
+            return None
+        if kind == "zip" and not 2 <= len(arrays) <= 3:
+            raise Skip(line, f"`{_src(it)}`: a compiled zip() of lists takes two or three lists")
+        start = 0
+        if kind == "enumerate":
+            if len(it.args) > 2:
+                raise Skip(line, f"`{_src(it)}`: enumerate() takes a list and a start")
+            if len(it.args) == 2:
+                c = it.args[1]
+                if isinstance(c, ast.UnaryOp) and isinstance(c.op, ast.USub) and isinstance(c.operand, ast.Constant):
+                    c = ast.Constant(-c.operand.value) if isinstance(c.operand.value, int) else c
+                if not (isinstance(c, ast.Constant) and type(c.value) is int and abs(c.value) < 2 ** 61):
+                    raise Skip(line, f"`{_src(it)}`: the start of a compiled enumerate() is an int constant")
+                start = c.value
+        want = 2 if kind == "enumerate" else len(arrays)
+        t = node.target
+        if not (isinstance(t, ast.Tuple) and len(t.elts) == want and all(isinstance(e, ast.Name) for e in t.elts)):
+            raise Skip(line, f"loop target `{_src(t)}`: a compiled loop over {kind}() unpacks it into {want} names")
+        names = [e.id for e in t.elts]                                       # type: ignore[attr-defined]
+        if len(set(names)) != len(names):
+            raise Skip(line, f"loop target `{_src(t)}` binds one name twice")
+        if kind == "enumerate":
+            return self.indexed_loop(node, [(names[1], arrays[0].id)], names[0], start)   # type: ignore[attr-defined]
+        return self.indexed_loop(node, list(zip(names, [a.id for a in arrays])), None, 0)  # type: ignore[attr-defined]
+
+    def indexed_loop(self, node: ast.For, pairs: list[tuple[str, str]], counter: str | None,
+                     start: int) -> list[ir.Stmt]:
+        """The loop over lists by one hidden index: each (name, list) pair binds the list's element, `counter` the
+        index plus `start`."""
+        line = node.lineno
+        if node.orelse:
+            raise Skip(line, "`for ... else` is not supported")
+        stored = _stored_names(node.body)
+        binds = [v for v, _ in pairs] + ([counter] if counter else [])
+        for var in binds:
+            if var in self.arrays or var in self.params:
+                raise Skip(line, f"loop variable `{var}` is a list or a parameter")
+        step: list[ir.Stmt] = []
         idx = self.temp(ir.Const(Type.I64, 0))
+        if counter is not None:
+            ct = self.types.get(counter) or self.local_type(counter, line)
+            if ct is Type.OBJ:
+                self.types[counter] = ct = Type.I64
+            if ct != Type.I64:
+                raise Skip(line, f"loop variable `{counter}` is {TYPE_NAME.get(ct, ct.value)}, but enumerate() "
+                                 "counts in ints")
+            if start == 0:
+                step.append(ir.Assign(counter, idx))
+            else:
+                if self.impure_mode:
+                    raise Skip(line, "enumerate() with a start in a function with effects is not compiled")
+                self.deopts = True              # (never: the index is below 2**62 and the start below 2**61)
+                step.append(ir.Assign(counter, ir.BinOp(Type.I64, ir.BinOpKind.ADD, idx, ir.Const(Type.I64, start))))
+        for var, array in pairs:
+            if array in stored:
+                # CPython's iterator holds the list it started on; this lowering reads the name at every step
+                raise Skip(line, f"a loop over `{array}` whose body rebinds `{array}`: CPython keeps iterating the "
+                                 "first list, which a compiled loop does not hold; iterate a copy or another name")
+            elem = _array_elem(self.arrays[array])
+            t = self.types.get(var) or self.local_type(var, line)
+            if t is Type.OBJ:   # nothing but the loop binds it (Pyrefly gives a loop target no type): the element's
+                self.types[var] = t = elem
+            if t != elem:
+                raise Skip(line, f"loop variable `{var}` is {TYPE_NAME.get(t, t.value)}, but a loop over the "
+                                 f"{TYPE_NAME[self.arrays[array]]} `{array}` binds {TYPE_NAME[elem]}")
+            step.append(ir.Assign(var, ir.Index(elem, array, idx)))
         pre = self.take()
-        killed = _stored_names(node.body) | {var}
+        killed = stored | set(binds)
         head = {k: v for k, v in self.refined.items() if k not in killed}
         self.refined = head
         self.not_none -= killed
-        step = [ir.Assign(var, ir.Index(elem, array, idx)),
-                # proven: the loop test gives index < len(a) <= LEN_MAX (the verifier proves it again)
-                ir.Assign(idx.name, ir.BinOp(Type.I64, ir.BinOpKind.ADD, idx, ir.Const(Type.I64, 1), proven=True))]
+        # proven: the loop test gives index < len(a) <= LEN_MAX (the verifier proves it again)
+        step.append(ir.Assign(idx.name, ir.BinOp(Type.I64, ir.BinOpKind.ADD, idx, ir.Const(Type.I64, 1), proven=True)))
         body = self.block(node.body)
         self.refined = dict(head)
         self.not_none -= killed
-        cond = ir.Compare(Type.BOOL, ir.CompareKind.LT, idx, ir.Len(Type.I64, array))
+        cond: ir.Expr | None = None
+        for _, array in pairs:
+            c = ir.Compare(Type.BOOL, ir.CompareKind.LT, idx, ir.Len(Type.I64, array))
+            cond = c if cond is None else ir.And(Type.BOOL, cond, c)
+        assert cond is not None
         return pre + [ir.While(cond, (*step, *body))]
+
+    def array_contains(self, node: ast.Compare) -> ir.Expr:
+        """#682: `v in a` / `v not in a` of a list[int] or list[float] parameter: a search loop before the
+        statement (it reads only, so running it early is not observable). CPython's search tests identity before
+        ==, so a NaN `v` finds itself: a NaN `v` is a deopt, the interpreter searches."""
+        line = node.lineno
+        name = node.comparators[0].id                                       # type: ignore[attr-defined]
+        elem = _array_elem(self.arrays[name])
+        if elem not in (Type.I64, Type.F64):
+            raise Skip(line, f"`{_src(node)}`: a compiled search is of a list of ints or floats")
+        if elem is Type.F64 and self.impure_mode:
+            raise Skip(line, f"`{_src(node)}`: a search of a list of floats (a NaN deopts) in a function with "
+                             "effects is not compiled")
+        if not self.hoist_ok and not isinstance(node.left, (ast.Name, ast.Constant)):
+            raise Skip(line, f"`{_src(node)}`: the searched value runs only if the earlier operands decide so: "
+                             "bind it to a name first")
+        v = self.value(node.left)
+        if v.type != elem:
+            raise Skip(line, f"`{_src(node)}`: searching the {TYPE_NAME[self.arrays[name]]} `{name}` for "
+                             f"{TYPE_NAME.get(v.type, v.type.value)} (a compiled search is of the element type)")
+        if not isinstance(v, (ir.Local, ir.Const)):
+            v = self.temp(v)
+        if elem is Type.F64:
+            self.deopts = True
+            nan = ir.Compare(Type.BOOL, ir.CompareKind.NE, v, v)
+            self.pre.append(ir.If(nan, (ir.Assign(self.temp(ir.Const(Type.F64, 0.0)).name,
+                                                  ir.Unbox(Type.F64, ir.Box(Type.OBJ, ir.Const(Type.I64, 0)))),), ()))
+        found = self.temp(ir.Const(Type.BOOL, False))
+        idx = self.temp(ir.Const(Type.I64, 0))
+        hit = ir.Compare(Type.BOOL, ir.CompareKind.EQ, ir.Index(elem, name, idx), v)
+        self.pre.append(ir.While(ir.Compare(Type.BOOL, ir.CompareKind.LT, idx, ir.Len(Type.I64, name)), (
+            ir.If(hit, (ir.Assign(found.name, ir.Const(Type.BOOL, True)), ir.Break()), ()),
+            ir.Assign(idx.name, ir.BinOp(Type.I64, ir.BinOpKind.ADD, idx, ir.Const(Type.I64, 1), proven=True)))))
+        if isinstance(node.ops[0], ast.NotIn):
+            return ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, found)
+        return found
 
     def for_range(self, node: ast.For) -> list[ir.Stmt]:
         line = node.lineno
@@ -5496,6 +5618,10 @@ class _Lowerer:
                                              type_comment=None), node)
         if isinstance(node.iter, ast.Name) and node.iter.id in self.arrays:
             return self.for_list(node)
+        if not self.info.aot:
+            found = self.for_zip_enumerate(node)                            # #682
+            if found is not None:
+                return found
         if not (_is_range_call(node.iter) and self.builtin("range")):
             if self.info.aot:
                 found = self.for_dict(node)                                 # tier S2b
@@ -6101,6 +6227,9 @@ class _Lowerer:
                                         "CPython (a NaN equals itself there), which an AOT program does not have "
                                         "(aot/identity)")
             return ir.ListCompare(Type.BOOL, COMPARE[type(node.ops[0])], a, b)
+        if not self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
+                and isinstance(node.comparators[0], ast.Name) and node.comparators[0].id in self.arrays:
+            return self.array_contains(node)                                # #682
         if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
                 and self.array_field(node.comparators[0]) is not None:
             # #443: `v in obj.nums` of a list[int] field: v first (CPython), then the field's list in a hidden name
