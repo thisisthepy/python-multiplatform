@@ -113,21 +113,31 @@ class OwnedResultLifetimeTest {
 
     @Test
     fun theIntermediateLinksOfAChainAreReleasedAsSoonAsNothingPointsAtThem() = withChain {
-        val baseline = settledBaseline()
-
         // `size(padding(m, 16.0), 24.0)` written as one expression: the seed and the first link are
         // unreferenced the moment the outer call returns. This is the exact statement of the leak
         // -- one handle per *intermediate* link -- and the reason it grows with chain length.
-        Python3.exec("import gc\n_oc = link(link(seed()))\ngc.collect()")
-        assertEquals(
-            baseline + 1, HandleTable.liveCount,
-            "only the tail of the chain is still reachable from Python, so only its handle may " +
-                "still be rooted",
+        //
+        // Each link's own handle is checked, not [HandleTable.liveCount] against a baseline: the table
+        // is process-wide, and a root an earlier test left behind can be given back while this test
+        // runs (#675: the count fell to 1 where baseline + 1 = 3 was expected, on the API 24
+        // emulator). `_oc_rec` records the raw handle, an int, and returns the link itself, so the
+        // expression holds no extra reference to any link.
+        Python3.exec(
+            "import gc\n_oc_a = []\n" +
+                "def _oc_rec(o):\n    _oc_a.append(o._pm_handle)\n    return o\n" +
+                "_oc = _oc_rec(link(_oc_rec(link(_oc_rec(seed())))))\ngc.collect()",
         )
+        val (seedRaw, firstRaw, tailRaw) = (0..2).map { py("_oc_a[$it]").toLong() }
+        assertTrue(
+            HandleTable.resolveRaw(tailRaw) is ChainLink,
+            "the tail of the chain is still reachable from Python, so its handle must still be rooted",
+        )
+        assertEquals(null, HandleTable.resolveRaw(seedRaw), "the seed is unreachable, so its handle must be given back")
+        assertEquals(null, HandleTable.resolveRaw(firstRaw), "the first link is unreachable, so its handle must be given back")
         assertEquals("2", py("depth(_oc)"), "the tail must still resolve after its predecessors died")
 
         Python3.exec("_oc = None\ngc.collect()")
-        assertEquals(baseline, HandleTable.liveCount)
+        assertEquals(null, HandleTable.resolveRaw(tailRaw), "the tail must be given back once Python drops it")
     }
 
     @Test
