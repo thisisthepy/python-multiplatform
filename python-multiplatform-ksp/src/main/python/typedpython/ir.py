@@ -214,7 +214,7 @@ class BinOpKind(Enum):
     AND = "&"              # SPEC N-16: I64, INT and OBJ operands
     OR = "|"
     XOR = "^"
-    POW = "**"             # AOT mode (Tier K PR5): I64 and F64 operands
+    POW = "**"             # I64 and F64 operands (AOT Tier K PR5; extension #679), OBJ in an impure function
 
 
 @dataclass(frozen=True)
