@@ -620,3 +620,118 @@ def test_msvc_fastmath_scope_is_contract_only(write):
     begin = next(l for l in lines[i:] if "define TP_FASTMATH_BEGIN" in l)
     assert "fp_contract(on)" in begin, begin
     assert "float_control" not in begin and "precise" not in begin, begin
+
+
+IMPORT_MATH = """\
+
+
+@compiled
+def dist(x: float, y: float) -> float:
+    import math
+    return math.sqrt(x * x + y * y)
+
+
+@compiled
+def root_of_product(a: int, b: int) -> float:
+    import math
+    c = a * b
+    return math.sqrt(c)
+
+
+@compiled
+def twice(x: float) -> float:
+    return dist(x, x) + dist(x, 0.0)
+
+
+@compiled
+def aliased(x: float) -> float:
+    import math as m
+    return m.sqrt(x)
+
+
+@compiled
+def from_import(x: float) -> float:
+    from math import sqrt
+    return sqrt(x)
+
+
+@compiled
+def as_object(x: float) -> float:
+    import math
+    f = math.sqrt
+    return f(x)
+"""
+
+
+class _FakeMath:
+    @staticmethod
+    def sqrt(v):
+        return ("fake", v)
+
+
+def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp_path, monkeypatch):
+    """#673: `import math` as the first statement of a pure function: the wrapper imports once, the body
+    uses the module natively; any other result of the import, and any redo after it, runs the rest of
+    the body interpreted, so `__import__` is called exactly as often as CPython calls it."""
+    import builtins
+    path = write("imath.py", IMPORT_MATH)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"dist", "root_of_product"} <= names, result.skipped
+    assert {"aliased", "from_import", "as_object"}.isdisjoint(names)
+    assert "used as an object" in result.skipped["as_object"]
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = (("dist", 3.0, 4.0), ("dist", -0.0, 0.0), ("dist", float("nan"), 1.0),
+             ("root_of_product", 3, 12), ("root_of_product", 2 ** 40, 2 ** 40),   # the product deopts (> i64)
+             ("root_of_product", -1, 4), ("twice", 1.5))
+
+    # exactly as many imports as CPython makes: one per call of a function holding the import
+    real = builtins.__import__
+    for name, *args in calls:
+        counts, outs = [], []
+        for m in (compiled, ref):
+            seen = []
+
+            def counting(*a, **k):
+                seen.append(a[0])
+                return real(*a, **k)
+            monkeypatch.setattr(builtins, "__import__", counting)
+            try:
+                outs.append(_outcome(getattr(m, name), *args))
+            finally:
+                monkeypatch.setattr(builtins, "__import__", real)
+            counts.append(len(seen))
+        assert outs[0] == outs[1], (name, args, outs)
+        assert counts[0] == counts[1], (name, args, counts)
+    # an import that is not the math module: the rest of the body runs with it, the import made once
+    for how in ("import", "modules"):
+        counts = []
+        outs = []
+        for m in (compiled, ref):
+            seen = []
+            if how == "import":
+                def fake(*a, **k):
+                    seen.append(a[0])
+                    return _FakeMath if a[0] == "math" else real(*a, **k)
+                monkeypatch.setattr(builtins, "__import__", fake)
+            else:
+                monkeypatch.setitem(sys.modules, "math", _FakeMath)
+            try:
+                outs.append((_outcome(m.dist, 3.0, 4.0), _outcome(m.root_of_product, 2 ** 40, 2 ** 40)))
+            finally:
+                monkeypatch.undo()
+            counts.append(len(seen))
+        assert outs[0] == outs[1] and outs[0][0] == repr(("fake", 25.0)), (how, outs)
+        assert counts[0] == counts[1], (how, counts)
+    # an import that raises: CPython's exception
+    def failing(*a, **k):
+        raise ImportError("no math today")
+    outs = []
+    for m in (compiled, ref):
+        monkeypatch.setattr(builtins, "__import__", failing)
+        try:
+            outs.append(_outcome(m.dist, 3.0, 4.0))
+        finally:
+            monkeypatch.undo()
+    assert outs[0] == outs[1] and "no math today" in outs[0]

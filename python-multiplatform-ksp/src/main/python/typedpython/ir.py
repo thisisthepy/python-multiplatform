@@ -2135,6 +2135,14 @@ class Function:
     dict_kinds: dict[str, DictKinds] = field(default_factory=dict)
     return_kinds: DictKinds | None = None
     return_view: str | None = None      # a returned view ("keys", ...): the DICT returned is the view's dict
+    # #673: the body starts with `import math` (extension mode, a pure function). The wrapper runs that
+    # import once, through the builtins' `__import__`, right before the impl; the impl uses the math module
+    # natively. When the result is not the math module captured at the extension's init, and on any redo
+    # after the import, the wrapper calls `import_resume` (the body after the import, taking the parameters
+    # and `math`) instead: the import never runs twice. A C-to-C caller calls such a function only as an
+    # object (through its wrapper).
+    imports_math: bool = False
+    import_resume: "Resume | None" = None
 
 
 @dataclass(frozen=True)
