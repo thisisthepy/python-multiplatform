@@ -792,3 +792,67 @@ def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, 
              ("both", True, True), ("both", False, True), ("both", True, False)]
     for name, *args in calls:
         assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+
+
+POW_ABS = """\
+
+
+@compiled
+def power_sum(n: int) -> int:
+    return sum(k ** 2 for k in range(n))
+
+
+@compiled
+def ipow(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def inv(a: int) -> float:
+    return a ** -1
+
+
+@compiled
+def fpow(x: float, y: float) -> float:
+    r: float = x ** y
+    return r
+
+
+@compiled
+def hypot_abs(x: float, y: float) -> float:
+    return abs(x) + abs(y)
+
+
+@compiled
+def logged(a: int, b: int, out: list[int]) -> int:
+    out[0] = a
+    r: int = a ** b
+    return r
+"""
+
+
+def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
+    """#679: `**` of ints and floats and abs() of a float compile; where CPython leaves i64 or float
+    (a negative exponent, a result past i64, a complex, a raise) the call is redone in the interpreter.
+    A function with effects cannot redo the call: its `**` is CPython's own object (`logged` then stays
+    interpreted, its object result cannot be returned as an int). (The gate types `a ** b` of
+    two names as Any, so the tests bind it to an annotated name.)"""
+    path = write("powabs.py", POW_ABS)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"power_sum", "ipow", "inv", "fpow", "hypot_abs"} <= names, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = [("power_sum", 10), ("power_sum", 0), ("ipow", 3, 4), ("ipow", -2, 63), ("ipow", 2, 63),
+             ("ipow", 10, 30), ("ipow", 2, -1), ("ipow", 0, 0), ("ipow", 0, -1), ("ipow", -1, 2 ** 62),
+             ("inv", 4), ("inv", 0), ("fpow", 2.0, 0.5), ("fpow", -8.0, 1 / 3), ("fpow", 0.0, -1.0),
+             ("fpow", 10.0, 400.0), ("fpow", -2.0, 3.0), ("fpow", float("nan"), 0.0),
+             ("fpow", float("-inf"), 3.0), ("fpow", -0.0, 3.0), ("hypot_abs", -3.5, 2.0),
+             ("hypot_abs", -0.0, float("-inf")), ("hypot_abs", float("nan"), 1.0)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+    for a, b in ((2, 100), (2, -2), (3, 4)):
+        got, want = [0], [0]
+        assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
+        assert got == want == [a]

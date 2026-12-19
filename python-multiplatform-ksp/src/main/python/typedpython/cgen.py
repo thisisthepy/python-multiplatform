@@ -301,10 +301,11 @@ _PYCMP = {ir.CompareKind.EQ: "Py_EQ", ir.CompareKind.NE: "Py_NE", ir.CompareKind
 _I64_OP = {ir.BinOpKind.ADD: "tp_add_i64", ir.BinOpKind.SUB: "tp_sub_i64",
            ir.BinOpKind.MUL: "tp_mul_i64", ir.BinOpKind.FLOORDIV: "tp_floordiv_i64",
            ir.BinOpKind.MOD: "tp_mod_i64", ir.BinOpKind.TRUEDIV: "tp_truediv_i64",
-           ir.BinOpKind.LSHIFT: "tp_lshift_i64", ir.BinOpKind.RSHIFT: "tp_rshift_i64"}
+           ir.BinOpKind.LSHIFT: "tp_lshift_i64", ir.BinOpKind.RSHIFT: "tp_rshift_i64",
+           ir.BinOpKind.POW: "tp_pow_i64"}
 _I64_BITWISE = {ir.BinOpKind.AND: "&", ir.BinOpKind.OR: "|", ir.BinOpKind.XOR: "^"}   # SPEC N-16
 _F64_OP = {ir.BinOpKind.TRUEDIV: "tp_truediv_f64", ir.BinOpKind.FLOORDIV: "tp_floordiv_f64",
-           ir.BinOpKind.MOD: "tp_mod_f64"}
+           ir.BinOpKind.MOD: "tp_mod_f64", ir.BinOpKind.POW: "tp_pow_f64"}
 _NP_I64_OP = {ir.BinOpKind.TRUEDIV: "tp_np_truediv_i64", ir.BinOpKind.FLOORDIV: "tp_np_floordiv_i64",
               ir.BinOpKind.MOD: "tp_np_mod_i64"}
 _NP_F64_CODE = {k: f"TP_NP_{k.name}" for k in (

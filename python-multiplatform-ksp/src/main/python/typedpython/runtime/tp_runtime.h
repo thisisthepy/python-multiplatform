@@ -218,6 +218,8 @@ static inline void tp_cs_end(tp_cs *c)
 #define TP_BINOP_IAND 19
 #define TP_BINOP_IOR 20
 #define TP_BINOP_IXOR 21
+#define TP_BINOP_POW 22         /* #679 */
+#define TP_BINOP_IPOW 23
 
 /* ------------------------------------------------------------------------------------------
  * Integers (int64_t)
@@ -492,6 +494,72 @@ static inline int tp_mod_f64(double a, double b, double *out)
         mod = copysign(0.0, b);
     }
     *out = mod;
+    return 0;
+}
+
+/* #679: int ** int in i64. A negative exponent (a float in CPython) or a result past i64 is a
+ * deopt: the interpreter redoes the call. */
+static inline int tp_pow_i64(int64_t a, int64_t b, int64_t *out)
+{
+    int64_t r = 1;
+    if (b < 0) return 1;
+    while (b > 0) {
+        if (b & 1) {
+            if (tp_mul_i64(r, a, &r)) return 1;
+        }
+        b >>= 1;
+        if (b > 0 && tp_mul_i64(a, a, &a)) return 1;
+    }
+    *out = r;
+    return 0;
+}
+
+static inline int tp__f64_is_odd_integer(double x)
+{
+    return isfinite(x) && floor(x) == x && fmod(fabs(x), 2.0) == 1.0;
+}
+
+/* #679: floatobject.c float_pow. Where CPython raises (zero to a negative power, an overflow) or
+ * leaves float (a negative number to a fractional power is a complex): a deopt, the interpreter
+ * redoes the call and does exactly that. */
+static inline int tp_pow_f64(double iv, double iw, double *out)
+{
+    double r;
+    int negate_result = 0;
+    if (iw == 0.0) {
+        *out = 1.0;
+        return 0;
+    }
+    if (isnan(iv) || isnan(iw)) {
+        *out = (iv == 1.0) ? 1.0 : NAN;
+        return 0;
+    }
+    if (isinf(iw)) {
+        iv = fabs(iv);
+        if (iv == 1.0) *out = 1.0;
+        else if ((iw > 0.0) == (iv > 1.0)) *out = fabs(iw);
+        else *out = 0.0;
+        return 0;
+    }
+    if (isinf(iv)) {
+        int odd = tp__f64_is_odd_integer(iw);
+        if (iw > 0.0) *out = odd ? iv : fabs(iv);
+        else *out = odd ? copysign(0.0, iv) : 0.0;
+        return 0;
+    }
+    if (iv == 0.0) {
+        if (iw < 0.0) return 1;
+        *out = tp__f64_is_odd_integer(iw) ? iv : 0.0;
+        return 0;
+    }
+    if (iv < 0.0) {
+        if (iw != floor(iw)) return 1;
+        iv = -iv;
+        negate_result = tp__f64_is_odd_integer(iw);
+    }
+    r = pow(iv, iw);
+    if (isinf(r)) return 1;
+    *out = negate_result ? -r : r;
     return 0;
 }
 
@@ -1886,6 +1954,8 @@ static inline PyObject *tp_binop_obj(PyObject *a, PyObject *b, int op)
     case TP_BINOP_IAND: return PyNumber_InPlaceAnd(a, b);
     case TP_BINOP_IOR: return PyNumber_InPlaceOr(a, b);
     case TP_BINOP_IXOR: return PyNumber_InPlaceXor(a, b);
+    case TP_BINOP_POW: return PyNumber_Power(a, b, Py_None);
+    case TP_BINOP_IPOW: return PyNumber_InPlacePower(a, b, Py_None);
     }
     PyErr_SetString(PyExc_SystemError, "tp_binop_obj: unknown operator");
     return NULL;
