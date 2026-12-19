@@ -301,8 +301,9 @@ nothing else (with the flag off every rule above is exactly as it was):
     there is no redo: an int operation not proved to stay inside 64 bits, or an operation the back
     end cannot compute exactly, is the back end's own business (since #462 an unproved int is a big-integer-capable
     value; under `--strict-int` it is the finding `aot/int-unproven`; `aot/call`, ...);
-  * the AOT-only nodes are defined (`ir.py` "AOT-only nodes"): `ReturnTuple`, `Unpack`, `ListDisplay`, `Cond`
-    (checked under the guard facts of its test, as the branches of an `If`), `TupleIndex` (an int index and elements
+  * the AOT-only nodes are defined (`ir.py` "AOT-only nodes"): `ReturnTuple`, `Unpack`, `ListDisplay`, `Cond` of a str
+    or a bytes (an int, float or bool `Cond` is in both modes, #677; checked under the guard facts of its test, as the
+    branches of an `If`), `TupleIndex` (an int index and elements
     of the node's type, tier S2a), `ArgvInt`, `ArgvLen`, and the `FString` argument of a `Print`;
   * a list is a value where `array_value` allows one: the right-hand side of an assignment to a list local
     (a list name or a call that returns a list; the creations go through `allocation`), a `Return` of a
@@ -444,7 +445,8 @@ class Diagnostic:
 _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToInt, Box, Unbox, MathCall,
                     Call, Global, GetAttr, CallObject, Truth, CompareObj, ObjToFloat, Len, Index,
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
-                    GetItem, Contains, NewList, NewDict, Format, BuildString})
+                    GetItem, Contains, NewList, NewDict, Format, BuildString,
+                    Cond})     # (#677: a conditional expression of two int, float or bool branches)
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj, ObjListAppend})
 # The builtin exceptions an `ir.Raise` names (each a `TPA_` kind of the runtime)
@@ -458,7 +460,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
-_AOT_EXPRS = frozenset({ListDisplay, Cond, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
+_AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
                         StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay, ListListSlice,
@@ -2164,7 +2166,10 @@ class _Checker:
         orelse = self.expr(e.orelse, state)
         self.dead -= dead
         self.refine, self.facts = entry, base
-        if e.type not in ir.SCALARS and e.type not in (Type.STR, Type.STR_OPT, Type.BYTES):
+        if not self.aot and e.type not in (Type.I64, Type.F64, Type.BOOL):
+            self.error(TYPE, f"a conditional expression is an int, a float or a bool (#677), node says "
+                             f"{getattr(e.type, 'value', e.type)}")
+        elif e.type not in ir.SCALARS and e.type not in (Type.STR, Type.STR_OPT, Type.BYTES):
             self.error(TYPE, f"a conditional expression is a scalar, a str or a bytes, node says "
                              f"{getattr(e.type, 'value', e.type)}")
         else:

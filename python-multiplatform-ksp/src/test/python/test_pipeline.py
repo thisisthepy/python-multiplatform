@@ -735,3 +735,60 @@ def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp
         finally:
             monkeypatch.undo()
     assert outs[0] == outs[1] and "no math today" in outs[0]
+
+
+IFEXP = """\
+
+
+@compiled
+def sign(x: int) -> int:
+    return 1 if x > 0 else -1 if x < 0 else 0
+
+
+@compiled
+def safe_div(a: int, b: int) -> int:
+    return a // b if b != 0 else 0
+
+
+@compiled
+def collatz(n: int) -> int:
+    steps = 0
+    while n != 1:
+        n = n // 2 if n % 2 == 0 else 3 * n + 1
+        steps += 1
+    return steps
+
+
+@compiled
+def fclip(x: float, hi: float) -> float:
+    return hi if x > hi else x
+
+
+@compiled
+def both(a: bool, b: bool) -> bool:
+    return (a if b else not a) and b
+
+
+@compiled
+def mixed(x: float) -> float:
+    return x if x > 0 else 0
+"""
+
+
+def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, tmp_path):
+    """#677: `a if c else b` of two ints, floats or bools: compiled, only the chosen branch evaluated
+    (`safe_div(1, 0)` does not divide), a deopt inside a branch (`3 * n + 1` past i64) redoes the call;
+    branches of two types stay interpreted with a reason."""
+    path = write("ifexp.py", IFEXP)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"sign", "safe_div", "collatz", "fclip", "both"} <= names, result.skipped
+    assert "mixed" not in names and "both are ints, both floats or both bools" in result.skipped["mixed"]
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    calls = [("sign", 5), ("sign", -3), ("sign", 0), ("safe_div", 7, 2), ("safe_div", 1, 0),
+             ("safe_div", -7, 2), ("collatz", 27), ("collatz", 1), ("collatz", 2 ** 62 + 1),
+             ("fclip", 3.5, 2.0), ("fclip", float("nan"), 2.0), ("fclip", -0.0, 0.0),
+             ("both", True, True), ("both", False, True), ("both", True, False)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)

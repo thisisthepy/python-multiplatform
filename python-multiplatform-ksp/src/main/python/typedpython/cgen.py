@@ -1850,6 +1850,26 @@ class _FnGen:
         self.emit("}")
         return t
 
+    def ev_Cond(self, e: ir.Cond) -> str:
+        """#677: `then if cond else orelse` of two ints, floats or bools: only the chosen branch is evaluated."""
+        if e.type not in (Type.I64, Type.F64, Type.BOOL) or e.then.type is not e.type \
+                or e.orelse.type is not e.type or e.cond.type is not Type.BOOL:
+            raise CGenError(f"{self.f.name}: Cond of {e.type}")
+        t = self.tmp(_CT[e.type])
+        c = self.ev(e.cond)
+        self.emit(f"if ({c}) {{")
+        self.depth += 1
+        a = self.ev(e.then)
+        self.emit(f"{t} = {a};")
+        self.depth -= 1
+        self.emit("} else {")
+        self.depth += 1
+        b = self.ev(e.orelse)
+        self.emit(f"{t} = {b};")
+        self.depth -= 1
+        self.emit("}")
+        return t
+
     def ev_And(self, e: ir.And) -> str:
         return self._short_circuit(e, "")
 
