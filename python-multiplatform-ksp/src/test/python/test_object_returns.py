@@ -4,6 +4,7 @@ function with the interpreted one: result and its type, exception, and the calls
 from __future__ import annotations
 
 import collections
+import re
 import sys
 from unittest import mock
 
@@ -75,7 +76,7 @@ def mixed(n: int, a: object, b: object) -> bool:
     return n > 3 and a == b
 
 
-def equal(a: object, b: object) -> object:
+def equal(a: object, b: object) -> bool:
     return a == b
 
 
@@ -96,6 +97,8 @@ def down(d: dict[str, int], n: int) -> int:
 def native(n: int) -> int:
     return n * 2
 '''
+# (only a function with a loop is compiled this way: a loop of no turns is put in front of each)
+SOURCE = re.sub(r"(?m)^(def (?!native).*:)$", r"\1\n    for _ in range(0):\n        pass", SOURCE)
 NAMES = ["pair", "tests", "same", "size", "size_or", "get", "plus", "getf", "total", "both", "either", "mixed", "equal",
          "made", "doubled", "down", "native"]
 
@@ -266,8 +269,28 @@ def test_no_reference_is_lost_or_kept(built):
     assert [sys.getrefcount(p) for p in probes] == before
 
 
+def test_a_small_function_without_a_loop_stays_interpreted(tmp_path):
+    """It is faster there (#705): a compiled one is behind a C call and does the same object operations."""
+    proved, _, _ = build_source(tmp_path, decorate_compiled("""
+def pair(v: object) -> bool:
+    return isinstance(v, (list, tuple))
+
+
+def get(d: dict[str, int], k: str) -> int:
+    return d[k]
+
+
+def total(d: dict[str, int], ks: list[str]) -> int:
+    t = 0
+    for k in ks:
+        t += d[k]
+    return t
+"""), "smallfn")
+    assert [f.name for f in proved.functions] == ["total"] and set(proved.skipped) == {"pair", "get"}
+
+
 def test_a_constant_tuple_stays_interpreted(tmp_path):
     """CPython makes `(1, 2)` once, so `f() is f()`: a new tuple at each call would show."""
-    proved, _, module = build_source(tmp_path, decorate_compiled("def f() -> object:\n    x = (1, (-2, 3))\n    return x\n"),
+    proved, _, module = build_source(tmp_path, decorate_compiled("def f() -> object:\n    for _ in range(0):\n        pass\n    x = (1, (-2, 3))\n    return x\n"),
                                      "consttuple")
     assert "f" in proved.skipped and module.f() is module.f()

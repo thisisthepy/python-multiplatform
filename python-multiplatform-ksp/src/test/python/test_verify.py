@@ -444,7 +444,7 @@ def test_compare_obj_needs_an_obj_operand_and_is_impure():
         If(CompareObj(BOOL, CompareKind.LT, lf("x"), lf("x")), ()), Return()]))
     assert_rejected(FLAG_PURE, fn(params=ps, pure=True, body=[
         If(CompareObj(BOOL, CompareKind.LT, lo("o"), lf("x")), ()), Return()]))
-    assert_rejected(TYPE, fn(params=ps, body=[
+    assert_rejected(OWNERSHIP, fn(params=ps, body=[
         If(CompareObj(OBJ, CompareKind.LT, lo("o"), lo("o")), ()), Return()]))
 
 

@@ -1737,12 +1737,17 @@ def _inferred_kinds(
 
 # --- one function --------------------------------------------------------------------------------
 
+def _has_loop(fn: ast.FunctionDef) -> bool:
+    return any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(fn))
+
+
 def _as_object(sig: _Signature) -> _Signature | None:
     """The second try of a function the extension mode could not compile and that is declared to return an int, a float or
     a bool: it returns the object it has, whatever that is (`d[k]` of a `dict[str, int]`, `len(v)`). That is what CPython
     does, an annotation converts nothing, so there is no check and no deopt; a caller gets an object. None: not such a
-    function."""
-    if sig.returns not in (Type.I64, Type.F64, Type.BOOL):
+    function, or one without a loop: a few object operations are slower behind a C call than in the interpreter (measured
+    0.4 to 0.8 times its speed, #705), so it stays there, as the cost policy (cost.py) means it to."""
+    if sig.returns not in (Type.I64, Type.F64, Type.BOOL) or not _has_loop(sig.node):
         return None
     return dataclasses.replace(sig, returns=Type.OBJ, object_return=True)
 
@@ -5737,7 +5742,7 @@ class _Lowerer:
             kinds = self.sig.return_kinds
             value = self.dict_coerce(self.dict_operand(node.value, kinds), kinds, node.value, "the return value")
             return self.take() + [ir.Return(value)]
-        value = self.returned(node.value) if returns == Type.OBJ and not self.info.aot else self.value(node.value)
+        value = self.value(node.value)
         value = self.coerce(value, returns, node.value, "the return value")
         return self.take() + [ir.Return(value)]
 
@@ -5982,8 +5987,8 @@ class _Lowerer:
                              "is created by assigning it to a list name")
         if isinstance(node, ast.List) and not node.elts and isinstance(node.ctx, ast.Load):
             return ir.NewList(Type.OBJ)
-        if isinstance(node, ast.Tuple) and not self.info.aot and isinstance(node.ctx, ast.Load) and not _constant_tuple(node) \
-                and not any(isinstance(e, ast.Starred) for e in node.elts):
+        if isinstance(node, ast.Tuple) and not self.info.aot and isinstance(node.ctx, ast.Load) and _has_loop(self.fn) \
+                and not _constant_tuple(node) and not any(isinstance(e, ast.Starred) for e in node.elts):
             return ir.Tuple(Type.OBJ, tuple(self.boxed(self.value(e), e) for e in node.elts))
         if isinstance(node, ast.JoinedStr):
             if self.info.aot:
