@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -494,6 +494,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
     tree = ast.parse(source, filename=str(path))
     if aot:
         loopelse.desugar(tree)                  # #443: `else` on a loop
+        dunders.normalise(tree)                 # #443: `__eq__(self, other: object)`
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
@@ -744,6 +745,10 @@ def aot_exceptions(tree: ast.Module) -> None:
 # --- AOT mode: a search of a list of instances of a class with __eq__ (#443 S2) --------------------------------------
 
 EQ_HELPERS = ("contains", "index", "count", "remove", "cmp")
+REPR_HELPER = "repr"            # #443: the repr of a list[C], for a C with a `__repr__`
+
+
+_SCALAR_BUILTINS = frozenset(("str", "repr", "int", "float", "bool", "len", "abs", "ord", "chr", "sum", "round", "input"))
 
 
 def eq_helper(kind: str, cls: str) -> str:
@@ -836,6 +841,16 @@ def {name}(a: list[{C}], b: list[{C}]) -> bool:
         i += 1
     return len(a) == len(b)
 """,
+    "repr": """
+def {name}(xs: list[{C}]) -> str:
+    parts: list[str] = []
+    i = 0
+    while i < len(xs):
+        item = xs[i]
+        parts.append(item.__repr__())
+        i += 1
+    return "[" + ", ".join(parts) + "]"
+""",
 }
 
 
@@ -849,8 +864,12 @@ def aot_eq_helpers(source: str) -> str:
         tree = ast.parse(source)
     except SyntaxError:
         return source
+    dunders.normalise(tree)
     made: list[str] = []
     for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(isinstance(st, ast.FunctionDef) and st.name == "__repr__"
+                                                  and dunders.text_shape(st) for st in node.body):
+            made.append(_EQ_TEMPLATES[REPR_HELPER].format(name=eq_helper(REPR_HELPER, node.name), C=node.name))
         if isinstance(node, ast.ClassDef) and any(isinstance(st, ast.FunctionDef) and eq_shape(node.name, st)
                                                   for st in node.body):
             for kind in EQ_HELPERS:
@@ -1528,7 +1547,7 @@ def _method_targets(
                 reason = (f"{at}: decorator `@{_src(st.decorator_list[0])}` on a method is not "
                           "supported (a plain instance method only)")
             elif st.name.startswith("__") and not (aot and (st.name == "__init__" or eq_shape(node.name, st) is not None
-                                                            or _del_shape(st))):
+                                                            or dunders.text_shape(st) or _del_shape(st))):
                 reason = (f"{at}: `{st.name}` is a dunder or name-mangled method; it stays "
                           "interpreted (the interpreter runs it)")
             elif counts[st.name] > 1:
@@ -2555,12 +2574,121 @@ class _Lowerer:
             return self.return_(node)
         raise _unsupported(node)
 
+    def inst_cls(self, node: ast.expr) -> str | None:
+        """AOT mode: the compiled class of the instance `node` evaluates to, or None."""
+        if not self.info.aot or not self.info.classes:
+            return None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SCALAR_BUILTINS \
+                and self.builtin(node.func.id):
+            return None                                     # (not lowered to find out: `str(str(str(x)))`)
+        if isinstance(node, ast.Name):
+            return self.cls_of_name(node.id)[0] if self.is_local(node.id) and self.local_type(node.id, 0) is Type.OBJ \
+                else None
+        return self.obj_node_cls(node)
+
+    def inst_method(self, cls: str, name: str, node: ast.expr) -> str:
+        """The method that `str` or `repr` (`name`) of a `cls` runs: `__str__`, else `__repr__`."""
+        for m in (("__str__", "__repr__") if name == "str" else ("__repr__",)):
+            if f"{cls}.{m}" in self.env:
+                return m
+        raise Skip(node.lineno, f"`{_src(node)}` is a `{cls}`, which has no `__repr__`"
+                                f"{' and no `__str__`' if name == 'str' else ''}: CPython shows its address "
+                                f"(`<__main__.{cls} object at 0x...>`), which no two runs share. Fix: write "
+                                f"`def __repr__(self) -> str:` in `{cls}` (aot/repr)")
+
+    def inst_text(self, node: ast.expr, name: str) -> ir.Expr | None:
+        """`str(node)` or `repr(node)` (`name`) of an instance of the program's class, or of a list[C] name, as the call
+        CPython makes (#443); None for anything else."""
+        if self.info.aot and isinstance(node, ast.Name) and self.is_list_name(node.id) \
+                and self.list_type(node.id) is Type.OBJ_LIST and (item := self.obj_list_cls(node.id)) is not None:
+            self.inst_method(item, "repr", node)
+            if self.held_in_field(item):
+                raise Skip(node.lineno, f"the repr of `{_src(node)}`: a class of the program holds a list[{item}], so the "
+                                        "list could hold itself, which CPython shows as `[...]` and an AOT program "
+                                        "cannot yet (aot/repr)")
+            return self.eq_call(REPR_HELPER, item, [node], node)
+        cls = self.inst_cls(node)
+        if cls is None:
+            return None
+        func = ast.Attribute(node, self.inst_method(cls, name, node), ast.Load())
+        call = ast.Call(func, args=[], keywords=[])
+        for n in (func, call):
+            ast.copy_location(n, node)
+        return self.value(call)
+
+    def held_in_field(self, cls: str) -> bool:
+        return any(f.type is Type.OBJ_LIST and f.cls == cls for c in self.info.classes.values() for f in c.field_decls)
+
+    def inst_eq(self, node: ast.Compare) -> ir.Expr | None:
+        """`p == q` and `p != q` of two instances of one class (#443): `p.__eq__(q)` (and `not` of it), or the identity for
+        a class without one. None for anything else."""
+        left, right = node.left, node.comparators[0]
+        cls = self.inst_cls(left)
+        if cls is None or self.inst_cls(right) != cls:
+            return None
+        if f"{cls}.__eq__" not in self.env:
+            op: ast.cmpop = ast.Is() if isinstance(node.ops[0], ast.Eq) else ast.IsNot()
+            return self.value(ast.copy_location(ast.Compare(left, [op], [right]), node))
+        func = ast.copy_location(ast.Attribute(left, "__eq__", ast.Load()), left)
+        same = self.value(ast.copy_location(ast.Call(func, args=[right], keywords=[]), node))
+        return same if isinstance(node.ops[0], ast.Eq) else ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, same)
+
+    def print_instances(self, call: ast.Call) -> list[ir.Stmt] | None:
+        """`print` with an instance of the program's class among several arguments (#443). CPython evaluates every
+        argument, then makes and writes the text of each in turn, so a `__str__` that prints or raises does so after the
+        arguments before it are written: the arguments are held, and each is a print of its own. None: no such print."""
+        if any(isinstance(a, ast.Starred) for a in call.args) \
+                or len(call.args) + sum(not isinstance(k.value, ast.Constant) for k in call.keywords) < 2 \
+                or not any(self.inst_cls(a) is not None or self.lists_instances(a) for a in call.args):
+            return None
+        given = {k.arg: k.value for k in call.keywords}
+        if len(given) != len(call.keywords) or not set(given) <= {"sep", "end"}:
+            return None                                     # (refused by the plain way)
+        held: dict[int, ast.expr] = {}
+        for a in [*call.args, *given.values()]:
+            if isinstance(a, (ast.Name, ast.Constant)):
+                held[id(a)] = a                             # (a local, which no method can rebind)
+                if isinstance(a, ast.Name) and self.inst_cls(a) is None and not self.lists_instances(a) \
+                        and self.is_local(a.id) and self.local_type(a.id, 0) not in (*ir.SCALARS, Type.STR, Type.STR_OPT):
+                    raise Skip(a.lineno, f"print of `{_src(a)}` beside an instance: a `__str__` could change it before it is "
+                                         "written; print them with a print of their own")
+                continue
+            v = self.aot_fstring(a) if isinstance(a, ast.JoinedStr) else self.value(a)
+            if v.type is Type.OBJ and isinstance(v, ir.FString):
+                v = self.aot_fstring(a, value=True)         # type: ignore[arg-type]
+            if v.type not in (*ir.SCALARS, Type.STR, Type.STR_OPT) and self.cls_of_expr(v) is None:
+                raise Skip(a.lineno, f"print of `{_src(a)}` ({TYPE_NAME.get(v.type, v.type.value)}) beside an instance is not "
+                                     "in the AOT mode: print them with a print of their own")
+            held[id(a)] = ast.copy_location(ast.Name(self.temp(v).name, ast.Load()), a)
+        out = self.take()
+        sep = held[id(given["sep"])] if "sep" in given else ast.Constant(None)
+        end = held[id(given["end"])] if "end" in given else ast.Constant(None)
+        for k, a in enumerate(call.args):
+            one = ast.Call(call.func, args=[held[id(a)]], keywords=[ast.keyword("end", ast.Constant(""))])
+            out += self.print_stmt(ast.fix_missing_locations(ast.copy_location(one, a)))
+            last = k == len(call.args) - 1
+            mark = ast.Call(call.func, args=[ast.Constant("")], keywords=[ast.keyword("end", end if last else sep)])
+            if not last and isinstance(sep, ast.Constant) and sep.value is None:
+                mark.keywords[0].value = ast.Constant(" ")
+            out += self.print_stmt(ast.fix_missing_locations(ast.copy_location(mark, a)))
+        return out
+
+    def lists_instances(self, node: ast.expr) -> bool:
+        return isinstance(node, ast.Name) and self.is_list_name(node.id) and self.list_type(node.id) is Type.OBJ_LIST
+
     def print_stmt(self, call: ast.Call) -> list[ir.Stmt]:
         """AOT mode: `print(a, b, ..., sep=..., end=...)` as `ir.Print`. The arguments are lowered in order, then
         `sep` and `end` in source order; each argument is an int, float, bool or str value (tier S1), `sep` and `end`
         a str or None. Not an effect: nothing here changes how the function's ints are typed."""
         args: list[ir.Expr] = []
+        several = self.print_instances(call)
+        if several is not None:
+            return several
         for a in call.args:
+            text = self.inst_text(a, "str")
+            if text is not None:
+                args.append(text)
+                continue
             if isinstance(a, ast.Starred):
                 raise Skip(a.lineno, "a starred argument of print is not supported in an AOT program")
             if isinstance(a, ast.JoinedStr):
@@ -2995,6 +3123,13 @@ class _Lowerer:
                                              f"program (only `.Nf` with N from 0 to {AOT_MAX_PRECISION}, on a float "
                                              "with no conversion)")
                 precision = int(m.group(1))
+            text = self.inst_text(piece.value, "repr" if piece.conversion == 114 else "str")
+            if text is not None:                            # #443: an instance with a `__str__` or `__repr__`
+                if precision is not None:
+                    raise Skip(piece.lineno, f"`{_src(piece.value)}:.{precision}f` formats an instance, which raises "
+                                             "TypeError in CPython")
+                parts.append(ir.FormatField(Type.OBJ, text, None, repr=False))
+                continue
             listed = self.list_str(piece.value)
             v = listed if listed is not None else (self.view_repr(piece.value) if precision is None else None) \
                 or self.value(piece.value)
@@ -3235,6 +3370,9 @@ class _Lowerer:
                 return ir.Const(Type.STR, "")
             if len(args) != 1:
                 raise Skip(line, f"{name}() takes one argument in an AOT program")
+            text = self.inst_text(args[0], name)
+            if text is not None:
+                return text                             # #443: an instance with a `__str__` or `__repr__`
             listed = self.list_str(args[0])
             if listed is not None:
                 return listed                           # tier S2a: str(a) and repr(a) of a list are its repr
@@ -3577,7 +3715,7 @@ class _Lowerer:
         else:
             return False
         methods = {name.split(".", 1)[1] for name in self.env if "." in name}
-        if methods & {"__eq__", "__del__"}:
+        if methods & {"__eq__", "__del__", *dunders.TEXT}:
             return False        # (a list search calls `__eq__`, a release runs `__del__`: program code with no call)
         for root in roots:
             for n in ast.walk(root):
@@ -6203,6 +6341,10 @@ class _Lowerer:
         # A chain is an And of its links: as a condition (2) that And is the condition; as an
         # operand of the condition's And/Or (1) it would be nested, so only a single link there.
         obj_ok = cond == 2 or (cond == 1 and len(node.ops) == 1)
+        if self.info.aot and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            same = self.inst_eq(node)
+            if same is not None:
+                return same
         if self.info.aot and len(node.ops) == 1 and type(node.ops[0]) in COMPARE \
                 and all(isinstance(x, ast.Name) and self.is_list_name(x.id) for x in (node.left, node.comparators[0])):
             # tier S2a: `a == b`, `a < b` ... of two list names

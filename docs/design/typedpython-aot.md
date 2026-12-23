@@ -170,6 +170,13 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   `repr("\x7f\u00ad\U0001F600\n") == "'\\x7f\\xad\U0001F600\\n'"` with the emoji printed as itself); `chr`, `sys.argv[i]` (decoded as CPython decodes it: UTF-8 with `surrogateescape` on
   POSIX, the UTF-16 `wmain` arguments on Windows, which the int parser already reads), f-strings anywhere (not only in
   `print`), with `{s}`, `{s!r}`, `{x!r}` and the existing `{e}` / `{e:.Nf}`.
+- `__str__(self) -> str`, `__repr__(self) -> str` and `__eq__` of a class of the program (#443, approved by the leader
+  2026-12-23): `print`, `str`, `repr` and f-strings call them (`str` falls back to `__repr__`), a `list[C]` shows the
+  `__repr__` of its items, and `p == q` / `p != q` of two instances of one class calls `__eq__`, or is the identity without
+  one. `print(a, p, b)` is written argument by argument, as CPython does, so what a `__str__` prints or raises comes in its
+  place. `__eq__(self, other: object)` is compiled as `other: C`, with `isinstance(other, C)` folded (`typedpython/dunders.py`);
+  comparing with anything but a `C` is refused. Refused too: the text of an instance with neither method (CPython shows its
+  address) and of a `list[C]` when a class holds a `list[C]` (it could hold itself) (`aot/repr`).
 - Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
   `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
   `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
