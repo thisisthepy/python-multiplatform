@@ -1745,6 +1745,9 @@ class _Checker:
             elif callee.returns is Type.I64 and e.type is not Type.INT:
                 self.error(REDO, f"redo call of '{e.function}' returning i64 must have type int "
                                  f"(the redone value may be a big int)")
+            elif ir.redo_changes_type(callee, self.sigs):
+                self.error(REDO, f"redo call of '{e.function}', whose result in the interpreter may have another "
+                                 f"type than {callee.returns.value}")      # #688
             else:
                 redo = True
         if not redo and not self.aot:

@@ -6592,6 +6592,8 @@ class _Lowerer:
             return None  # CPython's own TypeError, through the interpreted path
         if callee.imports_math:
             return None  # #673: its import runs in its wrapper, so it is called as an object
+        if self.impure_mode and callee.pure and callee.may_deopt and ir.redo_changes_type(callee, self.env):
+            return None  # #688: a redo of the callee may give a value of another type: an object keeps it
         if self.info.aot:
             return self.aot_call(name, node, callee, tuple_ok)
         if any(isinstance(p, ir.ArrayParam) for p in callee.params):

@@ -2332,3 +2332,42 @@ def region_field_layout(kinds: list[set]) -> tuple | None:
         else:
             return None
     return tuple(out)
+
+
+# --- redo calls ---------------------------------------------------------------------------------------
+
+def _gives_another_type(e: Expr) -> bool:
+    """#688: a node whose deopt can stand for a CPython result of another type than the node's: a power, unless its
+    exponent is a constant that keeps the type (`x ** 2`, `x ** -1.0` but not `n ** -1`, `x ** 0.5`), and the deopt
+    that stands for the int an empty float sum is (`Unbox` of a boxed int constant as a float)."""
+    if isinstance(e, BinOp) and e.op is BinOpKind.POW:
+        k = e.right.operand if isinstance(e.right, ToFloat) else e.right
+        if not isinstance(k, Const):
+            return True
+        return k.value < 0 if e.type is Type.I64 else not float(k.value).is_integer()
+    return isinstance(e, Unbox) and e.type is Type.F64 and isinstance(e.operand, Box) \
+        and e.operand.operand.type is Type.I64
+
+
+def redo_changes_type(fn: Function, functions, _seen: set[str] | None = None) -> bool:
+    """#688: may the interpreted redo of the pure function `fn` return a value that is not of `fn.returns`, for
+    arguments of the declared types? Then a caller with effects cannot go on natively after redoing `fn` alone
+    (`Call.redo`), and calls it as an object. `functions`: name -> Function, for the functions `fn` calls."""
+    seen = set() if _seen is None else _seen
+    if fn.name in seen:
+        return False
+    seen.add(fn.name)
+    todo: list[object] = list(fn.body)
+    while todo:
+        x = todo.pop()
+        if isinstance(x, tuple):
+            todo.extend(x)
+        elif isinstance(x, (Expr, Stmt)):
+            if isinstance(x, Expr) and _gives_another_type(x):
+                return True
+            if isinstance(x, Call):
+                callee = functions.get(x.function)
+                if isinstance(callee, Function) and redo_changes_type(callee, functions, seen):
+                    return True
+            todo.extend(getattr(x, name) for name in x.__dataclass_fields__)
+    return False
