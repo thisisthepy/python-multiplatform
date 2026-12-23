@@ -1991,6 +1991,7 @@ class _Lowerer:
         # #667: extension mode, a list local made only by `[]` (or bound from another such name): a real list object,
         # as the loops comprehensions.py writes build it with `.append`; its operations are the object's own
         self.obj_lists = set() if info.aot else self._find_obj_lists()
+        self.split_lists, self.split_items = (set(), set()) if info.aot else self._find_splits()    # #670
         self.iter_vars |= self.obj_ranges
         # Locals only ever assigned by plain `=` / `+=` statements (never a loop target): their
         # interval is the join of what is assigned to them (found_bounds, widened across rounds).
@@ -5620,6 +5621,8 @@ class _Lowerer:
             return self.for_list(node)
         if not self.info.aot:
             found = self.for_zip_enumerate(node)                            # #682
+            if found is None:
+                found = self.for_split(node)                                # #670
             if found is not None:
                 return found
         if not (_is_range_call(node.iter) and self.builtin("range")):
@@ -6391,6 +6394,10 @@ class _Lowerer:
         func = node.func
         self.fill_method_args(node)
         plain = not node.keywords
+        if not self.info.aot and plain:
+            query = self.str_query(node)
+            if query is not None:
+                return query
 
         if isinstance(func, ast.Name):
             name = func.id
@@ -6550,6 +6557,97 @@ class _Lowerer:
         self.impure = True
         return ir.CallObject(Type.OBJ, callee, tuple(args),
                              tuple(k.arg for k in node.keywords if k.arg is not None))
+
+    def str_param(self, node: ast.expr) -> bool:
+        """#670: `node` is a parameter annotated `str` that the function never binds again."""
+        return isinstance(node, ast.Name) and node.id in self.params and node.id not in self.bindings \
+            and any(a.arg == node.id and a.annotation is not None and _annotation_kind(a.annotation).strip("'\"") == "str"
+                    for a in self.fn.args.args)
+
+    def str_name(self, node: ast.expr) -> bool:
+        """#670: `str_param`, or what only `for w in s.split()` binds. (No proof is needed: every use checks the type.)"""
+        return self.str_param(node) or (isinstance(node, ast.Name) and node.id in self.split_items)
+
+    def is_split(self, node: ast.AST | None) -> bool:
+        """#670: `s.split()` of a `str_param`, or of a word."""
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split" \
+            and not node.args and not node.keywords and self.str_name(node.func.value)
+
+    def _find_splits(self) -> tuple[set[str], set[str]]:
+        """#670: (the locals every binding of which is `s.split()`, the names bound only by a `for` over one of them
+        or over `s.split()` itself)."""
+        self.split_items = set()
+        values: dict[str, list[ast.expr | None]] = {}
+        loops: dict[str, list[ast.expr | None]] = {}
+        for stmt in rebinding._own_statements(self.fn):
+            if stmt is self.fn or (isinstance(stmt, ast.AnnAssign) and stmt.value is None):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                values.setdefault(stmt.targets[0].id, []).append(stmt.value)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                values.setdefault(stmt.target.id, []).append(stmt.value)
+            elif isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                loops.setdefault(stmt.target.id, []).append(stmt.iter)
+            else:
+                for target in _binding_targets(stmt):
+                    for n in ast.walk(target):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            values.setdefault(n.id, []).append(None)
+        lists = {n for n, vs in values.items() if n not in self.params and n not in loops and all(map(self.is_split, vs))}
+        items = {n for n, its in loops.items() if n not in self.params and n not in values and all(
+            self.is_split(it) or (isinstance(it, ast.Name) and it.id in lists) for it in its)}
+        return lists, items
+
+    def for_split(self, node: ast.For) -> list[ir.Stmt] | None:
+        """#670: `for w in s.split()` and `for w in words` in a pure function: the loop CPython's list iterator runs
+        over the list held in a hidden name. None: not this form (the loop over any object, an effect)."""
+        if self.impure_mode or self.arrays or self.local_math or node.orelse or not isinstance(node.target, ast.Name) \
+                or node.target.id not in self.split_items or self.local_type(node.target.id, node.lineno) is not Type.OBJ:
+            return None
+        self.deopts = True
+        held = self.temp(self.value(node.iter))
+        idx = self.temp(ir.Const(Type.I64, 0))
+        pre = self.take()
+        killed = _stored_names(node.body) | {node.target.id}
+        head = {k: v for k, v in self.refined.items() if k not in killed}
+        self.refined = head
+        self.not_none -= killed
+        # proven: the loop test gives index < the list's length <= LEN_MAX (the verifier proves it again)
+        step = (ir.Assign(node.target.id, ir.ListItem(Type.OBJ, held, idx)),
+                ir.Assign(idx.name, ir.BinOp(Type.I64, ir.BinOpKind.ADD, idx, ir.Const(Type.I64, 1), proven=True)))
+        body = self.block(node.body)
+        self.refined = dict(head)
+        self.not_none -= killed
+        return pre + [ir.While(ir.Compare(Type.BOOL, ir.CompareKind.LT, idx, ir.ListSize(Type.I64, held)), (*step, *body))]
+
+    def str_query(self, node: ast.Call) -> ir.Expr | None:
+        """#670: `len(s)`, `len(s.split())`, `s.split()`, `s.startswith("..")` and `s.endswith("..")` of a str parameter
+        or a word, and `len(words)`, in a pure function. None: not one of these, or the function is not pure (a wrong type must be able to deopt) or
+        holds a list parameter (which allows no read of a global)."""
+        func, args = node.func, node.args
+        if self.impure_mode or self.arrays or self.local_math:
+            return None
+        if self.is_split(node):
+            self.deopts = True
+            return ir.StrSplit(Type.OBJ, self.value(func.value))              # type: ignore[attr-defined]
+        if len(args) != 1:
+            return None
+        if isinstance(func, ast.Name) and func.id == "len" and self.builtin("len"):
+            kind, s = ir.StrQueryKind.LEN, args[0]
+            if self.is_split(s):
+                kind, s = ir.StrQueryKind.WORDS, s.func.value                  # type: ignore[attr-defined]
+            elif isinstance(s, ast.Name) and s.id in self.split_lists:
+                kind = ir.StrQueryKind.ITEMS
+            if kind is not ir.StrQueryKind.ITEMS and not self.str_name(s):
+                return None
+            self.deopts = True
+            return ir.StrQuery(Type.I64, kind, self.value(s), length=ir.Global(Type.OBJ, "len"))
+        if isinstance(func, ast.Attribute) and func.attr in ("startswith", "endswith") and self.str_name(func.value) \
+                and isinstance(args[0], ast.Constant) and type(args[0].value) is str:
+            self.deopts = True
+            return ir.StrQuery(Type.BOOL, ir.StrQueryKind(func.attr), self.value(func.value),
+                               text=self.str_const(args[0].value, args[0]))
+        return None
 
     def direct_call(self, name: str, node: ast.Call, tuple_ok: bool = False) -> ir.Expr | None:
         """`Call` of another compiled function, else `CallObject` of its module global; None when
@@ -7249,7 +7347,7 @@ class _Lowerer:
             if base is None:
                 return None
             return _meet(base, self.refined.get(e.name))
-        if isinstance(e, ir.Len):
+        if isinstance(e, ir.Len) or (isinstance(e, (ir.StrQuery, ir.ListSize)) and e.type == Type.I64):
             return (0, LEN_MAX)
         if isinstance(e, ir.Cond) and e.type == Type.I64:      # AOT mode: either branch
             return _join(self.interval(e.then), self.interval(e.orelse))

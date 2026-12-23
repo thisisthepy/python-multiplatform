@@ -939,6 +939,378 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
         assert got == want == [a]
 
 
+STR_QUERY = """\
+
+
+@compiled
+def str_len(s: str) -> int:
+    return len(s)
+
+
+@compiled
+def word_len(s: str) -> int:
+    return len(s.split())
+
+
+@compiled
+def is_note(s: str) -> bool:
+    return s.startswith("# ") or s.endswith("\u20ac\U0001f600")
+
+
+@compiled
+def any_start(s: str) -> bool:
+    return s.startswith("")
+
+
+@compiled
+def mean_word(s: str) -> float:
+    n = len(s.split())
+    return len(s) / n if n > 0 else 0.0
+
+
+@compiled
+def twice(s: str) -> int:
+    return word_len(s) * 2
+
+
+@compiled
+def put_answers(out: list[object], s: str) -> None:
+    out.append(is_note(s))
+    out.append(any_start(s))
+    out.append(word_len(s))
+
+
+@compiled
+def rebound(s: str) -> int:
+    s = s + "x"
+    return len(s)
+
+
+@compiled
+def split_by(s: str) -> int:
+    return len(s.split(","))
+"""
+
+
+class _OddStr(str):
+    def __len__(self):
+        return 77
+
+    def split(self, *a):
+        return [0] * 99
+
+    def startswith(self, *a):
+        return "odd"
+
+
+def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_path, monkeypatch):
+    """#670: len(s), len(s.split()) and s.startswith/endswith("..") of an exact str are native; a subclass, another
+    type or a replaced `len` is answered by the interpreter."""
+    import builtins
+    path = write("strq.py", STR_QUERY)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    asked = ("str_len", "word_len", "is_note", "any_start", "mean_word", "twice")
+    assert set(asked) <= names, result.skipped
+    assert {"rebound", "split_by"}.isdisjoint(names)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+
+    def same(args):
+        for name in asked:
+            got, want = (_outcome(getattr(m, name), *args) for m in (compiled, ref))
+            assert got == want, (name, args, got, want)
+
+    spaces = [chr(c) for c in range(sys.maxunicode + 1) if chr(c).isspace()]
+    assert len(spaces) > 20
+    texts = ["", " ", "a", " a  b ", "a b c", "# note", "#", "\ud55c\uad6d\uc5b4 \ubb38\uc7a5", "caf\u00e9 \u00fc", "x\u20ac\U0001f600",
+             "\U0001f600 \U0001f601", "\ud800", "\ud800 \udfff a", "a\0b \0", "\u200b \u200b", "e\u0301 x", "".join(spaces),
+             "x".join(spaces), "x" + "".join(spaces) + "\U0001f600"]
+    texts += [f"{sp}a{sp}{sp}b" for sp in spaces] + [chr(c) for c in range(256)]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        same((t,))
+    assert compiled.__typedpython_deopts__ == before        # every str, whatever its text, is answered natively
+    for odd in (_OddStr("a b"), None, 3, b"a b", ["a", "b"], ("x",)):
+        same((odd,))
+
+    for fn in (len, lambda x: "many"):              # a caller with effects keeps an answer of another type (#688)
+        for t in ("a b", _OddStr("a b"), None):
+            outs = []
+            for m in (compiled, ref):
+                out: list[object] = []
+                with monkeypatch.context() as mp:
+                    mp.setattr(builtins, "len", fn)
+                    outcome = _outcome(m.put_answers, out, t)
+                outs.append((outcome, repr(out)))
+            assert outs[0] == outs[1], t
+
+    # a replaced len, in builtins and in the module, and its removal; then the real one again
+    seen = []
+
+    def fake(x):
+        seen.append(x)
+        return 1000
+    for fn in (fake, max, "".__len__):
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice", "is_note")]
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            m.len = fn
+            out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice")]
+            del m.len
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+    outs = []
+    for m in (compiled, ref):
+        with monkeypatch.context() as mp:
+            mp.delattr(builtins, "len")
+            out = _outcome(m.word_len, "a b")
+        outs.append(out)
+    assert outs[0] == outs[1]
+    same(("a b",))
+
+    # a profiler sees the calls CPython makes
+    events = []
+    for m in (compiled, ref):
+        log = []
+        sys.setprofile(lambda frame, event, arg: log.append((event, getattr(arg, "__name__", None)))
+                       if event.startswith("c_") else None)
+        try:
+            m.word_len("a b")
+            m.is_note("a b")
+        finally:
+            sys.setprofile(None)
+        events.append([e for e in log if e[1] in ("len", "split", "startswith", "endswith")])
+    assert events[0] == events[1] and ("c_call", "split") in events[0]
+
+
+REDO_TYPE = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    r: float = a ** b
+    return r
+
+
+@compiled
+def halves(n: int) -> float:
+    xs = [0.5] * n
+    return sum(xs)
+
+
+@compiled
+def square(a: int) -> int:
+    return a ** 2
+
+
+@compiled
+def through(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
+def put(out: list[object], a: int, b: int) -> None:
+    out.append(power(a, b))
+    out.append(through(a, b))
+    out.append(square(a))
+
+
+@compiled
+def put_floats(out: list[object], a: float, b: float, n: int) -> None:
+    out.append(fpower(a, b))
+    out.append(halves(n))
+"""
+
+
+def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
+    """#688: a function with effects calls a function whose redo may give another type as an object."""
+    path = write("redotype.py", REDO_TYPE)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    by_name = {f.name: f for f in result.module.functions}
+    assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
+    redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
+    assert redone == {"square"}                         # still a direct call: its redo is an int too
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for name, *args in (("put", 2, 3), ("put", 2, -1), ("put", 0, -1), ("put", 7, 80), ("put", 2 ** 40, 1),
+                        ("put_floats", 2.0, 0.5, 3), ("put_floats", -8.0, 0.5, 0), ("put_floats", 0.0, -1.0, 1)):
+        outs = []
+        for m in (compiled, ref):
+            out: list[object] = []
+            outs.append((_outcome(getattr(m, name), out, *args), repr(out)))
+        assert outs[0] == outs[1], (name, args)
+    # the verifier's own check: the same calls marked as redo calls are refused
+    lowered = frontend.lower(path)
+    put = next(f for f in lowered.functions if f.name == "put")
+    call = ir.Call(ir.Type.INT, "power", (ir.Local(ir.Type.I64, "a"), ir.Local(ir.Type.I64, "b")), redo=True)
+    bad = dataclasses.replace(put, body=(ir.ExprStmt(ir.Box(ir.Type.OBJ, call)),))
+    _, diags = verify.verify(dataclasses.replace(
+        lowered, functions=tuple(bad if f.name == "put" else f for f in lowered.functions)))
+    assert any(d.rule == "verify/redo" and "another type" in d.message for d in diags), diags
+
+
+STR_SPLIT = """\
+
+
+@compiled
+def word_count(s: str) -> int:
+    words = s.split()
+    return len(words)
+
+
+@compiled
+def total(s: str) -> int:
+    n = 0
+    for w in s.split():
+        n += len(w)
+    return n
+
+
+@compiled
+def longest(s: str) -> int:
+    best = 0
+    words: list[str] = s.split()
+    for w in words:
+        if w.startswith("#"):
+            continue
+        if len(w) > best:
+            best = len(w)
+        if best > 20:
+            break
+    return best
+
+
+@compiled
+def pairs(s: str) -> int:
+    n = 0
+    for a in s.split():
+        for b in s.split():
+            if len(a) == len(b):
+                n += 1
+    return n
+
+
+@compiled
+def last(s: str) -> object:
+    w = "none"
+    for w in s.split():
+        n = len(w)
+    return w
+
+
+@compiled
+def the_list(s: str) -> list[str]:
+    words = s.split()
+    return words
+
+
+@compiled
+def rebinds(s: str) -> int:
+    n = 0
+    words = s.split()
+    for w in words:
+        words = w.split()
+        n += len(words)
+    return n
+
+
+@compiled
+def big(s: str) -> int:
+    n = 1
+    for w in s.split():
+        n = n * 10000000000
+    return n
+
+
+@compiled
+def grown(s: str) -> object:
+    words = s.split()
+    words.append("x")
+    n = 0
+    for w in words:
+        n += len(w)
+    return n
+
+
+@compiled
+def counts(s: str) -> dict[str, int]:
+    d: dict[str, int] = {}
+    for w in s.split():
+        d[w] = d.get(w, 0) + 1
+    return d
+"""
+
+
+def test_the_words_of_a_str_parameter_loop_natively(write, tmp_path, monkeypatch):
+    """#670: `words = s.split()`, len(words) and a `for` over the words in a pure function; a list that is changed
+    keeps the object path."""
+    import builtins
+    path = write("words.py", STR_SPLIT)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    pure = {f.name for f in result.module.functions if f.pure}
+    native = ("word_count", "total", "longest", "pairs", "the_list", "big")
+    assert set(native) <= pure, (pure, result.skipped)
+    assert {"grown", "counts"}.isdisjoint(pure)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    every = (*native, "rebinds", "last", "grown", "counts")
+
+    def same(arg):
+        for name in every:
+            got, want = (_outcome(getattr(m, name), arg) for m in (compiled, ref))
+            assert got == want, (name, arg, got, want)
+
+    texts = ["", "  ", "a", "a bb  ccc", "#skip aaaa #longer b", "x" * 21 + " " + "y" * 30, "\ud55c\uad6d \U0001f600\u3000z",
+             "\ud800 a", "a\0b c", "\u200b b", " ".join("w" * (i % 7) for i in range(500))]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        for name in native[:-1]:
+            assert _outcome(getattr(compiled, name), t) == _outcome(getattr(ref, name), t), (name, t)
+    assert compiled.__typedpython_deopts__ == before
+    for t in (*texts, _OddStr("a b"), None, 3, b"a b", ["a b"]):      # big: past int64, redone by the interpreter
+        same(t)
+    fresh = compiled.the_list("a b")
+    fresh.append("c")
+    assert compiled.the_list("a b") == ["a", "b"]
+
+    for fn in (lambda x: 1000, max):
+        outs = []
+        for m in (compiled, ref):
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                outs.append([_outcome(getattr(m, n), "a bb a") for n in ("word_count", "total", "longest", "pairs")])
+        assert outs[0] == outs[1]
+
+    # nothing is kept: the words, the list, also through `break` and a redo
+    word = "q" * 25
+    text = f"{word} b"
+    compiled.total(text)
+    held = sys.getrefcount(text)
+    blocks = []
+    for _ in range(3):
+        for _ in range(2000):
+            for name in native:
+                getattr(compiled, name)(text)
+        blocks.append(sys.getallocatedblocks())
+    assert sys.getrefcount(text) == held
+    assert blocks[2] - blocks[1] < 200, blocks
+
+
 POWER_RETURN = """\
 
 
@@ -1015,75 +1387,3 @@ def test_a_returned_power_passes_the_gate_and_follows_cpython(write, tmp_path):
 def test_any_other_return_of_a_power_is_still_refused(write, signature, body):
     path = write("powbad.py", f"\n\n@compiled\ndef f({signature}:\n    {body}\n")
     assert any("any" in d.rule for d in gate.check([path], "compiled"))
-
-
-REDO_TYPE = """\
-
-
-@compiled
-def power(a: int, b: int) -> int:
-    r: int = a ** b
-    return r
-
-
-@compiled
-def fpower(a: float, b: float) -> float:
-    r: float = a ** b
-    return r
-
-
-@compiled
-def halves(n: int) -> float:
-    xs = [0.5] * n
-    return sum(xs)
-
-
-@compiled
-def square(a: int) -> int:
-    return a ** 2
-
-
-@compiled
-def through(a: int, b: int) -> int:
-    return power(a, b) + 1
-
-
-@compiled
-def put(out: list[object], a: int, b: int) -> None:
-    out.append(power(a, b))
-    out.append(through(a, b))
-    out.append(square(a))
-
-
-@compiled
-def put_floats(out: list[object], a: float, b: float, n: int) -> None:
-    out.append(fpower(a, b))
-    out.append(halves(n))
-"""
-
-
-def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
-    """#688: a function with effects calls a function whose redo may give another type as an object."""
-    path = write("redotype.py", REDO_TYPE)
-    result = pipeline.compile_module(path, tmp_path / "out")
-    by_name = {f.name: f for f in result.module.functions}
-    assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
-    redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
-    assert redone == {"square"}                         # still a direct call: its redo is an int too
-    compiled = pipeline.load(result)
-    ref = interpreted(path)
-    for name, *args in (("put", 2, 3), ("put", 2, -1), ("put", 0, -1), ("put", 7, 80), ("put", 2 ** 40, 1),
-                        ("put_floats", 2.0, 0.5, 3), ("put_floats", -8.0, 0.5, 0), ("put_floats", 0.0, -1.0, 1)):
-        outs = []
-        for m in (compiled, ref):
-            out: list[object] = []
-            outs.append((_outcome(getattr(m, name), out, *args), repr(out)))
-        assert outs[0] == outs[1], (name, args)
-    # the verifier's own check: the same calls marked as redo calls are refused
-    lowered = frontend.lower(path)
-    put = next(f for f in lowered.functions if f.name == "put")
-    call = ir.Call(ir.Type.INT, "power", (ir.Local(ir.Type.I64, "a"), ir.Local(ir.Type.I64, "b")), redo=True)
-    bad = dataclasses.replace(put, body=(ir.ExprStmt(ir.Box(ir.Type.OBJ, call)),))
-    _, diags = verify.verify(dataclasses.replace(
-        lowered, functions=tuple(bad if f.name == "put" else f for f in lowered.functions)))
-    assert any(d.rule == "verify/redo" and "another type" in d.message for d in diags), diags
