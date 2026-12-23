@@ -2974,10 +2974,11 @@ def test_generated_c_contains_no_cpython(tmp_path):
     assert not cpython_api_uses(big), cpython_api_uses(big)
     for inc in re.findall(r"#include\s*[<\"]([^>\"]+)", c + header + big):
         # (stdatomic.h and intrin.h: the library build's atomic list counts, tp_aot.h under -DTPA_LIBRARY, #455;
-        #  time.h and windows.h: tpa_time_* clocks and sleep in tp_aot.h, #476)
+        #  time.h and windows.h: tpa_time_* clocks and sleep in tp_aot.h, #476; fcntl.h and io.h: Windows' binary
+        #  standard input, #443)
         assert inc in {"tp_aot.h", "errno.h", "math.h", "stdint.h", "stdio.h", "stdlib.h", "string.h",
                        "stdatomic.h", "intrin.h", "sched.h", "stddef.h", "tp_aot_int.h",
-                       "time.h", "windows.h"}, inc
+                       "time.h", "windows.h", "fcntl.h", "io.h"}, inc
 
 
 def test_tp_aot_has_no_clib_float_formatting():
