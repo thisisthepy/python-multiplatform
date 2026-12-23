@@ -942,9 +942,6 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
 POWER_RETURN = """\
 
 
-REDO_TYPE = """\
-
-
 @compiled
 def power(a: int, b: int) -> int:
     return a ** b
@@ -953,10 +950,6 @@ def power(a: int, b: int) -> int:
 @compiled
 def two_to(n: int) -> int:
     return 2 ** n
-
-
-    r: int = a ** b
-    return r
 
 
 @compiled
@@ -976,25 +969,6 @@ def mixed(a: int, b: float) -> float:
 
 @compiled
 def next_power(a: int, b: int) -> int:
-
-
-    r: float = a ** b
-    return r
-
-
-@compiled
-def halves(n: int) -> float:
-    xs = [0.5] * n
-    return sum(xs)
-
-
-@compiled
-def square(a: int) -> int:
-    return a ** 2
-
-
-@compiled
-def through(a: int, b: int) -> int:
     return power(a, b) + 1
 
 
@@ -1043,6 +1017,38 @@ def test_any_other_return_of_a_power_is_still_refused(write, signature, body):
     assert any("any" in d.rule for d in gate.check([path], "compiled"))
 
 
+REDO_TYPE = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    r: float = a ** b
+    return r
+
+
+@compiled
+def halves(n: int) -> float:
+    xs = [0.5] * n
+    return sum(xs)
+
+
+@compiled
+def square(a: int) -> int:
+    return a ** 2
+
+
+@compiled
+def through(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
 def put(out: list[object], a: int, b: int) -> None:
     out.append(power(a, b))
     out.append(through(a, b))
