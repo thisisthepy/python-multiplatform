@@ -219,3 +219,16 @@ def test_the_diagnostics_have_the_users_names_and_lines(tmp_path: Path):
 def test_the_list_diagnostic_of_a_library(tmp_path: Path):
     text = aot.explain_lists(_files(tmp_path, MODULES), exports=["squares"], prefix="lk")
     assert "tpm" not in text and "of geo.py" in text and "the result of the export `squares`" in text, text
+
+
+def test_a_field_an_imported_class_may_leave_unassigned_names_its_file(tmp_path: Path):
+    """#701 across modules."""
+    entry = _files(tmp_path, {"box": "class Box:\n    n: int\n\n    def __init__(self, n: int) -> None:\n        if n:\n"
+                                     "            self.n = n\n",
+                              "prog": "import box\n\n\ndef main() -> None:\n    print(box.Box(0).n)\n\n\n"
+                                      'if __name__ == "__main__":\n    main()\n'})
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(entry)
+    found = [f for f in raised.value.findings if f.rule == "aot/unset-field"]
+    assert [(f.path, f.line) for f in found] == [("box.py", 4)] and "tpm" not in str(raised.value)
+    assert "the field `n` of `Box` (declared at line 2)" in found[0].message

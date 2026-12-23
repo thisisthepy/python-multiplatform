@@ -875,6 +875,38 @@ def test_zip_enumerate_and_in_of_list_parameters_compile_with_cpython_results(wr
     assert compiled.missing([float("nan")], x) is True                            # another NaN: not found
 
 
+ROUND_N = """\
+
+
+@compiled
+def avg_round(xs: list[float]) -> float:
+    return round(sum(xs) / len(xs), 2)
+
+
+@compiled
+def r(x: float) -> float:
+    return round(x, 1) + round(x, 0)
+"""
+
+
+def test_round_of_a_float_to_digits_compiles_and_an_empty_sum_still_deopts(write, tmp_path):
+    """#684: round(x, n) of a float is CPython's float.__round__ (the function stays pure), so an empty float sum,
+    CPython's int 0, still redoes the call: `avg_round([])` raises ZeroDivisionError as CPython does."""
+    path = write("roundn.py", ROUND_N)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    fns = {f.name: f for f in result.module.functions}
+    assert {"avg_round", "r"} <= set(fns), result.skipped
+    assert fns["avg_round"].pure
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    nan, inf = float("nan"), float("inf")
+    calls = [("avg_round", [1.0, 2.0, 2.0]), ("avg_round", [2.675]), ("avg_round", []), ("avg_round", [1, 2.5]),
+             ("avg_round", [1e308, 1e308]), ("avg_round", [nan]), ("r", 0.25), ("r", -0.5), ("r", 2.5),
+             ("r", nan), ("r", -inf), ("r", 1e300), ("r", -0.04)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+
+
 POW_ABS = """\
 
 

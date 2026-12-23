@@ -6427,6 +6427,17 @@ class _Lowerer:
                 if x.type == Type.F64:
                     return ir.MathCall(Type.F64, ir.MathFunc.FABS, (x,))
                 del self.pre[mark:]
+            if not self.info.aot and plain and name == "round" and self.builtin("round") and not self.numpy \
+                    and len(node.args) == 2 and not node.keywords \
+                    and not any(isinstance(a, ast.Starred) for a in node.args) \
+                    and isinstance(d := node.args[1], ast.Constant) and type(d.value) is int and 0 <= d.value <= 30:
+                # round(x, n) of a float: CPython's float.__round__ (tp_runtime.h); with a numpy parameter a float may
+                # be a numpy scalar, whose round() is its own type
+                mark = len(self.pre)
+                x = self.value(node.args[0])
+                if x.type == Type.F64:
+                    return ir.MathCall(Type.F64, ir.MathFunc.ROUND_N, (x, ir.Const(Type.F64, float(d.value))))
+                del self.pre[mark:]
             if not self.info.aot and plain and name == "abs" and self.builtin("abs") and not self.numpy \
                     and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred):
                 # #679: abs() of a float is a float; with a numpy parameter a float may be a numpy scalar,

@@ -325,7 +325,7 @@ _INT_OP = {ir.BinOpKind.ADD: "tp_int_add", ir.BinOpKind.SUB: "tp_int_sub",
            ir.BinOpKind.OR: "tp_int_or", ir.BinOpKind.XOR: "tp_int_xor"}
 _MATH = {ir.MathFunc.SQRT: 1, ir.MathFunc.EXP: 1, ir.MathFunc.LOG: 1, ir.MathFunc.SIN: 1,
          ir.MathFunc.COS: 1, ir.MathFunc.TAN: 1, ir.MathFunc.FABS: 1, ir.MathFunc.ATAN2: 2,
-         ir.MathFunc.HYPOT: 2}
+         ir.MathFunc.HYPOT: 2, ir.MathFunc.ROUND_N: 2}
 # I64 operations whose helper can return 1 (API.md): MOD never overflows (MIN % -1 == 0).
 _I64_DEOPT = {ir.BinOpKind.ADD, ir.BinOpKind.SUB, ir.BinOpKind.MUL, ir.BinOpKind.FLOORDIV,
               ir.BinOpKind.TRUEDIV, ir.BinOpKind.LSHIFT, ir.BinOpKind.RSHIFT}
