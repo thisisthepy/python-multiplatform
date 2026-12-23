@@ -1851,6 +1851,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     reduces a product past 2**30 slowly) and a loop of native work compiles; a function
     that takes a list and has no loop stays interpreted, because the whole list is copied. A function that only compiled
     functions gain from is compiled for them, and the module's name stays the Python function (`ir.Function.exported`).
+    `type(m.f)` is then `function`, not `builtin_function_or_method` (leader-approved 2026-12-23).
     `parallel`, `fastmath` and `@realtime` ask for the C whatever it costs. Methods keep the rule of #150: native work in a
     loop, or no loop. The weights are a model: where the argument decides (the sum of an empty list) one call can be slower.
     wordfreq's `word_of` and `main` are compiled.
