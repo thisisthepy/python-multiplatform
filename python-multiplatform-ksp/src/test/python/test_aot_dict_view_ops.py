@@ -208,11 +208,9 @@ def test_items_set_operators_and_comparisons_keep_cpython_results(tmp_path: Path
     ("def f(i: int) -> bool:\n    d: dict[str, int] = {'a': i}\n    e: dict[str, float] = {'a': 1.0}\n"
      "    return d.items() == e.items()\n", "does not do"),
     ("def f(i: int) -> bool:\n    d: dict[str, float] = {'a': 1.0}\n    return d.items() == d.items()\n", "identity"),
-    # dict() of keys() or values() is not a dict of pairs; sorted() of items() sorts tuples
+    # dict() of keys() or values() is not a dict of pairs (sorted() of items(): test_aot_for_sorted.py)
     ("def f(i: int) -> int:\n    d: dict[str, int] = {'a': i}\n    return len(dict(d.keys()))\n", "dict()"),
     ("def f(i: int) -> int:\n    d: dict[str, int] = {'a': i}\n    return len(dict(d.values()))\n", "dict()"),
-    ("def f(i: int) -> int:\n    d: dict[str, int] = {'a': i}\n    x = sorted(d.items())\n    return len(x)\n",
-     "sorts"),
     # an operand that calls could change the dict between the view's creation and the operator
     ("def g(d: dict[str, int]) -> set[str]:\n    d['z'] = 1\n    return {'a'}\n\n\n"
      "def f(i: int) -> int:\n    d: dict[str, int] = {'a': i}\n    x = d.keys() | g(d)\n    return len(x)\n", "call"),

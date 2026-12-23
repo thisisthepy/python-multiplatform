@@ -46,6 +46,8 @@ def main() -> None:
             if v > 1:
                 break
             print(i, k, v)
+    x = sorted(d.items())
+    print(x, len(x))
     s = set(ws)
     for w in sorted(s):
         print(repr(w))

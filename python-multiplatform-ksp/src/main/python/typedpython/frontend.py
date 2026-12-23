@@ -276,7 +276,7 @@ def _view_misuse(what: str, view: str, kinds: "ir.DictKinds") -> str:
             "len(), `in`, its truth, print / str / repr / an f-string, binds it to another view name, passes it to a "
             "view parameter or returns it as a view; what a view has beyond that is not yet: a set operator, `<` or a "
             "comparison of a values() view, list() of a view except `x = list(d.keys())` "
-            "(an assignment or a return of that call), dict() of keys() or values(), sorted() of items()")
+            "(an assignment or a return of that call), dict() of keys() or values()")
 
 
 _view_match = ir.view_match
