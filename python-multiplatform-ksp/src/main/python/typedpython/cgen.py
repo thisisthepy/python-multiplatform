@@ -4700,8 +4700,9 @@ def _exec_function(mg: _ModGen) -> str:
             f"    if (tp_k == 0) PyErr_Format(PyExc_ImportError, \"typedpython: the module source does not define %R\", tp_st->names[{k}]);",
             "    if (tp_k <= 0) goto tp_done;",
             f"    if (PyDict_SetItem(tp_table, tp_st->names[{k}], tp_f) < 0) goto tp_done;",
-            f"    tp_cf = PyCFunction_NewEx(&tp_methods[{j}], tp_module, tp_modname);",
-            f"    if (tp_cf == NULL || PyDict_SetItem(tp_dict, tp_st->names[{k}], tp_cf) < 0) goto tp_done;",
+            *([f"    tp_cf = PyCFunction_NewEx(&tp_methods[{j}], tp_module, tp_modname);",
+               f"    if (tp_cf == NULL || PyDict_SetItem(tp_dict, tp_st->names[{k}], tp_cf) < 0) goto tp_done;"]
+              if f.exported else []),               # (else the name stays the Python function, cost.py)
             "    tp_release(&tp_f); tp_release(&tp_cf);",
         ]
     L += [
