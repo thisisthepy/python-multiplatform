@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
+from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend, loopelse
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -1533,6 +1533,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program

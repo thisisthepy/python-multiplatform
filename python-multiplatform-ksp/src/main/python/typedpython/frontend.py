@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -493,6 +493,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        loopelse.desugar(tree)                  # #443: `else` on a loop
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)

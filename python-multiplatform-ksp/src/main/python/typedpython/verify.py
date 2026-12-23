@@ -364,7 +364,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import aotexc, ir, resume
+from . import aotexc, ir, loopelse, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -532,6 +532,8 @@ _WIDE = (-_INF, _INF)
 _SOUND_CAP = 2 ** 128
 
 # Definite assignment uses `None` for "unreachable" (bottom: every name counts as assigned).
+# (AOT mode, #443, loopelse.py: beside the names it holds pairs `(flag, name)`, "if the bool local `flag` is true, `name` is
+# assigned". False assigned to the flag makes every pair hold, True those of the names assigned by then.)
 _State = frozenset[str] | None
 
 
@@ -550,6 +552,32 @@ def _shrinking_list_types(functions, nodes=ir.LIST_SHRINK_NODES) -> frozenset:
                 if t is not None:
                     out.add(t)
     return frozenset(out)
+
+
+def _broke_flags(node: object, last: bool = False) -> tuple[set[str], set[str]]:
+    """The hidden flags of loopelse.py assigned under `node`: (all of them, those with an assignment that something other
+    than leaving the loop at once may follow)."""
+    every: set[str] = set()
+    loose: set[str] = set()
+    if isinstance(node, tuple):
+        for i, s in enumerate(node):
+            if type(s) is Assign and s.target.startswith(loopelse.PREFIX):
+                rest = [x for x in node[i + 1:] if type(x) is not TupleLock]
+                every.add(s.target)
+                if not (rest and type(rest[0]) is Break and type(s.value) is Const and s.value.value is True):
+                    loose.add(s.target)
+            elif not isinstance(s, (ir.Expr, str, int)):
+                a, b = _broke_flags(s)
+                every |= a
+                loose |= b
+    elif dataclasses.is_dataclass(node) and not isinstance(node, ir.Expr):
+        for fl in dataclasses.fields(node):
+            v = getattr(node, fl.name)
+            if isinstance(v, tuple) and v and not isinstance(v[0], (ir.Expr, str, int)):
+                a, b = _broke_flags(v)
+                every |= a
+                loose |= b
+    return every, loose
 
 
 def _meet(a: _State, b: _State) -> _State:
@@ -3167,6 +3195,13 @@ class _Checker:
         if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS) and not ext_raise:
             self.error(UNKNOWN, f"statement node {cls.__name__} is not defined by ir")
             return s, state  # type: ignore[return-value]
+        if self.aot and state and cls is not If and (hasattr(s, "body") or hasattr(s, "handlers")) \
+                and any(type(x) is tuple for x in state):
+            # a loop comes back to its head, and a handler runs from any point of the body: a pair holds there only if the
+            # flag was not set on the way (a loop is left right after its own flag is set)
+            every, loose = _broke_flags(s)
+            gone = every if cls is Try else loose
+            state = frozenset(x for x in state if type(x) is not tuple or x[0] not in gone)
         return getattr(self, "s_" + cls.__name__)(s, state)
 
     def s_Assign(self, s: Assign, state: _State):
@@ -3232,6 +3267,11 @@ class _Checker:
         for loop in self.loops:
             if loop.var == target:
                 self.error(STRUCTURE, f"loop variable '{target}' is assigned in its loop body")
+        if self.aot and state is not None and target.startswith(loopelse.PREFIX):
+            state = frozenset(x for x in state if type(x) is not tuple or x[0] != target)
+            if type(value) is Const:
+                names = {x for x in state if type(x) is str} if value.value else {*self.scalars, *self.larrays}
+                state |= {(target, n) for n in names}                   # type: ignore[arg-type]
         return dataclasses.replace(s, value=value), (None if state is None else state | {target})
 
     def s_StoreIndex(self, s: StoreIndex, state: _State):
@@ -3734,6 +3774,9 @@ class _Checker:
         self.refine = entry
         self.refine, dead = self.narrowed(cond, False)
         self.dead += dead
+        if state is not None and type(cond) is UnaryOp and type(cond.operand) is Local \
+                and cond.operand.name.startswith(loopelse.PREFIX):      # `if not flag:`, and here the flag is true
+            state = state | {x[1] for x in state if type(x) is tuple and x[0] == cond.operand.name}
         orelse, se = self.block(s.orelse, state)
         self.dead -= dead
         else_facts, else_refine = self.facts, self.refine
