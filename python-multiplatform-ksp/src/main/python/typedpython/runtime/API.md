@@ -33,6 +33,7 @@ Python error set, nothing to undo), `-1` Python error set (CPython's exception t
     int tp_mod_f64(double a, double b, double *out);         /* CPython float_rem semantics */
     int tp_pow_i64(int64_t a, int64_t b, int64_t *out);     /* 1: negative exponent or past i64 (#679) */
     int tp_pow_f64(double a, double b, double *out);         /* float_pow; 1 where CPython raises or gives a complex */
+    int tp_math__tp_round_n(double x, double n, double *out); /* round(x, n): float.__round__ */
 
 ## Comparisons
     int tp_cmp_i64_f64(int64_t a, double b, int op);         /* exact, op is Py_LT..Py_GE; returns 0/1 */
