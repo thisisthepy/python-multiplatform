@@ -1066,6 +1066,11 @@ last line, as every tier does.
   fall through of the body, outside the handlers' coverage (an exception in `else` is not caught by that `try`'s handlers).
 - Loops: `break` / `continue` out of a `try` body with a `finally` goes through the finally with the action code; with no
   `finally` it is the plain `goto`. `return` in a `try` body with a `finally` stores the value and jumps to the `finally`.
+- `else` on a loop (#443, order approved by the leader 2026-12-23; `typedpython/loopelse.py`, the first pass on the tree): a
+  hidden bool is set at each `break` of the loop, and the `else` is an `if not` after it. With a `break` inside a `finally`
+  or `with`, the flag is cleared where the `break` was stopped (an `except` around, a `continue`). The verifier knows which
+  names each value of the flag has assigned, so `for ...: r = x; break` with `else: return` leaves `r` assigned. The
+  extension mode still leaves such a function interpreted.
 - `assert` is `if (!cond) { raise AssertionError(msg) }` through the same `raise` path.
 - Deopt, regions, guards: none involved. AOT has no deopt; a region-owning function frees its region once at `tp_cleanup`,
   which every exit, including a handled exception that continues the function, reaches exactly once (the rule of

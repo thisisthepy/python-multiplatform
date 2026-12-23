@@ -534,9 +534,7 @@ class _Checker:
                 self.stmt(b)
         elif isinstance(s, ast.While):
             self.expr(s.test)
-            if s.orelse:
-                self.rep.error(s.orelse[0], "aot/statement", "while-else", "`else` on a loop is outside the first AOT step")
-            for b in s.body + s.orelse:
+            for b in s.body:                        # (no `else`: loopelse.py)
                 self.stmt(b)
         elif isinstance(s, ast.For):
             self.for_stmt(s)
@@ -715,9 +713,7 @@ class _Checker:
             # (tier S2a: names for the elements of a list of tuples, which typedpython/tuples.py checks)
             self.rep.error(s, "aot/statement", "for", "the loop target must be one name, or names for the elements of "
                            "a list of tuples")
-        if s.orelse:
-            self.rep.error(s.orelse[0], "aot/statement", "for-else", "`else` on a loop is outside the first AOT step")
-        for b in s.body + s.orelse:
+        for b in s.body:
             self.stmt(b)
 
     def counted_loop(self, s: ast.For, it: ast.Call) -> None:
@@ -758,8 +754,6 @@ class _Checker:
                 and all(isinstance(e, ast.Name) for e in s.target.elts)):
             self.rep.error(s, "aot/statement", "for", f"zip() of {len(it.args)} is unpacked into {len(it.args)} names "
                                                      "in an AOT program (`for a, b in zip(xs, ys)`)")
-        if s.orelse:
-            self.rep.error(s.orelse[0], "aot/statement", "for-else", "`else` on a loop is outside the first AOT step")
         for b in s.body:
             self.stmt(b)
 
