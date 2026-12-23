@@ -7,6 +7,7 @@ import python.multiplatform.reflection.CallableKind
 import python.multiplatform.reflection.ExposedCallable
 import python.multiplatform.reflection.FunctionTableFragment
 import python.multiplatform.reflection.HandleTable
+import python.multiplatform.reflection.ObjectReference
 import python.multiplatform.reflection.TypeTag
 import python.multiplatform.reflection.UpcallTable
 import python.native.ffi.bindUpcallOrNull
@@ -38,19 +39,27 @@ import kotlin.test.assertTrue
  * A chain is not a synthetic shape. Compose modifiers are written long, so the leak is proportional
  * to how idiomatic the calling code is.
  *
- * ### Why the count, and not "it did not crash"
+ * ### Why each handle, and not "it did not crash" or a count
  *
- * Every assertion here reads [HandleTable.liveCount] and checks **both ends**: `baseline + N` while
- * Python still holds the objects, and `baseline` once it has dropped them. Only the second is the
- * leak; checking only the second would pass just as well if the boundary had stopped rooting
- * anything at all, which is the opposite defect wearing the same green tick. That is the same rule
- * [ProxyHandleLifetimeTest] states and it is not restated here so much as inherited.
+ * Every test here records the raw handles its own objects were given and checks **both ends**: each
+ * one resolves to its object while Python still holds it, and to nothing once Python has dropped it.
+ * Only the second is the leak; checking only the second would pass just as well if the boundary had
+ * stopped rooting anything at all, which is the opposite defect wearing the same green tick. That is
+ * the same rule [ProxyHandleLifetimeTest] states and it is not restated here so much as inherited.
+ *
+ * [HandleTable.liveCount] is not compared for equality with a baseline, because the table is
+ * process-wide: a root another test class left behind can be given back while a test here runs, which
+ * lowers the count (#675). [tearDown] empties the table, so only the test that runs first in this
+ * class is exposed, and the two failures seen were each that one: on Android (JUnit 4 orders by a
+ * hash of the name) and on mingwX64 (declaration order). The count is still read in one direction,
+ * by [assertNoNewRoots]: a late release elsewhere can only lower it, so a count *above* the baseline
+ * is a root taken here that no recorded handle names.
  *
  * ### The three things that could go wrong instead, and the test for each
  *
  * | | test |
  * |---|---|
- * | the root is never taken, so nothing is owned and `resolve` fails later | the `baseline + N` half of every assertion |
+ * | the root is never taken, so nothing is owned and `resolve` fails later | [assertRooted], in every test, while Python holds the objects |
  * | the root is taken twice or given back twice -- a double release, which hands one slot to two owners | [releasingAnOwnedResultTwiceDoesNotFreeTheSlotsNewOwner] |
  * | an entry whose producer did **not** name its return type silently starts being owned | [anEntryWhoseProducerDidNotNameItsReturnKeepsTheBareHandleContract] |
  *
@@ -90,25 +99,20 @@ class OwnedResultLifetimeTest {
 
     @Test
     fun everyLinkOfAChainGivesItsHandleBackWhenPythonDropsTheChain() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         // The shape §3.2 built out of Compose: each call takes the previous link and returns a new
         // one. Three objects, held all at once.
         Python3.exec("_oc = [seed()]\nfor _oc_i in range(2):\n    _oc.append(link(_oc[-1]))")
-        assertEquals(
-            baseline + 3, HandleTable.liveCount,
-            "three links must root three Kotlin objects; a lower count means the result was never " +
-                "registered, which would make the release assertion below meaningless",
-        )
-        // The chain really was assembled in Kotlin, and it really is the object Python passed in
-        // that each call extended -- otherwise the count above could be three unrelated seeds.
+        val links = handles("[o._pm_handle for o in _oc]")
+        // The depths say the chain really was assembled in Kotlin, and that each call extended the
+        // object Python passed in -- otherwise these could be three unrelated seeds.
+        assertRooted(links, listOf(0L, 1L, 2L), "every link Python holds must be rooted, each under its own handle")
         assertEquals("2", py("depth(_oc[-1])"), "the chain did not reach Kotlin")
 
         Python3.exec("import gc\n_oc = None\ngc.collect()")
-        assertEquals(
-            baseline, HandleTable.liveCount,
-            "every link Python has finished with must give its handle back",
-        )
+        assertGivenBack(links, "every link Python has finished with must give its handle back")
+        assertNoNewRoots(before)
     }
 
     @Test
@@ -117,11 +121,9 @@ class OwnedResultLifetimeTest {
         // unreferenced the moment the outer call returns. This is the exact statement of the leak
         // -- one handle per *intermediate* link -- and the reason it grows with chain length.
         //
-        // Each link's own handle is checked, not [HandleTable.liveCount] against a baseline: the table
-        // is process-wide, and a root an earlier test left behind can be given back while this test
-        // runs (#675: the count fell to 1 where baseline + 1 = 3 was expected, on the API 24
-        // emulator). `_oc_rec` records the raw handle, an int, and returns the link itself, so the
-        // expression holds no extra reference to any link.
+        // `_oc_rec` records the raw handle, an int, and returns the link itself, so the expression
+        // holds no extra reference to any link.
+        val before = settledCount()
         Python3.exec(
             "import gc\n_oc_a = []\n" +
                 "def _oc_rec(o):\n    _oc_a.append(o._pm_handle)\n    return o\n" +
@@ -138,29 +140,32 @@ class OwnedResultLifetimeTest {
 
         Python3.exec("_oc = None\ngc.collect()")
         assertEquals(null, HandleTable.resolveRaw(tailRaw), "the tail must be given back once Python drops it")
+        assertNoNewRoots(before)
     }
 
     @Test
     fun anOwnedResultRootsItsObjectForExactlyAsLongAsPythonHoldsIt() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         Python3.exec("_oc = [seed() for _oc_i in range($N)]")
-        assertEquals(baseline + N, HandleTable.liveCount, "$N results must root $N Kotlin objects")
+        val results = handles("[o._pm_handle for o in _oc]")
+        assertRooted(results, List(N) { 0L }, "$N results must root $N Kotlin objects")
 
         // A collection while everything is still reachable must not release anything: a root
         // dropped early is the opposite failure and is just as silent.
         Python3.exec("import gc\ngc.collect()")
-        assertEquals(baseline + N, HandleTable.liveCount)
+        assertRooted(results, List(N) { 0L }, "a collection must not release a result Python still holds")
         assertEquals("$N", py("len(_oc)"))
         assertEquals("0", py("depth(_oc[0])"), "a result that is still held must still resolve")
 
         Python3.exec("_oc = None\ngc.collect()")
-        assertEquals(baseline, HandleTable.liveCount)
+        assertGivenBack(results, "every result Python dropped must give its handle back")
+        assertNoNewRoots(before)
     }
 
     @Test
     fun anOwnedResultInsideAReferenceCycleStillComesBackWhenTheCyclicCollectorRuns() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         // The owner has `__slots__` and no `__dict__`, so it cannot hold the cycle itself; the cycle
         // is built around it out of two lists. That is the honest version of this case -- a proxy
@@ -171,8 +176,10 @@ class OwnedResultLifetimeTest {
             """
             import gc
             _oc = []
+            _oc_raws = []
             for _oc_i in range($N):
                 _oc_a = [seed()]
+                _oc_raws.append(_oc_a[0]._pm_handle)
                 _oc_b = [_oc_a]
                 _oc_a.append(_oc_b)
                 _oc.append(_oc_a)
@@ -180,74 +187,89 @@ class OwnedResultLifetimeTest {
             _oc_b = None
             """.trimIndent(),
         )
-        assertEquals(baseline + N, HandleTable.liveCount, "$N results in cycles must root $N objects")
+        val results = handles("_oc_raws")
+        assertRooted(results, List(N) { 0L }, "$N results in cycles must root $N objects")
 
         Python3.exec("_oc = None\ngc.collect()")
-        assertEquals(
-            baseline, HandleTable.liveCount,
-            "a result reclaimed by the cyclic collector must release its handle like any other",
-        )
+        assertGivenBack(results, "a result reclaimed by the cyclic collector must release its handle like any other")
+        assertNoNewRoots(before)
     }
 
     // ------------------------------------------------------------------------- the double release
 
     @Test
     fun releasingAnOwnedResultTwiceDoesNotFreeTheSlotsNewOwner() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         // `__del__` is an ordinary method and Python lets anything call it, which is the cheapest
         // way to make the double release deterministic rather than dependent on a collector.
         Python3.exec("import gc\n_oc = seed()")
-        assertEquals(baseline + 1, HandleTable.liveCount, "the result must have rooted its object")
+        val first = handles("[_oc._pm_handle]")
+        assertRooted(first, listOf(0L), "the result must have rooted its object")
 
         Python3.exec("_oc.__del__()")
-        assertEquals(baseline, HandleTable.liveCount, "the explicit release must have done the work")
+        assertGivenBack(first, "the explicit release must have done the work")
 
-        // A fresh registration takes the slot that release just freed. If the second release were
-        // not guarded it would free *this* object, and nothing anywhere would report it -- the
-        // failure `agent-rules.md` §14 describes, one level up from the reference counts.
-        Python3.exec("_oc_b = seed()")
-        assertEquals(baseline + 1, HandleTable.liveCount)
-
-        Python3.exec("_oc.__del__()")
-        assertEquals(
-            baseline + 1, HandleTable.liveCount,
-            "the second release must be a no-op rather than freeing the slot's new owner",
+        // A fresh registration that takes the slot that release just freed. If the second release
+        // were not guarded it would free *this* object, and nothing anywhere would report it -- the
+        // failure `agent-rules.md` §14 describes, one level up from the reference counts. The slot is
+        // normally the next one handed out; registering until it comes round keeps the test about
+        // that slot even when another root was given back in between.
+        val slot = first.single() and ObjectReference.SLOT_MASK
+        Python3.exec(
+            """
+            _oc_a = []
+            for _oc_i in range(${HandleTable.slotCount + N}):
+                _oc_b = seed()
+                if _oc_b._pm_handle & ${ObjectReference.SLOT_MASK} == $slot:
+                    break
+                _oc_a.append(_oc_b)
+            _oc_a = None
+            """.trimIndent(),
         )
+        val second = handles("[_oc_b._pm_handle]")
+        assertEquals(slot, second.single() and ObjectReference.SLOT_MASK, "no fresh result took the freed slot")
+        assertRooted(second, listOf(0L), "the slot's new owner must be rooted")
+
+        Python3.exec("_oc.__del__()")
+        assertRooted(second, listOf(0L), "the second release must be a no-op rather than freeing the slot's new owner")
         Python3.exec("_oc = None\ngc.collect()")
-        assertEquals(
-            baseline + 1, HandleTable.liveCount,
-            "and the finaliser that runs later must not free it either",
-        )
+        assertRooted(second, listOf(0L), "and the finaliser that runs later must not free it either")
         assertEquals("0", py("depth(_oc_b)"), "the slot's new owner must still resolve")
 
         Python3.exec("_oc_b = None\ngc.collect()")
-        assertEquals(baseline, HandleTable.liveCount)
+        assertGivenBack(second, "the new owner must give the slot back in its turn")
+        assertNoNewRoots(before)
     }
 
     @Test
     fun aReleasedResultRefusesToCrossTheBoundaryAgainRatherThanResolvingToSomebodyElse() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
-        Python3.exec("import gc\n_oc = seed()\n_oc.__del__()")
-        assertEquals(baseline, HandleTable.liveCount)
+        Python3.exec("import gc\n_oc = seed()\n_oc_raws = [_oc._pm_handle]")
+        val released = handles("_oc_raws")
+        assertRooted(released, listOf(0L), "the result must have rooted its object")
+        Python3.exec("_oc.__del__()")
+        assertGivenBack(released, "the explicit release must have done the work")
 
         // Passing it on would send a stale handle, which the table's generation tag would reject
         // anyway -- but only after the slot's *current* generation had been consulted. Refusing in
         // Python says which object the caller got wrong.
+        val linksBefore = ChainFragment.linkCalls
         val failure = assertFails { Python3.exec("_oc_b = link(_oc)") }
         assertTrue(
             failure.message?.contains("already released") == true,
             "a released owner must name itself in the failure: $failure",
         )
-        assertEquals(baseline, HandleTable.liveCount, "the refused call must not have rooted anything")
+        assertEquals(linksBefore, ChainFragment.linkCalls, "the refused call must not have reached Kotlin")
+        assertNoNewRoots(before, "the refused call must not have rooted anything")
     }
 
     // -------------------------------------------------------------- the contract that did not move
 
     @Test
     fun anEntryWhoseProducerDidNotNameItsReturnKeepsTheBareHandleContract() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         // Every KSP-generated entry is this shape: `TypeTag.OBJECT` and no `returnTypeName`, because
         // the processor does not emit one. The tag alone cannot say whether the integer is a
@@ -256,31 +278,32 @@ class OwnedResultLifetimeTest {
         // a bare integer that the caller owns.
         Python3.exec("import gc\n_oc = unnamed()")
         assertEquals("int", py("type(_oc).__name__"), "an unnamed return must not be wrapped")
-        assertEquals(baseline + 1, HandleTable.liveCount)
+        val bare = handles("[_oc]")
+        assertRooted(bare, listOf(0L), "the bare integer must be the handle of a rooted object")
 
         Python3.exec("gc.collect()")
-        assertEquals(
-            baseline + 1, HandleTable.liveCount,
-            "nothing but the caller can release a bare handle, so a collection must not",
-        )
+        assertRooted(bare, listOf(0L), "nothing but the caller can release a bare handle, so a collection must not")
 
         assertEquals("1", py("_pm_release(_oc)"), "the caller's release is the only route back")
-        assertEquals(baseline, HandleTable.liveCount)
+        assertGivenBack(bare, "the caller's release must have done the work")
+        assertNoNewRoots(before)
     }
 
     @Test
     fun anOwnedResultStillCrossesAsItsHandleWhenItIsPassedBackAsAnArgument() = withChain {
-        val baseline = settledBaseline()
+        val before = settledCount()
 
         // The chain only works if an owned result unwraps back to the handle on the way in. Passing
         // the *raw* handle has to keep working too: that is what every caller written against the
         // bare-handle contract does today, including `WalkedArtifactComposeModifierTest`.
         Python3.exec("import gc\n_oc = seed()\n_oc_b = link(_oc._pm_handle)")
         assertEquals("1", py("depth(_oc_b)"), "a bare handle must still be accepted as an argument")
-        assertEquals(baseline + 2, HandleTable.liveCount)
+        val both = handles("[_oc._pm_handle, _oc_b._pm_handle]")
+        assertRooted(both, listOf(0L, 1L), "the argument and the result must each be rooted")
 
         Python3.exec("_oc = None\n_oc_b = None\ngc.collect()")
-        assertEquals(baseline, HandleTable.liveCount)
+        assertGivenBack(both, "the argument and the result must each give their handle back")
+        assertNoNewRoots(before)
     }
 
     // ------------------------------------------------------------------------------- what it costs
@@ -331,19 +354,54 @@ class OwnedResultLifetimeTest {
         // loops did not move the fixture underneath themselves: 4 x COST_N results were built and
         // every one of them had to come back, the owned rows through `__del__` and the raw rows
         // through the explicit release inside the row.
-        assertEquals(
-            handlesBefore, handlesAfter,
+        // The count is read in one direction only; see the class documentation (#675).
+        assertTrue(
+            handlesAfter <= handlesBefore,
             "the timed loops leaked ${handlesAfter - handlesBefore} HandleTable roots, so every row " +
                 "after the first was measured against a table that was still growing",
         )
+        // The same four rows again, untimed, with every handle accounted for by itself: recording
+        // them inside the timed loops would be part of what the rows measure.
+        Python3.exec("_oc_raws, _oc_released = _oc_replay($COST_N)")
+        assertGivenBack(handles("_oc_raws"), "every owned row must give its handle back")
+        assertEquals("${2 * COST_N}", py("_oc_released"), "every raw row must release a live handle")
+        assertRooted(handles("[_oc_x_raw]"), listOf(0L), "the receiver the rows share must outlive them")
     }
 
     // ---------------------------------------------------------------------------------- harness
 
-    /** [HandleTable.liveCount] with anything an earlier test left as garbage already collected. */
-    private fun settledBaseline(): Int {
+    /**
+     * [HandleTable.liveCount] with anything an earlier test left as garbage already collected. For
+     * [assertNoNewRoots] only: roots other classes left can still be given back after this returns.
+     */
+    private fun settledCount(): Int {
         Python3.exec("import gc\n_oc = None\n_oc_a = None\n_oc_b = None\ngc.collect()")
         return HandleTable.liveCount
+    }
+
+    /** The raw handles in the Python list [expression]: plain integers, so reading them holds nothing. */
+    private fun handles(expression: String): List<Long> =
+        py("','.join(str(h) for h in $expression)").split(',').map { it.toLong() }
+
+    /** Each of [raws] is a handle of its own and roots a [ChainLink] of the depth beside it. */
+    private fun assertRooted(raws: List<Long>, depths: List<Long>, message: String) {
+        assertEquals(depths, raws.map { (HandleTable.resolveRaw(it) as? ChainLink)?.depth }, message)
+        assertEquals(raws.size, raws.toSet().size, "$message: two results share one handle")
+    }
+
+    /** None of [raws] roots anything any more. */
+    private fun assertGivenBack(raws: List<Long>, message: String) {
+        val kept = raws.count { HandleTable.resolveRaw(it) != null }
+        assertEquals(0, kept, "$message: $kept of ${raws.size} are still rooted")
+    }
+
+    /**
+     * No root was taken beyond the handles the test recorded and saw given back: one registered twice,
+     * say, with only the second handle reaching Python. Never `==`; see the class documentation (#675).
+     */
+    private fun assertNoNewRoots(before: Int, message: String = "a root was taken that no handle in Python names") {
+        val after = HandleTable.liveCount
+        assertTrue(after <= before, "$message: $before roots before, $after after")
     }
 
     private fun py(expression: String): String = PythonTestFixture.eval(expression).toString()
@@ -440,6 +498,14 @@ private val COST_HARNESS = """
 
     def _oc_own_link():
         return link(_oc_x)
+
+
+    def _oc_replay(n):
+        raws = []
+        for fn in (_oc_own_seed, _oc_own_link):
+            for _ in range(n):
+                raws.append(fn()._pm_handle)
+        return raws, sum(fn() for fn in (_oc_raw_seed, _oc_raw_link) for _ in range(n))
 """.trimIndent()
 
 /** One link of a chain: what a `Modifier` is to this test, with a depth instead of an element list. */
@@ -461,6 +527,10 @@ object ChainFragment : FunctionTableFragment {
 
     override val moduleName: String = "test_owned_chain"
 
+    /** How many times `chain.link` ran, for the test that a refused call never gets here. */
+    var linkCalls = 0
+        private set
+
     override fun entries(): List<ExposedCallable> = listOf(
         ExposedCallable(
             name = "chain.seed",
@@ -479,7 +549,10 @@ object ChainFragment : FunctionTableFragment {
             returnTypeName = LINK,
             isExtension = true,
             receiverTypeName = LINK,
-        ) { args -> ChainLink((args[0] as ChainLink).depth + 1) },
+        ) { args ->
+            linkCalls++
+            ChainLink((args[0] as ChainLink).depth + 1)
+        },
         ExposedCallable(
             name = "chain.depth",
             arity = 1,
