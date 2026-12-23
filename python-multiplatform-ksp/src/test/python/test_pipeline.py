@@ -794,6 +794,86 @@ def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, 
         assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
 
 
+ZIP_ENUM_IN = """\
+
+
+@compiled
+def dot(xs: list[float], ys: list[float]) -> float:
+    s = 0.0
+    for a, b in zip(xs, ys):
+        s += a * b
+    return s
+
+
+@compiled
+def argmax(xs: list[float]) -> int:
+    best = 0
+    for i, x in enumerate(xs):
+        if x > xs[best]:
+            best = i
+    return best
+
+
+@compiled
+def weighted(xs: list[int]) -> int:
+    t = 0
+    for i, x in enumerate(xs, 1):
+        if x < 0:
+            continue
+        t += i * x
+    return t
+
+
+@compiled
+def triple(xs: list[int], ys: list[int], zs: list[int]) -> int:
+    t = 0
+    for a, b, c in zip(xs, ys, zs):
+        t += a * b - c
+    return t
+
+
+@compiled
+def contains(xs: list[int], v: int) -> bool:
+    return v in xs
+
+
+@compiled
+def missing(xs: list[float], v: float) -> bool:
+    return v not in xs
+
+
+@compiled
+def guarded(xs: list[int], v: int) -> bool:
+    return v > 0 and v in xs
+"""
+
+
+def test_zip_enumerate_and_in_of_list_parameters_compile_with_cpython_results(write, tmp_path):
+    """#682: zip() and enumerate() loops and `in` of list parameters compile. zip stops at the shortest list, an
+    element of another type deopts, and a NaN searched for deopts: CPython's `in` tests identity first, so the very
+    NaN object in the list is found (`nan in [nan]`) while an equal-but-other NaN is not."""
+    path = write("zipenum.py", ZIP_ENUM_IN)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"dot", "argmax", "weighted", "triple", "contains", "missing", "guarded"} <= names, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    nan = float("nan")
+    calls = [("dot", [1.0, 2.0, 3.0], [4.0, 5.0]), ("dot", [], [1.0]), ("dot", [1.0, 2], [3.0, 4.0]),
+             ("argmax", [1.0, 5.0, 3.0]), ("argmax", []), ("argmax", [nan, 1.0]),
+             ("weighted", [3, -1, 4]), ("weighted", []), ("weighted", [2 ** 62, 2 ** 62]),
+             ("triple", [1, 2, 3], [4, 5, 6], [7, 8]), ("triple", [], [1], [2]),
+             ("contains", [1, 2, 3], 2), ("contains", [1, 2, 3], 4), ("contains", [], 0), ("contains", [1, "a"], 1),
+             ("missing", [1.0, 2.0], 2.0), ("missing", [1.0], 3.0), ("missing", [nan], nan),
+             ("missing", [0.0], -0.0), ("guarded", [1, 2], 2), ("guarded", [-1], -1)]
+    for name, *args in calls:
+        assert _outcome(getattr(compiled, name), *args) == _outcome(getattr(ref, name), *args), (name, args)
+    x = float("nan")
+    xs = [x]
+    assert compiled.missing(xs, x) is False and ref.missing(xs, x) is False      # the very NaN object: found
+    assert compiled.missing([float("nan")], x) is True                            # another NaN: not found
+
+
 POW_ABS = """\
 
 
