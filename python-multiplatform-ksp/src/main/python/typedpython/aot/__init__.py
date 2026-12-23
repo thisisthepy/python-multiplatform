@@ -172,14 +172,19 @@ def generate(entry: Path, *, strict_int: bool = False, target: str | None = None
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
     operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
     (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
+    from typedpython.aot import link
     from typedpython.aot import program as program_mod
 
-    program = program_mod.analyze(Path(entry), target=target)
+    linked = link.link(Path(entry))                 # #699: a program of several modules, joined into one source
+    if linked is not None and linked.findings:
+        raise AotError(linked.findings)
+    original = (lambda found: found) if linked is None else (lambda found: [linked.original(f) for f in found])
+    program = program_mod.analyze(Path(entry), target=target, linked=linked)
     if program.findings:
-        raise AotError(program.findings)
+        raise AotError(original(program.findings))
     c_text, findings = _lower(program, strict_int=strict_int)
     if findings or c_text is None:
-        raise AotError(findings)
+        raise AotError(original(findings))
     return c_text
 
 

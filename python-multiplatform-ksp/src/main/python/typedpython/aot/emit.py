@@ -57,7 +57,7 @@ from typedpython import ir, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
-from typedpython.aot import delplan
+from typedpython.aot import delplan, link
 from typedpython.aot import narrow as narrow_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
@@ -426,7 +426,7 @@ class _Gen:
         elif n in self.sites_by_bind:
             site = self.sites_by_bind[n]
             body = [f"tpa_thread *t = tpa_thread_new({_c_string(site.name)[0] if site.name is not None else 'NULL'}, "
-                    f"{_c_string(site.target)[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
+                    f"{_c_string(link.shown(site.target, qualified=False))[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
                     f"tpa_thr_drop_{mangle(site.carrier)});",
                     'if (t == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     f"tpa_cls_{mangle(site.carrier)}_retain(v_c);",       # the control block's reference
