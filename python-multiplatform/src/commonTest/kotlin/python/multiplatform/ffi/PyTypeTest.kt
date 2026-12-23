@@ -1,5 +1,6 @@
 package python.multiplatform.ffi
 
+import python.multiplatform.ffi.exceptions.PyException
 import python.multiplatform.ffi.exceptions.errors.PyTypeError
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -126,6 +127,51 @@ class PyTypeTest {
         val namespace = intType.dict
         assertTrue(namespace.size > 0, "int.__dict__ is not empty")
         // Would surface the leftover SystemError from PyErr_BadInternalCall if one were pending.
+        assertEquals("3", PythonTestFixture.eval("1 + 2").toString())
+    }
+
+    /** An Enum class and an ABC have a metaclass of their own, derived from `type`. */
+    @Test
+    fun typeOfAnInstanceWhoseClassHasAMetaclass() = PythonTestFixture.withInterpreter {
+        val color = PythonTestFixture.eval("__import__('enum').Enum('ProbeColor', 'RED GREEN').RED").Type
+        assertEquals("ProbeColor", color.name)
+        assertEquals("EnumType", color.Type.name)
+        assertEquals("type", color.Type.Type.name)
+
+        val abstract = PythonTestFixture.eval("type(__import__('abc').ABC)('ProbeAbc', (__import__('abc').ABC,), {})()").Type
+        assertEquals("ProbeAbc", abstract.name)
+        assertEquals("ABCMeta", abstract.Type.name)
+    }
+
+    /** A class named `type`, and an object that claims to be a type through `__class__`, are not types. */
+    @Test
+    fun anObjectThatOnlyLooksLikeATypeIsRefused() = PythonTestFixture.withInterpreter {
+        for (expr in listOf(
+            "42",
+            "type('type', (), {})()",
+            "type('Claims', (), {'__class__': property(lambda self: type)})()",
+        )) {
+            val obj = PythonTestFixture.eval(expr)
+            // getInstance takes over a reference only when it accepts the object: a refusal leaves `obj` as it was
+            assertFailsWith<PyException>(expr) { PyType.getInstance(obj.pointer) }
+        }
+        assertEquals("3", PythonTestFixture.eval("1 + 2").toString())
+    }
+
+    /** `iter(Color)`: the members, in definition order. */
+    @Test
+    fun getIteratorWalksTheMembersOfAnEnumType() = PythonTestFixture.withInterpreter {
+        val color = PythonTestFixture.eval("__import__('enum').Enum('ProbeColor', 'RED GREEN').RED").Type
+        val names = mutableListOf<String>()
+        for (member in color.getIterator()) names += member.toString()
+        assertEquals(listOf("ProbeColor.RED", "ProbeColor.GREEN"), names)
+    }
+
+    /** `iter(list)` is a TypeError: a type is not iterable because its instances are. */
+    @Test
+    fun getIteratorOfATypeThatIsNotIterableThrows() = PythonTestFixture.withInterpreter {
+        val listType = PythonTestFixture.eval("[]").Type
+        assertFailsWith<PyTypeError> { listType.getIterator() }
         assertEquals("3", PythonTestFixture.eval("1 + 2").toString())
     }
 }
