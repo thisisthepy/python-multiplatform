@@ -16,10 +16,16 @@ from __future__ import annotations
 import ast
 import re
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from typedpython.aotcheck import Finding
+
+if TYPE_CHECKING:
+    from typedpython.aot.link import Linked
 
 
 class AotError(Exception):
@@ -168,24 +174,38 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
     return emit_fn(proved, program)
 
 
+@contextmanager
+def linking(entry: Path) -> Iterator[Linked | None]:
+    """#699: the joined source of a program (or library) of several modules, None for one module. An `AotError` raised
+    inside names the user's files and names."""
+    from typedpython.aot import link
+
+    linked = link.link(Path(entry))
+    if linked is None:
+        yield None
+        return
+    if linked.findings:
+        raise AotError(linked.findings)
+    try:
+        yield linked
+    except AotError as e:
+        raise AotError([linked.original(f) for f in e.findings]) from None
+
+
 def generate(entry: Path, *, strict_int: bool = False, target: str | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
     operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
     (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
-    from typedpython.aot import link
     from typedpython.aot import program as program_mod
 
-    linked = link.link(Path(entry))                 # #699: a program of several modules, joined into one source
-    if linked is not None and linked.findings:
-        raise AotError(linked.findings)
-    original = (lambda found: found) if linked is None else (lambda found: [linked.original(f) for f in found])
-    program = program_mod.analyze(Path(entry), target=target, linked=linked)
-    if program.findings:
-        raise AotError(original(program.findings))
-    c_text, findings = _lower(program, strict_int=strict_int)
-    if findings or c_text is None:
-        raise AotError(original(findings))
-    return c_text
+    with linking(entry) as linked:
+        program = program_mod.analyze(Path(entry), target=target, linked=linked)
+        if program.findings:
+            raise AotError(program.findings)
+        c_text, findings = _lower(program, strict_int=strict_int)
+        if findings or c_text is None:
+            raise AotError(findings)
+        return c_text
 
 
 def explain_lists(entry: Path, *, exports: list[str] | None = None, prefix: str | None = None,
@@ -199,14 +219,15 @@ def explain_lists(entry: Path, *, exports: list[str] | None = None, prefix: str 
         from typedpython.aot import library
 
         return library.explain_library(Path(entry), exports=exports, prefix=prefix or "p", strict_int=strict_int)
-    program = program_mod.analyze(Path(entry))
-    if program.findings:
-        raise AotError(program.findings)
-    out: list[str] = []
-    _, findings = _lower(program, strict_int=strict_int, explain=out)
-    if findings or not out:
-        raise AotError(findings)
-    return out[0]
+    with linking(entry) as linked:
+        program = program_mod.analyze(Path(entry), linked=linked)
+        if program.findings:
+            raise AotError(program.findings)
+        out: list[str] = []
+        _, findings = _lower(program, strict_int=strict_int, explain=out)
+        if findings or not out:
+            raise AotError(findings)
+        return out[0] if linked is None else linked.report(out[0])
 
 
 def explain_shared(entry: Path) -> str:
@@ -217,10 +238,12 @@ def explain_shared(entry: Path) -> str:
     from typedpython.aot import escape
     from typedpython.aot import program as program_mod
 
-    program = program_mod.analyze(Path(entry))
-    if program.findings:
-        raise AotError(program.findings)
-    return escape.analyze(program.tree, program.threads).report()
+    with linking(entry) as linked:
+        program = program_mod.analyze(Path(entry), linked=linked)
+        if program.findings:
+            raise AotError(program.findings)
+        text = escape.analyze(program.tree, program.threads).report()
+        return text if linked is None else linked.report(text)
 
 
 def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
@@ -229,14 +252,15 @@ def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
     generated; raises AotError as `generate` does."""
     from typedpython.aot import program as program_mod
 
-    program = program_mod.analyze(Path(entry))
-    if program.findings:
-        raise AotError(program.findings)
-    out: list[str] = []
-    _, findings = _lower(program, strict_int=strict_int, explain_alloc_out=out)
-    if findings or not out:
-        raise AotError(findings)
-    return out[0]
+    with linking(entry) as linked:
+        program = program_mod.analyze(Path(entry), linked=linked)
+        if program.findings:
+            raise AotError(program.findings)
+        out: list[str] = []
+        _, findings = _lower(program, strict_int=strict_int, explain_alloc_out=out)
+        if findings or not out:
+            raise AotError(findings)
+        return out[0] if linked is None else linked.report(out[0])
 
 
 def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,

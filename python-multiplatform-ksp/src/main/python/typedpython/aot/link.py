@@ -15,6 +15,7 @@ compiles as it compiles any program of one module. A module that imports no sibl
   own module is refused here, since joined it could find another module's import.
 * `__name__` in an imported module is that module's name. Its `if __name__ == "__main__":` block is not run by an
   import, and is dropped.
+* A library (`aot-lib`) is linked the same way; it exports functions of the entry module only.
 
 Refused, each with its reason: an import cycle (direct or not, or through the entry), assigning to another module's name, a module used as a value, `import *`, a relative import, a package,
 an import of a name the module does not have, a use at module level before the import that binds it.
@@ -91,6 +92,17 @@ class Linked:
             return f"line {n}" if other == path else f"line {n} of {other}"
         return Finding(path, line, f.kind, f.tier, f.rule, shown(f.name, module), shown(_LINE.sub(at, f.message), module),
                        None if f.function is None else shown(f.function, module))
+
+    def report(self, text: str) -> str:
+        """The text of a diagnostic (`--explain-lists`, `--explain-alloc`, `--report`) with the user's names and lines: a
+        line of it may start with `function:line`, and `line N` is said of the entry module unless a file is named."""
+        entry = self.lines[0][0]
+
+        def at(m: re.Match[str]) -> str:
+            path, n = self.locate(int(m.group(1)))
+            return f"line {n}" if path == entry else f"line {n} of {path}"
+        text = _LINE.sub(at, text)
+        return shown(re.sub(r"(?m)^([\w.]+):(\d+) ", lambda m: f"{m.group(1)}:{self.locate(int(m.group(2)))[1]} ", text))
 
 
 class _Refused(Exception):
@@ -216,11 +228,10 @@ class _Linker:
                                "each on a line of its own")
             for k in range(s.lineno, (s.end_lineno or s.lineno) + 1):
                 lines[k] = s
-            if not m.entry:
-                if frontend.is_main_guard(s) or (i == 0 and isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
-                                                 and isinstance(s.value.value, str)):
-                    m.blank.append(s)
-                    continue
+            if (i == 0 and isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)
+                    or not m.entry and frontend.is_main_guard(s)):
+                m.blank.append(s)                   # (the docstring of any module: it would stand inside the joined source)
+                continue
             if isinstance(s, ast.Import):
                 self.collect_import(m, s)
             elif isinstance(s, ast.ImportFrom):
@@ -511,8 +522,8 @@ def link(entry: Path) -> Linked | None:
         _Linker(modules)
     except _Refused as e:
         return Linked("", [e.finding])
-    text: list[str] = []
-    where: list[tuple[str, int]] = []
+    text = [""]                                     # line 1 is no module's: what is said of the whole program is said at
+    where = [(entry.name, 1)]                       # line 1 (`aot/entry`, `aot/export`), and means the entry module
     for m in modules:
         own = _text(m)
         text += own

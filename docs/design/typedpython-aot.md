@@ -68,7 +68,8 @@ Python code can call a compiled function with anything, or change a class or a g
   First step in (#699, approach approved by the leader 2026-12-23, not owner-confirmed): `aot-build` joins the entry
   module and the modules beside it that it imports into one source (`typedpython/aot/link.py`). The names of an
   imported module get a private spelling, which diagnostics and the program's output never show, and each joined line
-  maps to its file and line. Functions, classes and constants; `aot-lib` follows. Refused: an import cycle
+  maps to its file and line. Functions, classes and constants. `aot-lib` links the same way and exports
+  functions of the entry module only (import cannot add an export). Refused: an import cycle
   (indirect too), assigning to another module's name, a module as a value, `import *`, relative imports, packages.
 - **Module bodies.** Each module body compiles to an initialiser run once, in import order, before the
   entry module's body. `if __name__ == "__main__":` is resolved at compile time.

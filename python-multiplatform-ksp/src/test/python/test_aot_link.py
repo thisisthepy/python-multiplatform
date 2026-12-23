@@ -100,6 +100,12 @@ THREADS = {"jobs": '''def work(n: int) -> None:
 '''}
 
 
+def test_the_entry_module_may_have_a_docstring(tmp_path: Path):
+    entry = _files(tmp_path, {"one": "X = 4\n", "prog": '"""The program,\nin two lines."""\nimport one\n\n\ndef main() -> None:\n'
+                                                         "    print(one.X)\n" + MAIN})
+    _compare(tmp_path, entry.read_text(), [[]])
+
+
 def test_the_name_of_a_thread_shows_the_function_as_it_is_written(tmp_path: Path):
     """The list of test_aot_shown_names.py, item 3 (1 and 2: the next test)."""
     _need_cc()
@@ -298,7 +304,8 @@ def test_each_joined_line_has_its_file_and_line(tmp_path: Path):
     assert joined is not None and not joined.findings
     lines = joined.source.split("\n")
     assert len(lines) == len(joined.lines)
-    assert list(dict.fromkeys(p for p, _ in joined.lines)) == ["units.py", "shapes.py", "prog.py"]
+    assert joined.lines[0] == ("prog.py", 1) and lines[0] == ""     # what is said of the whole program is said at line 1
+    assert list(dict.fromkeys(p for p, _ in joined.lines[1:])) == ["units.py", "shapes.py", "prog.py"]
     for i, text in enumerate(lines, 1):
         path, line = joined.locate(i)
         if text:                                    # (a dropped import is an empty line)
