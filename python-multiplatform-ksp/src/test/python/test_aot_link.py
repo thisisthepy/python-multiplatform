@@ -278,7 +278,7 @@ USE = "\n\ndef main() -> None:\n    print({})\n" + MAIN
     ({"prog": "import a" + USE.format("a.f(None)"), "a": 'class N:\n    v: int\n\n    def __init__(self) -> None:\n'
       '        self.v = 1\n\n\ndef f(n: """N | None""") -> int:\n    return 1\n'}, "a.py:8", "write it without quotes"),
     ({"prog": "import a" + USE.format("a.C(1)"), "a": "class C:\n    x: int\n\n    def __init__(self, x: int) -> None:\n"
-      "        self.x = x\n"}, "prog.py:4", "print takes"),
+      "        self.x = x\n"}, "prog.py:4", "which has no `__repr__`"),
     # names that are shown
     ({"prog": "import a" + USE.format("f'{a.K=}'"), "a": "K = 1\n"}, "prog.py:4", "prints the text"),
     ({"prog": "import a" + USE.format("a.K"), "a": "K = 1\ntpm1_a_K = 2\n"}, "a.py:2", "reserved"),
