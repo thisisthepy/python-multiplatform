@@ -2922,6 +2922,10 @@ review 2026-11-20, not owner-confirmed).
   - Fields in declaration order: `float` as `double`, `bool` as `uint8_t`, `int` as `int64_t` (RAW) or
     `tpa_int` (TAGGED, owned), native lists as counted handles (owned), `D` as `tpa_cls_<D> *` (non-null,
     owned), and `D | None` as `tpa_cls_<D> *` (`NULL` represents `None`, owned).
+  - No slot is read before it is stored (#701, leader-approved 2026-12-23, `typedpython/aot/fields.py`): a class whose
+    `__init__` may return with a field unassigned, reads one first, or lets `self` out first is `aot/unset-field`.
+    A path that raises is not asked, a method called on `self` is followed, and a field with a value in the class body
+    or that nothing reads is left alone. A field assigned only after construction is refused, though CPython runs it.
   - Allocation sets `rc = 1` (failing with `MemoryError` on `NULL`). If `__init__` raises after setting
     some reference fields, the constructor releases those initialized fields and frees the struct.
   - Release decrements `rc`; at zero it releases owned reference fields and frees the struct. To avoid

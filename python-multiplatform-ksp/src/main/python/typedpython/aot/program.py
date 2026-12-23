@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
+from typedpython.aot import fields as field_check
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -1651,6 +1652,10 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         if after:
             rep.error(after[0], "aot/entry", "__main__", "the `if __name__ == \"__main__\":` block must be the last "
                       "statement of the module: CPython runs it before anything after it is defined")
+
+    # #701: no field is read before `__init__` assigned it
+    field_check.check(program.classes, tree, lambda line, name, message: rep.error(line, "aot/unset-field", name, message),
+                 library)
 
     names = {f.name for f in program.functions}
     for n, line in list(seen_names.items()):
