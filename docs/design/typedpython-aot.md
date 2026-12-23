@@ -807,7 +807,11 @@ conditions, so a variable has its declared type). The accumulator is hidden and 
 bound once the comprehension is complete and `xs = [x + 1 for x in xs]` iterates the old list. The first iterable is
 evaluated first, and a dict comprehension's key before its value (through a temporary of the key type). A
 comprehension anywhere else (an operand, an argument) is refused as "bind it to a name first", and so are `:=` and a
-comprehension, generator or lambda inside one. Second step in (agent proposal, not confirmed): `enumerate` and
+comprehension, generator or lambda inside one. (#695: `sorted()` and the other reducer calls in the header of a `for`,
+and a comprehension that is its whole iterable, are bound to a hidden name for the program. `sorted()` of tuples of
+int, str and bool needs no key; of a dict's `items()` the dict's key decides, since no two are equal, so any value
+type is taken. `sorted(s)` of a set visits the set only to build the list it then sorts, so the order of CPython's set
+table is not seen; with a key, which can tie, it is still aot/set-order.) Second step in (agent proposal, not confirmed): `enumerate` and
 `zip` as the iterable of a `for` loop or of a comprehension clause (typedpython/loops.py), each unpacked into names.
 `for i, x in enumerate(it, start)` takes any iterable a loop takes and an int constant start; it is the loop over
 `it` with a hidden counter bound to `i` before the body, so a `continue` counts and `i` keeps its last value after
