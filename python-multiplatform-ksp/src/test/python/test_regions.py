@@ -26,7 +26,7 @@ import pytest
 
 from test_cgen import runtime_dir, need_runtime
 from conftest import COMPILED_SHIM
-from typedpython import cbuild, cgen, cost, frontend, verify
+from typedpython import cbuild, cgen, frontend, verify
 
 posix_signals = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals (SIGALRM/SIGUSR1/setitimer) or fork; Windows has none")
 
@@ -155,7 +155,6 @@ def built(tmp_path_factory):
     path = d / "regmod.py"
     path.write_text(SOURCE)
     proved, diags = verify.verify(frontend.lower(path))
-    proved, diags = cost.apply(proved, diags)
     text = cgen.generate(proved, path, path.name)
     so = cbuild.build(text, "regmod", d / "out", runtime_dir=runtime_dir())
     ref = types.ModuleType("regref")

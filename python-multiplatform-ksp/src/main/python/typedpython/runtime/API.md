@@ -41,7 +41,7 @@ Python error set, nothing to undo), `-1` Python error set (CPython's exception t
     int tp_str_split(PyObject *s, PyObject **out);                  /* s.split(): a new list */
     int tp_list_size(PyObject *list, int64_t *out);                 /* the reads of a `for` over a list ... */
     int tp_list_item(PyObject *list, int64_t i, PyObject **out);    /* ... a new reference; 1 past the end */
-    int tp_math__tp_round_n(double x, double n, double *out); /* round(x, n): float.__round__ */
+    int tp_math__tp_round_n(double x, double n, double *out); /* round(x, n): in C when certain, else float.__round__ */
 
 ## Comparisons
     int tp_cmp_i64_f64(int64_t a, double b, int op);         /* exact, op is Py_LT..Py_GE; returns 0/1 */

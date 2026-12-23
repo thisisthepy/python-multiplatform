@@ -85,7 +85,7 @@ def extension(tmp_path_factory):
     d = tmp_path_factory.mktemp("tr")
     path = d / "tmod.py"
     path.write_text(SOURCE)
-    result = pipeline.compile_module(path, d / "out")
+    result = pipeline.compile_module(path, d / "out", cost_rule=False)
     assert result.extension is not None, result.skipped
     names = {f.name for f in result.module.functions}
     assert names >= {"sq", "loop", "leaf", "outer"}, result.skipped

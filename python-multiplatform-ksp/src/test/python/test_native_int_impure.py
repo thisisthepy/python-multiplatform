@@ -743,7 +743,8 @@ def test_wordfreq_word_of_and_main_pass_the_cost_rule(wordfreq):
     kept, diags, _, _ = wordfreq
     names = {f.name for f in kept.functions}
     assert {"next_state", "word_of", "main"} <= names, kept.skipped
-    assert not [d for d in diags if d.rule == "policy/cost"]
+    # next_state is compiled for main, and is the Python function for a caller from Python (#707)
+    assert [d.function for d in diags if d.rule == "policy/cost"] == ["next_state"]
 
 
 def test_wordfreq_output_equals_cpython(wordfreq):

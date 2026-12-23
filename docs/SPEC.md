@@ -1844,12 +1844,14 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     take the reference with `PyUnstable_TryIncRef`, CPython 3.14+). The result is what LOAD_GLOBAL would
     return at that moment; a name that is unbound still raises `NameError`. This also removes the
     per-call creation of the `"__builtins__"` string.
-  - **Cost rule (#150).** An `INT` operation (`BinOp`, `Compare`, `UnaryOp` on `INT` operands, a `Call`
-    whose arguments are all native or `INT`) counts as native work, so an impure function whose loops do
-    arithmetic on `INT`s is compiled. This includes such an operation directly in the body of a loop over an
-    object (`for x in obj`, `for _ in range(n)` with an object `n`), which the rule otherwise ignores; float
-    and array work in an object loop still does not count. A loop that does only object operations is
-    still rejected.
+  - **Cost rule (#150, #707).** A module function that is slower compiled than interpreted stays interpreted. `cost.py`
+    adds up what one call gains and loses, in nanoseconds measured by `benchmarks/typedpython/cost_policy.py`: a call from
+    Python into C costs about 26 ns more than a call of a Python function, a native operation (`INT` arithmetic included)
+    gains about 8, most object operations lose. So `x * y` stays interpreted and a loop of native work compiles; a function
+    that takes a list and has no loop stays interpreted, because the whole list is copied. A function that only compiled
+    functions gain from is compiled for them, and the module's name stays the Python function (`ir.Function.exported`).
+    `parallel`, `fastmath` and `@realtime` ask for the C whatever it costs. Methods keep the rule of #150: native work in a
+    loop, or no loop. The weights are a model: where the argument decides (the sum of an empty list) one call can be slower.
     wordfreq's `word_of` and `main` are compiled.
   - **Proof.** The verifier checks the types of every `INT` node (an `INT` operation takes `INT`
     operands and gives an `INT`; `proven` is never set on one; an `INT` flows into an object slot only

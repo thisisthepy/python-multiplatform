@@ -48,7 +48,7 @@ _WEIGHTS = {ir.MathCall: 20, ir.Index: 8, ir.StoreIndex: 20, ir.Len: 8, ir.Cond:
             ir.GetAttr: -19, ir.CallObject: -5, ir.ObjListAppend: -24, ir.Format: -15,
             ir.Tuple: -5}
 _CALL = 24                  # a call of a compiled function: the Python call it replaces
-_QUERIES = {ir.StrQueryKind.LEN: -20, ir.StrQueryKind.ITEMS: -10, ir.StrQueryKind.WORDS: 40}
+_QUERIES = {ir.StrQueryKind.LEN: -25, ir.StrQueryKind.ITEMS: -10, ir.StrQueryKind.WORDS: 40}
 _LOOPS = (ir.While, ir.ForRange, ir.ForObj)
 
 
