@@ -1,4 +1,5 @@
 """End to end: source -> frontend -> verify -> cgen -> cbuild -> import (SPEC N-8, #41)."""
+import dataclasses
 import importlib.util
 import os
 import subprocess
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import pipeline
+from typedpython import cost, frontend, ir, pipeline, verify
 
 SRC = Path(__file__).parents[2] / "main" / "python"
 
@@ -973,6 +974,13 @@ def twice(s: str) -> int:
 
 
 @compiled
+def put_answers(out: list[object], s: str) -> None:
+    out.append(is_note(s))
+    out.append(any_start(s))
+    out.append(word_len(s))
+
+
+@compiled
 def rebound(s: str) -> int:
     s = s + "x"
     return len(s)
@@ -1025,6 +1033,17 @@ def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_p
     assert compiled.__typedpython_deopts__ == before        # every str, whatever its text, is answered natively
     for odd in (_OddStr("a b"), None, 3, b"a b", ["a", "b"], ("x",)):
         same((odd,))
+
+    for fn in (len, lambda x: "many"):              # a caller with effects keeps an answer of another type (#688)
+        for t in ("a b", _OddStr("a b"), None):
+            outs = []
+            for m in (compiled, ref):
+                out: list[object] = []
+                with monkeypatch.context() as mp:
+                    mp.setattr(builtins, "len", fn)
+                    outcome = _outcome(m.put_answers, out, t)
+                outs.append((outcome, repr(out)))
+            assert outs[0] == outs[1], t
 
     # a replaced len, in builtins and in the module, and its removal; then the real one again
     seen = []
@@ -1218,3 +1237,75 @@ def test_the_words_of_a_str_parameter_loop_natively(write, tmp_path, monkeypatch
         blocks.append(sys.getallocatedblocks())
     assert sys.getrefcount(text) == held
     assert blocks[2] - blocks[1] < 200, blocks
+
+
+REDO_TYPE = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    r: float = a ** b
+    return r
+
+
+@compiled
+def halves(n: int) -> float:
+    xs = [0.5] * n
+    return sum(xs)
+
+
+@compiled
+def square(a: int) -> int:
+    return a ** 2
+
+
+@compiled
+def through(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
+def put(out: list[object], a: int, b: int) -> None:
+    out.append(power(a, b))
+    out.append(through(a, b))
+    out.append(square(a))
+
+
+@compiled
+def put_floats(out: list[object], a: float, b: float, n: int) -> None:
+    out.append(fpower(a, b))
+    out.append(halves(n))
+"""
+
+
+def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
+    """#688: a function with effects calls a function whose redo may give another type as an object."""
+    path = write("redotype.py", REDO_TYPE)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    by_name = {f.name: f for f in result.module.functions}
+    assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
+    redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
+    assert redone == {"square"}                         # still a direct call: its redo is an int too
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for name, *args in (("put", 2, 3), ("put", 2, -1), ("put", 0, -1), ("put", 7, 80), ("put", 2 ** 40, 1),
+                        ("put_floats", 2.0, 0.5, 3), ("put_floats", -8.0, 0.5, 0), ("put_floats", 0.0, -1.0, 1)):
+        outs = []
+        for m in (compiled, ref):
+            out: list[object] = []
+            outs.append((_outcome(getattr(m, name), out, *args), repr(out)))
+        assert outs[0] == outs[1], (name, args)
+    # the verifier's own check: the same calls marked as redo calls are refused
+    lowered = frontend.lower(path)
+    put = next(f for f in lowered.functions if f.name == "put")
+    call = ir.Call(ir.Type.INT, "power", (ir.Local(ir.Type.I64, "a"), ir.Local(ir.Type.I64, "b")), redo=True)
+    bad = dataclasses.replace(put, body=(ir.ExprStmt(ir.Box(ir.Type.OBJ, call)),))
+    _, diags = verify.verify(dataclasses.replace(
+        lowered, functions=tuple(bad if f.name == "put" else f for f in lowered.functions)))
+    assert any(d.rule == "verify/redo" and "another type" in d.message for d in diags), diags
