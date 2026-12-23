@@ -1465,6 +1465,16 @@ class StrWrite(Expr):
 
 
 @dataclass(frozen=True)
+class StdinRead(Expr):
+    """Text of standard input (type STR, #443). `what`: "input" (`input()`, `input(prompt)`: `prompt` is written to standard
+    output first; a line without its newline, EOFError at the end), "readline" (`sys.stdin.readline()`: the line with its
+    newline, "" at the end) or "read" (`sys.stdin.read()`: the rest). `prompt` is a STR, only with "input"."""
+
+    what: str
+    prompt: Expr | None = None
+
+
+@dataclass(frozen=True)
 class StrMethod(Expr):
     """`recv.<name>(args)` of a STR receiver (tier S1b): split, join, strip, lstrip, rstrip, lower, upper,
     startswith, endswith, find, replace, isalpha, isdigit (design 4.3.1). `args` are the arguments in order, None for

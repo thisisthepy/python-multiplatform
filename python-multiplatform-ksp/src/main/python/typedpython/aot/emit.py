@@ -2960,6 +2960,11 @@ class _Fn:
             self.emit(f"if (tpa_str_print({s})) {self.fail()}")
         return f"(({s})->len)"
 
+    def ev_StdinRead(self, e: ir.StdinRead) -> str:
+        if e.prompt is not None:
+            self.emit(f"if (tpa_str_print({self.str_value(e.prompt, 'the prompt of input()')})) {self.fail()}")
+        return self.pstr(f"tpa_stdin_read({('input', 'readline', 'read').index(e.what)}, @)")
+
     def fstring_parts(self, f: ir.FString) -> list[str] | None:
         """Every part of an f-string as a borrowed str, evaluated in order (all of them before anything is built)."""
         parts = []
@@ -6405,7 +6410,7 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
     q = (qualifier + ".") if qualifier else ""
     ids = range(min(named), max(named) + 1)
     first = min(named)
-    assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
+    assert first == 19, first                      # the ids after the 18 built-ins (aotexc.CLASSES)
 
     def bare(i: int) -> str:
         n = named.get(i, "SystemError")

@@ -170,6 +170,12 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   `repr("\x7f\u00ad\U0001F600\n") == "'\\x7f\\xad\U0001F600\\n'"` with the emoji printed as itself); `chr`, `sys.argv[i]` (decoded as CPython decodes it: UTF-8 with `surrogateescape` on
   POSIX, the UTF-16 `wmain` arguments on Windows, which the int parser already reads), f-strings anywhere (not only in
   `print`), with `{s}`, `{s!r}`, `{x!r}` and the existing `{e}` / `{e:.Nf}`.
+- Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
+  `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
+  `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
+  line ends at LF (on Windows CR LF and CR are LF too); the end is `EOFError` for `input()` and `""` for the others. What was
+  printed is flushed before each read. Not the same: a terminal has no line editing of its own, and a closed standard input
+  is `RuntimeError` for every form, with another text than CPython's. A library build refuses them (`aot/library-input`).
 - Consumers: `print` of a `str` (also with other values, `sep` and `end`), `sys.stdout.write` and `sys.stderr.write`
   (their int result is the length, as CPython's text stream returns), `ord`, `int(s)` for any `str` (the parser of
   `int(sys.argv[i])`, with the reference's `repr` of the string in the error message).

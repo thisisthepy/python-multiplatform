@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -494,6 +494,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
     tree = ast.parse(source, filename=str(path))
     if aot:
         loopelse.desugar(tree)                  # #443: `else` on a loop
+        stdin.desugar(tree)                     # #443: `for line in sys.stdin`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
@@ -3256,6 +3257,14 @@ class _Lowerer:
             if x.type is not Type.STR:
                 raise Skip(line, f"ord() of a {TYPE_NAME.get(x.type, x.type.value)} is not supported in an AOT program")
             return ir.StrOrd(Type.I64, x)
+        if name == "input" and self.builtin("input"):                       # #443
+            if len(args) > 1:
+                raise Skip(line, "input() takes at most one argument")
+            prompt = self.value(args[0]) if args else None
+            if prompt is not None and prompt.type is not Type.STR:
+                raise Skip(line, f"the prompt of input() is a {TYPE_NAME.get(prompt.type, prompt.type.value)}: it takes a "
+                                 "str in an AOT program (`input(str(x))`)")
+            return ir.StdinRead(Type.STR, "input", prompt)
         if name == "chr" and self.builtin("chr"):
             if len(args) != 1:
                 raise Skip(line, "chr() takes one argument")
@@ -4808,6 +4817,15 @@ class _Lowerer:
             raise Skip(node.lineno, f"`sys.{v.attr}.write` of a {TYPE_NAME.get(x.type, x.type.value)}: the text stream "
                                     "takes a str")
         return ir.StrWrite(Type.I64, x, err=v.attr == "stderr")
+
+    def std_read(self, func: ast.Attribute, node: ast.Call) -> ir.Expr | None:
+        """`sys.stdin.readline()` / `sys.stdin.read()` (AOT mode, #443); None: not a call on `sys.stdin`."""
+        if not (stdin.is_stdin(func.value) and self.info.aot_sys and not self.is_local("sys")):
+            return None
+        if func.attr not in ("readline", "read") or node.args or node.keywords:
+            raise Skip(node.lineno, f"`{_src(node)}`: an AOT program reads standard input with input(), "
+                                    "`sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin`")
+        return ir.StdinRead(Type.STR, func.attr)
 
     # --- fixed-layout classes ---
 
@@ -6525,7 +6543,7 @@ class _Lowerer:
                 return self.list_method_expr(held.func, held)
 
         if self.info.aot and isinstance(func, ast.Attribute):
-            write = self.std_write(func, node)
+            write = self.std_write(func, node) or self.std_read(func, node)
             if write is not None:
                 return write
             if (func.attr in STR_METHODS or func.attr in ("encode", "decode")) and self.str_receiver(func.value):

@@ -378,7 +378,7 @@ from .ir import (
 from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
-    StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
+    StdinRead, StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
@@ -464,7 +464,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
 _AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
-                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay, ListListSlice,
+                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, StdinRead, FString, ListRow, ListListDisplay, ListListSlice,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
                         BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
@@ -2476,6 +2476,13 @@ class _Checker:
         value = self.str_operand(e.value, state, "argument of write()")
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
+
+    def e_StdinRead(self, e: StdinRead, state: _State) -> ir.Expr:
+        if e.what not in ("input", "readline", "read") or (e.prompt is not None and e.what != "input"):
+            self.error(TYPE, f"StdinRead of {e.what!r}")
+        prompt = None if e.prompt is None else self.str_operand(e.prompt, state, "prompt of input()")
+        self.result(e, Type.STR)
+        return dataclasses.replace(e, prompt=prompt)
 
     # tier S1b
     _METHOD_ARGS = {      # name -> the types of its arguments in IR order (None: may be absent / None), the result

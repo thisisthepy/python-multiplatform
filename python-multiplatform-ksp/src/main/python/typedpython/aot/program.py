@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend, loopelse
+from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend, loopelse, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -1169,6 +1169,12 @@ class _Checker:
                 # calls never reach here. A keyword is the keyword finding; the front end checks the digits.
                 if not c.keywords and len(c.args) not in (1, 2):
                     self.rep.error(c, "aot/call", n, "round() takes a number, and optionally a number of digits")
+            elif n == "input":                      # #443. Not in BUILTINS_USED, as `round`
+                if self.library:
+                    self.rep.error(c, "aot/library-input", n, "input() is not allowed in a library build (`aot-lib`): the "
+                                   "process's standard input is not the library's")
+                elif len(c.args) > 1:
+                    self.rep.error(c, "aot/call", n, "input() takes at most one argument")
             elif hasattr(builtins, n) or n not in self.consts:
                 self.rep.error(f, "aot/builtin", n, f"the call of `{n}` is not provided in the first AOT step "
                                "(the program's functions, float, math functions and print)")
@@ -1189,6 +1195,14 @@ class _Checker:
             elif len(c.args) > 1:
                 self.rep.error(c, "aot/call", "sys.exit", "`sys.exit` takes at most one argument")
             elif len(c.args) == 1 and isinstance(c.args[0], ast.Constant) and c.args[0].value is None:
+                return
+        elif isinstance(f, ast.Attribute) and stdin.is_stdin(f.value) and self.has_sys and "sys" not in self.shadow:
+            if self.library:
+                self.rep.error(c, "aot/library-input", "sys.stdin", "`sys.stdin` is not allowed in a library build "
+                               "(`aot-lib`): the process's standard input is not the library's")
+            elif f.attr not in ("readline", "read") or c.args:
+                self.rep.error(c, "aot/call", f"sys.stdin.{f.attr}", "an AOT program reads standard input with input(), "
+                               "`sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin`")
                 return
         elif (isinstance(f, ast.Attribute) and f.attr == "write" and isinstance(f.value, ast.Attribute)
               and f.value.attr in ("stdout", "stderr") and isinstance(f.value.value, ast.Name)
@@ -1528,6 +1542,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
     loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
+    stdin.desugar(tree)                         # #443: `for line in sys.stdin`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
