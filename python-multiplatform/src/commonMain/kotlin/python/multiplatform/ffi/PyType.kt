@@ -231,12 +231,15 @@ class PyType private constructor(pointer: NativePointer): PyObject(pointer, fals
         return result != 0
     }
 
-    /** `PyObject_GetIter` applied to an instance of this type, when this type describes an iterable. */
+    /**
+     * `iter(self)`: iterates the type itself, as `for member in Color` does for an Enum class. Only a type whose
+     * metaclass defines `__iter__` is iterable; for the others (`list`, `int`) this throws Python's `TypeError`.
+     * It does not create an instance: for the items of one, create it and iterate that.
+     */
+    @Throws(PyException::class)
     fun getIterator(): PyIterator {
-        // Constructs a fresh, no-argument instance of this type and returns its iterator.
-        val instance = invoke()
-        val iterPointer = python.multiplatform.ffi.Python3.withPython { PyObject_GetIter(instance.pointer) }
-            ?: throw pyErrorOrGeneric("Instances of '$name' are not iterable")
+        val iterPointer = python.multiplatform.ffi.Python3.withPython { PyObject_GetIter(pointer) }
+            ?: throw pyErrorOrGeneric("Type '$name' is not iterable")
         return python.multiplatform.ffi.types.iteration.PyIteratorObject(iterPointer, false)
     }
 

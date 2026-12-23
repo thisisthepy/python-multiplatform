@@ -157,4 +157,21 @@ class PyTypeTest {
         }
         assertEquals("3", PythonTestFixture.eval("1 + 2").toString())
     }
+
+    /** `iter(Color)`: the members, in definition order. */
+    @Test
+    fun getIteratorWalksTheMembersOfAnEnumType() = PythonTestFixture.withInterpreter {
+        val color = PythonTestFixture.eval("__import__('enum').Enum('ProbeColor', 'RED GREEN').RED").Type
+        val names = mutableListOf<String>()
+        for (member in color.getIterator()) names += member.toString()
+        assertEquals(listOf("ProbeColor.RED", "ProbeColor.GREEN"), names)
+    }
+
+    /** `iter(list)` is a TypeError: a type is not iterable because its instances are. */
+    @Test
+    fun getIteratorOfATypeThatIsNotIterableThrows() = PythonTestFixture.withInterpreter {
+        val listType = PythonTestFixture.eval("[]").Type
+        assertFailsWith<PyTypeError> { listType.getIterator() }
+        assertEquals("3", PythonTestFixture.eval("1 + 2").toString())
+    }
 }
