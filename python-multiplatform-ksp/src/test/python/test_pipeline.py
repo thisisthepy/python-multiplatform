@@ -936,3 +936,138 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
         got, want = [0], [0]
         assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
         assert got == want == [a]
+
+
+STR_QUERY = """\
+
+
+@compiled
+def str_len(s: str) -> int:
+    return len(s)
+
+
+@compiled
+def word_len(s: str) -> int:
+    return len(s.split())
+
+
+@compiled
+def is_note(s: str) -> bool:
+    return s.startswith("# ") or s.endswith("\u20ac\U0001f600")
+
+
+@compiled
+def any_start(s: str) -> bool:
+    return s.startswith("")
+
+
+@compiled
+def mean_word(s: str) -> float:
+    n = len(s.split())
+    return len(s) / n if n > 0 else 0.0
+
+
+@compiled
+def twice(s: str) -> int:
+    return word_len(s) * 2
+
+
+@compiled
+def rebound(s: str) -> int:
+    s = s + "x"
+    return len(s)
+
+
+@compiled
+def split_by(s: str) -> int:
+    return len(s.split(","))
+"""
+
+
+class _OddStr(str):
+    def __len__(self):
+        return 77
+
+    def split(self, *a):
+        return [0] * 99
+
+    def startswith(self, *a):
+        return "odd"
+
+
+def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_path, monkeypatch):
+    """#670: len(s), len(s.split()) and s.startswith/endswith("..") of an exact str are native; a subclass, another
+    type or a replaced `len` is answered by the interpreter."""
+    import builtins
+    path = write("strq.py", STR_QUERY)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    asked = ("str_len", "word_len", "is_note", "any_start", "mean_word", "twice")
+    assert set(asked) <= names, result.skipped
+    assert {"rebound", "split_by"}.isdisjoint(names)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+
+    def same(args):
+        for name in asked:
+            got, want = (_outcome(getattr(m, name), *args) for m in (compiled, ref))
+            assert got == want, (name, args, got, want)
+
+    spaces = [chr(c) for c in range(sys.maxunicode + 1) if chr(c).isspace()]
+    assert len(spaces) > 20
+    texts = ["", " ", "a", " a  b ", "a b c", "# note", "#", "\ud55c\uad6d\uc5b4 \ubb38\uc7a5", "caf\u00e9 \u00fc", "x\u20ac\U0001f600",
+             "\U0001f600 \U0001f601", "\ud800", "\ud800 \udfff a", "a\0b \0", "\u200b \u200b", "e\u0301 x", "".join(spaces),
+             "x".join(spaces), "x" + "".join(spaces) + "\U0001f600"]
+    texts += [f"{sp}a{sp}{sp}b" for sp in spaces] + [chr(c) for c in range(256)]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        same((t,))
+    assert compiled.__typedpython_deopts__ == before        # every str, whatever its text, is answered natively
+    for odd in (_OddStr("a b"), None, 3, b"a b", ["a", "b"], ("x",)):
+        same((odd,))
+
+    # a replaced len, in builtins and in the module, and its removal; then the real one again
+    seen = []
+
+    def fake(x):
+        seen.append(x)
+        return 1000
+    for fn in (fake, max, "".__len__):
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice", "is_note")]
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            m.len = fn
+            out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice")]
+            del m.len
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+    outs = []
+    for m in (compiled, ref):
+        with monkeypatch.context() as mp:
+            mp.delattr(builtins, "len")
+            out = _outcome(m.word_len, "a b")
+        outs.append(out)
+    assert outs[0] == outs[1]
+    same(("a b",))
+
+    # a profiler sees the calls CPython makes
+    events = []
+    for m in (compiled, ref):
+        log = []
+        sys.setprofile(lambda frame, event, arg: log.append((event, getattr(arg, "__name__", None)))
+                       if event.startswith("c_") else None)
+        try:
+            m.word_len("a b")
+            m.is_note("a b")
+        finally:
+            sys.setprofile(None)
+        events.append([e for e in log if e[1] in ("len", "split", "startswith", "endswith")])
+    assert events[0] == events[1] and ("c_call", "split") in events[0]

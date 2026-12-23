@@ -505,7 +505,7 @@ def _can_deopt(e: ir.Expr, functions: dict[str, ir.Function]) -> bool:
         return not e.proven              # a proven op cannot deopt (no overflow, or a shift / mask)
     if isinstance(e, ir.UnaryOp) and e.op is ir.UnaryOpKind.NEG and e.operand.type is Type.I64:
         return not e.proven
-    if isinstance(e, (ir.Unbox, ir.CheckExact, ir.CheckMethod)):
+    if isinstance(e, (ir.Unbox, ir.CheckExact, ir.CheckMethod, ir.StrQuery)):
         return True
     if isinstance(e, ir.Call):
         if e.redo:
@@ -2357,6 +2357,15 @@ class _FnGen:
         # a deopt: legal only in a pure function (_check_function); the exit block releases `o`
         self.emit(f"if (!tp_is_exact({o}, (PyTypeObject *)tp_st->classes[{k}])) {{ tp_rc = 1; goto tp_exit; }}")
         return o
+
+    def ev_StrQuery(self, e: ir.StrQuery) -> str:
+        """#670: the operands are borrowed (rule 3a); a status 1 of the helper is a deopt."""
+        ops = [self._borrow_operand(x, "StrQuery") for x in (e.length, e.obj, e.text) if x is not None]
+        t = self.tmp("int64_t" if e.type is Type.I64 else "int")
+        self.emit(f"tp_s = tp_str_{e.kind.value}({', '.join(n for n, _ in ops)}, &{t});")
+        self._release_operands(*ops)
+        self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
+        return t
 
     def ev_CheckMethod(self, e: ir.CheckMethod) -> str:
         """`obj.method` is still the compiled method: `type(obj) is C` and every installed method of C

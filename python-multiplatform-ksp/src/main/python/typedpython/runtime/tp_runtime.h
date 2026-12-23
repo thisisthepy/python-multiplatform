@@ -3179,6 +3179,54 @@ static inline int tp_is_exact(PyObject *obj, PyTypeObject *cls)
     return Py_IS_TYPE(obj, cls);
 }
 
+/* #670: questions about an object that is exactly a str (ir.StrQuery). 0, or 1: deopt (another type, or
+ * a `len` that is not the interpreter's own). All operands are borrowed; no user code runs. */
+static inline int tp__is_builtin_len(PyObject *fn)
+{
+    if (!PyCFunction_CheckExact(fn)) return 0;
+    PyObject *self = PyCFunction_GET_SELF(fn);
+    return strcmp(((PyCFunctionObject *)fn)->m_ml->ml_name, "len") == 0 && self != NULL
+           && PyModule_CheckExact(self) && PyModule_GetDef(self) != NULL
+           && strcmp(PyModule_GetDef(self)->m_name, "builtins") == 0;
+}
+
+static inline int tp_str_len(PyObject *fn, PyObject *s, int64_t *out)
+{
+    if (!PyUnicode_CheckExact(s) || !tp__is_builtin_len(fn)) return 1;
+    *out = (int64_t)PyUnicode_GET_LENGTH(s);
+    return 0;
+}
+
+/* len(s.split()): the runs of characters str.split() keeps, without making them */
+static inline int tp_str_words(PyObject *fn, PyObject *s, int64_t *out)
+{
+    if (!PyUnicode_CheckExact(s) || !tp__is_builtin_len(fn)) return 1;
+    const Py_ssize_t n = PyUnicode_GET_LENGTH(s);
+    const int kind = PyUnicode_KIND(s);
+    const void *data = PyUnicode_DATA(s);
+    int64_t words = 0;
+    int in_word = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        const int space = Py_UNICODE_ISSPACE(PyUnicode_READ(kind, data, i));
+        words += !space && !in_word;
+        in_word = !space;
+    }
+    *out = words;
+    return 0;
+}
+
+static inline int tp__str_tail(PyObject *s, PyObject *text, int end, int *out)
+{
+    if (!PyUnicode_CheckExact(s)) return 1;
+    const Py_ssize_t r = PyUnicode_Tailmatch(s, text, 0, PY_SSIZE_T_MAX, end ? 1 : -1);
+    if (r < 0) return -1;
+    *out = r != 0;
+    return 0;
+}
+
+static inline int tp_str_startswith(PyObject *s, PyObject *text, int *out) { return tp__str_tail(s, text, 0, out); }
+static inline int tp_str_endswith(PyObject *s, PyObject *text, int *out) { return tp__str_tail(s, text, 1, out); }
+
 /* The exact-type guard of the `self` of a compiled method (wrapper and impl). A single definition so
  * a test can show that it matters (a header where it is always true is caught). */
 #define TP_SELF_EXACT(o, cls) tp_is_exact(o, cls)

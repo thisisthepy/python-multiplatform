@@ -382,7 +382,7 @@ from .ir import (
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
-from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
+from .ir import StrQuery, StrQueryKind, CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, ObjListAppend, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
@@ -446,6 +446,7 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
                     Call, Global, GetAttr, CallObject, Truth, CompareObj, ObjToFloat, Len, Index,
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
                     GetItem, Contains, NewList, NewDict, Format, BuildString,
+                    StrQuery,     # (#670: len(s), len(s.split()), s.startswith("..") of a str parameter)
                     Cond})     # (#677: a conditional expression of two int, float or bool branches)
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj, ObjListAppend})
@@ -1243,7 +1244,7 @@ class _Checker:
                 elif self.fixing:
                     self.bottom = True
             return _meet_interval(base, self.refine.get(e.name))
-        if cls in (StrLen, StrWrite, StrListLen, DictLen, DictListLen):
+        if cls in (StrLen, StrQuery, StrWrite, StrListLen, DictLen, DictListLen):
             return (0, _LEN_MAX)            # tier S1: a length (tier S2b: a dict's)
         if cls is StrOrd:
             return (0, 0x10FFFF)
@@ -2021,6 +2022,27 @@ class _Checker:
         self.result(e, Type.OBJ)
         self.can_deopt = True       # a wrong type deopts, even if the check is redundant
         return dataclasses.replace(e, obj=obj)
+
+    def e_StrQuery(self, e: StrQuery, state: _State) -> ir.Expr:
+        """#670: a deopt unless `type(obj) is str` (and, for the lengths, unless `len` is the interpreter's own)."""
+        if type(e.kind) is not StrQueryKind:
+            self.error(UNKNOWN, f"StrQuery kind {e.kind!r} is not a StrQueryKind")
+            return e
+        length = text = None
+        if e.kind in (StrQueryKind.LEN, StrQueryKind.WORDS):
+            if type(e.length) is not Global or e.length.name != "len" or e.text is not None:
+                self.error(TYPE, f"StrQuery {e.kind.value} needs the read of `len`, and no text")
+                return e
+            length = self.obj_operand(e.length, state, "`len` of StrQuery")
+        else:
+            if type(e.text) is not Const or type(e.text.value) is not str or e.length is not None:
+                self.error(TYPE, f"StrQuery {e.kind.value} needs a str constant, and no `len`")
+                return e
+            text = self.obj_operand(e.text, state, "text of StrQuery")
+        obj = self.obj_operand(e.obj, state, "operand of StrQuery")
+        self.result(e, Type.I64 if length is not None else Type.BOOL)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj, length=length, text=text)
 
     def e_CheckMethod(self, e: CheckMethod, state: _State) -> ir.Expr:
         """Methods (SPEC N-11, #155): the check is a deopt, like CheckExact, and names a compiled

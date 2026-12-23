@@ -6391,6 +6391,10 @@ class _Lowerer:
         func = node.func
         self.fill_method_args(node)
         plain = not node.keywords
+        if not self.info.aot and plain:
+            query = self.str_query(node)
+            if query is not None:
+                return query
 
         if isinstance(func, ast.Name):
             name = func.id
@@ -6550,6 +6554,35 @@ class _Lowerer:
         self.impure = True
         return ir.CallObject(Type.OBJ, callee, tuple(args),
                              tuple(k.arg for k in node.keywords if k.arg is not None))
+
+    def str_param(self, node: ast.expr) -> bool:
+        """#670: `node` is a parameter annotated `str` that the function never binds again."""
+        return isinstance(node, ast.Name) and node.id in self.params and node.id not in self.bindings \
+            and any(a.arg == node.id and a.annotation is not None and _annotation_kind(a.annotation).strip("'\"") == "str"
+                    for a in self.fn.args.args)
+
+    def str_query(self, node: ast.Call) -> ir.Expr | None:
+        """#670: `len(s)`, `len(s.split())`, `s.startswith("..")` and `s.endswith("..")` of a str parameter in a pure
+        function. None: not one of these, or the function is not pure (a wrong type must be able to deopt) or
+        holds a list parameter (which allows no read of a global)."""
+        func, args = node.func, node.args
+        if self.impure_mode or self.arrays or self.local_math or len(args) != 1:
+            return None
+        if isinstance(func, ast.Name) and func.id == "len" and self.builtin("len"):
+            kind, s = ir.StrQueryKind.LEN, args[0]
+            if isinstance(s, ast.Call) and isinstance(s.func, ast.Attribute) and s.func.attr == "split" \
+                    and not s.args and not s.keywords:
+                kind, s = ir.StrQueryKind.WORDS, s.func.value
+            if not self.str_param(s):
+                return None
+            self.deopts = True
+            return ir.StrQuery(Type.I64, kind, self.value(s), length=ir.Global(Type.OBJ, "len"))
+        if isinstance(func, ast.Attribute) and func.attr in ("startswith", "endswith") and self.str_param(func.value) \
+                and isinstance(args[0], ast.Constant) and type(args[0].value) is str:
+            self.deopts = True
+            return ir.StrQuery(Type.BOOL, ir.StrQueryKind(func.attr), self.value(func.value),
+                               text=self.str_const(args[0].value, args[0]))
+        return None
 
     def direct_call(self, name: str, node: ast.Call, tuple_ok: bool = False) -> ir.Expr | None:
         """`Call` of another compiled function, else `CallObject` of its module global; None when
@@ -7247,7 +7280,7 @@ class _Lowerer:
             if base is None:
                 return None
             return _meet(base, self.refined.get(e.name))
-        if isinstance(e, ir.Len):
+        if isinstance(e, ir.Len) or (isinstance(e, ir.StrQuery) and e.type == Type.I64):
             return (0, LEN_MAX)
         if isinstance(e, ir.Cond) and e.type == Type.I64:      # AOT mode: either branch
             return _join(self.interval(e.then), self.interval(e.orelse))

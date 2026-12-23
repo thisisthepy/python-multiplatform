@@ -640,6 +640,27 @@ class CheckExact(Expr):
     cls: str
 
 
+class StrQueryKind(Enum):
+    LEN = "len"                 # len(s), I64
+    WORDS = "words"             # len(s.split()), I64
+    STARTS = "startswith"       # s.startswith(<str constant>), BOOL
+    ENDS = "endswith"           # s.endswith(<str constant>), BOOL
+
+
+@dataclass(frozen=True)
+class StrQuery(Expr):
+    """Extension mode (#670): a question about the object `obj` answered natively when `type(obj) is str`,
+    whose methods no code can replace. Anything else (a subclass may override split, None raises) is a
+    deopt, so the node is legal only in a pure function, the same rule as Unbox. LEN and WORDS also hold
+    `length`, the read of the name `len`: a deopt when it is not the interpreter's own function. STARTS
+    and ENDS hold `text`, a str constant. Runs no user code."""
+
+    kind: StrQueryKind
+    obj: Expr
+    length: Expr | None = None
+    text: Expr | None = None
+
+
 @dataclass(frozen=True)
 class CheckMethod(Expr):
     """`obj` itself (type OBJ), after checking that `obj.method` is the compiled method `cls.method`
