@@ -643,6 +643,7 @@ class CheckExact(Expr):
 class StrQueryKind(Enum):
     LEN = "len"                 # len(s), I64
     WORDS = "words"             # len(s.split()), I64
+    ITEMS = "items"             # len(words) of a list, I64 (`obj` is exactly a list, not a str)
     STARTS = "startswith"       # s.startswith(<str constant>), BOOL
     ENDS = "endswith"           # s.endswith(<str constant>), BOOL
 
@@ -651,7 +652,7 @@ class StrQueryKind(Enum):
 class StrQuery(Expr):
     """Extension mode (#670): a question about the object `obj` answered natively when `type(obj) is str`,
     whose methods no code can replace. Anything else (a subclass may override split, None raises) is a
-    deopt, so the node is legal only in a pure function, the same rule as Unbox. LEN and WORDS also hold
+    deopt, so the node is legal only in a pure function, the same rule as Unbox. LEN, WORDS and ITEMS also hold
     `length`, the read of the name `len`: a deopt when it is not the interpreter's own function. STARTS
     and ENDS hold `text`, a str constant. Runs no user code."""
 
@@ -659,6 +660,31 @@ class StrQuery(Expr):
     obj: Expr
     length: Expr | None = None
     text: Expr | None = None
+
+
+@dataclass(frozen=True)
+class StrSplit(Expr):
+    """Extension mode (#670): `obj.split()` (type OBJ, a new list) of an object that is exactly a str;
+    anything else is a deopt. Runs no user code."""
+
+    obj: Expr
+
+
+@dataclass(frozen=True)
+class ListSize(Expr):
+    """Extension mode (#670): the current length (I64) of the list `obj` a compiled `for` walks, as CPython's
+    list iterator reads it before every step (no `len`). Not exactly a list: a deopt."""
+
+    obj: Expr
+
+
+@dataclass(frozen=True)
+class ListItem(Expr):
+    """Extension mode (#670): item `index` of the list `obj` (type OBJ, a new reference), for the same loop. Not
+    exactly a list, or past its end: a deopt."""
+
+    obj: Expr
+    index: Expr
 
 
 @dataclass(frozen=True)

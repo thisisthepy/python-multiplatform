@@ -382,7 +382,7 @@ from .ir import (
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
-from .ir import StrQuery, StrQueryKind, CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
+from .ir import ListItem, ListSize, StrQuery, StrQueryKind, StrSplit, CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, ObjListAppend, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
@@ -446,7 +446,7 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
                     Call, Global, GetAttr, CallObject, Truth, CompareObj, ObjToFloat, Len, Index,
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
                     GetItem, Contains, NewList, NewDict, Format, BuildString,
-                    StrQuery,     # (#670: len(s), len(s.split()), s.startswith("..") of a str parameter)
+                    StrSplit, ListSize, ListItem, StrQuery,     # (#670: len(s), len(s.split()), s.startswith("..") of a str parameter)
                     Cond})     # (#677: a conditional expression of two int, float or bool branches)
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj, ObjListAppend})
@@ -479,7 +479,7 @@ _AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, St
 # reference by the same rule).
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
-                            GetItem, NewList, NewDict, Format, BuildString,
+                            GetItem, NewList, NewDict, Format, BuildString, StrSplit, ListItem,
                             ObjListIndex, ListPop, ExcObj,       # (tier S2a: a new reference to an item of a list[C])
                             DictGet, DictPop, DictSetDefault})   # (#443: ... to a value of a dict of instances)
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
@@ -1244,7 +1244,7 @@ class _Checker:
                 elif self.fixing:
                     self.bottom = True
             return _meet_interval(base, self.refine.get(e.name))
-        if cls in (StrLen, StrQuery, StrWrite, StrListLen, DictLen, DictListLen):
+        if cls in (StrLen, StrQuery, ListSize, StrWrite, StrListLen, DictLen, DictListLen):
             return (0, _LEN_MAX)            # tier S1: a length (tier S2b: a dict's)
         if cls is StrOrd:
             return (0, 0x10FFFF)
@@ -2023,13 +2023,33 @@ class _Checker:
         self.can_deopt = True       # a wrong type deopts, even if the check is redundant
         return dataclasses.replace(e, obj=obj)
 
+    def e_StrSplit(self, e: StrSplit, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of StrSplit")
+        self.result(e, Type.OBJ)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj)
+
+    def e_ListSize(self, e: ListSize, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of ListSize")
+        self.result(e, Type.I64)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj)
+
+    def e_ListItem(self, e: ListItem, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of ListItem")
+        index = self.expr(e.index, state)
+        self.slot(index, Type.I64, "index of ListItem")
+        self.result(e, Type.OBJ)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj, index=index)
+
     def e_StrQuery(self, e: StrQuery, state: _State) -> ir.Expr:
         """#670: a deopt unless `type(obj) is str` (and, for the lengths, unless `len` is the interpreter's own)."""
         if type(e.kind) is not StrQueryKind:
             self.error(UNKNOWN, f"StrQuery kind {e.kind!r} is not a StrQueryKind")
             return e
         length = text = None
-        if e.kind in (StrQueryKind.LEN, StrQueryKind.WORDS):
+        if e.kind in (StrQueryKind.LEN, StrQueryKind.WORDS, StrQueryKind.ITEMS):
             if type(e.length) is not Global or e.length.name != "len" or e.text is not None:
                 self.error(TYPE, f"StrQuery {e.kind.value} needs the read of `len`, and no text")
                 return e

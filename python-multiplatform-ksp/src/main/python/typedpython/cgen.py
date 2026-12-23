@@ -505,7 +505,7 @@ def _can_deopt(e: ir.Expr, functions: dict[str, ir.Function]) -> bool:
         return not e.proven              # a proven op cannot deopt (no overflow, or a shift / mask)
     if isinstance(e, ir.UnaryOp) and e.op is ir.UnaryOpKind.NEG and e.operand.type is Type.I64:
         return not e.proven
-    if isinstance(e, (ir.Unbox, ir.CheckExact, ir.CheckMethod, ir.StrQuery)):
+    if isinstance(e, (ir.Unbox, ir.CheckExact, ir.CheckMethod, ir.StrQuery, ir.StrSplit, ir.ListSize, ir.ListItem)):
         return True
     if isinstance(e, ir.Call):
         if e.redo:
@@ -2357,6 +2357,24 @@ class _FnGen:
         # a deopt: legal only in a pure function (_check_function); the exit block releases `o`
         self.emit(f"if (!tp_is_exact({o}, (PyTypeObject *)tp_st->classes[{k}])) {{ tp_rc = 1; goto tp_exit; }}")
         return o
+
+    def _list_op(self, call: str, ctype: str, obj: ir.Expr, *args: str) -> str:
+        """#670: `obj` is borrowed (rule 3a); a status 1 of the helper is a deopt."""
+        o = self._borrow_operand(obj, call)
+        t = self.tmp(ctype)
+        self.emit(f"tp_s = {call}({', '.join((o[0], *args))}, &{t});")
+        self._release_operands(o)
+        self.emit("if (tp_s != 0) { tp_rc = tp_s; goto tp_exit; }")
+        return t
+
+    def ev_StrSplit(self, e: ir.StrSplit) -> str:
+        return self._list_op("tp_str_split", "PyObject *", e.obj)
+
+    def ev_ListSize(self, e: ir.ListSize) -> str:
+        return self._list_op("tp_list_size", "int64_t", e.obj)
+
+    def ev_ListItem(self, e: ir.ListItem) -> str:
+        return self._list_op("tp_list_item", "PyObject *", e.obj, self.ev(e.index))
 
     def ev_StrQuery(self, e: ir.StrQuery) -> str:
         """#670: the operands are borrowed (rule 3a); a status 1 of the helper is a deopt."""

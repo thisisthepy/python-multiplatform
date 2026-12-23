@@ -1071,3 +1071,150 @@ def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_p
             sys.setprofile(None)
         events.append([e for e in log if e[1] in ("len", "split", "startswith", "endswith")])
     assert events[0] == events[1] and ("c_call", "split") in events[0]
+
+
+STR_SPLIT = """\
+
+
+@compiled
+def word_count(s: str) -> int:
+    words = s.split()
+    return len(words)
+
+
+@compiled
+def total(s: str) -> int:
+    n = 0
+    for w in s.split():
+        n += len(w)
+    return n
+
+
+@compiled
+def longest(s: str) -> int:
+    best = 0
+    words: list[str] = s.split()
+    for w in words:
+        if w.startswith("#"):
+            continue
+        if len(w) > best:
+            best = len(w)
+        if best > 20:
+            break
+    return best
+
+
+@compiled
+def pairs(s: str) -> int:
+    n = 0
+    for a in s.split():
+        for b in s.split():
+            if len(a) == len(b):
+                n += 1
+    return n
+
+
+@compiled
+def last(s: str) -> object:
+    w = "none"
+    for w in s.split():
+        n = len(w)
+    return w
+
+
+@compiled
+def the_list(s: str) -> list[str]:
+    words = s.split()
+    return words
+
+
+@compiled
+def rebinds(s: str) -> int:
+    n = 0
+    words = s.split()
+    for w in words:
+        words = w.split()
+        n += len(words)
+    return n
+
+
+@compiled
+def big(s: str) -> int:
+    n = 1
+    for w in s.split():
+        n = n * 10000000000
+    return n
+
+
+@compiled
+def grown(s: str) -> object:
+    words = s.split()
+    words.append("x")
+    n = 0
+    for w in words:
+        n += len(w)
+    return n
+
+
+@compiled
+def counts(s: str) -> dict[str, int]:
+    d: dict[str, int] = {}
+    for w in s.split():
+        d[w] = d.get(w, 0) + 1
+    return d
+"""
+
+
+def test_the_words_of_a_str_parameter_loop_natively(write, tmp_path, monkeypatch):
+    """#670: `words = s.split()`, len(words) and a `for` over the words in a pure function; a list that is changed
+    keeps the object path."""
+    import builtins
+    path = write("words.py", STR_SPLIT)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    pure = {f.name for f in result.module.functions if f.pure}
+    native = ("word_count", "total", "longest", "pairs", "the_list", "big")
+    assert set(native) <= pure, (pure, result.skipped)
+    assert {"grown", "counts"}.isdisjoint(pure)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    every = (*native, "rebinds", "last", "grown", "counts")
+
+    def same(arg):
+        for name in every:
+            got, want = (_outcome(getattr(m, name), arg) for m in (compiled, ref))
+            assert got == want, (name, arg, got, want)
+
+    texts = ["", "  ", "a", "a bb  ccc", "#skip aaaa #longer b", "x" * 21 + " " + "y" * 30, "\ud55c\uad6d \U0001f600\u3000z",
+             "\ud800 a", "a\0b c", "\u200b b", " ".join("w" * (i % 7) for i in range(500))]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        for name in native[:-1]:
+            assert _outcome(getattr(compiled, name), t) == _outcome(getattr(ref, name), t), (name, t)
+    assert compiled.__typedpython_deopts__ == before
+    for t in (*texts, _OddStr("a b"), None, 3, b"a b", ["a b"]):      # big: past int64, redone by the interpreter
+        same(t)
+    fresh = compiled.the_list("a b")
+    fresh.append("c")
+    assert compiled.the_list("a b") == ["a", "b"]
+
+    for fn in (lambda x: 1000, max):
+        outs = []
+        for m in (compiled, ref):
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                outs.append([_outcome(getattr(m, n), "a bb a") for n in ("word_count", "total", "longest", "pairs")])
+        assert outs[0] == outs[1]
+
+    # nothing is kept: the words, the list, also through `break` and a redo
+    word = "q" * 25
+    text = f"{word} b"
+    compiled.total(text)
+    held = sys.getrefcount(text)
+    blocks = []
+    for _ in range(3):
+        for _ in range(2000):
+            for name in native:
+                getattr(compiled, name)(text)
+        blocks.append(sys.getallocatedblocks())
+    assert sys.getrefcount(text) == held
+    assert blocks[2] - blocks[1] < 200, blocks

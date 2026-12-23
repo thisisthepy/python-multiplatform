@@ -3215,6 +3215,40 @@ static inline int tp_str_words(PyObject *fn, PyObject *s, int64_t *out)
     return 0;
 }
 
+/* len(words): 1 (deopt) when `list` is not exactly a list */
+static inline int tp_str_items(PyObject *fn, PyObject *list, int64_t *out)
+{
+    if (!PyList_CheckExact(list) || !tp__is_builtin_len(fn)) return 1;
+    *out = (int64_t)PyList_Size(list);
+    return 0;
+}
+
+/* s.split(): a new list */
+static inline int tp_str_split(PyObject *s, PyObject **out)
+{
+    if (!PyUnicode_CheckExact(s)) return 1;
+    *out = PyUnicode_Split(s, NULL, -1);
+    return *out == NULL ? -1 : 0;
+}
+
+/* The two reads of a `for` over a list: its current length, and an item (a new reference) */
+static inline int tp_list_size(PyObject *list, int64_t *out)
+{
+    if (!PyList_CheckExact(list)) return 1;
+    *out = (int64_t)PyList_Size(list);
+    return 0;
+}
+
+static inline int tp_list_item(PyObject *list, int64_t i, PyObject **out)
+{
+    if (!PyList_CheckExact(list)) return 1;
+    *out = PyList_GetItemRef(list, (Py_ssize_t)i);
+    if (*out != NULL) return 0;
+    if (!PyErr_ExceptionMatches(PyExc_IndexError)) return -1;
+    PyErr_Clear();                      /* shrunk since the length was read: the interpreter decides */
+    return 1;
+}
+
 static inline int tp__str_tail(PyObject *s, PyObject *text, int end, int *out)
 {
     if (!PyUnicode_CheckExact(s)) return 1;
