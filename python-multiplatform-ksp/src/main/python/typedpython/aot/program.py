@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, dunders, frontend, loopelse, stdin
+from typedpython import aotargs, aotexc, aotthreads, aotwith, dunders, frontend, loopelse, optionals, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -1538,14 +1538,24 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         source, marked = _without_realtime(source, tree)
         if marked or "typedpython" in source:
             tree = ast.parse(source, filename=str(entry))
+        if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
+            before = source
+            source, wrong = optionals.rewrite(source)
+            for line, message in wrong:
+                rep.error(line, "aot/optional", "int | None", message)
+            if source is not before:
+                tree = ast.parse(source, filename=str(entry))
+                optionals.hoist(tree)
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
     loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
     dunders.normalise(tree)                     # #443: `__eq__(self, other: object)`
     stdin.desugar(tree)                         # #443: `for line in sys.stdin`
+    optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
+    optionals.rebound_parameters(tree)          # #443: `if n is None: n = 10` of an `int | None` parameter
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
         rep.error(line, rule, name, message)
     th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock

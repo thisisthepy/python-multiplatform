@@ -34,6 +34,8 @@ import ast
 import copy
 from dataclasses import dataclass
 
+from typedpython import optionals
+
 Finding = tuple[int, str, str, str]         # (line, rule, name, message), as aotwith / aotexc
 
 # The signatures of the methods of the module `desugar` last read, by "C.m": what `method_args` fills a call from.
@@ -50,6 +52,8 @@ class _Sig:
 
 
 def _is_constant(e: ast.expr) -> bool:
+    if optionals.held_constant(e):          # (`n: int | None = 3`: an immutable value, made at each call)
+        return True
     if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
         e = e.operand
         return isinstance(e, ast.Constant) and type(e.value) in (int, float)

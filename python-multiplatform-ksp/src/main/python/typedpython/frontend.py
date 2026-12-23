@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -425,6 +425,11 @@ def _optional(line: int, node: ast.AST, cls: str | None = None, expr: bool = Fal
     """AOT mode, tier S2a: a `str | None` value used where a str is needed, or a `C | None` value whose field or
     method is used, with no test before it that proves it is not None (design 4.3.2). The marker makes the finding
     `aot/optional` (aot/__init__.py)."""
+    if cls is not None and optionals.shown(cls) != cls:                 # #443: `int | None` (typedpython/optionals.py)
+        cls = optionals.shown(cls)
+        return Skip(line, f"`{_src(node)}` is `{cls} | None`, used as {'an int' if cls == 'int' else f'a {cls}'}, and nothing before it proves it is "
+                          f"not None {OPTIONAL_MARK}: {f'bind it to a name (`x = {_src(node)}`) and ' if expr else ''}test "
+                          "`is not None` first (`if x is not None:`, or an `if x is None:` branch that leaves)")
     what = (f"a `{cls} | None` value whose field or method is used" if cls is not None
             else "a `str | None` value used where a str is needed")
     first = f"bind it to a name (`x = {_src(node)}`) and test " if expr else "test "
@@ -493,10 +498,13 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         source = aot_eq_helpers(source)
     tree = ast.parse(source, filename=str(path))
     if aot:
+        optionals.hoist(tree)                   # #443: the helpers of `int | None`, before the `__main__` block
         loopelse.desugar(tree)                  # #443: `else` on a loop
         dunders.normalise(tree)                 # #443: `__eq__(self, other: object)`
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
+        optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
+        optionals.rebound_parameters(tree)      # #443: `if n is None: n = 10` of an `int | None` parameter
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
         aot_entry(tree)

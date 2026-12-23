@@ -65,13 +65,14 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
     `Representation.explain` is appended to it (the groups of `list[int]` names; nothing is generated). `library` (`aot.library`, #455) is None for a program
     with an entry: what `aot-build` has always done. For a library it names the functions to compile (the
     exports and what they reach) and the emitter of the library's C; the entry is then not expected."""
-    from typedpython import frontend, verify
+    from typedpython import frontend, optionals, verify
     from typedpython.aot import emit as emit_mod
     from typedpython.aot.program import MAIN
 
     rel = program.rel
 
     def finding(line: int, rule: str, name: str, message: str, function: str | None) -> Finding:
+        message = optionals.plain_words(message)
         return Finding(rel, line, "error", None, rule, name, message, function)
 
     with tempfile.TemporaryDirectory(prefix="typedpython-aot-") as work:
