@@ -1831,6 +1831,12 @@ class _FnGen:
         if e.left.type is not Type.OBJ or e.right.type is not Type.OBJ:
             raise CGenError(f"{self.f.name}: CompareObj operands must be OBJ (Box scalars)")
         a, b = self.ev(e.left), self.ev(e.right)
+        if e.type is Type.OBJ:                              # the object the comparison gives, kept
+            t = self.tmp("PyObject *")
+            self.emit(f"{t} = PyObject_RichCompare({a}, {b}, {_PYCMP[e.op]});")
+            self._own_release(a, b)
+            self.emit(f"if ({t} == NULL) {{ tp_rc = -1; goto tp_exit; }}")
+            return t
         t = self.tmp("int")
         self.emit(f"{t} = tp_compare_bool({a}, {b}, {_PYCMP[e.op]});")
         self._own_release(a, b)

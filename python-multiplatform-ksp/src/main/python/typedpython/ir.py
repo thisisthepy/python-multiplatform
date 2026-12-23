@@ -505,7 +505,8 @@ class CompareObj(Expr):
     result, **without** PyObject_RichCompareBool's identity shortcut (a NaN float compared with
     itself is False in CPython's `if x == x`). Type BOOL.
     Anywhere the comparison's own result object would be kept (`x = a < b`, `r = c and a < b`,
-    `not (a < b)`) it is not allowed, because that object need not be a bool."""
+    `not (a < b)`) it is not allowed, because that object need not be a bool. Type OBJ is that object itself
+    (`return a < b` of a function that returns an object): a new reference, allowed anywhere an OBJ is."""
 
     op: CompareKind
     left: Expr

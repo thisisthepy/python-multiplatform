@@ -472,6 +472,7 @@ class _Signature:
     return_kinds: "ir.DictKinds | None" = None     # AOT mode, tier S2b: `-> dict[K, V]`
     return_view: str | None = None                  # ... `-> KeysView[K]` (ValuesView, ItemsView): "keys", ...
     tuple_cls: tuple[str | None, ...] = ()          # #443 S2 step B: the class of each returned tuple element
+    object_return: bool = False     # extension mode: declared int, float or bool, and it returns the object (`_as_object`)
 
     @property
     def qname(self) -> str:
@@ -627,6 +628,13 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
     results: dict[str, ir.Function | str] = {}
     for _ in range(25):
         new = {name: _lower_function(s, env, info, kinds) for name, s in signatures.items()}
+        if not aot:
+            for name, r in list(new.items()):
+                if isinstance(r, str) and name not in marked and (s := _as_object(signatures[name])) is not None:
+                    again = _lower_function(s, {**env, name: dataclasses.replace(env[name], returns=Type.OBJ)}
+                                            if name in env else env, info, kinds)
+                    if isinstance(again, ir.Function):      # (kept for the next rounds: the result only moves this way)
+                        signatures[name], new[name] = s, again
         if new == results:
             break
         results = new
@@ -1728,6 +1736,17 @@ def _inferred_kinds(
 
 
 # --- one function --------------------------------------------------------------------------------
+
+def _as_object(sig: _Signature) -> _Signature | None:
+    """The second try of a function the extension mode could not compile and that is declared to return an int, a float or
+    a bool: it returns the object it has, whatever that is (`d[k]` of a `dict[str, int]`, `len(v)`). That is what CPython
+    does, an annotation converts nothing, so there is no check and no deopt; a caller gets an object. None: not such a
+    function."""
+    if sig.returns not in (Type.I64, Type.F64, Type.BOOL):
+        return None
+    return dataclasses.replace(sig, returns=Type.OBJ, object_return=True)
+
+
 
 def _lower_function(
     sig: _Signature, env: dict[str, ir.Function], info: _ModuleInfo,
@@ -5703,6 +5722,8 @@ class _Lowerer:
         if self.info.aot and returns in ir.ARRAYS:
             e = self.array_expr(node.value, returns, "the return value")
             return self.take() + [ir.Return(e)]
+        if self.sig.object_return:
+            return self.return_object(node.value)
         if isinstance(node.value, ast.Tuple):
             return self.return_tuple(node.value)
         if self.info.aot and returns is Type.DICT_LIST:                    # tier S2b: a list of dicts
@@ -5716,9 +5737,42 @@ class _Lowerer:
             kinds = self.sig.return_kinds
             value = self.dict_coerce(self.dict_operand(node.value, kinds), kinds, node.value, "the return value")
             return self.take() + [ir.Return(value)]
-        value = self.value(node.value)
+        value = self.returned(node.value) if returns == Type.OBJ and not self.info.aot else self.value(node.value)
         value = self.coerce(value, returns, node.value, "the return value")
         return self.take() + [ir.Return(value)]
+
+    def return_object(self, node: ast.expr) -> list[ir.Stmt]:
+        """`return node` of a function that returns the object it has (`_as_object`). `a and b` gives `a` itself when it is
+        false: each operand but the last is evaluated once, tested, and returned if it settles the result."""
+        if isinstance(node, ast.BoolOp):
+            out: list[ir.Stmt] = []
+            for operand in node.values[:-1]:
+                held = self.temp(self.returned(operand))
+                self.hoist_ok = True
+                if held.type == Type.OBJ:
+                    self.impure = True
+                    test: ir.Expr = ir.Truth(Type.BOOL, held)
+                elif held.type == Type.BOOL:
+                    test = held
+                else:
+                    raise Skip(operand.lineno, f"`{_src(node)}` tests a native {TYPE_NAME[held.type]} for its truth")
+                leave = (ir.Return(self.coerce(held, Type.OBJ, operand, "the return value")),)
+                goes_on = isinstance(node.op, ast.And)
+                out += self.take() + [ir.If(test, () if goes_on else leave, leave if goes_on else ())]
+            return out + self.return_object(node.values[-1])
+        value = self.coerce(self.returned(node), Type.OBJ, node, "the return value")
+        return self.take() + [ir.Return(value)]
+
+    def returned(self, node: ast.expr) -> ir.Expr:
+        """The value of `node`; of one comparison of objects, the object the comparison gives (it need not be a bool)."""
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
+            left = self.sub(node.left)
+            right = self.expr(node.comparators[0])
+            if Type.OBJ in (left.type, right.type) and Type.NONE not in (left.type, right.type):
+                self.impure = True
+                return ir.CompareObj(Type.OBJ, COMPARE[type(node.ops[0])], _box(left), _box(right))
+            return self.link(node.ops[0], left, right, False, node)
+        return self.value(node)
 
     def return_tuple(self, node: ast.Tuple) -> list[ir.Stmt]:
         sig = self.sig
@@ -5928,6 +5982,9 @@ class _Lowerer:
                              "is created by assigning it to a list name")
         if isinstance(node, ast.List) and not node.elts and isinstance(node.ctx, ast.Load):
             return ir.NewList(Type.OBJ)
+        if isinstance(node, ast.Tuple) and not self.info.aot and isinstance(node.ctx, ast.Load) and not _constant_tuple(node) \
+                and not any(isinstance(e, ast.Starred) for e in node.elts):
+            return ir.Tuple(Type.OBJ, tuple(self.boxed(self.value(e), e) for e in node.elts))
         if isinstance(node, ast.JoinedStr):
             if self.info.aot:
                 return self.aot_fstring(node, value=True)
@@ -7582,6 +7639,12 @@ def _walk(x):
         yield x
         for f in dataclasses.fields(x):
             yield from _walk(getattr(x, f.name))
+
+
+def _constant_tuple(node: ast.expr) -> bool:
+    """A tuple display CPython may fold to one constant object, the same at every evaluation (a new tuple is not)."""
+    return all(isinstance(n, (ast.Tuple, ast.Constant, ast.UnaryOp, ast.BinOp, ast.operator, ast.unaryop, ast.expr_context))
+               for n in ast.walk(node))
 
 
 def _closed(fn: ir.Function, env: dict[str, ir.Function], seen: frozenset[str] = frozenset()) -> bool:

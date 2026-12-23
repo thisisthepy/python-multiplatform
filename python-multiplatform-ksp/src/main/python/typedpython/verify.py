@@ -477,7 +477,7 @@ _AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, St
 # OBJ BinOp, Tuple), plus reads of an OBJ local (the local owns its reference; the back end increfs or
 # borrows under that rule) and Calls of a compiled function returning OBJ (which returns a new
 # reference by the same rule).
-_OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
+_OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, CompareObj, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
                             GetItem, NewList, NewDict, Format, BuildString, StrSplit, ListItem,
                             ObjListIndex, ListPop, ExcObj,       # (tier S2a: a new reference to an item of a list[C])
@@ -1165,7 +1165,7 @@ class _Checker:
         if t is Type.INT and cls not in _INT_PRODUCERS:
             self.error(OWNERSHIP, f"{cls.__name__} cannot produce an int (only ToInt, int BinOp/UnaryOp, "
                                   f"int locals and redo Calls of i64 functions do)")
-        if cls is CompareObj and not cond:
+        if cls is CompareObj and not cond and t is not Type.OBJ:
             self.error(CONDITION_ONLY, "CompareObj outside a condition: the rich comparison's "
                                        "result object would be kept, and it need not be a bool")
         method = getattr(self, "e_" + cls.__name__)
@@ -1861,7 +1861,7 @@ class _Checker:
         for t in types:
             if t is not Type.OBJ and t not in ir.SCALARS and t not in ir.ARRAYS:
                 self.error(TYPE, f"CompareObj operand of type {getattr(t, 'value', t)}")
-        self.result(e, Type.BOOL)
+        self.result(e, Type.OBJ if e.type is Type.OBJ else Type.BOOL)
         self.effects.append("CompareObj (runs rich comparison)")
         self.opens.append("CompareObj")
         return dataclasses.replace(e, left=left, right=right)
