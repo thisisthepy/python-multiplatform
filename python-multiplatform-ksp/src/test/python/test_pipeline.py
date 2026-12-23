@@ -688,9 +688,16 @@ def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp
              ("root_of_product", 3, 12), ("root_of_product", 2 ** 40, 2 ** 40),   # the product deopts (> i64)
              ("root_of_product", -1, 4), ("twice", 1.5))
 
-    # exactly as many imports as CPython makes: one per call of a function holding the import
+    # exactly as many imports as CPython makes: one per call of a function holding the import; also when a monitoring tool
+    # was on before the call, so the wrapper looks again whether one is (it imported `sys` through the program's `__import__`)
     real = builtins.__import__
     for name, *args in calls:
+        sys.monitoring.use_tool_id(3, "typedpython-test")
+        try:
+            sys.monitoring.set_events(3, sys.monitoring.events.PY_START)
+            sys.monitoring.set_events(3, 0)
+        finally:
+            sys.monitoring.free_tool_id(3)
         counts, outs = [], []
         for m in (compiled, ref):
             seen = []
@@ -703,7 +710,7 @@ def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp
                 outs.append(_outcome(getattr(m, name), *args))
             finally:
                 monkeypatch.setattr(builtins, "__import__", real)
-            counts.append(len(seen))
+            counts.append(seen)
         assert outs[0] == outs[1], (name, args, outs)
         assert counts[0] == counts[1], (name, args, counts)
     # an import that is not the math module: the rest of the body runs with it, the import made once

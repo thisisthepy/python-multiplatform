@@ -3745,8 +3745,8 @@ static TP_COLD int tp_mon_scan(PyObject *module)
 {
     int on = 1;     /* anything unexpected: the interpreter, which is always correct */
     PyObject *exc = PyErr_GetRaisedException();
-    PyObject *sys = PyImport_ImportModule("sys");
-    PyObject *mon = sys ? PyObject_GetAttrString(sys, "monitoring") : NULL;
+    /* not an import: PyImport_ImportModule calls builtins.__import__, which a program can replace and count */
+    PyObject *mon = Py_XNewRef(PySys_GetObject("monitoring"));
     (void)module;
     if (mon != NULL) {
         on = 0;
@@ -3759,7 +3759,6 @@ static TP_COLD int tp_mon_scan(PyObject *module)
         }
     }
     Py_XDECREF(mon);
-    Py_XDECREF(sys);
     PyErr_Clear();
     PyErr_SetRaisedException(exc);
     return on;
