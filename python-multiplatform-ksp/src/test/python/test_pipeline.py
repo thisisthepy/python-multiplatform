@@ -974,6 +974,13 @@ def twice(s: str) -> int:
 
 
 @compiled
+def put_answers(out: list[object], s: str) -> None:
+    out.append(is_note(s))
+    out.append(any_start(s))
+    out.append(word_len(s))
+
+
+@compiled
 def rebound(s: str) -> int:
     s = s + "x"
     return len(s)
@@ -1026,6 +1033,17 @@ def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_p
     assert compiled.__typedpython_deopts__ == before        # every str, whatever its text, is answered natively
     for odd in (_OddStr("a b"), None, 3, b"a b", ["a", "b"], ("x",)):
         same((odd,))
+
+    for fn in (len, lambda x: "many"):              # a caller with effects keeps an answer of another type (#688)
+        for t in ("a b", _OddStr("a b"), None):
+            outs = []
+            for m in (compiled, ref):
+                out: list[object] = []
+                with monkeypatch.context() as mp:
+                    mp.setattr(builtins, "len", fn)
+                    outcome = _outcome(m.put_answers, out, t)
+                outs.append((outcome, repr(out)))
+            assert outs[0] == outs[1], t
 
     # a replaced len, in builtins and in the module, and its removal; then the real one again
     seen = []

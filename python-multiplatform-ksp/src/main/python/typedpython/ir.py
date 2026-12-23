@@ -2345,6 +2345,8 @@ def _gives_another_type(e: Expr) -> bool:
         if not isinstance(k, Const):
             return True
         return k.value < 0 if e.type is Type.I64 else not float(k.value).is_integer()
+    if isinstance(e, StrQuery):
+        return True                 # #670: a str subclass or a replaced `len` answers with any object
     return isinstance(e, Unbox) and e.type is Type.F64 and isinstance(e.operand, Box) \
         and e.operand.operand.type is Type.I64
 
