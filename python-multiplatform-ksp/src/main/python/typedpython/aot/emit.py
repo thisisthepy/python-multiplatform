@@ -761,7 +761,7 @@ class _Gen:
             else:
                 # The count is taken down in line, and only an object whose count reached zero pays a call (`_dead`):
                 # most releases of a program leave the object alive (a field store, a name going out of use).
-                out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
+                out.append(f"{'TPA_COLD' if optionals.held(decl.name) else 'static'} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) "
                            f"{{ if ({there} && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
@@ -817,7 +817,8 @@ class _Gen:
             trash = any(fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None for fd in decl.field_decls)
             if trash:
                 out.append(f"static void tpa_cls_{mc}_drop(void *v);")
-            out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
+            rare = "TPA_COLD" if optionals.held(decl.name) else "static"         # (#713: most have no object)
+            out.append(f"{rare} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
             out.append("{")
             if tf is not None:
                 out.append("    for (;;) {")
@@ -1061,8 +1062,7 @@ class _Gen:
         return [f"static inline {ct} {t}_get(const {t} *p) TPA_UNUSED;",
                 f"static inline {ct} {t}_get(const {t} *p) {{ return TPA_HELD(p) ? {back} : p->f_v; }}",
                 f"static inline int {t}_new({ct} v, {t} **out) TPA_UNUSED;",
-                f"static int {t}_box({ct} v, {t} **out) TPA_UNUSED;",
-                f"static int {t}_box({ct} v, {t} **out)", "{",
+                f"TPA_COLD int {t}_box({ct} v, {t} **out)", "{",
                 f"    {t} *obj = ({t} *)calloc(1, sizeof({t}));",
                 "    if (obj == NULL) {", '        return tpa_raise(TPA_MemoryError, "");', "    }",
                 "    obj->rc = 1;",
