@@ -177,6 +177,14 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   place. `__eq__(self, other: object)` is compiled as `other: C`, with `isinstance(other, C)` folded (`typedpython/dunders.py`);
   comparing with anything but a `C` is refused. Refused too: the text of an instance with neither method (CPython shows its
   address) and of a `list[C]` when a class holds a `list[C]` (it could hold itself) (`aot/repr`).
+- `int | None`, `float | None`, `bool | None` (#443, item approved by the leader 2026-12-23; this form of it is an agent
+  proposal): the source is rewritten inside its lines (`typedpython/optionals.py`) so that a value is None or an instance of
+  a hidden class holding the number, and everything said of a `C | None` holds for it: parameters (constant defaults too),
+  returns, fields, locals (annotated, or given such a value or None and a number), and the proof that it is not None before
+  it is used as a number. `==`, `!=`, truth, `print`, `str`, `repr` and f-strings take it unproved, as CPython does;
+  `x or 0` gives a number. Refused: a field used as a number without a name, `is` between numbers, `x and y` as a value, a
+  loop or unpacking that binds one, containers of them, and all of it in a library build. Each value that is not None is one
+  small allocation.
 - Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
   `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
   `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
