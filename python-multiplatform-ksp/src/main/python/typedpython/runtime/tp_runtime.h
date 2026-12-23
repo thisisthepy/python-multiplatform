@@ -996,6 +996,21 @@ static inline double tp__vector_norm(Py_ssize_t n, double *vec, double max, int 
     return h / scale;
 }
 
+/* round(x, n) of a float, n an int constant from 0 to 30: CPython's own float.__round__ (the correctly
+ * rounded decimal), on an exact float it made itself, so no user code runs. */
+static inline int tp_math__tp_round_n(double x, double n, double *out)
+{
+    PyObject *f = PyFloat_FromDouble(x), *d = NULL, *r = NULL;
+    if (f != NULL) d = PyLong_FromLong((long)n);
+    if (d != NULL) r = PyObject_CallMethod(f, "__round__", "O", d);
+    Py_XDECREF(f);
+    Py_XDECREF(d);
+    if (r == NULL) return -1;
+    *out = PyFloat_AsDouble(r);
+    Py_DECREF(r);
+    return 0;
+}
+
 static inline int tp_math_hypot(double x, double y, double *out)
 {
     double vec[2];
