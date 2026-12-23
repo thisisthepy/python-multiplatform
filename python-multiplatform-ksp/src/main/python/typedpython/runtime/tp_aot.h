@@ -341,6 +341,49 @@ static inline void tpa_fld_st_f64(double *p, double v)
 #endif
 #endif
 
+/* ---- `int | None`, `float | None`, `bool | None` (#713) ---------------------------------------------------------
+ * None is NULL. Any other value is a pointer to a counted object of the hidden class (typedpython/optionals.py), 8-byte
+ * aligned, or the number itself in the word, told apart by the low three bits:
+ *   ...1  an int in [-2**62, 2**62 - 1] in the upper 63 bits (the word of a small `tpa_int`, tp_aot_int.h), a bool, or a
+ *         float whose exponent bits 62 and 61 differ (|x| from 2**-511 up to 2**513): bit 61 is left out, it is the
+ *         opposite of bit 62;
+ *   010   0.0;   110   -0.0.
+ * Every bit pattern that does not fit goes to an object, so no value changes. */
+#define TPA_HELD(p) (((uintptr_t)(p) & 7u) != 0)
+#define TPA_HELD_I64_FITS(v) ((v) >= -INT64_C(4611686018427387904) && (v) <= INT64_C(4611686018427387903))
+#define TPA_HELD_I64(v) (((uint64_t)(int64_t)(v) << 1) | 1u)
+#define TPA_HELD_TO_I64(p) ((int64_t)((uint64_t)(uintptr_t)(p) & ~UINT64_C(1)) / 2)
+
+static inline uint64_t tpa_held__bits(double v) TPA_UNUSED;
+static inline uint64_t tpa_held__bits(double v) { uint64_t b; memcpy(&b, &v, sizeof b); return b; }
+static inline int tpa_held_f64_fits(double v) TPA_UNUSED;
+static inline int tpa_held_f64_fits(double v)
+{
+    uint64_t b = tpa_held__bits(v);
+    return (((b >> 62) ^ (b >> 61)) & 1u) != 0 || (b << 1) == 0;
+}
+static inline uint64_t tpa_held_f64(double v) TPA_UNUSED;
+static inline uint64_t tpa_held_f64(double v)
+{
+    uint64_t b = tpa_held__bits(v);
+    if ((b << 1) == 0) {
+        return b == 0 ? 2u : 6u;
+    }
+    return (b << 3) | ((b >> 63) << 2) | (((b >> 62) & 1u) << 1) | 1u;
+}
+static inline double tpa_held_to_f64(uint64_t w) TPA_UNUSED;
+static inline double tpa_held_to_f64(uint64_t w)
+{
+    uint64_t b;
+    double v;
+    if ((w & 1u) == 0) {
+        return w == 2u ? 0.0 : -0.0;
+    }
+    b = (w >> 3) | (((w >> 2) & 1u) << 63) | (((w >> 1) & 1u) << 62) | ((~(w >> 1) & 1u) << 61);
+    memcpy(&v, &b, sizeof v);
+    return v;
+}
+
 /* ------------------------------------------------------------------------------------------
  * The current exception: a class of the built-ins this runtime raises and a message.
  * ------------------------------------------------------------------------------------------ */

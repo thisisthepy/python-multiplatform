@@ -183,8 +183,9 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   returns, fields, locals (annotated, or given such a value or None and a number), and the proof that it is not None before
   it is used as a number. `==`, `!=`, truth, `print`, `str`, `repr` and f-strings take it unproved, as CPython does;
   `x or 0` gives a number. Refused: a field used as a number without a name, `is` between numbers, `x and y` as a value, a
-  loop or unpacking that binds one, containers of them, and all of it in a library build. Each value that is not None is one
-  small allocation.
+  loop or unpacking that binds one, containers of them, and all of it in a library build. The hidden class has a C form
+  of its own (#713, agent proposal): a number that fits beside a tag bit (an int inside 63 bits, a bool, a float whose
+  magnitude is 0 or from 2**-511 up to 2**513) is in the pointer itself (`TPA_HELD`, `tp_aot.h`); any other is an object.
 - Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
   `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
   `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
