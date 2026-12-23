@@ -71,7 +71,8 @@ class _Class:
         if (line, field) not in self.found:
             self.found.add((line, field))
             self.report(line, f"{self.c.name}.{field}", f"{what} the field `{field}` of `{self.c.name}` (declared at line "
-                        f"{self.lines[field]}) is assigned. Assign it on every path of `__init__`, before it is read: "
+                        f"{self.lines[field]}) is assigned. Fix: assign it on every path of `__init__`, before it is read (a "
+                        "field that gets its value after construction needs a first value there, `self." f"{field} = ...`): "
                         "CPython raises AttributeError for a field that was never assigned, which an AOT object cannot tell")
 
     # -- one method, from the state its caller has
