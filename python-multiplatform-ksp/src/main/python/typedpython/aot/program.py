@@ -23,6 +23,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
+from typedpython.aot import fields as field_check
+from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -1511,13 +1513,14 @@ def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int
     return "\n".join(lines), marked
 
 
-def analyze(entry: Path, *, library: bool = False, target: str | None = None) -> Program:
+def analyze(entry: Path, *, library: bool = False, target: str | None = None, linked: Linked | None = None) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
     there is not part of the program (it is blanked before anything reads the source, `program.source` is the
-    blanked text, the line numbers are the file's). `analyze(entry)` is what `aot-build` has always called."""
+    blanked text, the line numbers are the file's). `analyze(entry)` is what `aot-build` has always called.
+    `linked` (#699): the joined source of a program of several modules, read in place of the file."""
     entry = Path(entry).resolve()
-    source = entry.read_text(encoding="utf-8")
+    source = entry.read_text(encoding="utf-8") if linked is None else linked.source
     rep = _Report(entry.name)
     try:
         tree = ast.parse(source, filename=str(entry))
@@ -1651,6 +1654,10 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         if after:
             rep.error(after[0], "aot/entry", "__main__", "the `if __name__ == \"__main__\":` block must be the last "
                       "statement of the module: CPython runs it before anything after it is defined")
+
+    # #701: no field is read before `__init__` assigned it
+    field_check.check(program.classes, tree, lambda line, name, message: rep.error(line, "aot/unset-field", name, message),
+                 library)
 
     names = {f.name for f in program.functions}
     for n, line in list(seen_names.items()):

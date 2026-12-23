@@ -65,6 +65,12 @@ Python code can call a compiled function with anything, or change a class or a g
 
 - **Input.** An entry module and the modules it imports, all inside the project. `import` of anything
   else is accepted only for the provided standard-library modules of section 4.5.
+  First step in (#699, approach approved by the leader 2026-12-23, not owner-confirmed): `aot-build` joins the entry
+  module and the modules beside it that it imports into one source (`typedpython/aot/link.py`). The names of an
+  imported module get a private spelling, which diagnostics and the program's output never show, and each joined line
+  maps to its file and line. Functions, classes and constants. `aot-lib` links the same way and exports
+  functions of the entry module only (import cannot add an export). Refused: an import cycle
+  (indirect too), assigning to another module's name, a module as a value, `import *`, relative imports, packages.
 - **Module bodies.** Each module body compiles to an initialiser run once, in import order, before the
   entry module's body. `if __name__ == "__main__":` is resolved at compile time.
 - **Globals.** A module global is a static slot with one type for the whole program. A global assigned
@@ -2922,6 +2928,10 @@ review 2026-11-20, not owner-confirmed).
   - Fields in declaration order: `float` as `double`, `bool` as `uint8_t`, `int` as `int64_t` (RAW) or
     `tpa_int` (TAGGED, owned), native lists as counted handles (owned), `D` as `tpa_cls_<D> *` (non-null,
     owned), and `D | None` as `tpa_cls_<D> *` (`NULL` represents `None`, owned).
+  - No slot is read before it is stored (#701, leader-approved 2026-12-23, `typedpython/aot/fields.py`): a class whose
+    `__init__` may return with a field unassigned, reads one first, or lets `self` out first is `aot/unset-field`.
+    A path that raises is not asked, a method called on `self` is followed, and a field with a value in the class body
+    or that nothing reads is left alone. A field assigned only after construction is refused, though CPython runs it.
   - Allocation sets `rc = 1` (failing with `MemoryError` on `NULL`). If `__init__` raises after setting
     some reference fields, the constructor releases those initialized fields and frees the struct.
   - Release decrements `rc`; at zero it releases owned reference fields and frees the struct. To avoid
