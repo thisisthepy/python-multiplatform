@@ -1494,6 +1494,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   user Python files reports every Pyrefly type error, the Any-leak kinds (`implicit-any-parameter`,
   `unannotated-return`, `unknown-variable-type`, `no-any-return-implicit`, `no-any-return-explicit`,
   `explicit-any`) and any user-code expression of type `Any` outside `cast()` (`any-flow`) as errors;
+  except a `return` of exactly one `x ** y` of ints or floats from a function declared to return that numeric
+  type (#681: typeshed types it `Any`, the compiled function checks the result at run time);
   the forbidden list (`eval`/`exec`, computed-name `getattr`/`setattr`/`delattr`, patching an imported
   module or a module-level class, rebinding an unannotated name to a different type, and a list/set/dict
   display whose inferred element type is a union) as warnings in `checked` mode and errors in

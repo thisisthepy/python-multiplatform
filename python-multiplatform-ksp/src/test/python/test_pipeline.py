@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import pipeline
+from typedpython import gate, pipeline
 
 SRC = Path(__file__).parents[2] / "main" / "python"
 
@@ -936,3 +936,81 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
         got, want = [0], [0]
         assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
         assert got == want == [a]
+
+
+POWER_RETURN = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    return a ** b
+
+
+@compiled
+def two_to(n: int) -> int:
+    return 2 ** n
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    return a ** b
+
+
+@compiled
+def root(a: float) -> float:
+    return a ** 0.5
+
+
+@compiled
+def mixed(a: int, b: float) -> float:
+    return a ** -b
+
+
+@compiled
+def next_power(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
+def append_power(out: list[object], a: int, b: int) -> None:
+    out.append(power(a, b))
+"""
+
+
+def test_a_returned_power_passes_the_gate_and_follows_cpython(write, tmp_path):
+    """#681: `return a ** b` of the declared numeric type compiles; a result of another type is CPython's own."""
+    path = write("powret.py", POWER_RETURN)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    names = {f.name for f in result.module.functions}
+    assert {"power", "two_to", "fpower", "root", "next_power"} <= names, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for name, *args in (("power", 3, 4), ("power", 2, -1), ("power", 0, -1), ("power", 0, 0), ("power", 7, 80),
+                        ("two_to", 10), ("two_to", 64), ("two_to", -2),
+                        ("fpower", 2.0, 0.5), ("fpower", -8.0, 1 / 3), ("fpower", 0.0, -1.0), ("fpower", 1e200, 2.0),
+                        ("root", 2.0), ("root", -1.0), ("mixed", 4, 0.5), ("mixed", 0, 1.0),
+                        ("next_power", 2, 3), ("next_power", 2, -1), ("next_power", 7, 80)):
+        got, want = (_outcome(getattr(m, name), *args) for m in (compiled, ref))
+        assert got == want, (name, args, got, want)
+    for b in (3, -1, 80):
+        outs = []
+        for m in (compiled, ref):
+            out: list[object] = []
+            m.append_power(out, 7, b)
+            outs.append(repr(out))
+        assert outs[0] == outs[1], b
+
+
+@pytest.mark.parametrize("signature, body", [
+    ("a: int, b: int) -> str", "return a ** b"),
+    ("a: int, b: int) -> float", "return a ** b"),
+    ("a: float, b: float) -> int", "return a ** b"),
+    ("a: int, b: int) -> int", "return a ** b + 1"),
+    ("a: int, b: int, m: int) -> int", "return a ** b % m"),
+    ("a: int, b: int) -> int", "return -(a ** b)"),
+    ("a: bool, b: int) -> int", "return a ** b"),
+    ("a: int, b: int) -> int", "return eval('a') ** b"),
+])
+def test_any_other_return_of_a_power_is_still_refused(write, signature, body):
+    path = write("powbad.py", f"\n\n@compiled\ndef f({signature}:\n    {body}\n")
+    assert any("any" in d.rule for d in gate.check([path], "compiled"))
