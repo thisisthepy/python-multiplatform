@@ -1,4 +1,5 @@
 """End to end: source -> frontend -> verify -> cgen -> cbuild -> import (SPEC N-8, #41)."""
+import dataclasses
 import importlib.util
 import os
 import subprocess
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import pipeline
+from typedpython import cost, frontend, ir, pipeline, verify
 
 SRC = Path(__file__).parents[2] / "main" / "python"
 
@@ -936,3 +937,75 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
         got, want = [0], [0]
         assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
         assert got == want == [a]
+
+
+REDO_TYPE = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    r: int = a ** b
+    return r
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    r: float = a ** b
+    return r
+
+
+@compiled
+def halves(n: int) -> float:
+    xs = [0.5] * n
+    return sum(xs)
+
+
+@compiled
+def square(a: int) -> int:
+    return a ** 2
+
+
+@compiled
+def through(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
+def put(out: list[object], a: int, b: int) -> None:
+    out.append(power(a, b))
+    out.append(through(a, b))
+    out.append(square(a))
+
+
+@compiled
+def put_floats(out: list[object], a: float, b: float, n: int) -> None:
+    out.append(fpower(a, b))
+    out.append(halves(n))
+"""
+
+
+def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
+    """#688: a function with effects calls a function whose redo may give another type as an object."""
+    path = write("redotype.py", REDO_TYPE)
+    result = pipeline.compile_module(path, tmp_path / "out")
+    by_name = {f.name: f for f in result.module.functions}
+    assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
+    redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
+    assert redone == {"square"}                         # still a direct call: its redo is an int too
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for name, *args in (("put", 2, 3), ("put", 2, -1), ("put", 0, -1), ("put", 7, 80), ("put", 2 ** 40, 1),
+                        ("put_floats", 2.0, 0.5, 3), ("put_floats", -8.0, 0.5, 0), ("put_floats", 0.0, -1.0, 1)):
+        outs = []
+        for m in (compiled, ref):
+            out: list[object] = []
+            outs.append((_outcome(getattr(m, name), out, *args), repr(out)))
+        assert outs[0] == outs[1], (name, args)
+    # the verifier's own check: the same calls marked as redo calls are refused
+    lowered = frontend.lower(path)
+    put = next(f for f in lowered.functions if f.name == "put")
+    call = ir.Call(ir.Type.INT, "power", (ir.Local(ir.Type.I64, "a"), ir.Local(ir.Type.I64, "b")), redo=True)
+    bad = dataclasses.replace(put, body=(ir.ExprStmt(ir.Box(ir.Type.OBJ, call)),))
+    _, diags = verify.verify(dataclasses.replace(
+        lowered, functions=tuple(bad if f.name == "put" else f for f in lowered.functions)))
+    assert any(d.rule == "verify/redo" and "another type" in d.message for d in diags), diags
