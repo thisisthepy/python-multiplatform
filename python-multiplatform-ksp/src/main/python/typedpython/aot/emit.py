@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import ir, resume
+from typedpython import ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -752,17 +752,19 @@ class _Gen:
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
+            # (#713: the number of an `int | None` is in the pointer itself when it fits; that is no object to count)
+            there = "p != NULL && !TPA_HELD(p)" if optionals.held(decl.name) else "p != NULL"
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) TPA_UNUSED;")
-            out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if (p != NULL) {{ TPA_RC_INC(p); }} }}")
+            out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if ({there}) {{ TPA_RC_INC(p); }} }}")
             if decl.is_exc or decl.native in _NAT or decl.name in self.del_set:
                 out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
             else:
                 # The count is taken down in line, and only an object whose count reached zero pays a call (`_dead`):
                 # most releases of a program leave the object alive (a field store, a name going out of use).
-                out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
+                out.append(f"{'TPA_COLD' if optionals.held(decl.name) else 'static'} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) "
-                           f"{{ if (p != NULL && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
+                           f"{{ if ({there} && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
@@ -815,7 +817,8 @@ class _Gen:
             trash = any(fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None for fd in decl.field_decls)
             if trash:
                 out.append(f"static void tpa_cls_{mc}_drop(void *v);")
-            out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
+            rare = "TPA_COLD" if optionals.held(decl.name) else "static"         # (#713: most have no object)
+            out.append(f"{rare} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
             out.append("{")
             if tf is not None:
                 out.append("    for (;;) {")
@@ -995,6 +998,10 @@ class _Gen:
                         c_params.append(f"{ct} a_{mangle(p.name)}")
                     call_args.append(f"a_{mangle(p.name)}")
             c_params.append(f"tpa_cls_{mc} **out")
+            kind = optionals.held(decl.name)
+            if kind is not None:
+                out += self._emit_held(mc, kind, kind == "int" and self.reps.field(decl.name, "v") == TAGGED)
+                continue
             out.append(f"static int tpa_cls_{mc}_new({', '.join(c_params)}) TPA_UNUSED;")
             out.append(f"static int tpa_cls_{mc}_new({', '.join(c_params)})")
             out.append("{")
@@ -1037,6 +1044,33 @@ class _Gen:
                 out += self._emit_del_vt(decl)
         out.append("")
         return out
+
+    def _emit_held(self, mc: str, kind: str, tagged: bool) -> list[str]:
+        """#713: the value of an `int | None` (`float`, `bool`) that is not None, without an allocation when the number fits
+        beside a tag bit (`TPA_HELD*`, tp_aot.h): the word is then no pointer. A number that does not fit is a counted
+        object as any instance is."""
+        t = f"tpa_cls_{mc}"
+        ct = "tpa_int" if tagged else {"int": "int64_t", "float": "double", "bool": "int"}[kind]
+        if tagged:              # (a small `tpa_int` is a tagged word already)
+            fits, word, back = "tpa_int_is_small(v)", "(uint64_t)v", "(tpa_int)(uintptr_t)p"
+        elif kind == "int":
+            fits, word, back = "TPA_HELD_I64_FITS(v)", "TPA_HELD_I64(v)", "TPA_HELD_TO_I64(p)"
+        elif kind == "float":
+            fits, word, back = "tpa_held_f64_fits(v)", "tpa_held_f64(v)", "tpa_held_to_f64((uint64_t)(uintptr_t)p)"
+        else:
+            fits, word, back = "1", "TPA_HELD_I64(v)", "(int)TPA_HELD_TO_I64(p)"
+        return [f"static inline {ct} {t}_get(const {t} *p) TPA_UNUSED;",
+                f"static inline {ct} {t}_get(const {t} *p) {{ return TPA_HELD(p) ? {back} : p->f_v; }}",
+                f"static inline int {t}_new({ct} v, {t} **out) TPA_UNUSED;",
+                f"TPA_COLD int {t}_box({ct} v, {t} **out)", "{",
+                f"    {t} *obj = ({t} *)calloc(1, sizeof({t}));",
+                "    if (obj == NULL) {", '        return tpa_raise(TPA_MemoryError, "");', "    }",
+                "    obj->rc = 1;",
+                "    tpa_int_retain(v);" if tagged else "",
+                "    obj->f_v = v;", "    *out = obj;", "    return 0;", "}",
+                f"static inline int {t}_new({ct} v, {t} **out)", "{",
+                f"    if ({fits}) {{ *out = ({t} *)(uintptr_t)({word}); return 0; }}",
+                f"    return {t}_box(v, out);", "}"]
 
     def _emit_del_vt(self, decl: ir.ClassDecl) -> list[str]:
         """PR-D1a: the class record the explicit-stack release reads (runtime `tpa_del_drop`): the finalizer call and the
@@ -3317,6 +3351,13 @@ class _Fn:
         region_obj = self.expr_region_cls(e.obj) is not None      # PR-O2b: the object lives in a region
         obj = pre if pre is not None else self.ev(e.obj)
         mf = mangle(e.field)
+        if optionals.held(e.cls) is not None:           # #713: never changes, so no lock
+            got = f"tpa_cls_{mangle(e.cls)}_get({obj})"
+            if fd.type is Type.I64 and self.g.reps.field(e.cls, e.field) == TAGGED:
+                t = self.tslot()
+                self.emit(f"tpa_int_set(&{t}, {got});")
+                return t
+            return got
         lk, ul = self.fld_guard(e.obj, e.cls, obj, fd)               # tier T1b: a field of an object that may be shared
         if fd.type in (Type.F64, Type.BOOL):
             if lk:

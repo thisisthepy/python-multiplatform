@@ -77,6 +77,11 @@ def kind_of(ann: ast.expr | None) -> str | None:
     return None if m is None else m.group(1) or m.group(2) or m.group(3)
 
 
+def held(cls: str | None) -> str | None:
+    """"int" for the class that holds the int of an `int | None`; None for a class of the program."""
+    return cls[len(PREFIX):] if cls is not None and cls.startswith(PREFIX) and cls[len(PREFIX):] in KINDS else None
+
+
 def is_helper(s: ast.stmt) -> bool:
     return isinstance(s, (ast.ClassDef, ast.FunctionDef)) and s.name.startswith(PREFIX)
 

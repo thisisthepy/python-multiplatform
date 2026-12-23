@@ -229,10 +229,71 @@ if __name__ == "__main__":
     main()
 '''
 
+EDGES = r'''def oi(n: int) -> int | None:
+    return n
+
+
+def of(x: float) -> float | None:
+    return x
+
+
+def ob(b: bool) -> bool | None:
+    return b
+
+
+def small(k: int) -> int | None:
+    if k > 3:
+        return None
+    return k - 2
+
+
+def keep(v: float | None) -> float:
+    w = v
+    v = None
+    if w is None:
+        return -1.0
+    return w
+
+
+def main() -> None:
+    for e in range(60, 66):
+        for d in range(-2, 3):
+            v = oi(2 ** e + d)
+            w = oi(-(2 ** e) + d)
+            print(v, w, v == w, v == 2 ** e, w == -(2 ** e))
+    for k in range(6):
+        s = small(k)
+        print(s, s == 0, s == -1, small(k) == small(2))
+    x = 1.0
+    y = 1.0
+    for i in range(1080):
+        x = x / 2
+        a = of(x)
+        n = of(-x / 3)
+        if a is not None and n is not None:
+            if a != x or n != -x / 3:
+                print("bad", i)
+        if i < 1020:
+            y = y * 2
+            b = of(y * 1.37)
+            if b != y * 1.37 or keep(b) != y * 1.37:
+                print("bad", i)
+        if i % 37 == 0:
+            print(a, n, of(y))
+    big = 1e308 * 10
+    nan = big - big
+    print(of(0.0), of(-0.0), of(big), of(-big), of(nan), of(nan) == nan, of(0.0) == of(-0.0), of(5e-324), keep(None))
+    print(ob(True), ob(False), ob(True) == ob(False), ob(False) == False)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
 MAIN = '\n\ndef find(n: int) -> int | None:\n    return n if n > 0 else None\n\n\ndef main() -> None:\n    x = find(1)\n    y = find(2)\n    %s\n\n\nif __name__ == "__main__":\n    main()\n'
 
 
-@pytest.mark.parametrize("source", [PROGRAM, SHAPES, REBOUND], ids=["program", "shapes", "rebound"])
+@pytest.mark.parametrize("source", [PROGRAM, SHAPES, REBOUND, EDGES], ids=["program", "shapes", "rebound", "edges"])
 def test_optional_numbers_are_cpythons(tmp_path: Path, source: str):
     _compare(tmp_path, source, [()])
 
@@ -268,3 +329,11 @@ def test_lines_are_kept_and_other_programs_are_not_touched():
     assert before == {k: v for k, v in after.items() if k in before}
     plain = "def f(s: str | None) -> int:\n    return 0 if s is None else len(s)\n"
     assert optionals.rewrite(plain) == (plain, [])
+
+
+def test_a_number_that_fits_is_not_allocated(tmp_path: Path):
+    """#713: the constructor allocates only behind the test that the number does not fit in the word."""
+    c = aot.generate(_write(tmp_path, MAIN % "print(x)"))
+    new = c.index("static inline int tpa_cls__tpo_int_new(int64_t v, tpa_cls__tpo_int **out)\n")
+    body = c[new:c.index("}\n}", new) if "}\n}" in c[new:new + 400] else new + 400]
+    assert "if (TPA_HELD_I64_FITS(v)) { *out = " in body and "calloc" not in body.split("\n}")[0]
