@@ -528,26 +528,16 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         # tier S2c: a comprehension bound to a name or returned is the loop it means (typedpython/comprehensions.py),
         # its variables typed at a probe; rewritten before the tuples are split (a loop over a list of tuples)
         # (a comprehension inside an expression: bound to a hidden name first; before an `if`, typed by its spans)
-        if_hoists = comprehensions.hoist_inline(every)
+        if_hoists = comprehensions.hoist_inline(every, loops=True)
         comp_sites = comprehensions.sites(every)
         comp_types: dict[tuple[int, str], str] = {}
         loop_types: dict[int, str] = {}
-        typed_by_span = [h.whole for h in if_hoists] + [h.arg for h in if_hoists if h.arg is not None] \
-            + [n for h in if_hoists for n, _ in h.loads.values()]
+        typed_by_span = comprehensions.typed_nodes(if_hoists)
         early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types,
                                       loops.sites(every) + typed_by_span, loop_types)
         # #443 S2 step C: a `tuple[T, ...]` is a list nothing changes (typedpython/vartuples.py)
         vartuple_problems = vartuples.rewrite(every, early_kinds)
-        for h in if_hoists:
-            whole = h.whole_type(loop_types)
-            if whole is not None:
-                comp_types[(id(h.comp), "<whole>")] = whole
-            for v, (n, item) in h.loads.items():
-                got = loop_types.get(id(n))
-                if got is not None and item:
-                    got = loops._element(got, n)
-                if got is not None:
-                    comp_types[(id(h.comp), v)] = got
+        comprehensions.hoist_types(if_hoists, loop_types, comp_types)
         # ... and a list comprehension that is an operand of a zip() / reversed() loop is bound to a hidden name first
         comp_sites += loops.hold_comprehensions(every, early_kinds, loop_types, comp_types)
         loops.hold_slices(every, early_kinds, loop_types)   # ... and a slice of a list a `for` loop iterates
@@ -574,19 +564,9 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         if comp_sites:
             comp_types = {}
             loop_types = {}
-            typed_by_span = [h.whole for h in if_hoists] + [h.arg for h in if_hoists if h.arg is not None] \
-                + [n for h in if_hoists for n, _ in h.loads.values()]
+            typed_by_span = comprehensions.typed_nodes(if_hoists)
             early_kinds = _inferred_kinds(path, source, tree, every, comp_sites, comp_types, typed_by_span, loop_types)
-            for h in if_hoists:
-                whole = h.whole_type(loop_types)
-                if whole is not None:
-                    comp_types[(id(h.comp), "<whole>")] = whole
-                for v, (n, item) in h.loads.items():
-                    got = loop_types.get(id(n))
-                    if got is not None and item:
-                        got = loops._element(got, n)
-                    if got is not None:
-                        comp_types[(id(h.comp), v)] = got
+            comprehensions.hoist_types(if_hoists, loop_types, comp_types)
             rewritten = comprehensions.rewrite(comp_sites, every, early_kinds, comp_types,
                                                classes=comprehensions.program_classes(tree), aot=False)
             early_kinds, tuple_problems = rewritten.kinds, dict(rewritten.problems)
@@ -4251,7 +4231,9 @@ class _Lowerer:
                              "element)")
         d = self.view_dict(it)
         kinds = self.kinds_of(d, it)
-        self.not_set(kinds, node.iter, f"a loop over a set visits it in its table's order {SET_ORDER}")
+        ordered = getattr(node, "tp_sorted_after", False)       # (#695: the loop `sorted(s)` means, sorted after it)
+        if not ordered:
+            self.not_set(kinds, node.iter, f"a loop over a set visits it in its table's order {SET_ORDER}")
         key_var, pairs = self.bind_targets(key_t, kinds[0], line) if key_t is not None else (None, [])
         value_var = value_t.id if isinstance(value_t, ast.Name) else None
         if value_var is not None:
@@ -4283,7 +4265,7 @@ class _Lowerer:
         body = self.block(node.body)
         self.refined = dict(head)
         self.not_none -= killed
-        return pre + [ir.ForDict(kinds, d, key_var, value_var, body)]
+        return pre + [ir.ForDict(kinds, d, key_var, value_var, body, ordered and ir.is_set(kinds))]
 
     @staticmethod
     def bind_targets(target: ast.expr, kt: object, line: int) -> tuple[object, list[tuple[str, object]]]:

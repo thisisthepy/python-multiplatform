@@ -50,6 +50,10 @@ compute each item's key right after the item, sorted() computes every item befor
 start before the loop, so a start that is not a constant or a name is refused unless the iterable is a name (CPython
 evaluates the iterable first; this was a defect for any iterable before generators were accepted).
 
+In the header of a `for` (#695) a sorted() or another reducer call, or a comprehension that is the whole iterable, is
+bound to a hidden name before the loop (`hoist_inline`). `sorted()` of tuples without a key gets the key that orders
+them the same way (`_tuple_key`), and `sorted(s)` of a set may visit the set, since its order is not seen.
+
 Not rewritten, left for the lowering to refuse naming the reason: a comprehension anywhere else (an operand, an
 argument), a generator expression anywhere else (aot/generator), an async comprehension; and refused here: `:=` inside one (it binds
 a name of the enclosing function in CPython), a nested comprehension inside one (but a list comprehension in the
@@ -245,9 +249,15 @@ def _inline_candidate(e: ast.AST) -> bool:
         and not (e.func.id in ("min", "max") and len(e.args) != 1)
 
 
+def _sorted_call(e: ast.AST) -> bool:
+    """`sorted(it, ...)`, with a key or without."""
+    return isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "sorted" and len(e.args) == 1 \
+        and not isinstance(e.args[0], ast.Starred)
+
+
 @dataclass
 class IfHoist:
-    """A comprehension or reducer `hoist_inline` bound before an `if` / `elif` (whose line no probe may precede):
+    """A comprehension or reducer `hoist_inline` bound before an `if` / `elif` or a `for` (whose line no probe may precede):
     typed by the spans Pyrefly gives the nodes of the `if` line. `loads`: variable -> the node typing it (its first
     load, or the iterable an item variable reads, `item` True)."""
     bind: ast.Assign
@@ -255,20 +265,23 @@ class IfHoist:
     whole: ast.expr
     loads: dict[str, tuple[ast.expr, bool]]
     arg: ast.expr | None = None             # a reducer's iterable: Pyrefly types it, not the call's result
+    key: ast.expr | None = None             # the key of a sorted()
 
     def whole_type(self, typed: "dict[int, str]") -> str | None:
         """The type of the bound value: a comprehension's by its span; a reducer's from its iterable's items, as
         CPython's sum() / min() / max() / sorted() / any() / all() give them."""
         if not isinstance(self.whole, ast.Call):
-            return typed.get(id(self.whole))
+            whole = typed.get(id(self.whole))
+            if whole is None and isinstance(self.whole, ast.ListComp) and (e := typed.get(id(self.whole.elt))):
+                whole = f"list[{e}]"        # (in a `for` header Pyrefly gives the element's type, not the list's)
+            return whole
         f = self.whole.func.id                                          # type: ignore[attr-defined]
         if f in ("any", "all"):
             return "bool"
         spelled = typed.get(id(self.arg)) if self.arg is not None else None
-        if spelled is None or "[" not in spelled or not spelled.endswith("]"):
+        item = _iterated(spelled)
+        if item is None:
             return None
-        # (the first argument: `Generator[int, None, None]` is spelled with its send and return types too)
-        item = rebinding._split_top_level(spelled[spelled.index("[") + 1:-1])[0].strip()
         if f == "sorted":
             return f"list[{item}]"
         if f == "sum":
@@ -279,7 +292,48 @@ class IfHoist:
         return item                                                     # min / max
 
 
-def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
+def _iterated(spelled: str | None) -> str | None:
+    """The type of an item of an iterable Pyrefly spells `spelled`."""
+    if spelled in ("str", "range"):
+        return "str" if spelled == "str" else "int"
+    if spelled is None or "[" not in spelled or not spelled.endswith("]"):
+        return None
+    base = spelled[:spelled.index("[")].rsplit(".", 1)[-1]
+    args = [a.strip() for a in rebinding._split_top_level(spelled[spelled.index("[") + 1:-1])]
+    if base in ("dict_items", "ItemsView") and len(args) == 2:
+        return f"tuple[{args[0]}, {args[1]}]"
+    if base == "dict_values" and len(args) == 2:
+        return args[1]
+    if base == "tuple":
+        return args[0] if len(args) == 2 and args[1] == "..." else None
+    # (the first argument: `Generator[int, None, None]` is spelled with its send and return types too)
+    return args[0]
+
+
+def typed_nodes(hoists: list[IfHoist]) -> list[ast.expr]:
+    """The nodes of the source whose types `hoist_types` reads."""
+    return [h.whole for h in hoists] + [e for h in hoists for e in (h.arg, h.key) if e is not None] \
+        + [h.whole.elt for h in hoists if isinstance(h.whole, ast.ListComp)] \
+        + [n for h in hoists for n, _ in h.loads.values()]
+
+
+def hoist_types(hoists: list[IfHoist], typed: dict[int, str], comp_types: dict[tuple[int, str], str]) -> None:
+    """The types of the hidden names bound before an `if` or a `for`, and of their variables, into `comp_types`."""
+    for h in hoists:
+        whole = h.whole_type(typed)
+        if whole is not None:
+            comp_types[(id(h.comp), "<whole>")] = whole
+        for v, (n, item) in h.loads.items():
+            got = _iterated(typed.get(id(n))) if item else typed.get(id(n))
+            if got is not None:
+                comp_types[(id(h.comp), v)] = got
+        if h.key is not None and (got := typed.get(id(h.key))) is not None:
+            # (a function or a lambda is spelled as a callable, `(s: str) -> int`)
+            if got.startswith("(") and "-> " in got:
+                comp_types[(id(h.comp), KEY)] = got.rsplit("-> ", 1)[-1]
+
+
+def hoist_inline(functions: list[tuple[str, ast.FunctionDef]], loops: bool = False) -> list[IfHoist]:
     """A comprehension or a reducer call (`_inline_candidate`) inside an expression of a simple statement (an
     expression statement, an assignment, an augmented assignment, a return), not its whole value: bound to a hidden
     name in a statement just before (`tp_hoisted`), which `sites` then finds as any comprehension bound to a name.
@@ -288,14 +342,19 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
     (an if-else branch, an and / or operand after the first).
 
     The test of an `if` (an `elif` too: the `if` in an `else` block) the same, the binding put just before the `if`
-    in its own block; those are returned (`IfHoist`), typed without a probe."""
+    in its own block; those are returned (`IfHoist`), typed without a probe.
+
+    With `loops` (the AOT mode, #695) the iterable of a `for` too, itself or the reducer calls in it
+    (`for k, v in sorted(d.items())`, `for i, x in enumerate(sorted(xs))`): CPython evaluates it once, before the
+    loop. A comprehension that is an operand of zip() / reversed() is left to loops.py."""
     ifs: list[IfHoist] = []
     for q, fn in functions:
         taken = _names(fn)
         k = 0
         for s in [s for s in _own_statements(fn) if isinstance(s, (ast.Expr, ast.Assign, ast.AugAssign, ast.Return,
-                                                                     ast.AnnAssign, ast.If))]:
-            value = s.test if isinstance(s, ast.If) else getattr(s, "value", None)
+                                                                     ast.AnnAssign, ast.If))
+                  or (loops and isinstance(s, ast.For))]:
+            value = s.test if isinstance(s, ast.If) else s.iter if isinstance(s, ast.For) else getattr(s, "value", None)
             if value is None:
                 continue
             for c in ast.walk(value):          # `sep.join(gen)`: the list the generator makes
@@ -307,7 +366,12 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
             found: list[ast.expr] = []
 
             def collect(e: ast.AST) -> None:
-                if e is not whole and _inline_candidate(e):
+                if isinstance(s, ast.For):
+                    if (e is value and isinstance(e, COMPS)) or _sorted_call(e) \
+                            or (_inline_candidate(e) and not isinstance(e, COMPS)):
+                        found.append(e)                                  # type: ignore[arg-type]
+                        return
+                elif e is not whole and _inline_candidate(e):
                     found.append(e)                                      # type: ignore[arg-type]
                     return
                 if isinstance(e, (ast.Lambda, ast.GeneratorExp, *COMPS)):
@@ -349,7 +413,7 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
                         break
                 bind = _located(ast.Assign(targets=[ast.Name(id=h, ctx=ast.Store())], value=c), s)
                 bind.tp_hoisted = True                                  # type: ignore[attr-defined]
-                if isinstance(s, ast.If):
+                if isinstance(s, (ast.If, ast.For)):
                     bind.tp_hoisted_if = True                           # type: ignore[attr-defined]
                     ifs.append(_if_hoist(bind, c, taken))                # type: ignore[arg-type]
                 pre.append(bind)                                        # type: ignore[arg-type]
@@ -367,6 +431,7 @@ def hoist_inline(functions: list[tuple[str, ast.FunctionDef]]) -> list[IfHoist]:
 def _if_hoist(bind: ast.Assign, c: ast.expr, taken: set[str]) -> IfHoist:
     """The typing record of a candidate bound before an `if`. A reducer of an iterable that is not a generator is the
     same call of `(v for v in it)` first, `v` typed as an item of `it`."""
+    key = _key_of(c) if isinstance(c, ast.Call) else None
     if isinstance(c, ast.Call) and not isinstance(c.args[0], (ast.GeneratorExp, *COMPS)):
         k = 0
         while f"item__f{k}" in taken:
@@ -380,7 +445,7 @@ def _if_hoist(bind: ast.Assign, c: ast.expr, taken: set[str]) -> IfHoist:
             if "lineno" in n._attributes and not hasattr(n, "lineno"):
                 ast.copy_location(n, it)
         c.args = [gen] + c.args[1:]
-        return IfHoist(bind, gen, c, {v: (it, True)}, it)
+        return IfHoist(bind, gen, c, {v: (it, True)}, it, key)
     comp = c.args[0] if isinstance(c, ast.Call) else c
     names = _variables(comp)                                            # type: ignore[arg-type]
     loads = sorted((n for n in ast.walk(comp) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
@@ -388,7 +453,7 @@ def _if_hoist(bind: ast.Assign, c: ast.expr, taken: set[str]) -> IfHoist:
     first: dict[str, tuple[ast.expr, bool]] = {}
     for n in loads:
         first.setdefault(n.id, (n, False))
-    return IfHoist(bind, comp, c, first, comp if isinstance(c, ast.Call) else None)
+    return IfHoist(bind, comp, c, first, comp if isinstance(c, ast.Call) else None, key)
 
 
 def _wrap_reducers(comp: ast.expr, taken: set[str]) -> None:
@@ -720,7 +785,8 @@ def rewrite(found: list[Site], functions: list[tuple[str, ast.FunctionDef]], kin
             if getattr(site.stmt, "tp_hoisted", False):
                 spelled = types.get((id(site.comp), "<whole>"))
                 if spelled is None:
-                    raise _Problem(site.stmt.lineno, f"`{ast.unparse(site.stmt.value)}`: its type is not known")  # type: ignore[attr-defined]
+                    raise _Problem(site.stmt.lineno, f"`{ast.unparse(site.stmt.value)}`: its type is not known here; "
+                                                            "bind it to a name first")  # type: ignore[attr-defined]
                 h = site.stmt.targets[0].id                                 # type: ignore[attr-defined]
                 out.kinds.setdefault(site.qname, {})[h] = [(site.stmt.lineno, spelled)]
             pre = _hoist_inners(site, by_function[site.qname], out, types, taken[site.qname], counter)
@@ -860,6 +926,8 @@ def _rewrite_site(site: Site, fn: ast.FunctionDef, kinds: dict[str, list[tuple[i
             raise _Problem(n.lineno, f"`{ast.unparse(n)}` inside the comprehension `{ast.unparse(comp)}`: a "
                                      "comprehension holds no comprehension, generator or lambda in an AOT program yet")
     call = site.call
+    if _AOT and call is not None:
+        _tuple_key(site, call, fn, kinds, types)
     key = _key_of(call)
     key_type = ""
     if key is not None:
@@ -1094,6 +1162,49 @@ def _zero_tuple(spelled: str) -> ast.expr | None:
     if not elts or not all(isinstance(e, ast.Name) and e.id in _ZERO for e in elts):
         return None
     return ast.Tuple(elts=[ast.Constant(_ZERO[e.id]) for e in elts], ctx=ast.Load())    # type: ignore[union-attr]
+
+
+def _is_dict_name(e: ast.expr, fn: ast.FunctionDef, kinds: dict[str, list[tuple[int, str]]]) -> bool:
+    """`e` is a local or a parameter every binding of which is a dict (by its annotations and by Pyrefly)."""
+    if not isinstance(e, ast.Name):
+        return False
+    a = fn.args
+    spelled = [k for _, k in kinds.get(e.id, [])]
+    spelled += [ast.unparse(p.annotation) for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)
+                if p.arg == e.id and p.annotation is not None]
+    spelled += [ast.unparse(s.annotation) for s in _own_statements(fn)
+                if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == e.id]
+    return bool(spelled) and all(k.startswith("dict[") for k in spelled)
+
+
+def _tuple_key(site: Site, call: ast.Call, fn: ast.FunctionDef, kinds: dict[str, list[tuple[int, str]]],
+               types: dict[tuple[int, str], str]) -> None:
+    """#695: `sorted(it)` of tuples without a key is the same sort with a key, which this gives `call`: the tuple's
+    elements (int, str and bool: `_key_type` refuses the others), or of the items() of a dict the dict's key alone,
+    since no two items have equal keys, so CPython's tuple comparison never reaches the values."""
+    elt = getattr(site.comp, "elt", None)
+    if not (_sorted_call(call) and _key_of(call) is None and isinstance(elt, ast.Name)):
+        return
+    spelled = types.get((id(site.comp), elt.id)) or ""
+    if not (spelled.startswith("tuple[") and spelled.endswith("]")):
+        return
+    items = [e.strip() for e in rebinding._split_top_level(spelled[6:-1])]
+    if not items or "..." in items:
+        return
+    at = lambda i: ast.Subscript(value=ast.Name(id="kv", ctx=ast.Load()), slice=ast.Constant(i), ctx=ast.Load())  # noqa: E731
+    it = site.comp.generators[0].iter
+    if len(site.comp.generators) == 1 and isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) \
+            and it.func.attr == "items" and not it.args and not it.keywords \
+            and items[0] in ("int", "str", "bool") and _is_dict_name(it.func.value, fn, kinds):
+        body: ast.expr = at(0)
+        types[(id(site.comp), KEY)] = items[0]
+    else:
+        body = ast.Tuple(elts=[at(i) for i in range(len(items))], ctx=ast.Load())
+        types[(id(site.comp), KEY)] = spelled
+    key = ast.Lambda(args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="kv")], kwonlyargs=[], kw_defaults=[],
+                                        defaults=[]), body=body)
+    call.keywords = [*call.keywords, ast.keyword(arg="key", value=ast.fix_missing_locations(_located(key, site.stmt)))]
+    call.tp_tuple_key = True                                                # type: ignore[attr-defined]
 
 
 def _key_type(spelled: str | None, call: ast.Call, line: int) -> str:
@@ -1341,6 +1452,12 @@ def _reduce(site: Site, call: ast.Call, annotation: ast.expr, acc: str,
         for cond in reversed(ifs):
             body = [ast.If(test=cond, body=body, orelse=[])]
         body = [ast.For(target=target, iter=it, body=body, orelse=[])]
+    if name == "sorted" and len(clauses) == 1 and not clauses[0][2] and isinstance(item, ast.Name) \
+            and isinstance(clauses[0][0], ast.Name) and item.id == clauses[0][0].id \
+            and (key is None or getattr(call, "tp_tuple_key", False)):
+        # (#695: the list of the items themselves, sorted by all of each: of a set, whose items all differ, the
+        # result does not depend on the order the loop visits them in)
+        body[0].tp_sorted_after = True                                      # type: ignore[attr-defined]
     if isinstance(s, ast.Return):
         final: ast.stmt = ast.Return(value=load(acc))
     elif isinstance(s, ast.AnnAssign):

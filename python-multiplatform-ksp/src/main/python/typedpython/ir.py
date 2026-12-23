@@ -1701,13 +1701,16 @@ class ForDict(Stmt):
     CPython's `next`: RuntimeError("dictionary changed size during iteration") when the length differs from the one
     at the start, "dictionary keys changed during iteration" when more entries come than it held. `kinds` are the
     dict's; the variables are locals of the key type and of the value type. (A dict of int never holds a bool key:
-    the front end refuses a bool key where one could be inserted, so the loop yields ints.)"""
+    the front end refuses a bool key where one could be inserted, so the loop yields ints.)
+    A set is iterated only when `sorted_after`: the loop that builds the list of `sorted(s)`, whose body only appends
+    the item to a list sorted after the loop, so the order of the set's table is not seen (#695)."""
 
     kinds: DictKinds
     value: Expr
     key_var: "str | tuple[str, ...] | None"     # (a tuple of names: a tuple key, one name per element)
     value_var: str | None
     body: tuple[Stmt, ...]
+    sorted_after: bool = False
 
 
 @dataclass(frozen=True)

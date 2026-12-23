@@ -2797,7 +2797,14 @@ class _Checker:
         """`for k in d` / `for v in d.values()` / `for k, v in d.items()`: as ForStr, the variables declared locals of
         the dict's key and value types; zero iterations leave them as they were."""
         value, kinds = self.dict_operand(s.value, state, "the iterable of ForDict")
-        self.no_set(kinds, "ForDict (a loop in the order of the set's table)")
+        if s.sorted_after:
+            # (#695: `sorted(s)`: the loop may do nothing but append what it binds, so only the list sees the order)
+            own = {v for v, _ in ir.dict_bound(s)}
+            if not s.body or not all(type(x) is ListAppend and type(x.value) is Local and x.value.name in own
+                                     for x in s.body):
+                self.error(STRUCTURE, "ForDict in a set's order does more than append its item to a list")
+        else:
+            self.no_set(kinds, "ForDict (a loop in the order of the set's table)")
         if not self.good_kinds(s.kinds):
             self.error(TYPE, f"ForDict has no valid key and value types ({s.kinds!r})")
             kinds = None
