@@ -6409,11 +6409,12 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
 
     def bare(i: int) -> str:
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else n
+        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else link.shown(n, qualified=False)
 
     def qual(i: int) -> str:                       # (tier T1d: `queue.Empty` is `_queue.Empty`, the others `queue.X`)
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else q + n
+        original = link.shown(n)                   # (#699: a class of an imported module, already `module.Class`)
+        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else original if original != n else q + n
     return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{bare(i)}"' for i in ids),
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 

@@ -5,7 +5,7 @@ approved by the leader 2026-12-23, not owner-confirmed).
 compiles as it compiles any program of one module. A module that imports no sibling is not touched (None).
 
 * The modules come in the order CPython finishes running their bodies: depth first, at the first import, each once, the
-  entry last. A body only binds functions and constants (`program.analyze` refuses anything else), so nothing else of
+  entry last. A body only binds functions, classes and constants (`program.analyze` refuses anything else), so nothing else of
   the order can be seen.
 * Every top-level name of a module other than the entry gets a private spelling, `tpm<length>_<module>_<name>`, and
   every use of it (`m.f`, or a name bound by `from m import f as g`) becomes that spelling, on the text, in place: a
@@ -16,8 +16,7 @@ compiles as it compiles any program of one module. A module that imports no sibl
 * `__name__` in an imported module is that module's name. Its `if __name__ == "__main__":` block is not run by an
   import, and is dropped.
 
-Refused, each with its reason: an import cycle (direct or not, or through the entry), a class in an imported module
-(step 2 of #699), assigning to another module's name, a module used as a value, `import *`, a relative import, a package,
+Refused, each with its reason: an import cycle (direct or not, or through the entry), assigning to another module's name, a module used as a value, `import *`, a relative import, a package,
 an import of a name the module does not have, a use at module level before the import that binds it.
 """
 from __future__ import annotations
@@ -222,9 +221,6 @@ class _Linker:
                                                  and isinstance(s.value.value, str)):
                     m.blank.append(s)
                     continue
-                if isinstance(s, ast.ClassDef):
-                    raise _Refused(m, s.lineno, "aot/import", s.name, f"the class `{s.name}` is in an imported module: a "
-                                   "program of several modules takes functions and constants from them, not classes yet")
             if isinstance(s, ast.Import):
                 self.collect_import(m, s)
             elif isinstance(s, ast.ImportFrom):
@@ -272,7 +268,7 @@ class _Linker:
                                "written: import them by name")
             what = source.table.get(a.name)
             if what is None or what[0] == "kept":
-                raise _Refused(m, s.lineno, "aot/import", a.name, f"`{s.module}` defines no function or constant "
+                raise _Refused(m, s.lineno, "aot/import", a.name, f"`{s.module}` defines no function, class or constant "
                                f"`{a.name}`")
             self.bind(m, a.asname or a.name, what, s.lineno)
         m.blank.append(s)
@@ -336,6 +332,8 @@ class _Linker:
             go([*node.args.defaults, *node.args.kw_defaults])
             go([node.body], [*[s for s in scopes if not isinstance(s, _ClassScope)], _bound(node)], None)
         elif isinstance(node, ast.ClassDef):
+            if not scopes and not m.entry and node.name in m.table:
+                self.rename_def(m, node)
             go([*node.decorator_list, *node.bases, *[k.value for k in node.keywords]])
             go(node.body, [*scopes, _ClassScope(_bound(node))])
         elif isinstance(node, _COMPREHENSIONS):
@@ -410,7 +408,7 @@ class _Linker:
             return
         found = self.modules[what].table.get(node.attr)
         if found is None or found[0] == "kept":
-            raise _Refused(m, node.lineno, "aot/import", spelled, f"`{what}` defines no function or constant `{node.attr}`")
+            raise _Refused(m, node.lineno, "aot/import", spelled, f"`{what}` defines no function, class or constant `{node.attr}`")
         if found[0] == "module":
             raise _Refused(m, node.lineno, "aot/import", spelled, f"the module `{found[1]}` is used as a value: a program "
                            f"reads its names (`{spelled}.name`)")
@@ -428,15 +426,25 @@ class _Linker:
     def annotation(self, m: _Module, node: ast.expr, scopes: list[set[str]], now: int | None) -> None:
         for n in ast.walk(node):
             if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                try:
-                    names = {x.id for x in ast.walk(ast.parse(n.value, mode="eval")) if isinstance(x, ast.Name)}
-                except SyntaxError:
-                    names = set()
-                for x in sorted(names):
-                    if (what := m.table.get(x)) is not None and what != ("own", x) and what[0] != "kept":
-                        raise _Refused(m, n.lineno, "aot/import", x, f"the annotation {n.value!r} is a string that names "
-                                       f"`{x}` of an imported module: write it without quotes")
+                self.quoted(m, n, scopes)
         self.visit(m, node, scopes, now)
+
+    def quoted(self, m: _Module, node: ast.Constant, scopes: list[set[str]]) -> None:
+        """An annotation written as a string (`"Node | None"`): the names in it are edited as if it had no quotes."""
+        try:
+            inside = ast.parse(node.value, mode="eval")
+        except SyntaxError:
+            return                                  # (not a type: the passes after this one say so)
+        text = _lines(m.source)[node.lineno - 1].encode()[node.col_offset:node.end_col_offset]
+        plain = node.lineno == node.end_lineno and len(text) == len(node.value.encode()) + 2 \
+            and text[1:-1] == node.value.encode()
+        before = len(m.edits)
+        self.visit(m, inside.body, scopes, None)    # (never evaluated: no name has to be bound yet)
+        made, m.edits[before:] = m.edits[before:], []
+        if made and not plain:
+            raise _Refused(m, node.lineno, "aot/import", node.value, f"the annotation {node.value!r} names something of a "
+                           "module and is not a plain string on one line: write it without quotes")
+        m.edits += [(node.lineno, node.col_offset + 1 + a, node.col_offset + 1 + b, new) for _, a, b, new in made]
 
     # -- the text
 
@@ -446,13 +454,13 @@ class _Linker:
                            "lines: put it on one")
         m.edits.append((node.lineno, node.col_offset, node.end_col_offset or 0, text))
 
-    def rename_def(self, m: _Module, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    def rename_def(self, m: _Module, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         line = _lines(m.source)[node.lineno - 1].encode()
-        found = re.compile(rb"(?:async\s+)?def\s+").match(line, node.col_offset)
+        found = re.compile(rb"(?:(?:async\s+)?def|class)\s+").match(line, node.col_offset)
         name = node.name.encode()
         if found is None or line[found.end():found.end() + len(name)] != name:
             raise _Refused(m, node.lineno, "aot/import", node.name, f"the header of `{node.name}` is written over several "
-                           "lines before its name: put `def` and the name on one")
+                           "lines before its name: put the keyword and the name on one")
         m.edits.append((node.lineno, found.end(), found.end() + len(name), m.table[node.name][1]))
 
     def debug_text(self, m: _Module, node: ast.JoinedStr, edits: list[tuple[int, int, int, str]]) -> None:

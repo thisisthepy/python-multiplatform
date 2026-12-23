@@ -1,6 +1,7 @@
-"""#699 (part of #443): AOT programs of several modules (typedpython/aot/link.py), step 1: functions and constants."""
+"""#699 (part of #443): AOT programs of several modules (typedpython/aot/link.py), functions, constants and classes."""
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -100,7 +101,7 @@ THREADS = {"jobs": '''def work(n: int) -> None:
 
 
 def test_the_name_of_a_thread_shows_the_function_as_it_is_written(tmp_path: Path):
-    """The list of test_aot_shown_names.py, item 3 (its items 1 and 2 are classes: step 2)."""
+    """The list of test_aot_shown_names.py, item 3 (1 and 2: the next test)."""
     _need_cc()
     entry = _files(tmp_path, {**THREADS, "prog": "import threading\n\nimport jobs\n\n\ndef main() -> None:\n"
                               "    t = threading.Thread(target=jobs.work, args=(1,))\n    t.start()\n    t.join()\n" + MAIN})
@@ -108,6 +109,128 @@ def test_the_name_of_a_thread_shows_the_function_as_it_is_written(tmp_path: Path
     line = "Exception in thread Thread-1 (work):"
     assert line in subprocess.run([sys.executable, str(entry)], capture_output=True, text=True).stderr.splitlines()
     assert line in subprocess.run([str(exe)], capture_output=True, text=True, env=_env()).stderr.splitlines()
+
+
+CLASSES = {
+    "tree": '''class Node:
+    value: int
+    left: "Node | None"
+    right: 'Node | None'
+
+    def __init__(self, value: int, left: "Node | None" = None, right: "Node | None" = None) -> None:
+        self.value = value
+        self.left = left
+        self.right = right
+
+    def total(self) -> int:
+        n = self.value
+        a = self.left
+        if a is not None:
+            n += a.total()
+        b = self.right
+        if b is not None:
+            n += b.total()
+        return n
+
+
+class C:
+    __secret: int
+    Node: int                       # a field with the name of a class
+
+    def __init__(self, n: int) -> None:
+        self.__secret = n
+        self.Node = n + 1
+
+    def get(self) -> int:
+        return self.__secret
+
+
+def build(n: int) -> Node:
+    if n == 0:
+        return Node(0)
+    return Node(n, build(n - 1))
+''',
+    "errors": '''class AppError(Exception):
+    pass
+
+
+class NotFound(AppError):
+    def __init__(self, key: str) -> None:
+        super().__init__("no " + key)
+        self.key = key
+
+
+class Guard:
+    n: int
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def __enter__(self) -> "Guard":
+        return self
+
+    def __exit__(self, t: type[BaseException] | None, v: BaseException | None, tb: object) -> None:
+        if t is not None:
+            print(t.__name__, t.__qualname__)
+
+
+def find(key: str) -> int:
+    if key == "x":
+        raise NotFound(key)
+    return len(key)
+''',
+}
+CLASS_ENTRY = '''import sys
+
+import errors
+import tree
+from errors import NotFound as Missing
+from tree import Node
+
+
+class C:                            # the same name as in `tree`
+    x: int
+
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+
+def depth(n: Node | None) -> int:
+    return 0 if n is None else 1 + depth(n.left)
+
+
+def main() -> None:
+    t: tree.Node = tree.build(4)
+    print(t.total(), depth(t), tree.C(5).get(), tree.C(5).Node, C(7).x)
+    nodes: list[tree.Node] = [Node(1), tree.Node(2)]
+    for n in nodes:
+        print(n.value)
+    try:
+        with errors.Guard():
+            errors.find("x")
+    except errors.AppError as e:
+        print(repr(e), type(e).__name__, str(e), isinstance(e, Missing))
+    try:
+        raise Missing("y")
+    except (errors.NotFound, ValueError) as e:
+        print(type(e).__name__, e)
+    if len(sys.argv) > 1:
+        errors.find(sys.argv[1])
+'''
+
+
+def test_classes_of_imported_modules(tmp_path: Path):
+    """The names test_aot_shown_names.py lists, of classes of an imported module. With an argument the program ends on an
+    uncaught exception: `_compare` compares its last line, `errors.NotFound: no x`."""
+    _files(tmp_path, CLASSES)
+    _compare(tmp_path, CLASS_ENTRY + MAIN, [[], ["x"], ["abc"]])
+
+
+def test_no_private_spelling_is_in_a_string_of_the_generated_c(tmp_path: Path):
+    for files, entry in ((CLASSES, CLASS_ENTRY), (PROGRAM, ENTRY)):
+        c = aot.generate(_files(tmp_path, {**files, "prog": entry + MAIN}))
+        assert "tpm" in c
+        assert not re.findall(r'"[^"\\n]*tpm\\d+_[^"\\n]*"', c)
 
 
 def _refused(tmp_path: Path, files: dict[str, str]) -> list[str]:
@@ -131,9 +254,9 @@ USE = "\n\ndef main() -> None:\n    print({})\n" + MAIN
     # what a module may not do to another, or with one
     ({"prog": "import a\n\n\ndef main() -> None:\n    a.K = 2\n" + MAIN, "a": "K = 1\n"}, "prog.py:5", "does not assign"),
     ({"prog": "import a" + USE.format("a"), "a": "K = 1\n"}, "prog.py:4", "used as a value"),
-    ({"prog": "import a" + USE.format("a.L"), "a": "K = 1\n"}, "prog.py:4", "no function or constant `L`"),
-    ({"prog": "from a import L" + USE.format("L"), "a": "K = 1\n"}, "prog.py:1", "no function or constant `L`"),
-    ({"prog": "import a" + USE.format("a.math.pi"), "a": "import math\n"}, "prog.py:4", "no function or constant `math`"),
+    ({"prog": "import a" + USE.format("a.L"), "a": "K = 1\n"}, "prog.py:4", "no function, class or constant `L`"),
+    ({"prog": "from a import L" + USE.format("L"), "a": "K = 1\n"}, "prog.py:1", "no function, class or constant `L`"),
+    ({"prog": "import a" + USE.format("a.math.pi"), "a": "import math\n"}, "prog.py:4", "no function, class or constant `math`"),
     # import forms
     ({"prog": "from a import *" + USE.format("K"), "a": "K = 1\n"}, "prog.py:1", "import *"),
     ({"prog": "import a\nfrom . import b" + USE.format("a.K"), "a": "K = 1\n"}, "prog.py:2", "relative import"),
@@ -146,9 +269,12 @@ USE = "\n\ndef main() -> None:\n    print({})\n" + MAIN
     ({"prog": "import a" + USE.format("math.pi"), "a": "import math\n\nK = 1\n"}, "prog.py:4", "`math` is not defined"),
     ({"prog": "from a import K\n\nK = 2" + USE.format("K"), "a": "K = 1\n"}, "prog.py:3", "bound twice"),
     ({"prog": "X = a.K\nimport a" + USE.format("X"), "a": "K = 1\n"}, "prog.py:1", "before line 2 binds it"),
+    ({"prog": "import a" + USE.format("a.f(None)"), "a": 'class N:\n    v: int\n\n    def __init__(self) -> None:\n'
+      '        self.v = 1\n\n\ndef f(n: """N | None""") -> int:\n    return 1\n'}, "a.py:8", "write it without quotes"),
+    ({"prog": "import a" + USE.format("a.C(1)"), "a": "class C:\n    x: int\n\n    def __init__(self, x: int) -> None:\n"
+      "        self.x = x\n"}, "prog.py:4", "print takes"),
     # names that are shown
     ({"prog": "import a" + USE.format("f'{a.K=}'"), "a": "K = 1\n"}, "prog.py:4", "prints the text"),
-    ({"prog": "import a" + USE.format("a.K"), "a": "K = 1\n\n\nclass C:\n    pass\n"}, "a.py:4", "the class `C`"),
     ({"prog": "import a" + USE.format("a.K"), "a": "K = 1\ntpm1_a_K = 2\n"}, "a.py:2", "reserved"),
     # a diagnostic of the later passes: the file, the line and the names of the user
     ({"prog": "import a" + USE.format("a.f(1)"), "a": "\n\ndef f(n: int) -> int:\n    x = g(n)\n    return x\n\n\n"

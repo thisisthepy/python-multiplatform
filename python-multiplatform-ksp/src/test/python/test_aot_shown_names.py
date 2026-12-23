@@ -3,7 +3,8 @@ constants. The source link (typedpython/aot/link.py) gives the names of an impor
 these must show the original: this list, and what it prints for a program of one module, is fixed here first.
 
 Shown at run time:
-  1. `repr(e)` and `type(e).__name__` of a program's exception class: the bare name
+  1. `repr(e)` and `type(e).__name__` of a program's exception class, and `t.__name__` / `t.__qualname__` of the class
+     `__exit__` is given: the bare name
   2. the last line of an uncaught exception: the qualified name (`module.Class`, bare in the entry module)
   3. "Exception in thread Thread-1 (target):" of an unnamed thread: the name of the function
   4. `f"{NAME=}"`: the text of the expression
@@ -25,10 +26,29 @@ class MyErr(Exception):
     pass
 
 
+class W:
+    n: int
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def __enter__(self) -> "W":
+        return self
+
+    def __exit__(self, t: type[BaseException] | None, v: BaseException | None, tb: object) -> None:
+        if t is not None:
+            print(t.__name__, t.__qualname__)
+
+
 LIMIT = 3
 
 
 def main() -> None:
+    try:
+        with W():
+            raise MyErr("in")
+    except MyErr as e:
+        print(repr(e))
     try:
         raise MyErr("x")
     except MyErr as e:
