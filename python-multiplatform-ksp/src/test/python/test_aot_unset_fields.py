@@ -56,7 +56,9 @@ def test_a_field_that_may_be_unassigned_is_refused(tmp_path: Path, body: str, li
 def test_a_field_assigned_only_after_construction_is_refused(tmp_path: Path):
     """CPython runs this one; the rule asks `__init__` for every field, since a read cannot be checked at no cost."""
     source = HEAD + "        self.x = n\n\n\ndef main() -> None:\n    c = C(1)\n    c.s = 'late'\n    print(c.x, c.s)\n" + MAIN
-    assert [f[:2] for f in _found(tmp_path, source)] == [(5, "C.s")]
+    found = _found(tmp_path, source)
+    assert [f[:2] for f in found] == [(5, "C.s")]
+    assert "Fix: assign it on every path of `__init__`" in found[0][2] and "`self.s = ...`" in found[0][2]
 
 
 def test_an_inherited_field_of_an_exception_class_is_a_field_of_the_subclass(tmp_path: Path):

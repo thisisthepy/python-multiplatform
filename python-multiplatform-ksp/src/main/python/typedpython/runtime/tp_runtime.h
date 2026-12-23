@@ -998,8 +998,24 @@ static inline double tp__vector_norm(Py_ssize_t n, double *vec, double max, int 
 
 /* round(x, n) of a float, n an int constant from 0 to 30: CPython's own float.__round__ (the correctly
  * rounded decimal), on an exact float it made itself, so no user code runs. */
+/* round(x, n). The result is the double nearest to k / 10**n, where k is x * 10**n rounded, a tie to even, on the exact value
+ * of x (float.__round__ goes through the decimal text). The native way answers when it is certain of k: 0 <= n <= 22, so
+ * 10**n is a double exactly; |k| < 2**52, so k is one too and one correctly rounded division gives that nearest double; and
+ * the product is further from a tie than its own rounding error (half an ulp, at most |y| * 2**-53). Else CPython's own. */
 static inline int tp_math__tp_round_n(double x, double n, double *out)
 {
+    static const double tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+                                  1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (n >= 0 && n <= 22) {
+        const double ten = tens[(int)n], y = x * ten;
+        if (fabs(y) < 4503599627370496.0) {             /* 2**52 (false for a nan) */
+            const double k = rint(y);
+            if (0.5 - fabs(y - k) > fabs(y) * 0x1p-52) {
+                *out = k == 0 ? copysign(0.0, x) : k / ten;
+                return 0;
+            }
+        }
+    }
     PyObject *f = PyFloat_FromDouble(x), *d = NULL, *r = NULL;
     if (f != NULL) d = PyLong_FromLong((long)n);
     if (d != NULL) r = PyObject_CallMethod(f, "__round__", "O", d);

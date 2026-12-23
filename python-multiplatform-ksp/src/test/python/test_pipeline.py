@@ -1,5 +1,6 @@
 """End to end: source -> frontend -> verify -> cgen -> cbuild -> import (SPEC N-8, #41)."""
 import dataclasses
+import math
 import importlib.util
 import os
 import subprocess
@@ -69,7 +70,7 @@ def fclamp(x: float, lo: float, hi: float) -> float:
 def test_two_argument_min_and_max_compile(write, tmp_path):
     """#661: the first argument, replaced only by a strictly smaller (larger) second, as CPython's min_max."""
     path = write("mm.py", MIN_MAX)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"clamp", "fclamp"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -145,7 +146,7 @@ def swapped(x: float, y: float) -> float:
 def test_a_name_tuple_is_bound_from_a_display_values_first(write, tmp_path):
     """`a, b = b, a + b`: every value first, then the names, as CPython runs it (#655)."""
     path = write("swap.py", SWAP)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"fib", "swapped"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -316,7 +317,7 @@ def pairs_sum(n: int) -> list[int]:
 def test_list_comprehensions_build_real_lists(write, tmp_path):
     """#667: a comprehension's list is a list object, appended to by PyList_Append; each call makes a new one."""
     path = write("lc.py", LIST_COMPS)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"squares", "evens", "scaled", "pairs_sum"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -781,7 +782,7 @@ def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, 
     (`safe_div(1, 0)` does not divide), a deopt inside a branch (`3 * n + 1` past i64) redoes the call;
     branches of two types stay interpreted with a reason."""
     path = write("ifexp.py", IFEXP)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     assert {"sign", "safe_div", "collatz", "fclip", "both"} <= names, result.skipped
     assert "mixed" not in names and "both are ints, both floats or both bools" in result.skipped["mixed"]
@@ -952,7 +953,7 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
     interpreted, its object result cannot be returned as an int). (The gate types `a ** b` of
     two names as Any, so the tests bind it to an annotated name.)"""
     path = write("powabs.py", POW_ABS)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     assert {"power_sum", "ipow", "inv", "fpow", "hypot_abs"} <= names, result.skipped
     compiled = pipeline.load(result)
@@ -1040,7 +1041,7 @@ def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_p
     type or a replaced `len` is answered by the interpreter."""
     import builtins
     path = write("strq.py", STR_QUERY)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     asked = ("str_len", "word_len", "is_note", "any_start", "mean_word", "twice")
     assert set(asked) <= names, result.skipped
@@ -1172,7 +1173,7 @@ def put_floats(out: list[object], a: float, b: float, n: int) -> None:
 def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
     """#688: a function with effects calls a function whose redo may give another type as an object."""
     path = write("redotype.py", REDO_TYPE)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     by_name = {f.name: f for f in result.module.functions}
     assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
     redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
@@ -1293,7 +1294,7 @@ def test_the_words_of_a_str_parameter_loop_natively(write, tmp_path, monkeypatch
     keeps the object path."""
     import builtins
     path = write("words.py", STR_SPLIT)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     pure = {f.name for f in result.module.functions if f.pure}
     native = ("word_count", "total", "longest", "pairs", "the_list", "big")
     assert set(native) <= pure, (pure, result.skipped)
@@ -1385,7 +1386,7 @@ def append_power(out: list[object], a: int, b: int) -> None:
 def test_a_returned_power_passes_the_gate_and_follows_cpython(write, tmp_path):
     """#681: `return a ** b` of the declared numeric type compiles; a result of another type is CPython's own."""
     path = write("powret.py", POWER_RETURN)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     assert {"power", "two_to", "fpower", "root", "next_power"} <= names, result.skipped
     compiled = pipeline.load(result)
@@ -1419,3 +1420,30 @@ def test_a_returned_power_passes_the_gate_and_follows_cpython(write, tmp_path):
 def test_any_other_return_of_a_power_is_still_refused(write, signature, body):
     path = write("powbad.py", f"\n\n@compiled\ndef f({signature}:\n    {body}\n")
     assert any("any" in d.rule for d in gate.check([path], "compiled"))
+
+
+def test_round_to_n_digits_is_cpythons_at_ties_and_extremes(write, tmp_path):
+    """#707: round(x, n) is computed in C when it is certain of the digits; next to a tie, past 2**52 and for a nan CPython's
+    own function answers. Every result must be the same double, the sign of zero included."""
+    import random
+    import struct
+    digits = (0, 1, 2, 3, 6, 11, 17, 22, 23)
+    path = write("rounds.py", "\n\n".join(
+        f"@compiled\ndef r{n}(x: float) -> float:\n    return round(x, {n})\n" for n in digits))
+    m = pipeline.load(pipeline.compile_module(path, tmp_path / "out", cost_rule=False))
+    rnd = random.Random(707)
+    xs = [0.0, -0.0, -0.3, 0.5, 1.5, 2.5, 2.675, 0.1 + 0.2, 1e308, -1e308, 5e-324, 2.0**52, 2.0**53 + 2, float("nan"),
+          float("inf"), float("-inf")]
+    for _ in range(4000):
+        tie = (rnd.randint(-10**6, 10**6) + 0.5) / 10 ** rnd.randint(0, 8)
+        xs += [tie, math.nextafter(tie, 9e9), math.nextafter(tie, -9e9), rnd.uniform(-1e3, 1e3),
+               struct.unpack("d", rnd.randbytes(8))[0]]
+
+    def bits(f, *a):
+        try:
+            return struct.pack("d", f(*a))
+        except (OverflowError, ValueError) as error:
+            return repr(error)
+    for n in digits:
+        f = getattr(m, f"r{n}")
+        assert [x for x in xs if bits(f, x) != bits(round, x, n)] == []

@@ -580,6 +580,21 @@ def _broke_flags(node: object, last: bool = False) -> tuple[set[str], set[str]]:
     return every, loose
 
 
+_resized: tuple[tuple, tuple[frozenset, frozenset]] = ((), (frozenset(), frozenset()))
+
+
+def _resized_list_types(signatures) -> tuple[frozenset, frozenset]:
+    """What the functions shrink and what they grow. The answer is one for the module, and the proof of each function in
+    every pass asks for it, so the last one is kept: for the same Function objects (held here, so an id is not reused)."""
+    global _resized
+    functions = tuple(signatures.values())
+    known, answer = _resized
+    if len(known) != len(functions) or any(a is not b for a, b in zip(known, functions)):
+        answer = _shrinking_list_types(functions), _shrinking_list_types(functions, ir.LIST_GROW_NODES)
+        _resized = functions, answer
+    return answer
+
+
 def _meet(a: _State, b: _State) -> _State:
     if a is None:
         return b
@@ -639,8 +654,7 @@ class _Checker:
         self.sigs = signatures
         # AOT mode, tier S2a: the list types some function of the program can shrink (pop, clear, remove), through
         # any alias; no length fact about a list of such a type outlives the statement that read it
-        self.shrinking = _shrinking_list_types(signatures.values()) if aot else frozenset()
-        self.growing = _shrinking_list_types(signatures.values(), ir.LIST_GROW_NODES) if aot else frozenset()
+        self.shrinking, self.growing = _resized_list_types(signatures) if aot else (frozenset(), frozenset())
         self.classes = classes or {}
         self.facts: dict[str, str] = {}      # local -> class it is proved exactly (see docstring)
         self.optional: dict[str, str] = {}   # optional-class parameter -> class
