@@ -74,43 +74,38 @@ class PyType private constructor(pointer: NativePointer): PyObject(pointer, fals
             }
         }
 
+        /**
+         * `PyType_Check(pointer)`: the type of a type (its metaclass) is `type` or a subclass of it, such as
+         * `EnumType` or `ABCMeta`. This asks `PyType_IsSubtype` of the real type and not `isinstance`, which an
+         * object can answer for itself through `__class__`: a wrong yes would hand a non-type to `PyType_*`.
+         */
         private fun isTypeObject(pointer: NativePointer): Boolean {
-            // A "type" in the CPython sense is an object whose own type ("meta-type")
-            // is `type` (or, in principle, a metaclass derived from it -- but the
-            // FFI surface here has no PyType_Check/PyType_IsSubtype-friendly handle
-            // on the builtin `type` object itself to test against, so this checks
-            // the meta-type's __name__ instead of `pointer`'s own __name__, which
-            // is the bug this fixes: reading `pointer.__name__` rejects every
-            // legitimate type, since e.g. `int.__name__` is "int", never "type").
-            val metaTypePointer: NativePointer = python.multiplatform.ffi.Python3.withPython { PyObject_Type(pointer) } ?: run {
-                // PyObject_Type basically never fails (every live object has a
-                // type), but if it somehow did, it would leave the error
-                // indicator set; this reports "not a type" rather than
-                // propagating, so the indicator must be cleared here too --
-                // otherwise it would silently poison whatever Python call runs
-                // next (see the *OrNull helpers on PyObject for the same class
-                // of bug).
-                python.multiplatform.ffi.Python3.withPython { PyErr_Clear() }
-                return false
-            }
-            // Both new references below are released in a finally, so a throw out of the decode
-            // (or out of withPython, after finalisation) cannot strand either of them.
+            val metaType = typeOf(pointer) ?: return false
             try {
-                val metaTypeNamePointer: NativePointer? =
-                    python.multiplatform.ffi.Python3.withPython { PyObject_GetAttrString(metaTypePointer, "__name__") }
-                if (metaTypeNamePointer == null) {
-                    python.multiplatform.ffi.Python3.withPython { PyErr_Clear() }
-                    return false
-                }
-                val metaTypeName: String? = try {
-                    python.multiplatform.ffi.Python3.withPython { PyUnicode_AsUTF8(metaTypeNamePointer) }
+                // `type` itself is the one object that is its own type, and every chain of types ends there.
+                var root = typeOf(metaType) ?: return false
+                try {
+                    while (true) {
+                        val next = typeOf(root) ?: return false
+                        val previous = root
+                        root = next
+                        releaseUnownedReference(previous)
+                        if (next == previous) break
+                    }
+                    return python.multiplatform.ffi.Python3.withPython { PyType_IsSubtype(metaType, root) } != 0
                 } finally {
-                    python.multiplatform.ffi.Python3.withPython { python.native.ffi.Py_DecRef(metaTypeNamePointer) }
+                    releaseUnownedReference(root)
                 }
-                return metaTypeName == "type"
             } finally {
-                python.multiplatform.ffi.Python3.withPython { python.native.ffi.Py_DecRef(metaTypePointer) }
+                releaseUnownedReference(metaType)
             }
+        }
+
+        /** `type(obj)`, a new reference. Null (it basically never fails) leaves no error behind for the next call. */
+        private fun typeOf(obj: NativePointer): NativePointer? {
+            val type = python.multiplatform.ffi.Python3.withPython { PyObject_Type(obj) }
+            if (type == null) python.multiplatform.ffi.Python3.withPython { PyErr_Clear() }
+            return type
         }
     }
 
