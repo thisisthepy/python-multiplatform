@@ -29,6 +29,7 @@ CASES: list[tuple[str, str, list[tuple]]] = [
     ("add8(x: float, y: float) -> float", "return x + y * y - x * y + x * x - y * 2.0 + x", [(1.5, 1.01)]),
     ("int1(x: int, y: int) -> int", "return x * y", [(1000, 7)]),
     ("int6(x: int, y: int) -> int", "return x + y - x * 2 + y * 3 - x", [(1000, 7)]),
+    ("lcg(s: int) -> int", "return (s * 48271) % 2147483647", [(5,), (1500000000,)]),
     ("is_none(x: object) -> bool", "return x is None", [(3,)]),
     ("branch(x: int) -> int", "if x < 0:\n        return -1\n    return 1", [(5,)]),
     ("label(n: int) -> str", 'return f"{n}:"', [(5,)]),

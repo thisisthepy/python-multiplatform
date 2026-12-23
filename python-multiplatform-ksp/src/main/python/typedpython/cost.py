@@ -38,6 +38,7 @@ INTERNAL = ("called from Python it runs interpreted, where so few operations are
 
 BOUNDARY = -26              # ns: a call from Python into C, against a call of a Python function
 LIST_PARAM = -40            # a list copied in and checked, for a short one
+ENTRY_GLOBAL = -8          # a module global read and checked at entry
 TURNS = 20                  # what a loop, or a recursion, is taken to run
 TURN = 11                   # one turn of a loop: its test, step and binding
 
@@ -47,6 +48,7 @@ _WEIGHTS = {ir.MathCall: 20, ir.Index: 8, ir.StoreIndex: 20, ir.Len: 8, ir.Cond:
             ir.New: 14, ir.FieldGet: -6, ir.FieldSet: -14, ir.GetItem: 4, ir.StoreItem: 2, ir.Contains: 7,
             ir.GetAttr: -19, ir.CallObject: -5, ir.ObjListAppend: -24, ir.Format: -15,
             ir.Tuple: -5}
+_REDUCED = 30               # `a * b % m`: a product past 2**30 is a two-digit int, 50 ns slower for the interpreter to reduce
 _CALL = 24                  # a call of a compiled function: the Python call it replaces
 _QUERIES = {ir.StrQueryKind.LEN: -25, ir.StrQueryKind.ITEMS: -10, ir.StrQueryKind.WORDS: 40}
 _LOOPS = (ir.While, ir.ForRange, ir.ForObj)
@@ -116,7 +118,7 @@ class _Score:
         lists = sum(isinstance(p, ir.ArrayParam) and p.buffer is None for p in fn.params)
         if lists and not any(isinstance(n, _LOOPS) for n in _walk(fn.body)):
             return float("-inf")                    # the whole list is copied for the few elements it reads
-        return BOUNDARY + LIST_PARAM * lists + self.body(fn)
+        return BOUNDARY + LIST_PARAM * lists + ENTRY_GLOBAL * len(fn.entry_globals) + self.body(fn)
 
     def body(self, fn: ir.Function) -> float:
         if fn.name not in self.bodies:
@@ -152,7 +154,11 @@ class _Score:
 
     def weight(self, n: object) -> float:
         if isinstance(n, ir.BinOp):
-            return 8 if n.type in _NATIVE else 0
+            if n.type not in _NATIVE:
+                return 0
+            reduced = (n.op in (ir.BinOpKind.MOD, ir.BinOpKind.FLOORDIV) and n.type in (Type.I64, Type.INT)
+                       and isinstance(n.left, ir.BinOp) and n.left.op is ir.BinOpKind.MUL)
+            return 8 + _REDUCED if reduced else 8
         if isinstance(n, (ir.UnaryOp, ir.Compare)):
             return 8
         if isinstance(n, ir.CompareObj):            # `==` of two str objects is a specialised instruction in CPython

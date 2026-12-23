@@ -207,7 +207,7 @@ def test_a_mark_that_asks_for_the_c_is_followed(tmp_path, mark):
 
 HELPER = decorate_compiled(textwrap.dedent('''
     def next_state(s: int) -> int:
-        return (s * 48271) % 2147483647
+        return s - 5 + 3
 
 
     def twice(s: int) -> int:
@@ -328,3 +328,10 @@ def test_a_kept_python_function_acts_as_the_exported_c_and_as_cpython(tmp_path):
         m.next_state = lambda s: 7
         assert m.by_name(3) == 7
         assert m.run(3) == before           # a compiled caller calls the C it was built with, as before #707
+
+
+def test_modular_arithmetic_is_worth_the_call(tmp_path):
+    """`a * b % m`, the step of a generator or a hash: its product is a two-digit int for the interpreter (lru_cache's
+    next_state, 1.45 times as fast compiled)."""
+    r = build(tmp_path, decorate_compiled("M: int = 2147483647\n\n\ndef step(s: int) -> int:\n    return (s * 48271) % M\n"))
+    assert names(r) == {"step"} and isinstance(pipeline.load(r).step, types.BuiltinFunctionType), r.skipped

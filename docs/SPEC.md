@@ -1847,7 +1847,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - **Cost rule (#150, #707).** A module function that is slower compiled than interpreted stays interpreted. `cost.py`
     adds up what one call gains and loses, in nanoseconds measured by `benchmarks/typedpython/cost_policy.py`: a call from
     Python into C costs about 26 ns more than a call of a Python function, a native operation (`INT` arithmetic included)
-    gains about 8, most object operations lose. So `x * y` stays interpreted and a loop of native work compiles; a function
+    gains about 8, most object operations lose. So `x * y` stays interpreted, `a * b % m` compiles (the interpreter
+    reduces a product past 2**30 slowly) and a loop of native work compiles; a function
     that takes a list and has no loop stays interpreted, because the whole list is copied. A function that only compiled
     functions gain from is compiled for them, and the module's name stays the Python function (`ir.Function.exported`).
     `parallel`, `fastmath` and `@realtime` ask for the C whatever it costs. Methods keep the rule of #150: native work in a
