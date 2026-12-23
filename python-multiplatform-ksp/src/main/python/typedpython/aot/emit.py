@@ -57,7 +57,7 @@ from typedpython import ir, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
-from typedpython.aot import delplan
+from typedpython.aot import delplan, link
 from typedpython.aot import narrow as narrow_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
@@ -426,7 +426,7 @@ class _Gen:
         elif n in self.sites_by_bind:
             site = self.sites_by_bind[n]
             body = [f"tpa_thread *t = tpa_thread_new({_c_string(site.name)[0] if site.name is not None else 'NULL'}, "
-                    f"{_c_string(site.target)[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
+                    f"{_c_string(link.shown(site.target, qualified=False))[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
                     f"tpa_thr_drop_{mangle(site.carrier)});",
                     'if (t == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     f"tpa_cls_{mangle(site.carrier)}_retain(v_c);",       # the control block's reference
@@ -2959,6 +2959,11 @@ class _Fn:
         else:
             self.emit(f"if (tpa_str_print({s})) {self.fail()}")
         return f"(({s})->len)"
+
+    def ev_StdinRead(self, e: ir.StdinRead) -> str:
+        if e.prompt is not None:
+            self.emit(f"if (tpa_str_print({self.str_value(e.prompt, 'the prompt of input()')})) {self.fail()}")
+        return self.pstr(f"tpa_stdin_read({('input', 'readline', 'read').index(e.what)}, @)")
 
     def fstring_parts(self, f: ir.FString) -> list[str] | None:
         """Every part of an f-string as a borrowed str, evaluated in order (all of them before anything is built)."""
@@ -6405,15 +6410,16 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
     q = (qualifier + ".") if qualifier else ""
     ids = range(min(named), max(named) + 1)
     first = min(named)
-    assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
+    assert first == 19, first                      # the ids after the 18 built-ins (aotexc.CLASSES)
 
     def bare(i: int) -> str:
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else n
+        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else link.shown(n, qualified=False)
 
     def qual(i: int) -> str:                       # (tier T1d: `queue.Empty` is `_queue.Empty`, the others `queue.X`)
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else q + n
+        original = link.shown(n)                   # (#699: a class of an imported module, already `module.Class`)
+        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else original if original != n else q + n
     return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{bare(i)}"' for i in ids),
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 

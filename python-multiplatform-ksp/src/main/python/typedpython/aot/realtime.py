@@ -30,7 +30,7 @@ _ALLOC = {
     "StrConcat": "a new str", "StrRepeat": "a new str", "StrSlice": "a new str", "StrOf": "a new str",
     "StrEncode": "new bytes", "BytesDecode": "a new str", "BytesNew": "new bytes", "BytesFromList": "new bytes",
     "BytesDisplay": "new bytes", "StrChr": "a new str", "ArgvStr": "a new str", "ListListDisplay": "a new list",
-    "ListListSlice": "a list slice", "StrMethod": "a new str", "StrWrite": "a new str",
+    "ListListSlice": "a list slice", "StrMethod": "a new str", "StrWrite": "a new str", "StdinRead": "a read of standard input",
     "StrListDisplay": "a new list", "ObjListDisplay": "a new list", "ObjListStore": "a list store",
     "StrListStore": "a list store", "DictDisplay": "a new dict", "DictStore": "a dict that may grow",
     "DictSetDefault": "a dict that may grow", "DictCopy": "a dict copy", "DictStr": "a new str",

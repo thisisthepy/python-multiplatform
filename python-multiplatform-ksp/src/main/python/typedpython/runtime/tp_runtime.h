@@ -998,8 +998,24 @@ static inline double tp__vector_norm(Py_ssize_t n, double *vec, double max, int 
 
 /* round(x, n) of a float, n an int constant from 0 to 30: CPython's own float.__round__ (the correctly
  * rounded decimal), on an exact float it made itself, so no user code runs. */
+/* round(x, n). The result is the double nearest to k / 10**n, where k is x * 10**n rounded, a tie to even, on the exact value
+ * of x (float.__round__ goes through the decimal text). The native way answers when it is certain of k: 0 <= n <= 22, so
+ * 10**n is a double exactly; |k| < 2**52, so k is one too and one correctly rounded division gives that nearest double; and
+ * the product is further from a tie than its own rounding error (half an ulp, at most |y| * 2**-53). Else CPython's own. */
 static inline int tp_math__tp_round_n(double x, double n, double *out)
 {
+    static const double tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+                                  1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (n >= 0 && n <= 22) {
+        const double ten = tens[(int)n], y = x * ten;
+        if (fabs(y) < 4503599627370496.0) {             /* 2**52 (false for a nan) */
+            const double k = rint(y);
+            if (0.5 - fabs(y - k) > fabs(y) * 0x1p-52) {
+                *out = k == 0 ? copysign(0.0, x) : k / ten;
+                return 0;
+            }
+        }
+    }
     PyObject *f = PyFloat_FromDouble(x), *d = NULL, *r = NULL;
     if (f != NULL) d = PyLong_FromLong((long)n);
     if (d != NULL) r = PyObject_CallMethod(f, "__round__", "O", d);
@@ -3194,6 +3210,88 @@ static inline int tp_is_exact(PyObject *obj, PyTypeObject *cls)
     return Py_IS_TYPE(obj, cls);
 }
 
+/* #670: questions about an object that is exactly a str (ir.StrQuery). 0, or 1: deopt (another type, or
+ * a `len` that is not the interpreter's own). All operands are borrowed; no user code runs. */
+static inline int tp__is_builtin_len(PyObject *fn)
+{
+    if (!PyCFunction_CheckExact(fn)) return 0;
+    PyObject *self = PyCFunction_GET_SELF(fn);
+    return strcmp(((PyCFunctionObject *)fn)->m_ml->ml_name, "len") == 0 && self != NULL
+           && PyModule_CheckExact(self) && PyModule_GetDef(self) != NULL
+           && strcmp(PyModule_GetDef(self)->m_name, "builtins") == 0;
+}
+
+static inline int tp_str_len(PyObject *fn, PyObject *s, int64_t *out)
+{
+    if (!PyUnicode_CheckExact(s) || !tp__is_builtin_len(fn)) return 1;
+    *out = (int64_t)PyUnicode_GET_LENGTH(s);
+    return 0;
+}
+
+/* len(s.split()): the runs of characters str.split() keeps, without making them */
+static inline int tp_str_words(PyObject *fn, PyObject *s, int64_t *out)
+{
+    if (!PyUnicode_CheckExact(s) || !tp__is_builtin_len(fn)) return 1;
+    const Py_ssize_t n = PyUnicode_GET_LENGTH(s);
+    const int kind = PyUnicode_KIND(s);
+    const void *data = PyUnicode_DATA(s);
+    int64_t words = 0;
+    int in_word = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        const int space = Py_UNICODE_ISSPACE(PyUnicode_READ(kind, data, i));
+        words += !space && !in_word;
+        in_word = !space;
+    }
+    *out = words;
+    return 0;
+}
+
+/* len(words): 1 (deopt) when `list` is not exactly a list */
+static inline int tp_str_items(PyObject *fn, PyObject *list, int64_t *out)
+{
+    if (!PyList_CheckExact(list) || !tp__is_builtin_len(fn)) return 1;
+    *out = (int64_t)PyList_Size(list);
+    return 0;
+}
+
+/* s.split(): a new list */
+static inline int tp_str_split(PyObject *s, PyObject **out)
+{
+    if (!PyUnicode_CheckExact(s)) return 1;
+    *out = PyUnicode_Split(s, NULL, -1);
+    return *out == NULL ? -1 : 0;
+}
+
+/* The two reads of a `for` over a list: its current length, and an item (a new reference) */
+static inline int tp_list_size(PyObject *list, int64_t *out)
+{
+    if (!PyList_CheckExact(list)) return 1;
+    *out = (int64_t)PyList_Size(list);
+    return 0;
+}
+
+static inline int tp_list_item(PyObject *list, int64_t i, PyObject **out)
+{
+    if (!PyList_CheckExact(list)) return 1;
+    *out = PyList_GetItemRef(list, (Py_ssize_t)i);
+    if (*out != NULL) return 0;
+    if (!PyErr_ExceptionMatches(PyExc_IndexError)) return -1;
+    PyErr_Clear();                      /* shrunk since the length was read: the interpreter decides */
+    return 1;
+}
+
+static inline int tp__str_tail(PyObject *s, PyObject *text, int end, int *out)
+{
+    if (!PyUnicode_CheckExact(s)) return 1;
+    const Py_ssize_t r = PyUnicode_Tailmatch(s, text, 0, PY_SSIZE_T_MAX, end ? 1 : -1);
+    if (r < 0) return -1;
+    *out = r != 0;
+    return 0;
+}
+
+static inline int tp_str_startswith(PyObject *s, PyObject *text, int *out) { return tp__str_tail(s, text, 0, out); }
+static inline int tp_str_endswith(PyObject *s, PyObject *text, int *out) { return tp__str_tail(s, text, 1, out); }
+
 /* The exact-type guard of the `self` of a compiled method (wrapper and impl). A single definition so
  * a test can show that it matters (a header where it is always true is caught). */
 #define TP_SELF_EXACT(o, cls) tp_is_exact(o, cls)
@@ -3647,8 +3745,8 @@ static TP_COLD int tp_mon_scan(PyObject *module)
 {
     int on = 1;     /* anything unexpected: the interpreter, which is always correct */
     PyObject *exc = PyErr_GetRaisedException();
-    PyObject *sys = PyImport_ImportModule("sys");
-    PyObject *mon = sys ? PyObject_GetAttrString(sys, "monitoring") : NULL;
+    /* not an import: PyImport_ImportModule calls builtins.__import__, which a program can replace and count */
+    PyObject *mon = Py_XNewRef(PySys_GetObject("monitoring"));
     (void)module;
     if (mon != NULL) {
         on = 0;
@@ -3661,7 +3759,6 @@ static TP_COLD int tp_mon_scan(PyObject *module)
         }
     }
     Py_XDECREF(mon);
-    Py_XDECREF(sys);
     PyErr_Clear();
     PyErr_SetRaisedException(exc);
     return on;

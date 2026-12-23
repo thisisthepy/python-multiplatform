@@ -46,6 +46,12 @@ def _gate_or_raise(path: Path) -> None:
         raise CompileError(f"{path.name} does not pass the gate in compiled mode:\n{listing}")
 
 
+def _realtime(path: Path) -> frozenset[str]:
+    """The `@realtime` functions of the module: the mark asks for the C, whatever it costs."""
+    import ast
+    return frozenset(frontend.realtime_functions(ast.parse(path.read_text(), filename=str(path))))
+
+
 def _realtime_or_raise(module: ir.Module, path: Path, root: Path) -> None:
     """#587: a module with `@realtime` functions whose call tree may pause (a CPython object, a heap allocation, an
     interpreter call, or the marked function left interpreted) is not compiled at all."""
@@ -77,7 +83,7 @@ def compile_module(
     lowered = frontend.lower(path)
     proved, diagnostics = verify.verify(lowered)
     if cost_rule:
-        proved, diagnostics = cost.apply(proved, diagnostics)   # policy after proof, see cost.py
+        proved, diagnostics = cost.apply(proved, diagnostics, _realtime(path))   # policy after proof, see cost.py
     _realtime_or_raise(proved, path, root)
     skipped = dict(proved.skipped)
     if not proved.functions:
@@ -193,7 +199,7 @@ def _project(sources: list[Path], project_root: Path, cache_dir: Path, *, cost_r
         _gate_or_raise(path)
         proved, diagnostics = verify.verify(frontend.lower(path))
         if cost_rule:
-            proved, diagnostics = cost.apply(proved, diagnostics)
+            proved, diagnostics = cost.apply(proved, diagnostics, _realtime(path))
         _realtime_or_raise(proved, path, root)
         verified_module_skipped[path] = dict(proved.skipped)
         verified[path] = skipped_items(proved.skipped, diagnostics, _relative(path, root))         # the VERIFIED module: its signatures are what gets compiled

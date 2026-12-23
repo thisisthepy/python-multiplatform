@@ -823,7 +823,7 @@ def test_class_ids_keep_every_subclass_range_contiguous():
     """))
     assert aotexc.desugar(tree) == []
     u = aotexc.USER
-    assert sorted(x.id for x in u.values()) == list(range(18, 24))
+    assert sorted(x.id for x in u.values()) == list(range(19, 25))
     assert (u["A"].id, u["A"].size) == (u["A"].id, 3)                 # A, B, E
     assert u["E"].id == u["B"].id + 1
     # every built-in class covers its built-in range and the contiguous block of the user classes below it

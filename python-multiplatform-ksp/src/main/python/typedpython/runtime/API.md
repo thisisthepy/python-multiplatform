@@ -33,7 +33,15 @@ Python error set, nothing to undo), `-1` Python error set (CPython's exception t
     int tp_mod_f64(double a, double b, double *out);         /* CPython float_rem semantics */
     int tp_pow_i64(int64_t a, int64_t b, int64_t *out);     /* 1: negative exponent or past i64 (#679) */
     int tp_pow_f64(double a, double b, double *out);         /* float_pow; 1 where CPython raises or gives a complex */
-    int tp_math__tp_round_n(double x, double n, double *out); /* round(x, n): float.__round__ */
+    /* #670 (ir.StrQuery): 0, or 1 (deopt) when s is not exactly a str or fn is not the interpreter's own len */
+    int tp_str_len(PyObject *fn, PyObject *s, int64_t *out);
+    int tp_str_words(PyObject *fn, PyObject *s, int64_t *out);      /* len(s.split()), counted without the list */
+    int tp_str_startswith(PyObject *s, PyObject *text, int *out);   /* and tp_str_endswith; -1: exception set */
+    int tp_str_items(PyObject *fn, PyObject *list, int64_t *out);   /* len(list); 1 when it is not exactly a list */
+    int tp_str_split(PyObject *s, PyObject **out);                  /* s.split(): a new list */
+    int tp_list_size(PyObject *list, int64_t *out);                 /* the reads of a `for` over a list ... */
+    int tp_list_item(PyObject *list, int64_t i, PyObject **out);    /* ... a new reference; 1 past the end */
+    int tp_math__tp_round_n(double x, double n, double *out); /* round(x, n): in C when certain, else float.__round__ */
 
 ## Comparisons
     int tp_cmp_i64_f64(int64_t a, double b, int op);         /* exact, op is Py_LT..Py_GE; returns 0/1 */

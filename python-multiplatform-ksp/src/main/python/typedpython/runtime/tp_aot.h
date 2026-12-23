@@ -38,6 +38,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>             /* _O_BINARY and _setmode: standard input (tp_aot_str.h) */
+#include <io.h>
 #endif
 
 /* Issue #464: an AOT build must compute the floats CPython computes, even when a caller compiles the
@@ -360,7 +362,8 @@ static inline void tpa_fld_st_f64(double *p, double v)
 #define TPA_RuntimeError 14      /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
 #define TPA_AssertionError 15
 #define TPA_MemoryError 16
-#define TPA_SystemExit 17
+#define TPA_EOFError 17          /* input() at the end of standard input (tp_aot_str.h) */
+#define TPA_SystemExit 18
 
 struct tpa_str;
 /* Tier S3d: the head every user exception object starts with (the generated struct of an exception class is
@@ -437,11 +440,12 @@ static inline const char *tpa_exc_name(int kind)
     case TPA_RuntimeError: return "RuntimeError";
     case TPA_AssertionError: return "AssertionError";
     case TPA_MemoryError: return "MemoryError";
+    case TPA_EOFError: return "EOFError";
     case TPA_SystemExit: return "SystemExit";
     }
 #if defined(TPA_EXC_USER_NAMES)
-    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
-        return tpa_exc_user_quals[kind - 18];
+    if (kind >= 19 && kind - 19 < TPA_EXC_USER_N) {
+        return tpa_exc_user_quals[kind - 19];
     }
 #endif
     return "SystemError";
@@ -451,8 +455,8 @@ static inline const char *tpa_exc_name(int kind)
 static inline const char *tpa_exc_short_name(int kind)
 {
 #if defined(TPA_EXC_USER_NAMES)
-    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
-        return tpa_exc_user_names[kind - 18];
+    if (kind >= 19 && kind - 19 < TPA_EXC_USER_N) {
+        return tpa_exc_user_names[kind - 19];
     }
 #endif
     return tpa_exc_name(kind);

@@ -1,5 +1,6 @@
 """End to end: source -> frontend -> verify -> cgen -> cbuild -> import (SPEC N-8, #41)."""
 import dataclasses
+import math
 import importlib.util
 import os
 import subprocess
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import cost, frontend, ir, pipeline, verify
+from typedpython import cost, frontend, gate, ir, pipeline, verify
 
 SRC = Path(__file__).parents[2] / "main" / "python"
 
@@ -69,7 +70,7 @@ def fclamp(x: float, lo: float, hi: float) -> float:
 def test_two_argument_min_and_max_compile(write, tmp_path):
     """#661: the first argument, replaced only by a strictly smaller (larger) second, as CPython's min_max."""
     path = write("mm.py", MIN_MAX)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"clamp", "fclamp"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -145,7 +146,7 @@ def swapped(x: float, y: float) -> float:
 def test_a_name_tuple_is_bound_from_a_display_values_first(write, tmp_path):
     """`a, b = b, a + b`: every value first, then the names, as CPython runs it (#655)."""
     path = write("swap.py", SWAP)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"fib", "swapped"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -316,7 +317,7 @@ def pairs_sum(n: int) -> list[int]:
 def test_list_comprehensions_build_real_lists(write, tmp_path):
     """#667: a comprehension's list is a list object, appended to by PyList_Append; each call makes a new one."""
     path = write("lc.py", LIST_COMPS)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     assert {f.name for f in result.module.functions} >= {"squares", "evens", "scaled", "pairs_sum"}, result.skipped
     compiled = pipeline.load(result)
     ref = interpreted(path)
@@ -687,9 +688,16 @@ def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp
              ("root_of_product", 3, 12), ("root_of_product", 2 ** 40, 2 ** 40),   # the product deopts (> i64)
              ("root_of_product", -1, 4), ("twice", 1.5))
 
-    # exactly as many imports as CPython makes: one per call of a function holding the import
+    # exactly as many imports as CPython makes: one per call of a function holding the import; also when a monitoring tool
+    # was on before the call, so the wrapper looks again whether one is (it imported `sys` through the program's `__import__`)
     real = builtins.__import__
     for name, *args in calls:
+        sys.monitoring.use_tool_id(3, "typedpython-test")
+        try:
+            sys.monitoring.set_events(3, sys.monitoring.events.PY_START)
+            sys.monitoring.set_events(3, 0)
+        finally:
+            sys.monitoring.free_tool_id(3)
         counts, outs = [], []
         for m in (compiled, ref):
             seen = []
@@ -702,7 +710,7 @@ def test_an_import_math_first_in_a_function_compiles_and_imports_once(write, tmp
                 outs.append(_outcome(getattr(m, name), *args))
             finally:
                 monkeypatch.setattr(builtins, "__import__", real)
-            counts.append(len(seen))
+            counts.append(seen)
         assert outs[0] == outs[1], (name, args, outs)
         assert counts[0] == counts[1], (name, args, counts)
     # an import that is not the math module: the rest of the body runs with it, the import made once
@@ -781,7 +789,7 @@ def test_a_conditional_expression_compiles_and_evaluates_only_its_branch(write, 
     (`safe_div(1, 0)` does not divide), a deopt inside a branch (`3 * n + 1` past i64) redoes the call;
     branches of two types stay interpreted with a reason."""
     path = write("ifexp.py", IFEXP)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     assert {"sign", "safe_div", "collatz", "fclip", "both"} <= names, result.skipped
     assert "mixed" not in names and "both are ints, both floats or both bools" in result.skipped["mixed"]
@@ -952,7 +960,7 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
     interpreted, its object result cannot be returned as an int). (The gate types `a ** b` of
     two names as Any, so the tests bind it to an annotated name.)"""
     path = write("powabs.py", POW_ABS)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     names = {f.name for f in result.module.functions}
     assert {"power_sum", "ipow", "inv", "fpow", "hypot_abs"} <= names, result.skipped
     compiled = pipeline.load(result)
@@ -969,6 +977,159 @@ def test_power_and_abs_of_a_float_compile_with_cpython_results(write, tmp_path):
         got, want = [0], [0]
         assert _outcome(compiled.logged, a, b, got) == _outcome(ref.logged, a, b, want)
         assert got == want == [a]
+
+
+STR_QUERY = """\
+
+
+@compiled
+def str_len(s: str) -> int:
+    return len(s)
+
+
+@compiled
+def word_len(s: str) -> int:
+    return len(s.split())
+
+
+@compiled
+def is_note(s: str) -> bool:
+    return s.startswith("# ") or s.endswith("\u20ac\U0001f600")
+
+
+@compiled
+def any_start(s: str) -> bool:
+    return s.startswith("")
+
+
+@compiled
+def mean_word(s: str) -> float:
+    n = len(s.split())
+    return len(s) / n if n > 0 else 0.0
+
+
+@compiled
+def twice(s: str) -> int:
+    return word_len(s) * 2
+
+
+@compiled
+def put_answers(out: list[object], s: str) -> None:
+    out.append(is_note(s))
+    out.append(any_start(s))
+    out.append(word_len(s))
+
+
+@compiled
+def rebound(s: str) -> int:
+    s = s + "x"
+    return len(s)
+
+
+@compiled
+def split_by(s: str) -> int:
+    return len(s.split(","))
+"""
+
+
+class _OddStr(str):
+    def __len__(self):
+        return 77
+
+    def split(self, *a):
+        return [0] * 99
+
+    def startswith(self, *a):
+        return "odd"
+
+
+def test_questions_about_a_str_parameter_compile_and_follow_cpython(write, tmp_path, monkeypatch):
+    """#670: len(s), len(s.split()) and s.startswith/endswith("..") of an exact str are native; a subclass, another
+    type or a replaced `len` is answered by the interpreter."""
+    import builtins
+    path = write("strq.py", STR_QUERY)
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
+    names = {f.name for f in result.module.functions}
+    asked = ("str_len", "word_len", "is_note", "any_start", "mean_word", "twice")
+    assert set(asked) <= names, result.skipped
+    assert {"rebound", "split_by"}.isdisjoint(names)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+
+    def same(args):
+        for name in asked:
+            got, want = (_outcome(getattr(m, name), *args) for m in (compiled, ref))
+            assert got == want, (name, args, got, want)
+
+    spaces = [chr(c) for c in range(sys.maxunicode + 1) if chr(c).isspace()]
+    assert len(spaces) > 20
+    texts = ["", " ", "a", " a  b ", "a b c", "# note", "#", "\ud55c\uad6d\uc5b4 \ubb38\uc7a5", "caf\u00e9 \u00fc", "x\u20ac\U0001f600",
+             "\U0001f600 \U0001f601", "\ud800", "\ud800 \udfff a", "a\0b \0", "\u200b \u200b", "e\u0301 x", "".join(spaces),
+             "x".join(spaces), "x" + "".join(spaces) + "\U0001f600"]
+    texts += [f"{sp}a{sp}{sp}b" for sp in spaces] + [chr(c) for c in range(256)]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        same((t,))
+    assert compiled.__typedpython_deopts__ == before        # every str, whatever its text, is answered natively
+    for odd in (_OddStr("a b"), None, 3, b"a b", ["a", "b"], ("x",)):
+        same((odd,))
+
+    for fn in (len, lambda x: "many"):              # a caller with effects keeps an answer of another type (#688)
+        for t in ("a b", _OddStr("a b"), None):
+            outs = []
+            for m in (compiled, ref):
+                out: list[object] = []
+                with monkeypatch.context() as mp:
+                    mp.setattr(builtins, "len", fn)
+                    outcome = _outcome(m.put_answers, out, t)
+                outs.append((outcome, repr(out)))
+            assert outs[0] == outs[1], t
+
+    # a replaced len, in builtins and in the module, and its removal; then the real one again
+    seen = []
+
+    def fake(x):
+        seen.append(x)
+        return 1000
+    for fn in (fake, max, "".__len__):
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice", "is_note")]
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+        counts = []
+        for m in (compiled, ref):
+            seen.clear()
+            m.len = fn
+            out = [_outcome(getattr(m, n), "a b") for n in ("str_len", "word_len", "twice")]
+            del m.len
+            counts.append((out, list(seen)))
+        assert counts[0] == counts[1], fn
+    outs = []
+    for m in (compiled, ref):
+        with monkeypatch.context() as mp:
+            mp.delattr(builtins, "len")
+            out = _outcome(m.word_len, "a b")
+        outs.append(out)
+    assert outs[0] == outs[1]
+    same(("a b",))
+
+    # a profiler sees the calls CPython makes
+    events = []
+    for m in (compiled, ref):
+        log = []
+        sys.setprofile(lambda frame, event, arg: log.append((event, getattr(arg, "__name__", None)))
+                       if event.startswith("c_") else None)
+        try:
+            m.word_len("a b")
+            m.is_note("a b")
+        finally:
+            sys.setprofile(None)
+        events.append([e for e in log if e[1] in ("len", "split", "startswith", "endswith")])
+    assert events[0] == events[1] and ("c_call", "split") in events[0]
 
 
 REDO_TYPE = """\
@@ -1019,7 +1180,7 @@ def put_floats(out: list[object], a: float, b: float, n: int) -> None:
 def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
     """#688: a function with effects calls a function whose redo may give another type as an object."""
     path = write("redotype.py", REDO_TYPE)
-    result = pipeline.compile_module(path, tmp_path / "out")
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
     by_name = {f.name: f for f in result.module.functions}
     assert set(by_name) == {"power", "fpower", "halves", "square", "through", "put", "put_floats"}, result.skipped
     redone = {c.function for f in by_name.values() for c in cost._walk(f.body) if isinstance(c, ir.Call) and c.redo}
@@ -1041,3 +1202,255 @@ def test_a_redo_that_changes_the_type_keeps_cpythons_value(write, tmp_path):
     _, diags = verify.verify(dataclasses.replace(
         lowered, functions=tuple(bad if f.name == "put" else f for f in lowered.functions)))
     assert any(d.rule == "verify/redo" and "another type" in d.message for d in diags), diags
+
+
+STR_SPLIT = """\
+
+
+@compiled
+def word_count(s: str) -> int:
+    words = s.split()
+    return len(words)
+
+
+@compiled
+def total(s: str) -> int:
+    n = 0
+    for w in s.split():
+        n += len(w)
+    return n
+
+
+@compiled
+def longest(s: str) -> int:
+    best = 0
+    words: list[str] = s.split()
+    for w in words:
+        if w.startswith("#"):
+            continue
+        if len(w) > best:
+            best = len(w)
+        if best > 20:
+            break
+    return best
+
+
+@compiled
+def pairs(s: str) -> int:
+    n = 0
+    for a in s.split():
+        for b in s.split():
+            if len(a) == len(b):
+                n += 1
+    return n
+
+
+@compiled
+def last(s: str) -> object:
+    w = "none"
+    for w in s.split():
+        n = len(w)
+    return w
+
+
+@compiled
+def the_list(s: str) -> list[str]:
+    words = s.split()
+    return words
+
+
+@compiled
+def rebinds(s: str) -> int:
+    n = 0
+    words = s.split()
+    for w in words:
+        words = w.split()
+        n += len(words)
+    return n
+
+
+@compiled
+def big(s: str) -> int:
+    n = 1
+    for w in s.split():
+        n = n * 10000000000
+    return n
+
+
+@compiled
+def grown(s: str) -> object:
+    words = s.split()
+    words.append("x")
+    n = 0
+    for w in words:
+        n += len(w)
+    return n
+
+
+@compiled
+def counts(s: str) -> dict[str, int]:
+    d: dict[str, int] = {}
+    for w in s.split():
+        d[w] = d.get(w, 0) + 1
+    return d
+"""
+
+
+def test_the_words_of_a_str_parameter_loop_natively(write, tmp_path, monkeypatch):
+    """#670: `words = s.split()`, len(words) and a `for` over the words in a pure function; a list that is changed
+    keeps the object path."""
+    import builtins
+    path = write("words.py", STR_SPLIT)
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
+    pure = {f.name for f in result.module.functions if f.pure}
+    native = ("word_count", "total", "longest", "pairs", "the_list", "big")
+    assert set(native) <= pure, (pure, result.skipped)
+    assert {"grown", "counts"}.isdisjoint(pure)
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    every = (*native, "rebinds", "last", "grown", "counts")
+
+    def same(arg):
+        for name in every:
+            got, want = (_outcome(getattr(m, name), arg) for m in (compiled, ref))
+            assert got == want, (name, arg, got, want)
+
+    texts = ["", "  ", "a", "a bb  ccc", "#skip aaaa #longer b", "x" * 21 + " " + "y" * 30, "\ud55c\uad6d \U0001f600\u3000z",
+             "\ud800 a", "a\0b c", "\u200b b", " ".join("w" * (i % 7) for i in range(500))]
+    before = compiled.__typedpython_deopts__
+    for t in texts:
+        for name in native[:-1]:
+            assert _outcome(getattr(compiled, name), t) == _outcome(getattr(ref, name), t), (name, t)
+    assert compiled.__typedpython_deopts__ == before
+    for t in (*texts, _OddStr("a b"), None, 3, b"a b", ["a b"]):      # big: past int64, redone by the interpreter
+        same(t)
+    fresh = compiled.the_list("a b")
+    fresh.append("c")
+    assert compiled.the_list("a b") == ["a", "b"]
+
+    for fn in (lambda x: 1000, max):
+        outs = []
+        for m in (compiled, ref):
+            with monkeypatch.context() as mp:
+                mp.setattr(builtins, "len", fn)
+                outs.append([_outcome(getattr(m, n), "a bb a") for n in ("word_count", "total", "longest", "pairs")])
+        assert outs[0] == outs[1]
+
+    # nothing is kept: the words, the list, also through `break` and a redo
+    word = "q" * 25
+    text = f"{word} b"
+    compiled.total(text)
+    held = sys.getrefcount(text)
+    blocks = []
+    for _ in range(3):
+        for _ in range(2000):
+            for name in native:
+                getattr(compiled, name)(text)
+        blocks.append(sys.getallocatedblocks())
+    assert sys.getrefcount(text) == held
+    assert blocks[2] - blocks[1] < 200, blocks
+
+
+POWER_RETURN = """\
+
+
+@compiled
+def power(a: int, b: int) -> int:
+    return a ** b
+
+
+@compiled
+def two_to(n: int) -> int:
+    return 2 ** n
+
+
+@compiled
+def fpower(a: float, b: float) -> float:
+    return a ** b
+
+
+@compiled
+def root(a: float) -> float:
+    return a ** 0.5
+
+
+@compiled
+def mixed(a: int, b: float) -> float:
+    return a ** -b
+
+
+@compiled
+def next_power(a: int, b: int) -> int:
+    return power(a, b) + 1
+
+
+@compiled
+def append_power(out: list[object], a: int, b: int) -> None:
+    out.append(power(a, b))
+"""
+
+
+def test_a_returned_power_passes_the_gate_and_follows_cpython(write, tmp_path):
+    """#681: `return a ** b` of the declared numeric type compiles; a result of another type is CPython's own."""
+    path = write("powret.py", POWER_RETURN)
+    result = pipeline.compile_module(path, tmp_path / "out", cost_rule=False)
+    names = {f.name for f in result.module.functions}
+    assert {"power", "two_to", "fpower", "root", "next_power"} <= names, result.skipped
+    compiled = pipeline.load(result)
+    ref = interpreted(path)
+    for name, *args in (("power", 3, 4), ("power", 2, -1), ("power", 0, -1), ("power", 0, 0), ("power", 7, 80),
+                        ("two_to", 10), ("two_to", 64), ("two_to", -2),
+                        ("fpower", 2.0, 0.5), ("fpower", -8.0, 1 / 3), ("fpower", 0.0, -1.0), ("fpower", 1e200, 2.0),
+                        ("root", 2.0), ("root", -1.0), ("mixed", 4, 0.5), ("mixed", 0, 1.0),
+                        ("next_power", 2, 3), ("next_power", 2, -1), ("next_power", 7, 80)):
+        got, want = (_outcome(getattr(m, name), *args) for m in (compiled, ref))
+        assert got == want, (name, args, got, want)
+    for b in (3, -1, 80):
+        outs = []
+        for m in (compiled, ref):
+            out: list[object] = []
+            m.append_power(out, 7, b)
+            outs.append(repr(out))
+        assert outs[0] == outs[1], b
+
+
+@pytest.mark.parametrize("signature, body", [
+    ("a: int, b: int) -> str", "return a ** b"),
+    ("a: int, b: int) -> float", "return a ** b"),
+    ("a: float, b: float) -> int", "return a ** b"),
+    ("a: int, b: int) -> int", "return a ** b + 1"),
+    ("a: int, b: int, m: int) -> int", "return a ** b % m"),
+    ("a: int, b: int) -> int", "return -(a ** b)"),
+    ("a: bool, b: int) -> int", "return a ** b"),
+    ("a: int, b: int) -> int", "return eval('a') ** b"),
+])
+def test_any_other_return_of_a_power_is_still_refused(write, signature, body):
+    path = write("powbad.py", f"\n\n@compiled\ndef f({signature}:\n    {body}\n")
+    assert any("any" in d.rule for d in gate.check([path], "compiled"))
+
+
+def test_round_to_n_digits_is_cpythons_at_ties_and_extremes(write, tmp_path):
+    """#707: round(x, n) is computed in C when it is certain of the digits; next to a tie, past 2**52 and for a nan CPython's
+    own function answers. Every result must be the same double, the sign of zero included."""
+    import random
+    import struct
+    digits = (0, 1, 2, 3, 6, 11, 17, 22, 23)
+    path = write("rounds.py", "\n\n".join(
+        f"@compiled\ndef r{n}(x: float) -> float:\n    return round(x, {n})\n" for n in digits))
+    m = pipeline.load(pipeline.compile_module(path, tmp_path / "out", cost_rule=False))
+    rnd = random.Random(707)
+    xs = [0.0, -0.0, -0.3, 0.5, 1.5, 2.5, 2.675, 0.1 + 0.2, 1e308, -1e308, 5e-324, 2.0**52, 2.0**53 + 2, float("nan"),
+          float("inf"), float("-inf")]
+    for _ in range(4000):
+        tie = (rnd.randint(-10**6, 10**6) + 0.5) / 10 ** rnd.randint(0, 8)
+        xs += [tie, math.nextafter(tie, 9e9), math.nextafter(tie, -9e9), rnd.uniform(-1e3, 1e3),
+               struct.unpack("d", rnd.randbytes(8))[0]]
+
+    def bits(f, *a):
+        try:
+            return struct.pack("d", f(*a))
+        except (OverflowError, ValueError) as error:
+            return repr(error)
+    for n in digits:
+        f = getattr(m, f"r{n}")
+        assert [x for x in xs if bits(f, x) != bits(round, x, n)] == []

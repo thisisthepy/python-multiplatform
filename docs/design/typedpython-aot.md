@@ -65,6 +65,12 @@ Python code can call a compiled function with anything, or change a class or a g
 
 - **Input.** An entry module and the modules it imports, all inside the project. `import` of anything
   else is accepted only for the provided standard-library modules of section 4.5.
+  First step in (#699, approach approved by the leader 2026-12-23, not owner-confirmed): `aot-build` joins the entry
+  module and the modules beside it that it imports into one source (`typedpython/aot/link.py`). The names of an
+  imported module get a private spelling, which diagnostics and the program's output never show, and each joined line
+  maps to its file and line. Functions, classes and constants. `aot-lib` links the same way and exports
+  functions of the entry module only (import cannot add an export). Refused: an import cycle
+  (indirect too), assigning to another module's name, a module as a value, `import *`, relative imports, packages.
 - **Module bodies.** Each module body compiles to an initialiser run once, in import order, before the
   entry module's body. `if __name__ == "__main__":` is resolved at compile time.
 - **Globals.** A module global is a static slot with one type for the whole program. A global assigned
@@ -164,6 +170,19 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   `repr("\x7f\u00ad\U0001F600\n") == "'\\x7f\\xad\U0001F600\\n'"` with the emoji printed as itself); `chr`, `sys.argv[i]` (decoded as CPython decodes it: UTF-8 with `surrogateescape` on
   POSIX, the UTF-16 `wmain` arguments on Windows, which the int parser already reads), f-strings anywhere (not only in
   `print`), with `{s}`, `{s!r}`, `{x!r}` and the existing `{e}` / `{e:.Nf}`.
+- `__str__(self) -> str`, `__repr__(self) -> str` and `__eq__` of a class of the program (#443, approved by the leader
+  2026-12-23): `print`, `str`, `repr` and f-strings call them (`str` falls back to `__repr__`), a `list[C]` shows the
+  `__repr__` of its items, and `p == q` / `p != q` of two instances of one class calls `__eq__`, or is the identity without
+  one. `print(a, p, b)` is written argument by argument, as CPython does, so what a `__str__` prints or raises comes in its
+  place. `__eq__(self, other: object)` is compiled as `other: C`, with `isinstance(other, C)` folded (`typedpython/dunders.py`);
+  comparing with anything but a `C` is refused. Refused too: the text of an instance with neither method (CPython shows its
+  address) and of a `list[C]` when a class holds a `list[C]` (it could hold itself) (`aot/repr`).
+- Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
+  `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
+  `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
+  line ends at LF (on Windows CR LF and CR are LF too); the end is `EOFError` for `input()` and `""` for the others. What was
+  printed is flushed before each read. Not the same: a terminal has no line editing of its own, and a closed standard input
+  is `RuntimeError` for every form, with another text than CPython's. A library build refuses them (`aot/library-input`).
 - Consumers: `print` of a `str` (also with other values, `sep` and `end`), `sys.stdout.write` and `sys.stderr.write`
   (their int result is the length, as CPython's text stream returns), `ord`, `int(s)` for any `str` (the parser of
   `int(sys.argv[i])`, with the reference's `repr` of the string in the error message).
@@ -807,7 +826,11 @@ conditions, so a variable has its declared type). The accumulator is hidden and 
 bound once the comprehension is complete and `xs = [x + 1 for x in xs]` iterates the old list. The first iterable is
 evaluated first, and a dict comprehension's key before its value (through a temporary of the key type). A
 comprehension anywhere else (an operand, an argument) is refused as "bind it to a name first", and so are `:=` and a
-comprehension, generator or lambda inside one. Second step in (agent proposal, not confirmed): `enumerate` and
+comprehension, generator or lambda inside one. (#695: `sorted()` and the other reducer calls in the header of a `for`,
+and a comprehension that is its whole iterable, are bound to a hidden name for the program. `sorted()` of tuples of
+int, str and bool needs no key; of a dict's `items()` the dict's key decides, since no two are equal, so any value
+type is taken. `sorted(s)` of a set visits the set only to build the list it then sorts, so the order of CPython's set
+table is not seen; with a key, which can tie, it is still aot/set-order.) Second step in (agent proposal, not confirmed): `enumerate` and
 `zip` as the iterable of a `for` loop or of a comprehension clause (typedpython/loops.py), each unpacked into names.
 `for i, x in enumerate(it, start)` takes any iterable a loop takes and an int constant start; it is the loop over
 `it` with a hidden counter bound to `i` before the body, so a `continue` counts and `i` keeps its last value after
@@ -1056,6 +1079,11 @@ last line, as every tier does.
   fall through of the body, outside the handlers' coverage (an exception in `else` is not caught by that `try`'s handlers).
 - Loops: `break` / `continue` out of a `try` body with a `finally` goes through the finally with the action code; with no
   `finally` it is the plain `goto`. `return` in a `try` body with a `finally` stores the value and jumps to the `finally`.
+- `else` on a loop (#443, order approved by the leader 2026-12-23; `typedpython/loopelse.py`, the first pass on the tree): a
+  hidden bool is set at each `break` of the loop, and the `else` is an `if not` after it. With a `break` inside a `finally`
+  or `with`, the flag is cleared where the `break` was stopped (an `except` around, a `continue`). The verifier knows which
+  names each value of the flag has assigned, so `for ...: r = x; break` with `else: return` leaves `r` assigned. The
+  extension mode still leaves such a function interpreted.
 - `assert` is `if (!cond) { raise AssertionError(msg) }` through the same `raise` path.
 - Deopt, regions, guards: none involved. AOT has no deopt; a region-owning function frees its region once at `tp_cleanup`,
   which every exit, including a handled exception that continues the function, reaches exactly once (the rule of
@@ -2918,6 +2946,10 @@ review 2026-11-20, not owner-confirmed).
   - Fields in declaration order: `float` as `double`, `bool` as `uint8_t`, `int` as `int64_t` (RAW) or
     `tpa_int` (TAGGED, owned), native lists as counted handles (owned), `D` as `tpa_cls_<D> *` (non-null,
     owned), and `D | None` as `tpa_cls_<D> *` (`NULL` represents `None`, owned).
+  - No slot is read before it is stored (#701, leader-approved 2026-12-23, `typedpython/aot/fields.py`): a class whose
+    `__init__` may return with a field unassigned, reads one first, or lets `self` out first is `aot/unset-field`.
+    A path that raises is not asked, a method called on `self` is followed, and a field with a value in the class body
+    or that nothing reads is left alone. A field assigned only after construction is refused, though CPython runs it.
   - Allocation sets `rc = 1` (failing with `MemoryError` on `NULL`). If `__init__` raises after setting
     some reference fields, the constructor releases those initialized fields and frees the struct.
   - Release decrements `rc`; at zero it releases owned reference fields and frees the struct. To avoid

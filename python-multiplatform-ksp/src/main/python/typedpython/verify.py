@@ -364,7 +364,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from . import aotexc, ir, resume
+from . import aotexc, ir, loopelse, resume
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -378,11 +378,11 @@ from .ir import (
 from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
 from .ir import (
     ArgvStr, ForStr, StrChr, StrCompare, StrConcat, StrContains, StrIndex, StrLen, StrOf, StrOrd, StrParseInt, StrParseFloat, ListRow, ListListDisplay, ListListSlice,
-    StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
+    StdinRead, StrRepeat, StrSlice, StrWrite, StrMethod, StrListDisplay, StrListLen, StrListIndex, StrNarrow,
 )
 from .ir import BytesContainsInt, BytesDecode, BytesDisplay, BytesFromList, BytesIndex, BytesNew, StrEncode
 from .ir import RangeIndex
-from .ir import CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
+from .ir import ListItem, ListSize, StrQuery, StrQueryKind, StrSplit, CheckExact, CheckMethod, ClassDecl, FieldGet, FieldSet, Is, IsExact, New
 from .ir import BuildString, Contains, ForObj, Format, GetItem, NewDict, NewList, ObjListAppend, StoreItem
 from .ir import ParInfo
 from .ir import ListAppend, ListClear, ListExtend, ListInsert, ListPop, ListRemove, ListReverse, ListSearch, ListStr
@@ -446,6 +446,7 @@ _EXPRS = frozenset({Const, Local, BinOp, UnaryOp, Compare, And, Or, ToFloat, ToI
                     Call, Global, GetAttr, CallObject, Truth, CompareObj, ObjToFloat, Len, Index,
                     NewArray, CopyArray, Tuple, Is, IsExact, CheckExact, CheckMethod, FieldGet, New,
                     GetItem, Contains, NewList, NewDict, Format, BuildString,
+                    StrSplit, ListSize, ListItem, StrQuery,     # (#670: len(s), len(s.split()), s.startswith("..") of a str parameter)
                     Cond})     # (#677: a conditional expression of two int, float or bool branches)
 _STMTS = frozenset({Assign, StoreIndex, ExprStmt, If, While, ForRange, Return, Break, Continue,
                     FieldSet, StoreItem, ForObj, ObjListAppend})
@@ -463,7 +464,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
 _AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
-                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, FString, ListRow, ListListDisplay, ListListSlice,
+                        StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, StdinRead, FString, ListRow, ListListDisplay, ListListSlice,
                         # tier S2c: bytes (the str nodes above also take two BYTES operands)
                         BytesIndex, RangeIndex, BytesContainsInt, StrEncode, BytesDecode, BytesNew, BytesFromList, BytesDisplay,
                         # tier S1b
@@ -478,7 +479,7 @@ _AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, St
 # reference by the same rule).
 _OBJ_PRODUCERS = frozenset({Box, Global, GetAttr, CallObject, BinOp, Local, Call, Tuple, New,
                             FieldGet, CheckExact, CheckMethod, Const,      # an OBJ Const is None or a str (e_Const)
-                            GetItem, NewList, NewDict, Format, BuildString,
+                            GetItem, NewList, NewDict, Format, BuildString, StrSplit, ListItem,
                             ObjListIndex, ListPop, ExcObj,       # (tier S2a: a new reference to an item of a list[C])
                             DictGet, DictPop, DictSetDefault})   # (#443: ... to a value of a dict of instances)
 _CONVERSIONS = (-1, 97, 114, 115)          # Format.conversion: none, !a, !r, !s
@@ -531,6 +532,8 @@ _WIDE = (-_INF, _INF)
 _SOUND_CAP = 2 ** 128
 
 # Definite assignment uses `None` for "unreachable" (bottom: every name counts as assigned).
+# (AOT mode, #443, loopelse.py: beside the names it holds pairs `(flag, name)`, "if the bool local `flag` is true, `name` is
+# assigned". False assigned to the flag makes every pair hold, True those of the names assigned by then.)
 _State = frozenset[str] | None
 
 
@@ -549,6 +552,47 @@ def _shrinking_list_types(functions, nodes=ir.LIST_SHRINK_NODES) -> frozenset:
                 if t is not None:
                     out.add(t)
     return frozenset(out)
+
+
+def _broke_flags(node: object, last: bool = False) -> tuple[set[str], set[str]]:
+    """The hidden flags of loopelse.py assigned under `node`: (all of them, those with an assignment that something other
+    than leaving the loop at once may follow)."""
+    every: set[str] = set()
+    loose: set[str] = set()
+    if isinstance(node, tuple):
+        for i, s in enumerate(node):
+            if type(s) is Assign and s.target.startswith(loopelse.PREFIX):
+                rest = [x for x in node[i + 1:] if type(x) is not TupleLock]
+                every.add(s.target)
+                if not (rest and type(rest[0]) is Break and type(s.value) is Const and s.value.value is True):
+                    loose.add(s.target)
+            elif not isinstance(s, (ir.Expr, str, int)):
+                a, b = _broke_flags(s)
+                every |= a
+                loose |= b
+    elif dataclasses.is_dataclass(node) and not isinstance(node, ir.Expr):
+        for fl in dataclasses.fields(node):
+            v = getattr(node, fl.name)
+            if isinstance(v, tuple) and v and not isinstance(v[0], (ir.Expr, str, int)):
+                a, b = _broke_flags(v)
+                every |= a
+                loose |= b
+    return every, loose
+
+
+_resized: tuple[tuple, tuple[frozenset, frozenset]] = ((), (frozenset(), frozenset()))
+
+
+def _resized_list_types(signatures) -> tuple[frozenset, frozenset]:
+    """What the functions shrink and what they grow. The answer is one for the module, and the proof of each function in
+    every pass asks for it, so the last one is kept: for the same Function objects (held here, so an id is not reused)."""
+    global _resized
+    functions = tuple(signatures.values())
+    known, answer = _resized
+    if len(known) != len(functions) or any(a is not b for a, b in zip(known, functions)):
+        answer = _shrinking_list_types(functions), _shrinking_list_types(functions, ir.LIST_GROW_NODES)
+        _resized = functions, answer
+    return answer
 
 
 def _meet(a: _State, b: _State) -> _State:
@@ -610,8 +654,7 @@ class _Checker:
         self.sigs = signatures
         # AOT mode, tier S2a: the list types some function of the program can shrink (pop, clear, remove), through
         # any alias; no length fact about a list of such a type outlives the statement that read it
-        self.shrinking = _shrinking_list_types(signatures.values()) if aot else frozenset()
-        self.growing = _shrinking_list_types(signatures.values(), ir.LIST_GROW_NODES) if aot else frozenset()
+        self.shrinking, self.growing = _resized_list_types(signatures) if aot else (frozenset(), frozenset())
         self.classes = classes or {}
         self.facts: dict[str, str] = {}      # local -> class it is proved exactly (see docstring)
         self.optional: dict[str, str] = {}   # optional-class parameter -> class
@@ -1243,7 +1286,7 @@ class _Checker:
                 elif self.fixing:
                     self.bottom = True
             return _meet_interval(base, self.refine.get(e.name))
-        if cls in (StrLen, StrWrite, StrListLen, DictLen, DictListLen):
+        if cls in (StrLen, StrQuery, ListSize, StrWrite, StrListLen, DictLen, DictListLen):
             return (0, _LEN_MAX)            # tier S1: a length (tier S2b: a dict's)
         if cls is StrOrd:
             return (0, 0x10FFFF)
@@ -2025,6 +2068,47 @@ class _Checker:
         self.can_deopt = True       # a wrong type deopts, even if the check is redundant
         return dataclasses.replace(e, obj=obj)
 
+    def e_StrSplit(self, e: StrSplit, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of StrSplit")
+        self.result(e, Type.OBJ)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj)
+
+    def e_ListSize(self, e: ListSize, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of ListSize")
+        self.result(e, Type.I64)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj)
+
+    def e_ListItem(self, e: ListItem, state: _State) -> ir.Expr:
+        obj = self.obj_operand(e.obj, state, "operand of ListItem")
+        index = self.expr(e.index, state)
+        self.slot(index, Type.I64, "index of ListItem")
+        self.result(e, Type.OBJ)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj, index=index)
+
+    def e_StrQuery(self, e: StrQuery, state: _State) -> ir.Expr:
+        """#670: a deopt unless `type(obj) is str` (and, for the lengths, unless `len` is the interpreter's own)."""
+        if type(e.kind) is not StrQueryKind:
+            self.error(UNKNOWN, f"StrQuery kind {e.kind!r} is not a StrQueryKind")
+            return e
+        length = text = None
+        if e.kind in (StrQueryKind.LEN, StrQueryKind.WORDS, StrQueryKind.ITEMS):
+            if type(e.length) is not Global or e.length.name != "len" or e.text is not None:
+                self.error(TYPE, f"StrQuery {e.kind.value} needs the read of `len`, and no text")
+                return e
+            length = self.obj_operand(e.length, state, "`len` of StrQuery")
+        else:
+            if type(e.text) is not Const or type(e.text.value) is not str or e.length is not None:
+                self.error(TYPE, f"StrQuery {e.kind.value} needs a str constant, and no `len`")
+                return e
+            text = self.obj_operand(e.text, state, "text of StrQuery")
+        obj = self.obj_operand(e.obj, state, "operand of StrQuery")
+        self.result(e, Type.I64 if length is not None else Type.BOOL)
+        self.can_deopt = True
+        return dataclasses.replace(e, obj=obj, length=length, text=text)
+
     def e_CheckMethod(self, e: CheckMethod, state: _State) -> ir.Expr:
         """Methods (SPEC N-11, #155): the check is a deopt, like CheckExact, and names a compiled
         method of the class: the callee edge makes a rejected or removed method reject this function
@@ -2393,6 +2477,13 @@ class _Checker:
         self.result(e, Type.I64)
         return dataclasses.replace(e, value=value)
 
+    def e_StdinRead(self, e: StdinRead, state: _State) -> ir.Expr:
+        if e.what not in ("input", "readline", "read") or (e.prompt is not None and e.what != "input"):
+            self.error(TYPE, f"StdinRead of {e.what!r}")
+        prompt = None if e.prompt is None else self.str_operand(e.prompt, state, "prompt of input()")
+        self.result(e, Type.STR)
+        return dataclasses.replace(e, prompt=prompt)
+
     # tier S1b
     _METHOD_ARGS = {      # name -> the types of its arguments in IR order (None: may be absent / None), the result
         "split": ((Type.STR, Type.I64), Type.STR_LIST), "join": ((Type.STR_LIST,), Type.STR),
@@ -2755,7 +2846,14 @@ class _Checker:
         """`for k in d` / `for v in d.values()` / `for k, v in d.items()`: as ForStr, the variables declared locals of
         the dict's key and value types; zero iterations leave them as they were."""
         value, kinds = self.dict_operand(s.value, state, "the iterable of ForDict")
-        self.no_set(kinds, "ForDict (a loop in the order of the set's table)")
+        if s.sorted_after:
+            # (#695: `sorted(s)`: the loop may do nothing but append what it binds, so only the list sees the order)
+            own = {v for v, _ in ir.dict_bound(s)}
+            if not s.body or not all(type(x) is ListAppend and type(x.value) is Local and x.value.name in own
+                                     for x in s.body):
+                self.error(STRUCTURE, "ForDict in a set's order does more than append its item to a list")
+        else:
+            self.no_set(kinds, "ForDict (a loop in the order of the set's table)")
         if not self.good_kinds(s.kinds):
             self.error(TYPE, f"ForDict has no valid key and value types ({s.kinds!r})")
             kinds = None
@@ -3118,6 +3216,13 @@ class _Checker:
         if cls not in _STMTS and not (self.aot and cls in _AOT_STMTS) and not ext_raise:
             self.error(UNKNOWN, f"statement node {cls.__name__} is not defined by ir")
             return s, state  # type: ignore[return-value]
+        if self.aot and state and cls is not If and (hasattr(s, "body") or hasattr(s, "handlers")) \
+                and any(type(x) is tuple for x in state):
+            # a loop comes back to its head, and a handler runs from any point of the body: a pair holds there only if the
+            # flag was not set on the way (a loop is left right after its own flag is set)
+            every, loose = _broke_flags(s)
+            gone = every if cls is Try else loose
+            state = frozenset(x for x in state if type(x) is not tuple or x[0] not in gone)
         return getattr(self, "s_" + cls.__name__)(s, state)
 
     def s_Assign(self, s: Assign, state: _State):
@@ -3183,6 +3288,11 @@ class _Checker:
         for loop in self.loops:
             if loop.var == target:
                 self.error(STRUCTURE, f"loop variable '{target}' is assigned in its loop body")
+        if self.aot and state is not None and target.startswith(loopelse.PREFIX):
+            state = frozenset(x for x in state if type(x) is not tuple or x[0] != target)
+            if type(value) is Const:
+                names = {x for x in state if type(x) is str} if value.value else {*self.scalars, *self.larrays}
+                state |= {(target, n) for n in names}                   # type: ignore[arg-type]
         return dataclasses.replace(s, value=value), (None if state is None else state | {target})
 
     def s_StoreIndex(self, s: StoreIndex, state: _State):
@@ -3685,6 +3795,9 @@ class _Checker:
         self.refine = entry
         self.refine, dead = self.narrowed(cond, False)
         self.dead += dead
+        if state is not None and type(cond) is UnaryOp and type(cond.operand) is Local \
+                and cond.operand.name.startswith(loopelse.PREFIX):      # `if not flag:`, and here the flag is true
+            state = state | {x[1] for x in state if type(x) is tuple and x[0] == cond.operand.name}
         orelse, se = self.block(s.orelse, state)
         self.dead -= dead
         else_facts, else_refine = self.facts, self.refine
