@@ -2629,6 +2629,9 @@ class _Lowerer:
         if f"{cls}.__eq__" not in self.env:
             op: ast.cmpop = ast.Is() if isinstance(node.ops[0], ast.Eq) else ast.IsNot()
             return self.value(ast.copy_location(ast.Compare(left, [op], [right]), node))
+        if not dunders.written(node):
+            raise Skip(node.lineno, f"`{_src(node)}`: the items of a tuple are compared by identity before `{cls}.__eq__` in "
+                                    "CPython, which an AOT program does not do: compare the instances themselves (aot/eq)")
         func = ast.copy_location(ast.Attribute(left, "__eq__", ast.Load()), left)
         same = self.value(ast.copy_location(ast.Call(func, args=[right], keywords=[]), node))
         return same if isinstance(node.ops[0], ast.Eq) else ir.UnaryOp(Type.BOOL, ir.UnaryOpKind.NOT, same)

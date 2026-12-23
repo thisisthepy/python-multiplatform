@@ -27,11 +27,20 @@ def text_shape(fn: ast.FunctionDef) -> bool:
 
 
 def normalise(tree: ast.Module) -> None:
+    """Runs first on a parsed module. Every `==` and `!=` of the source is marked (`written`): one that a later pass makes for
+    a tuple is not, because CPython compares the items of a tuple by identity before `__eq__`."""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Compare):
+            n._tp_written = True            # type: ignore[attr-defined]
     for c in tree.body:
         if isinstance(c, ast.ClassDef):
             for k, fn in enumerate(c.body):
                 if isinstance(fn, ast.FunctionDef) and fn.name == "__eq__":
                     c.body[k] = _of_object(c.name, fn) or fn
+
+
+def written(node: ast.Compare) -> bool:
+    return getattr(node, "_tp_written", False)
 
 
 def _of_object(cls: str, fn: ast.FunctionDef) -> ast.FunctionDef | None:
