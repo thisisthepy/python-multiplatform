@@ -13,6 +13,10 @@ A value of `int | None` is None or an instance of a hidden class that holds the 
 Every rewrite is an edit inside its line, so lines are those of the file, and Pyrefly types the rewritten source. A use as an
 int is always `.v`: the front end refuses it where the value is not proved not None, as for a class. The program itself was
 type checked as written, before this. What is optional is known from annotations, and a local from what it is given.
+
+`d.get(k)` of a dict of such numbers is one too (`_GET`): a lookup with a rare default, and another one only when that default
+comes back. The answer is always that of one lookup, so with threads it is one the dict gave at some moment of the call, as in
+CPython.
 """
 from __future__ import annotations
 
@@ -62,6 +66,29 @@ def {C}_same(x: {C} | None, y: {C} | None) -> bool:
         return x is None and y is None
     return x.v == y.v
 """
+_OR = """
+
+def {C}_or(x: {C} | None, y: {T}) -> {T}:
+    if x is None:
+        return y
+    if {TRUE}:
+        return x.v
+    return y
+"""
+_GET = """
+
+def {NAME}(d: dict[{K}, {T}], k: {K}) -> {C} | None:
+    v = d.get(k, {RARE})
+    if v != {RARE}:
+        return {C}(v)
+    if k not in d:
+        return None
+    try:
+        return {C}(d[k])
+    except KeyError:
+        return None
+"""
+_RARE = {"int": "-4611686018427387847", "float": "-1.6e308", "bool": "False"}       # (any value is right; a rare one is fast)
 _TRUE = {"int": "x.v != 0", "float": "x.v != 0.0", "bool": "x.v"}
 _SPELLED = re.compile(r"(?:(int|float|bool)\|None|None\|(int|float|bool)|(?:typing\.)?Optional\[(int|float|bool)\])")
 _AUG = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.FloorDiv: "//", ast.Mod: "%", ast.Div: "/", ast.Pow: "**",
@@ -75,6 +102,27 @@ def kind_of(ann: ast.expr | None) -> str | None:
     text = ann.value if isinstance(ann, ast.Constant) and isinstance(ann.value, str) else ast.unparse(ann)
     m = _SPELLED.fullmatch(text.replace(" ", ""))
     return None if m is None else m.group(1) or m.group(2) or m.group(3)
+
+
+def _dict_of(ann: ast.expr | None) -> tuple[str, str] | None:
+    """`dict[str, int]` -> ("str", "int"), for the dicts whose values are numbers."""
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if not (isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "dict"
+            and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2):
+        return None
+    key, value = ann.slice.elts
+    names = {n.id for n in ast.walk(key) if isinstance(n, ast.Name)}
+    return (ast.unparse(key), value.id) if isinstance(value, ast.Name) and value.id in KINDS \
+        and names <= {"int", "str", "bool", "tuple"} else None
+
+
+def _is_get(n: ast.AST) -> bool:
+    return isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and len(n.args) == 1 \
+        and not n.keywords and not isinstance(n.args[0], ast.Starred)
 
 
 def held(cls: str | None) -> str | None:
@@ -93,7 +141,8 @@ def shown(cls: str) -> str:
 
 def plain_words(message: str) -> str:
     """`message` with the hidden classes named as the types of the source."""
-    return re.sub(rf"{PREFIX}(int|float|bool)(_[a-z]+)?\b", r"\1 | None", message)
+    message = re.sub(rf"{PREFIX}[a-z]+_get\d+\(([\w.]+), ", r"\1.get(", message)
+    return re.sub(rf"{PREFIX}(int|float|bool)(_[a-z0-9_]+)?\b", r"\1 | None", message)
 
 
 def rewrite(source: str) -> tuple[str, list[tuple[int, str]]]:
@@ -102,7 +151,7 @@ def rewrite(source: str) -> tuple[str, list[tuple[int, str]]]:
         tree = ast.parse(source)
     except SyntaxError:
         return source, []
-    if not any(kind_of(n) for n in ast.walk(tree) if isinstance(n, ast.expr)):
+    if not any(kind_of(n) or _is_get(n) for n in ast.walk(tree) if isinstance(n, ast.expr)):
         return source, []
     p = _Pass(source, tree)
     text = p.run()
@@ -111,6 +160,11 @@ def rewrite(source: str) -> tuple[str, list[tuple[int, str]]]:
     for k in KINDS:
         if k in p.used:
             text = text.rstrip("\n") + "\n" + _HELPERS.format(C=PREFIX + k, T=k, TRUE=_TRUE[k])
+            if k in p.ors:
+                text += _OR.format(C=PREFIX + k, T=k, TRUE=_TRUE[k])
+            for (key, value), name in p.gets.items():
+                if value == k:
+                    text += _GET.format(NAME=name, C=PREFIX + k, T=k, K=key, RARE=_RARE[k])
     return text, p.problems
 
 
@@ -193,11 +247,21 @@ def _held_branch(e: ast.expr) -> bool:
                                               and b.func.id.startswith(PREFIX)) for b in (e.body, e.orelse))
 
 
+def _proved(e: ast.IfExp) -> ast.expr | None:
+    """The branch of `e` that is the name the test proves not None."""
+    t = e.test
+    if isinstance(t, ast.Compare) and len(t.ops) == 1 and _none(t.comparators[0]) and isinstance(t.left, ast.Name):
+        b = e.body if isinstance(t.ops[0], ast.IsNot) else e.orelse if isinstance(t.ops[0], ast.Is) else None
+        return b if isinstance(b, ast.Name) and b.id == t.left.id else None
+    return None
+
+
 @dataclass
 class _Sig:
     params: list[tuple[str, str | None]]
     returns: str | None
     scalar: str | None = None
+    dict_: tuple[str, str] | None = None
 
 
 class _Pass:
@@ -211,6 +275,10 @@ class _Pass:
         self.edits: list[tuple[int, int, int, int, bytes]] = []     # (start, rank, order, end, text)
         self.problems: list[tuple[int, str]] = []
         self.used: set[str] = set()
+        self.gets: dict[tuple[str, str], str] = {}                  # the kinds of a dict -> its helper for `get`
+        self.ors: set[str] = set()
+        self.dicts: dict[str, tuple[str, str]] = {}
+        self.field_dicts: dict[str, tuple[str, str] | None] = {}
         self.functions: dict[str, _Sig] = {}
         self.methods: dict[str, _Sig | None] = {}
         self.fields: dict[str, str | None] = {}
@@ -255,7 +323,8 @@ class _Pass:
         args = fn.args.posonlyargs + fn.args.args
         args = (args[1:] if method else args) + fn.args.kwonlyargs
         scalar = fn.returns.id if isinstance(fn.returns, ast.Name) and fn.returns.id in KINDS else None
-        return _Sig([(a.arg, kind_of(a.annotation)) for a in args], kind_of(fn.returns), scalar)
+        return _Sig([(a.arg, kind_of(a.annotation)) for a in args], kind_of(fn.returns), scalar,
+                    _dict_of(fn.returns))
 
     def run(self) -> str:
         defs: list[ast.FunctionDef] = []
@@ -265,6 +334,11 @@ class _Pass:
                 defs.append(s)
             elif isinstance(s, ast.ClassDef):
                 for m in s.body:
+                    for n in ast.walk(m) if isinstance(m, (ast.AnnAssign, ast.FunctionDef)) else ():
+                        if isinstance(n, ast.AnnAssign) and (isinstance(n.target, ast.Attribute) or n is m):
+                            at = n.target.attr if isinstance(n.target, ast.Attribute) else n.target.id  # type: ignore[union-attr]
+                            of = _dict_of(n.annotation)     # (None when two classes differ)
+                            self.field_dicts[at] = of if self.field_dicts.get(at, of) == of else None
                     if isinstance(m, ast.AnnAssign) and isinstance(m.target, ast.Name):
                         self.declare(self.fields, m.target.id, kind_of(m.annotation), m, "field")
                         if kind_of(m.annotation):
@@ -288,7 +362,7 @@ class _Pass:
                         defs.append(m)
         for fn in defs:
             self.function(fn)
-        self.env, self.scalars, self.returns = {}, {}, None
+        self.env, self.scalars, self.dicts, self.returns = {}, {}, {}, None
         for s in self.tree.body:
             if not isinstance(s, (ast.FunctionDef, ast.ClassDef)):
                 if isinstance(s, ast.If):
@@ -312,12 +386,15 @@ class _Pass:
 
     def function(self, fn: ast.FunctionDef) -> None:
         self.env, self.scalars, self.lists, self.returns = {}, {}, {}, kind_of(fn.returns)
+        self.dicts = {}
         a = fn.args
         args = a.posonlyargs + a.args + a.kwonlyargs
         for p in args:
             k = kind_of(p.annotation)
             if (item := _item(p.annotation)) is not None:
                 self.lists[p.arg] = item
+            if (of := _dict_of(p.annotation)) is not None:
+                self.dicts[p.arg] = of
             if k is not None:
                 self.env[p.arg] = k
                 self.annotation(p.annotation)                                                   # type: ignore[arg-type]
@@ -344,6 +421,8 @@ class _Pass:
                 k = kind_of(n.annotation)
                 if (item := _item(n.annotation)) is not None:
                     self.lists[n.target.id] = item
+                if (of := _dict_of(n.annotation)) is not None:
+                    self.dicts[n.target.id] = of
                 if k is not None:
                     self.env[n.target.id] = k
                 elif isinstance(n.annotation, ast.Name) and n.annotation.id in KINDS:
@@ -360,6 +439,10 @@ class _Pass:
         while changed:
             changed = False
             for name, sites in given.items():
+                if name not in declared and name not in self.dicts and None not in (of := {self.dict_of(s.value) for s in sites}) \
+                        and len(of) == 1:
+                    self.dicts[name] = of.pop()                                                 # type: ignore[assignment]
+                    changed = True
                 if name in declared:
                     continue
                 kinds = {self.opt(s.value) for s in sites} - {None}
@@ -391,13 +474,37 @@ class _Pass:
         if isinstance(e, ast.Attribute):
             return self.fields.get(e.attr)
         if isinstance(e, ast.Call):
+            if (of := self.got(e)) is not None:
+                return of[1]
             s = self.called(e)
             return None if s is None else s.returns
         if isinstance(e, ast.IfExp):
-            k = self.opt(e.body) or self.opt(e.orelse)
+            sure = _proved(e)                   # (`x if x is not None else 0` is a number)
+            k = None if e.body is sure else self.opt(e.body)
+            k = k or (None if e.orelse is sure else self.opt(e.orelse))
             if k is None and _none(e.body) != _none(e.orelse):
                 k = self.scalar(e.orelse if _none(e.body) else e.body)
             return k
+        return None
+
+    def got(self, e: ast.expr) -> tuple[str, str] | None:
+        """The kinds of the dict of `d.get(k)`, None for anything else."""
+        return self.dict_of(e.func.value) if _is_get(e) else None               # type: ignore[attr-defined]
+
+    def dict_of(self, e: ast.expr) -> tuple[str, str] | None:
+        """The kinds of a dict of numbers: a name, a field, a call, or a display whose text shows them."""
+        if isinstance(e, ast.Name):
+            return self.dicts.get(e.id)
+        if isinstance(e, ast.Attribute):
+            return self.field_dicts.get(e.attr)
+        if isinstance(e, ast.Call):
+            s = self.called(e)
+            return None if s is None else s.dict_
+        if isinstance(e, ast.Dict) and e.keys:
+            keys = {type(k.value).__name__ if isinstance(k, ast.Constant) else None for k in e.keys}
+            values = {self.scalar(v) for v in e.values}
+            if len(keys) == len(values) == 1 and keys <= {"int", "str", "bool"} and None not in values:
+                return keys.pop(), values.pop()                                 # type: ignore[return-value]
         return None
 
     def called(self, e: ast.Call) -> _Sig | None:
@@ -426,6 +533,9 @@ class _Pass:
             return None if None in pair else "float" if "float" in pair else "int"
         if isinstance(e, ast.Compare):
             return "bool"
+        if isinstance(e, ast.IfExp):
+            pair = {self.scalar(e.body), self.scalar(e.orelse)}
+            return pair.pop() if len(pair) == 1 and self.opt(e) is None else None
         if isinstance(e, ast.Subscript) and not isinstance(e.slice, ast.Slice):
             return self.item(e.value)
         return None
@@ -536,6 +646,13 @@ class _Pass:
             self.coerce(e, self.opt(e))                                                         # type: ignore[arg-type]
         elif isinstance(e, ast.Attribute):
             self.value(e.value)
+        elif isinstance(e, ast.Call) and (of := self.got(e)) is not None:
+            d, key = e.func.value, e.args[0]                                    # type: ignore[attr-defined]
+            name = self.gets.setdefault(of, f"{self.cls(of[1])}_get{len(self.gets)}")
+            self.wrap(e, f"{name}(", "")
+            self.value(d)
+            self.token(d, key, r"\.\s*get\s*\(", ", ")
+            self.value(key)
         elif isinstance(e, ast.Call):
             self.call(e)
 
@@ -631,6 +748,13 @@ class _Pass:
             self.replace(*self.span(first), f"{first.id}.v if {first.id} is not None and {first.id}.v{test}")
             self.token(first, e.values[1], r"\bor\b", "else")
             self.value(e.values[1])
+            return
+        if isinstance(e.op, ast.Or) and len(kinds) == 2 and kinds[0] and not kinds[1] \
+                and self.scalar(e.values[1]) == kinds[0] and isinstance(e.values[1], (ast.Constant, ast.Name)):
+            self.ors.add(kinds[0])              # (`d.get(k) or 0`: evaluating the second operand cannot be seen)
+            self.wrap(e, f"{self.cls(kinds[0])}_or(")
+            self.raw(first)
+            self.token(first, e.values[1], r"\bor\b", ",")
             return
         self.problem(e, f"`{_src(e)}` gives an optional number or its other operand, which an AOT program does only for "
                         "`name or number`: write a conditional expression")

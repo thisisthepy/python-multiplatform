@@ -207,6 +207,8 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   loop or unpacking that binds one, containers of them, and all of it in a library build. The hidden class has a C form
   of its own (#713, agent proposal): a number that fits beside a tag bit (an int inside 63 bits, a bool, a float whose
   magnitude is 0 or from 2**-511 up to 2**513) is in the pointer itself (`TPA_HELD`, `tp_aot.h`); any other is an object.
+  `d.get(k)` without a default gives one for a dict of int, float or bool values whose type is annotated (a name, a field,
+  a parameter, a result) or shown by its display, also in `d.get(k) or 0`. `x if x is not None else 0` is a number.
 - Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
   `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
   `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
