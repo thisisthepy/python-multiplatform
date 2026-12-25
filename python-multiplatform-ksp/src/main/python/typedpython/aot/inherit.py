@@ -36,7 +36,10 @@ from typedpython.aot.link import Linked, _lines, shown as _module_shown
 from typedpython.aotcheck import Finding
 
 TAG = "_tpk"
+_WITH = ("__enter__", "__exit__")
+_APART = ("__init__", "__str__", "__repr__")    # (the joined class has its own)
 _NAME = re.compile(r"(?:tpnew|_tpi)(\d+)_")
+_IGNORE = re.compile(r"#\s*(?:type|pyrefly|pyright|mypy|pyre)\s*:\s*ignore|#\s*pyre-(?:ignore|fixme)")
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
@@ -44,7 +47,7 @@ def constructor(cls: str) -> str:
     return f"tpnew{len(cls)}_{cls}"
 
 
-def _impl(cls: str, method: str) -> str:
+def method(cls: str, method: str) -> str:
     return f"_tpi{len(cls)}_{cls}_{method}"
 
 
@@ -60,7 +63,7 @@ def shown(text: str) -> str:
     return "".join(out) + text[at:]
 
 
-class _Refused(Exception):
+class Refused(Exception):
     def __init__(self, line: int, name: str, message: str, rule: str = "aot/inheritance") -> None:
         super().__init__(message)
         self.line, self.name, self.message, self.rule = line, name, message, rule
@@ -96,13 +99,20 @@ class _Class:
     def find(self, method: str) -> "_Class | None":
         return next((c for c in self.chain() if c.own(method) is not None), None)
 
+    def spelling(self, name: str) -> str:
+        """The name in the joined class of the method `name` that this class defines: its own when nothing overrides it."""
+        alone = not any(c is not self and c.own(name) is not None for c in self.root.all())
+        if alone and (name in _WITH or self.base is None and name not in _APART):
+            return name
+        return method(self.name, name)
+
     def abstract(self) -> list[str]:
         names = {s.name for c in self.chain() for s in c.node.body if isinstance(s, ast.FunctionDef)}
         return sorted(n for n in names if _is_abstract(self.find(n).own(n)))       # type: ignore[union-attr, arg-type]
 
 
 def _is_abstract(fn: ast.FunctionDef) -> bool:
-    return any(isinstance(d, ast.Name) and d.id == "abstractmethod" for d in fn.decorator_list)
+    return getattr(fn, "_tp_unrun", False) or any(isinstance(d, ast.Name) and d.id == "abstractmethod" for d in fn.decorator_list)
 
 
 def _is_abc_import(s: ast.stmt) -> bool:
@@ -128,7 +138,7 @@ def hierarchies(tree: ast.Module) -> list[_Class]:
             continue
         c = _Class(s, known[0] if known else None, abc=bool(is_abc))
         if len(known) > 1:
-            raise _Refused(s.lineno, s.name, f"class `{s.name}` has {len(known)} base classes; an AOT program has single "
+            raise Refused(s.lineno, s.name, f"class `{s.name}` has {len(known)} base classes; an AOT program has single "
                            "inheritance")
         if known:
             known[0].below.append(c)
@@ -154,11 +164,11 @@ def join(entry: Path, linked: Linked | None) -> Linked | None:
         if not roots:
             return same
         return _Joined(path, tree, roots, linked).run()
-    except _Refused as e:
+    except Refused as e:
         at, line = linked.locate(e.line)
         module = at.removesuffix(".py")
         return Linked("", [Finding(at, line, "error", None, e.rule, _module_shown(e.name, module),
-                                   _module_shown(e.message, module))])
+                                   _module_shown(e.message, module), None)])
 
 
 @dataclass
@@ -179,6 +189,8 @@ class _Joined:
         self.path, self.tree, self.roots, self.linked = path, tree, roots, linked
         self.classes = {c.name: c for r in roots for c in r.all()}
         self.text = [x.encode() for x in _lines(linked.source)]
+        self.called: set[tuple[str, str]] = set()               # (class, method) called by that class's name or `super()`
+        self.skipped: set[tuple[str, str]] = set()              # methods no object runs (`unrun`)
         self.edits: list[tuple[int, int, int, str]] = []        # (line, start, end (bytes), text)
         self.parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for r in roots:
@@ -188,13 +200,15 @@ class _Joined:
                 c.last = c.number + len(c.all()) - 1
 
     def run(self) -> Linked:
-        self.type_check()
         for c in self.classes.values():
             self.shape(c)
+        self.type_check()
         self.uses()
+        for r in self.roots:
+            self.unrun(r)
         for c in self.classes.values():
             if c.live and (names := c.abstract()):
-                raise _Refused(c.node.lineno, c.name, f"`{c.name}` is constructed, and its method `{names[0]}` is abstract "
+                raise Refused(c.node.lineno, c.name, f"`{c.name}` is constructed, and its method `{names[0]}` is abstract "
                                "(TypeError in CPython)")
         lines = list(self.text)
         for line, a, b, text in sorted(self.edits, reverse=True):
@@ -204,6 +218,9 @@ class _Joined:
         edited = {s.name: s for s in ast.parse("\n".join(self.new)).body if isinstance(s, ast.ClassDef)}
         for c in self.classes.values():
             c.node = edited[c.name]
+            for fn in c.node.body:
+                if isinstance(fn, ast.FunctionDef) and (c.name, fn.name) in self.skipped:
+                    fn._tp_unrun = True         # type: ignore[attr-defined]
         return self.assemble()
 
     # -- the program as written
@@ -213,38 +230,80 @@ class _Joined:
         import tempfile
 
         with tempfile.TemporaryDirectory(prefix="typedpython-inherit-") as work:
-            copy = Path(work) / self.path.name
-            copy.write_text(self.linked.source, encoding="utf-8")
-            errors = [e for e in pyrefly.run([copy]).errors if e.kind not in pyrefly.ANY_LEAK_KINDS]
-        if errors:
-            e = min(errors, key=lambda e: (e.line, e.column))
-            raise _Refused(e.line, e.kind, f"{e.message.splitlines()[0]} (a program with inheritance is type checked first: "
+            copy, strict = Path(work) / "a" / self.path.name, Path(work) / "b" / self.path.name
+            for p, text in ((copy, _IGNORE.sub("# ", self.linked.source)), (strict, _IGNORE.sub("# ", self.unnarrowed()))):
+                p.parent.mkdir()
+                p.write_text(text, encoding="utf-8")
+            errors = [e for e in pyrefly.run([copy, strict]).errors if e.kind not in pyrefly.ANY_LEAK_KINDS]
+        plain = [e for e in errors if Path(e.path).parent.name == "a"]
+        if plain:
+            e = min(plain, key=lambda e: (e.line, e.column))
+            raise Refused(e.line, e.kind, f"{e.message.splitlines()[0]} (a program with inheritance is type checked first: "
                            "its classes share one layout)", "aot/type-check")
+        lost = [e for e in errors if not _only_none(e.message)]
+        if lost:
+            e = min(lost, key=lambda e: (e.line, e.column))
+            raise Refused(e.line, e.kind, f"{e.message.splitlines()[0]}: which class a field or an item holds is known only until "
+                           "something else runs, so a test of it or a store to it says nothing later. Fix: bind the value to a "
+                           "name and use the name", "aot/type-check")
+
+    def unnarrowed(self) -> str:
+        """The source for a second check in which a test of, or a store to, a field or an item narrows nothing: Pyrefly keeps
+        such a narrowing over a call that may change the field, and an object read as a class it is not has no such
+        fields in an AOT program. (A narrowed name is sound. What is lost for `None` alone is not a finding: an AOT program
+        tests for None at each use.)"""
+        put: list[tuple[int, int, str]] = []
+
+        def wrap(e: ast.expr) -> None:
+            put.append((e.lineno, e.col_offset, "["))
+            put.append((e.end_lineno or 0, e.end_col_offset or 0, "][0]"))
+        lines = list(self.text)
+        cut: list[tuple[int, int, int]] = []
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "isinstance" and n.args \
+                    and not isinstance(n.args[0], ast.Name):
+                wrap(n.args[0])
+            elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, ast.Store):
+                wrap(n.value)
+            if isinstance(n, ast.AnnAssign) and not isinstance(n.target, ast.Name) and n.annotation.end_lineno == n.lineno:
+                cut.append((n.lineno, n.target.end_col_offset or 0, n.annotation.end_col_offset or 0))
+        edits = [(line, col, col, text) for line, col, text in put] + [(line, a, b, "") for line, a, b in cut]
+        for line, a, b, text in sorted(edits, key=lambda x: (x[0], x[1], x[2]), reverse=True):
+            lines[line - 1] = lines[line - 1][:a] + text.encode() + lines[line - 1][b:]
+        return "\n".join(x.decode() for x in lines)
 
     def shape(self, c: _Class) -> None:
         node, at = c.node, f"class `{c.name}`"
+        fields = {s.target.id for k in c.chain() for s in k.node.body
+                  if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)}
+        for fn in node.body:
+            for n in ast.walk(fn) if isinstance(fn, ast.FunctionDef) and fn.args.args else ():
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) \
+                        and n.value.id == fn.args.args[0].arg and n.attr not in fields:         # type: ignore[attr-defined]
+                    raise Refused(n.lineno, c.name, f"the field `{n.attr}` is assigned in `{c.name}` and declared in none of its "
+                                   f"classes. Fix: write `{n.attr}: <type>` in the body of the class")
         if node.keywords:
-            raise _Refused(node.lineno, c.name, f"{at} has a metaclass or class keyword")
+            raise Refused(node.lineno, c.name, f"{at} has a metaclass or class keyword")
         if node.decorator_list and not all(isinstance(d, ast.Name) and d.id == "compiled" for d in node.decorator_list):
-            raise _Refused(node.lineno, c.name, f"the decorator of {at} is outside the AOT mode")
+            raise Refused(node.lineno, c.name, f"the decorator of {at} is outside the AOT mode")
         for s in node.body:
             if isinstance(s, ast.FunctionDef):
                 if s.name in ("__eq__", "__ne__"):
-                    raise _Refused(s.lineno, c.name, f"{at} is in a hierarchy and defines `{s.name}`: which class's "
+                    raise Refused(s.lineno, c.name, f"{at} is in a hierarchy and defines `{s.name}`: which class's "
                                    "comparison runs depends on both objects in CPython, which an AOT program does not do yet")
                 if s.name == "__del__":
-                    raise _Refused(s.lineno, c.name, f"{at} is in a hierarchy and has `__del__` (inheritance of a finalizer is "
+                    raise Refused(s.lineno, c.name, f"{at} is in a hierarchy and has `__del__` (inheritance of a finalizer is "
                                    "outside the AOT mode)", "aot/del-inherit")
                 for d in s.decorator_list:
                     if not (isinstance(d, ast.Name) and d.id == "abstractmethod" and d.lineno == d.end_lineno):
-                        raise _Refused(d.lineno, c.name, f"the decorator `@{ast.unparse(d)}` is outside the AOT mode",
+                        raise Refused(d.lineno, c.name, f"the decorator `@{ast.unparse(d)}` is outside the AOT mode",
                                        "aot/decorator")
                 if not s.args.args or s.args.posonlyargs:
-                    raise _Refused(s.lineno, c.name, f"`{c.name}.{s.name}` has no plain `self` parameter")
+                    raise Refused(s.lineno, c.name, f"`{c.name}.{s.name}` has no plain `self` parameter")
                 if c.own(s.name) is not s:
-                    raise _Refused(s.lineno, c.name, f"`{c.name}.{s.name}` is defined twice")
+                    raise Refused(s.lineno, c.name, f"`{c.name}.{s.name}` is defined twice")
                 if self.text[s.lineno - 1][:s.col_offset] != b"    ":
-                    raise _Refused(s.lineno, c.name, f"the body of {at} is not indented by 4 spaces, which joining the classes "
+                    raise Refused(s.lineno, c.name, f"the body of {at} is not indented by 4 spaces, which joining the classes "
                                    "of a hierarchy needs")
             elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is None:
                 pass
@@ -253,8 +312,24 @@ class _Joined:
             elif isinstance(s, ast.Assign) and len(s.targets) == 1 and ast.unparse(s.targets[0]) == "__slots__":
                 pass
             else:
-                raise _Refused(s.lineno, c.name, f"{at}: the statement `{ast.unparse(s).splitlines()[0]}` in the body of a class "
+                raise Refused(s.lineno, c.name, f"{at}: the statement `{ast.unparse(s).splitlines()[0]}` in the body of a class "
                                "of a hierarchy is not supported (only bare field annotations and methods)")
+
+    def unrun(self, root: _Class) -> None:
+        """A method that is only `raise NotImplementedError(...)`, and that no object of the program runs, is as good as an
+        abstract one. (One that can run stays, and is refused with the exception it raises: aot/exc-base.)"""
+        for c in root.all():
+            for fn in c.node.body:
+                if not isinstance(fn, ast.FunctionDef) or fn.name in ("__init__", "__str__", "__repr__"):
+                    continue
+                body = [s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+                if len(body) != 1 or not isinstance(body[0], ast.Raise) or body[0].cause is not None:
+                    continue
+                e = body[0].exc
+                e = e.func if isinstance(e, ast.Call) else e
+                if isinstance(e, ast.Name) and e.id == "NotImplementedError" and (c.name, fn.name) not in self.called \
+                        and not any(k.live and k.find(fn.name) is c for k in root.all()):
+                    self.skipped.add((c.name, fn.name))
 
     # -- the places that name a class
 
@@ -268,7 +343,7 @@ class _Joined:
                 before = js.values[k - 1] if k and isinstance(js, ast.JoinedStr) else None
                 if isinstance(before, ast.Constant) and str(before.value).rstrip().endswith("=") and up.conversion == 114 \
                         and ast.unparse(up.value).replace(" ", "") in str(before.value).replace(" ", ""):
-                    raise _Refused(line, "f-string", "`{...=}` shows the text of an expression that names a class of a "
+                    raise Refused(line, "f-string", "`{...=}` shows the text of an expression that names a class of a "
                                    "hierarchy; write the text out")
             up = self.parents.get(id(up))
         if end[0] == line:
@@ -295,7 +370,7 @@ class _Joined:
             name = n.arg if isinstance(n, ast.arg) else n.id if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) \
                 else n.name if isinstance(n, _FN) else None
             if name in named:
-                raise _Refused(n.lineno, name, f"`{name}` is a class of a hierarchy and is bound again")      # type: ignore
+                raise Refused(n.lineno, name, f"`{name}` is a class of a hierarchy and is bound again")      # type: ignore
             if _is_abc_import(n):               # type: ignore[arg-type]
                 self.edit(n, (n.end_lineno, n.end_col_offset), "")              # type: ignore[attr-defined]
             if isinstance(n, ast.FunctionDef) and _is_abstract(n):
@@ -314,9 +389,9 @@ class _Joined:
                     continue
                 if not all(isinstance(x, ast.Name) and x.id in named for x in of) \
                         or len({named[x.id].root.name for x in of}) != 1:           # type: ignore[attr-defined]
-                    raise _Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}` tests classes of more than one hierarchy")
+                    raise Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}` tests classes of more than one hierarchy")
                 if not _plain(n.args[0]):
-                    raise _Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}`: bind the tested value to a name first")
+                    raise Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}`: bind the tested value to a name first")
                 done |= {id(x) for x in of}
                 self.edit(n, end, self.test(n.args[0], [named[x.id] for x in of]))  # type: ignore[attr-defined]
             elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name) \
@@ -324,12 +399,12 @@ class _Joined:
                 cls, me = self.enclosing(n)
                 if cls is None or f.value.args:
                     if cls is not None:
-                        raise _Refused(n.lineno, "super", "`super()` is written without arguments in an AOT program")
+                        raise Refused(n.lineno, "super", "`super()` is written without arguments in an AOT program")
                     continue
                 self.direct(n, cls.base, f, me, (f.end_lineno or 0, f.end_col_offset or 0))
             elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in named:
                 if not n.args or not isinstance(n.args[0], ast.Name):
-                    raise _Refused(n.lineno, f.value.id, f"`{ast.unparse(n)}`: the first argument has to be a name")
+                    raise Refused(n.lineno, f.value.id, f"`{ast.unparse(n)}`: the first argument has to be a name")
                 done.add(id(f.value))
                 first = n.args[0]
                 stop = (first.end_lineno or 0, first.end_col_offset or 0)
@@ -341,7 +416,7 @@ class _Joined:
         for n in ast.walk(self.tree):
             if isinstance(n, ast.Name) and n.id in named and id(n) not in done:
                 if not self.in_annotation(n):
-                    raise _Refused(n.lineno, n.id, f"the class `{n.id}` is used as a value; a class of a hierarchy is "
+                    raise Refused(n.lineno, n.id, f"the class `{n.id}` is used as a value; a class of a hierarchy is "
                                    "constructed, named in an annotation or tested with `isinstance` in an AOT program")
                 if named[n.id].base is not None:
                     self.edit(n, (n.end_lineno or 0, n.end_col_offset or 0), named[n.id].root.name)
@@ -372,10 +447,11 @@ class _Joined:
                 if isinstance(parent, ast.Expr):
                     self.edits[-1] = (*self.edits[-1][:3], "pass") if call.lineno == call.end_lineno else self.edits[-1]
                 return
-            raise _Refused(call.lineno, f.attr, f"`{ast.unparse(call)}`: no base class of the program has `{f.attr}`")
+            raise Refused(call.lineno, f.attr, f"`{ast.unparse(call)}`: no base class of the program has `{f.attr}`")
         if _is_abstract(owner.own(f.attr)):                     # type: ignore[arg-type]
-            raise _Refused(call.lineno, f.attr, f"`{ast.unparse(call)}` calls an abstract method")
-        self.edit(f, end, f"{me}.{_impl(owner.name, f.attr)}{more}")
+            raise Refused(call.lineno, f.attr, f"`{ast.unparse(call)}` calls an abstract method")
+        self.called.add((owner.name, f.attr))
+        self.edit(f, end, f"{me}.{owner.spelling(f.attr)}{more}")
 
     def in_annotation(self, n: ast.AST) -> bool:
         child, up = n, self.parents.get(id(n))
@@ -426,7 +502,7 @@ class _Joined:
                         types[f] = (t, c)
                         put(f"    {f}: {ast.unparse(s.annotation)}", s.lineno)
                     elif types[f][0] != t:
-                        raise _Refused(s.lineno, c.name, f"the field `{f}` is `{t}` in `{c.name}` and `{types[f][0]}` in "
+                        raise Refused(s.lineno, c.name, f"the field `{f}` is `{t}` in `{c.name}` and `{types[f][0]}` in "
                                        f"`{types[f][1].name}`: the classes of a hierarchy share one layout, so give one of the "
                                        "two another name")
         put(f"    def __init__(self, {TAG}: int) -> None:", line)
@@ -437,26 +513,33 @@ class _Joined:
                 if isinstance(s, ast.FunctionDef):
                     names.setdefault(s.name, []).append(c)
                     if not _is_abstract(s):
-                        self.method(c, s, put)
+                        self.put_method(c, s, put)
         for name, owners in names.items():
             if name in types:
-                raise _Refused(owners[0].own(name).lineno, owners[0].name,           # type: ignore[union-attr]
+                raise Refused(owners[0].own(name).lineno, owners[0].name,           # type: ignore[union-attr]
                                f"`{name}` is a field and a method of one hierarchy")
-            if name not in ("__init__", "__str__", "__repr__"):
+            if name in _WITH and len(owners) > 1:
+                raise Refused(owners[1].own(name).lineno, owners[1].name,            # type: ignore[union-attr]
+                              f"`{owners[1].name}.{name}` overrides that of `{owners[0].name}`, which an AOT program cannot do "
+                              "yet. Fix: let it call another method, and override that")
+            if name not in _APART and owners[0].spelling(name) != name:
                 self.dispatch(root, name, owners, put)
         self.texts(root, names, put)
         for c in classes:
             if c.live:
                 self.make(root, c, put)
 
-    def method(self, c: _Class, fn: ast.FunctionDef, put) -> None:
+    def put_method(self, c: _Class, fn: ast.FunctionDef, put) -> None:
         for n in range(fn.lineno, (fn.end_lineno or fn.lineno) + 1):
             text = self.new[n - 1]
             if n == fn.lineno:
-                text = re.sub(rf"^(\s*def\s+){fn.name}\b", rf"\g<1>{_impl(c.name, fn.name)}", text, count=1)
+                text = re.sub(rf"^(\s*def\s+){fn.name}\b", rf"\g<1>{c.spelling(fn.name)}", text, count=1)
             put(text, n)
 
     def signature(self, c: _Class, fn: ast.FunctionDef) -> str:
+        for x in fn.args.args:
+            x.annotation = _unquoted(x.annotation)
+        fn.returns = _unquoted(fn.returns)
         args = ast.unparse(fn.args).split(",", 1)
         return (args[1].strip() if len(args) > 1 else "") + " -> " + (ast.unparse(fn.returns) if fn.returns else "None")
 
@@ -486,7 +569,7 @@ class _Joined:
         for c, f in fns[1:]:
             assert f is not None
             if self.signature(c, f) != self.signature(c0, f0):
-                raise _Refused(f.lineno, f"{c.name}.{name}", f"`{c.name}.{name}({self.signature(c, f).replace(' ->', ') ->', 1)}` "
+                raise Refused(f.lineno, f"{c.name}.{name}", f"`{c.name}.{name}({self.signature(c, f).replace(' ->', ') ->', 1)}` "
                                f"differs from `{c0.name}.{name}({self.signature(c0, f0).replace(' ->', ') ->', 1)}`: methods of one "
                                "name in a hierarchy have the same parameters, defaults and result in an AOT program")
         pairs = self.chosen(root, name)
@@ -496,13 +579,13 @@ class _Joined:
                 return                          # (an abstract method of a hierarchy without an object: nothing can call it)
         a = f0.args
         if a.vararg or a.kwarg or a.kwonlyargs:
-            raise _Refused(f0.lineno, f"{c0.name}.{name}", f"`{c0.name}.{name}` has `*args`, `**kwargs` or keyword-only parameters, "
+            raise Refused(f0.lineno, f"{c0.name}.{name}", f"`{c0.name}.{name}` has `*args`, `**kwargs` or keyword-only parameters, "
                            "which a method of a hierarchy cannot have yet")
         given = ", ".join(x.arg for x in a.args[1:])
         head = "self" + "".join(f", {x}" for x in [self.signature(c0, f0).rsplit(" -> ", 1)[0]] if x)
         returns = f0.returns is not None and ast.unparse(f0.returns) != "None"
         put(f"    def {name}({head}) -> {ast.unparse(f0.returns) if f0.returns else 'None'}:", f0.lineno)
-        self.body(root, [(k, f"self.{_impl(o.name, name)}({given})") for k, o in pairs], put, f0.lineno, returns)
+        self.body(root, [(k, f"self.{method(o.name, name)}({given})") for k, o in pairs], put, f0.lineno, returns)
 
     def texts(self, root: _Class, names: dict[str, list[_Class]], put) -> None:
         """`str(x)` is the nearest `__str__` of the class of x, else its nearest `__repr__`. Left out when a class that has
@@ -519,7 +602,7 @@ class _Joined:
                     o, used = c.find("__repr__"), "__repr__"
                 if o is None or _is_abstract(o.own(used)):          # type: ignore[arg-type]
                     break
-                pairs.append((c.number, f"self.{_impl(o.name, used)}()"))
+                pairs.append((c.number, f"self.{method(o.name, used)}()"))
             else:
                 if pairs:
                     line = names[name][0].own(name).lineno if name in names else root.node.lineno       # type: ignore[union-attr]
@@ -533,14 +616,14 @@ class _Joined:
         params, given = "", ""
         if fn is not None:
             if fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs:
-                raise _Refused(line, c.name, f"`{c.name}.__init__` has `*args`, `**kwargs` or keyword-only parameters, which a class "
+                raise Refused(line, c.name, f"`{c.name}.__init__` has `*args`, `**kwargs` or keyword-only parameters, which a class "
                                "of a hierarchy cannot have yet")
             params = self.signature(owner, fn).rsplit(" -> ", 1)[0]     # type: ignore[arg-type]
             given = ", ".join(x.arg for x in fn.args.args[1:])
         put(f"def {constructor(c.name)}({params}) -> {root.name}:", line)
         put(f"    {TAG}o = {root.name}({c.number})", line)
         if fn is not None:
-            put(f"    {TAG}o.{_impl(owner.name, '__init__')}({given})", line)       # type: ignore[union-attr]
+            put(f"    {TAG}o.{method(owner.name, '__init__')}({given})", line)       # type: ignore[union-attr]
         put(f"    return {TAG}o", line)
 
     # -- fields that `__init__` leaves unassigned (#701), for each class by itself
@@ -560,26 +643,44 @@ class _Joined:
             names = {s.name for k in c.chain() for s in k.node.body if isinstance(s, ast.FunctionDef)}
             for name in sorted(names):
                 o = c.find(name)
-                impl = methods.get(_impl(o.name, name)) if o is not None else None
+                impl = methods.get(o.spelling(name)) if o is not None else None
                 if impl is not None:
                     body.append(ast.copy_location(ast.FunctionDef(
                         name=name, args=impl.args, body=impl.body, decorator_list=[], returns=impl.returns, type_params=[]), impl))
                     body[-1].end_lineno = impl.end_lineno
             body += [m for k in c.chain() for s in k.node.body if isinstance(s, ast.FunctionDef)
-                     and (m := methods.get(_impl(k.name, s.name))) is not None]
+                     and (m := methods.get(k.spelling(s.name))) is not None]
             if "__init__" not in names:
                 missing = [s for s in body if isinstance(s, ast.AnnAssign)]
                 if missing:
-                    raise _Refused(c.node.lineno, c.name, f"`{c.name}` has fields and no `__init__` that assigns them",
+                    raise Refused(c.node.lineno, c.name, f"`{c.name}` has fields and no `__init__` that assigns them",
                                    "aot/unset-field")
                 continue
             flat = ast.copy_location(ast.ClassDef(name=c.name, bases=[], keywords=[], body=body, decorator_list=[],
                                                   type_params=[]), roots[c.root.name])
             field_check.check([flat], tree, lambda *f: found.append(f))
-        joined.findings += [joined.original(Finding(self.path.name, line, "error", None, "aot/unset-field", name, message))
+        joined.findings += [joined.original(Finding(self.path.name, line, "error", None, "aot/unset-field", name, message, None))
                             for line, name, message in dict.fromkeys(found)]
 
 
+def _unquoted(a: ast.expr | None) -> ast.expr | None:
+    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+        try:
+            return ast.parse(a.value, mode="eval").body
+        except SyntaxError:
+            return a
+    return a
+
+
 def _plain(e: ast.expr) -> bool:
-    """A name, or fields of one: reading it twice is reading it once."""
-    return isinstance(e, ast.Name) or isinstance(e, ast.Attribute) and _plain(e.value)
+    """A name, or fields and items of one: reading it twice is reading it once."""
+    return isinstance(e, ast.Name) or isinstance(e, ast.Attribute) and _plain(e.value) \
+        or isinstance(e, ast.Subscript) and _plain(e.value) and (isinstance(e.slice, ast.Constant) or _plain(e.slice))
+
+
+def _only_none(message: str) -> bool:
+    """Whether an error is about None alone: `NoneType` has no such attribute, `C | None` where a `C` is wanted."""
+    if "`NoneType`" in message:
+        return True
+    m = re.search(r"`([^`]*)` is not assignable to .*?`([^`]*)`[^`]*$", message.splitlines()[0])
+    return m is not None and m.group(1) in (f"{m.group(2)} | None", f"None | {m.group(2)}")

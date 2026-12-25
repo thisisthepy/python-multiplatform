@@ -878,10 +878,13 @@ def _definitions(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.Asyn
     return out
 
 
-def _front_end(modules: list[_Module], strict_int: bool, report: Report) -> None:
+def _front_end(modules: list[_Module], strict_int: bool, report: Report, joins: dict) -> None:
     with tempfile.TemporaryDirectory(prefix="typedpython-aot-") as work:
         for m in modules:
             if m.tree is None:
+                continue
+            if m.rel in joins:
+                _joined_status(m, joins[m.rel], strict_int, report)
                 continue
             firsts: list[int] = []
             text = m.source
@@ -972,24 +975,66 @@ def _missing_reason(name: str, owner: str | None, lowered: ir.Module, proved: ir
     return "the front end did not lower it"
 
 
+def _joined(m: _Module, whole) -> _Module:
+    return _Module(m.path, m.rel, whole.source, ast.parse(whole.source))
+
+
+def _joined_status(m: _Module, whole, strict_int: bool, report: Report) -> None:
+    """`_front_end` on the joined source; the statuses are those of the module's own definitions."""
+    from typedpython.aot import inherit
+
+    inner = Report()
+    _front_end([_joined(m, whole)], strict_int, inner, {})
+    report.findings += [dataclasses.replace(whole.original(f), path=m.rel) for f in inner.findings]
+    of: dict[str, FunctionStatus] = {s.name: s for s in inner.functions}
+    assert m.tree is not None
+    root = {c.name: c for r in inherit.hierarchies(m.tree) for c in r.all()}
+    for name, node, owner in _definitions(m.tree):
+        cls = root.get(owner or name)
+        base = cls.root.name if cls is not None else None
+        if cls is None:
+            found = [of.get(name)]
+        elif owner is None:                     # a class: its layout, and the function that makes an object of it
+            found = [of.get(base), of.get(inherit.constructor(name))]
+        else:
+            found = [of.get(f"{base}.{cls.spelling(name.partition('.')[2])}")]
+        reasons = [whole.report(r) for s in found if s is not None for r in s.reasons]
+        ready = all(s is None or s.ready for s in found)        # (None: a method that nothing can run)
+        report.functions.append(FunctionStatus(m.rel, node.lineno, name, ready, reasons))
+
+
 # --- entry points --------------------------------------------------------------------------------
 
 def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> Report:
     """Check the program whose entry module is `entry`. `front_end=False` runs only the AST pass
     (no Pyrefly, no function statuses); the default runs both sources."""
+    from typedpython.aot import inherit
+
     entry = Path(entry).resolve()
     root = entry.parent
     modules = _load_program(entry)
     program_classes = {n.name for m in modules if m.tree is not None
                        for n in m.tree.body if isinstance(n, ast.ClassDef)}
     report = Report()
+    joins: dict = {}
     for m in modules:
         if m.tree is None:
             report.findings.append(Finding(m.rel, m.error_line, "error", None, "aot/front-end", "SyntaxError",
                                            f"the module does not parse ({m.error})", None))
             continue
-        report.findings.extend(sorted(_Pass(m, root, program_classes).run(),
-                                      key=lambda f: (f.line, f.rule, f.name)))
+        whole = inherit.join(m.path, None)      # #443: a hierarchy of classes as one class
+        if whole is None:
+            found = _Pass(m, root, program_classes).run()
+        elif whole.findings:
+            found = whole.findings + [f for f in _Pass(m, root, program_classes).run()
+                                      if f.rule != "aot/inheritance" and f.name != "super"]
+            whole = None
+        else:
+            found = [whole.original(f) for f in _Pass(_joined(m, whole), root, program_classes).run()]
+        found = [dataclasses.replace(f, path=m.rel) for f in found]
+        report.findings.extend(sorted(found, key=lambda f: (f.line, f.rule, f.name)))
+        if whole is not None:
+            joins[m.rel] = whole
     if front_end:
-        _front_end(modules, strict_int, report)
+        _front_end(modules, strict_int, report, joins)
     return report
