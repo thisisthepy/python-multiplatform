@@ -179,9 +179,11 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
 def linking(entry: Path) -> Iterator[Linked | None]:
     """#699: the joined source of a program (or library) of several modules, None for one module. An `AotError` raised
     inside names the user's files and names."""
-    from typedpython.aot import link
+    from typedpython.aot import inherit, link
 
     linked = link.link(Path(entry))
+    if linked is None or not linked.findings:
+        linked = inherit.join(Path(entry), linked)          # #443: a hierarchy of classes becomes one class
     if linked is None:
         yield None
         return

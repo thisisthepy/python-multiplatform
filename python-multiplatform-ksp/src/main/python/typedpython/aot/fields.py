@@ -63,6 +63,8 @@ class _Class:
 
     def run(self) -> None:
         init = self.methods.get("__init__")
+        if init is not None and [a.arg for a in init.args.args[1:]] == ["_tpk"]:
+            return                              # a hierarchy as one class: checked class by class (inherit.py)
         if not self.asked or init is None:
             return                              # (without `__init__` a class with fields is not constructed: aot/call)
         self.follow(init, frozenset())

@@ -68,12 +68,15 @@ def test_an_inherited_field_of_an_exception_class_is_a_field_of_the_subclass(tmp
     assert {name for _, name, _ in _found(tmp_path, source)} == {"A.code", "B.code"}
 
 
-def test_other_inheritance_and_a_value_in_the_class_body_are_not_this_rule(tmp_path: Path):
-    """A subclass is refused as inheritance, once. A field with a value in the class body is not refused by this rule (the
+def test_a_subclass_and_a_value_in_the_class_body(tmp_path: Path):
+    """A subclass whose base assigns every field compiles (single inheritance, #443), and one that leaves a field of the base
+    unassigned is refused by this rule as any class is. A field with a value in the class body is not refused by this rule (the
     AOT mode does not compile one that `__init__` may leave alone yet; it says so with another reason)."""
     source = ("class A:\n    x: int\n\n    def __init__(self) -> None:\n        self.x = 1\n\n\nclass B(A):\n    pass\n\n\n"
               "def main() -> None:\n    print(B().x)\n" + MAIN)
-    assert _found(tmp_path, source) == []
+    _compare(tmp_path, source, [[]])
+    left = source.replace("class B(A):\n    pass\n", "class B(A):\n    def __init__(self) -> None:\n        print('b')\n")
+    assert [name for _, name, _ in _found(tmp_path, left)] == ["B.x"]
     source = ("class A:\n    x: int = 7\n\n    def __init__(self, n: int) -> None:\n        if n:\n            self.x = n\n\n\n"
               "def main() -> None:\n    print(A(0).x)\n" + MAIN)
     assert _found(tmp_path, source) == []

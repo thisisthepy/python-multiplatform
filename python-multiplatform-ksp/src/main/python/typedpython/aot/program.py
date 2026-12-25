@@ -1632,7 +1632,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
                               "(inheritance of a finalizer is outside the AOT mode)")
                 else:
                     rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                              "(inheritance is outside PR-O1)")
+                              "that is no class of the program (a program's class inherits from one of its own classes, `object`, "
+                              "`ABC` or an exception)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
