@@ -237,3 +237,49 @@ def test_a_library_reads_a_list(tmp_path: Path):
     at.argtypes, at.restype = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)], ctypes.c_int
     out = ctypes.c_int64()
     assert [(at(i, ctypes.byref(out)), out.value) for i in (0, 2, 1)] == [(0, 10), (0, 30), (0, 20)]
+
+
+SLOTS = '''import threading
+
+lock = threading.Lock()
+counts: list[int] = [0]
+NAMES: list[str] = ["a", "b"]
+
+
+def work(n: int) -> None:
+    for _ in range(n):
+        with lock:
+            counts[0] += 1
+
+
+def shown(i: int) -> str:
+    return NAMES[i]
+
+
+def main() -> None:
+    t = threading.Thread(target=work, args=(50,))
+    t.start()
+    t.join()
+    print(counts[0], shown(1))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def test_a_program_the_threads_tier_took_is_left_as_it_is(tmp_path: Path):
+    """`counts` changes: it is a parameter of the functions that use it, as before module-level lists were taken here."""
+    from typedpython.aot import modlists
+    p = tmp_path / "prog.py"
+    p.write_text(SLOTS)
+    assert modlists.join(p, None) is None
+    _compare(tmp_path, SLOTS, [[]])
+
+
+def test_a_read_only_list_beside_a_changing_one_in_a_threaded_program(tmp_path: Path):
+    """The threads tier refuses a method that reads a slot: `NAMES`, only read, is taken here and `counts` stays with it."""
+    source = SLOTS.replace("def shown(i: int) -> str:\n    return NAMES[i]\n",
+                           "class Shown:\n    i: int\n\n    def __init__(self, i: int) -> None:\n        self.i = i\n\n"
+                           "    def name(self) -> str:\n        return NAMES[self.i]\n").replace("shown(1)", "Shown(1).name()")
+    _compare(tmp_path, source, [[]])

@@ -14,6 +14,10 @@ be seen: its value is a display of constants, such a display times a constant, o
 A program that may change the list is refused at the place that may: a store, `del`, a method that changes it, and everything that
 lets it out to where it could be changed (returned, stored, held in a container). It may be passed to a function or a method of
 the program whose parameter is only read by the same rule, and bound to a local name. A row of a list of lists counts as the list.
+
+A program with threads had module-level lists before this: `aotthreads.slots` passes an annotated one to every function that uses
+it, and there it may change. Such a program is left as it is. Only where that way refuses a use (a method reads the list, a
+reader has a default) are the lists that are only read taken here, and the others stay with it.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ import ast
 import re
 from pathlib import Path
 
-from typedpython import frontend
+from typedpython import aotthreads, frontend
 from typedpython.aot import inherit
 from typedpython.aot.link import Linked, _lines
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -53,11 +57,23 @@ def join(entry: Path, linked: Linked | None) -> Linked | None:
         return linked                           # (`program.analyze` reports it)
     finalizers = finalizer_classes(tree.body)   # (a list of objects with `__del__`: `aot/del-global`)
     lists = [s for s in tree.body if _binds_list(s) and not makes_finalizable(s.value, finalizers)]     # type: ignore[attr-defined]
-    if not lists:
-        return linked
-    if linked is None:
-        linked = Linked(source, [], [(path.name, i + 1) for i in range(len(_lines(source)))])
-    return _Lists(tree, linked, lists).run()
+    slots: set[str] = set()                     # (the lists the threads tier can hold)
+    if lists and (got := aotthreads.module_slots(tree)) is not None:
+        slots = got[0]
+        rebound = {x for n in ast.walk(tree) if isinstance(n, ast.Global) for x in n.names}         # (refused there)
+        lists = [s for s in lists if _name(s) not in (slots if got[1] else slots & rebound)]
+    base = linked if linked is not None else Linked(source, [], [(path.name, i + 1) for i in range(len(_lines(source)))])
+    while lists:
+        out = _Lists(tree, base, lists).run()
+        left = {f.name for f in out.findings} & slots
+        if not left:
+            return out
+        lists = [s for s in lists if _name(s) not in left]
+    return linked
+
+
+def _name(s: ast.stmt) -> str:
+    return s.targets[0].id if isinstance(s, ast.Assign) else s.target.id        # type: ignore[attr-defined]
 
 
 def _binds_list(s: ast.stmt) -> bool:
@@ -99,7 +115,7 @@ class _Lists:
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     bound[n.id] = bound.get(n.id, 0) + 1
             if s in self.lists:
-                name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id        # type: ignore[attr-defined]
+                name = _name(s)
                 try:
                     types[name] = self.type_of(s, consts)
                 except _No as e:
@@ -112,7 +128,7 @@ class _Lists:
                 except (ValueError, AssertionError, AttributeError):
                     pass                        # (`program.analyze` reports it)
         for s in self.lists:
-            name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id            # type: ignore[attr-defined]
+            name = _name(s)
             if bound.get(name, 0) + (name in self.functions) + (name in self.classes) > 1:
                 self.error(s.lineno, name, f"the module-level list `{name}` is bound more than once")
         readers = self.readers(types)
@@ -381,7 +397,7 @@ class _Lists:
         while n <= len(text):
             if n in lists:
                 s = lists[n]
-                name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id        # type: ignore[attr-defined]
+                name = _name(s)
                 put(f"def {maker(name)}() -> {types[name]}:", n)
                 put(f"    tplist: {types[name]} = {ast.unparse(s.value)}", n)               # type: ignore[attr-defined]
                 put("    return tplist", n)
