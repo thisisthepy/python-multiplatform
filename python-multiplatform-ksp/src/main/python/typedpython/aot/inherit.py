@@ -38,7 +38,7 @@ from typedpython.aotcheck import Finding
 TAG = "_tpk"
 _WITH = ("__enter__", "__exit__")
 _APART = ("__init__", "__str__", "__repr__")    # (the joined class has its own)
-_NAME = re.compile(r"(?:tpnew|_tpi)(\d+)_")
+_NAME = re.compile(r"(?:tpnew|_tpi|tplist)(\d+)_")    # (tplist: a module-level list, modlists.py)
 _IGNORE = re.compile(r"#\s*(?:type|pyrefly|pyright|mypy|pyre)\s*:\s*ignore|#\s*pyre-(?:ignore|fixme)")
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -151,6 +151,14 @@ def hierarchies(tree: ast.Module) -> list[_Class]:
     return [c for c in found.values() if c.base is None and (c.below or c.abc) and c.name not in other]
 
 
+def rewrite(entry: Path, linked: Linked | None, *, types: bool = True) -> Linked | None:
+    """The rewrites of the whole source that come before every other pass: hierarchies of classes, then module-level lists."""
+    from typedpython.aot import modlists
+
+    joined = join(entry, linked, types=types)
+    return joined if joined is not None and joined.findings else modlists.join(entry, joined)
+
+
 def join(entry: Path, linked: Linked | None, *, types: bool = True) -> Linked | None:
     """The source with each hierarchy as one class, or `linked` as it is when the program has none. `types=False`: without
     the type check, for a report that builds nothing."""
@@ -178,7 +186,7 @@ def join(entry: Path, linked: Linked | None, *, types: bool = True) -> Linked | 
 
 
 @dataclass
-class _Shown(Linked):
+class Shown(Linked):
     """A joined source whose names go back through `shown` before those of the source link."""
 
     def original(self, f: Finding) -> Finding:
@@ -504,7 +512,7 @@ class _Joined:
             if c.base is None:
                 self.whole(c, put)
             n = (c.node.end_lineno or n) + 1
-        joined = _Shown("\n".join(out), [], where)
+        joined = Shown("\n".join(out), [], where)
         self.unset(joined)
         return joined
 

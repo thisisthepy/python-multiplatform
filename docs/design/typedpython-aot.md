@@ -76,6 +76,11 @@ Python code can call a compiled function with anything, or change a class or a g
 - **Globals.** A module global is a static slot with one type for the whole program. A global assigned
   values of two types, or assigned from outside its module, is a compile error at first. The dict
   watcher and the epoch of the default mode disappear: there is no module dict.
+  A module-level list that is only read (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent
+  proposal, not owner-confirmed; `typedpython/aot/modlists.py`): `NAMES = ["a", "b"]`, a list of lists, `[0] * N`, or a
+  comprehension of int arithmetic over `range`. It is one object, made at its first read and shared by every function and
+  thread. A program that may change it is refused where it may (`aot/module-list`): a store, `del`, a changing method, or a
+  use that lets it out (returned, stored in a field or a container, passed to a parameter that is not only read).
 - **Functions.** Positional parameters with annotations, as today. Default values, keyword arguments
   and `*args` can be added later because every call site is visible; they are not needed for a first
   version.
