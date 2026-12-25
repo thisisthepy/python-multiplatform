@@ -3945,9 +3945,9 @@ spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wo
 the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
 with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
 
-**Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
-before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
-can be recorded first so the targets are concrete.
+**Tooling.** `run.py aot-measure` records size, RSS and time in CI. `quiet_aot.py` records time on a quiet machine and thread
+scaling: `build` first, at any time, then `measure --write` alone in the quiet window. Its scaling program is
+`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads.
 
 **Where** (leader decision D9, not owner-confirmed). Binary size is measured in CI. RSS is recorded in
 CI and also measured once locally, alone, by the coordinating session. Time and scaling need a quiet
