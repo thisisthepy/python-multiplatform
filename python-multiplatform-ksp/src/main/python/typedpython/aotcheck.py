@@ -518,8 +518,8 @@ class _Pass(ast.NodeVisitor):
         for b in node.bases:
             if not (isinstance(b, ast.Name) and b.id == "object"):
                 self.pending("S", "aot/inheritance", ast.unparse(b), b,
-                             f"the base class `{ast.unparse(b)}` needs inheritance, a later tier (S), "
-                             "not compiled yet")
+                             f"the base class `{ast.unparse(b)}` is no class of this module: a class inherits from a class of "
+                             "the program (one of another module: `aot-build` joins the modules)")
         for k in node.keywords:
             self.error("aot/class-shape", k.arg or "**", k.value,
                        f"the class keyword `{k.arg or '**'}=` (a metaclass or class option) is outside the AOT subset")
@@ -1022,7 +1022,7 @@ def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> R
             report.findings.append(Finding(m.rel, m.error_line, "error", None, "aot/front-end", "SyntaxError",
                                            f"the module does not parse ({m.error})", None))
             continue
-        whole = inherit.join(m.path, None)      # #443: a hierarchy of classes as one class
+        whole = inherit.join(m.path, None, types=front_end)      # #443: a hierarchy of classes as one class
         if whole is None:
             found = _Pass(m, root, program_classes).run()
         elif whole.findings:

@@ -158,6 +158,7 @@ from pathlib import Path
 from typedpython import ir, resume
 from typedpython.aot import AotError, LibraryFiles, _lower, linking
 from typedpython.aot import emit as emit_mod
+from typedpython.aot import inherit
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.emit import CTYPE, LIST, mangle
 from typedpython.aot.link import Linked
@@ -1833,6 +1834,11 @@ class _Plan:
                 mut_cls.append(fn.return_cls)
             if mut_cls:
                 for cname in dict.fromkeys(mut_cls):
+                    if any(f.name == inherit.TAG for c in g.module.classes if c.name == cname for f in c.field_decls):
+                        found.append(_finding(rel, node.lineno, "aot/library-type", cname, f"`{name}` has a class with "
+                                              f"inheritance (`{cname}` or one below it) in its signature: such a class stays "
+                                              "inside a library, its C form has one class per type", name))
+                        continue
                     found.append(_finding(
                         rel, node.lineno, "aot/library-mutable-class", cname,
                         f"`{name}` cannot export mutable class `{cname}` in a library build (TPA_THREADS "

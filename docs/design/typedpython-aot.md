@@ -117,8 +117,24 @@ start early. Tier names are for this note only.
 - Not accepted: `id()`, the default identity `hash()`, `weakref`, `__dict__`, `getattr` / `setattr`
   with a non-constant name, class attributes assigned after the class body, `is` between ints, floats
   or strings (its result depends on CPython's caching).
-- Inheritance and method overriding are not needed for the benchmarks. A single-inheritance version
-  with a class id for dispatch is a later step and is required by user exception classes (4.3).
+- **Inheritance** (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent proposal, not
+  owner-confirmed). Single inheritance between classes of the program, over several modules too, with overriding,
+  `super()`, `Base.method(self, ...)`, `isinstance`, `ABC` and `@abstractmethod`. `typedpython/aot/inherit.py` turns a
+  hierarchy into one class before any other pass reads the source: the fields of all its classes, and a number for the
+  class of the object. An overridden method becomes one that tests the number and calls the method of that class; one
+  nothing overrides stays a direct call. `isinstance` is a range test, since a class and those below it have
+  consecutive numbers. Lists, dicts, `C | None`, reference counts, the cycle collector and threads need nothing new. The
+  price is memory: an object has room for the fields of every class of its hierarchy, not only of its own.
+  - One layout hides a wrong class from the later passes, so the program as written is type checked by Pyrefly
+    first, once more with the narrowing of fields and items taken out (`isinstance(h.s, B)`, then a call that changes
+    `h.s`, then `h.s.r`): bind the value to a name instead. `# type: ignore` has no effect there. #701 is
+    checked for each class by itself.
+  - A method that is only `raise NotImplementedError` counts as abstract when no object of the program runs it.
+  - Refused with a reason: several base classes, `__eq__`, `__ne__` or `__del__` in a hierarchy, an override with other
+    parameters, defaults or result, one field name with two types, a class of a hierarchy as a value (`type(x) is C`), an
+    overridden `__enter__` or `__exit__`, and such a class in the signature of a library's export.
+  - A program without inheritance is not touched, so the benchmarks' compiled set is what it was. User exception
+    classes keep their own rewrite (4.3).
 - `__del__`: accepted only on classes the compiler proves acyclic, where reference counting runs it at
   the same point CPython does (section 6.3). Otherwise a compile error.
 - Enough for: binary-trees.

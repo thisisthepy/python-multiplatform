@@ -47,6 +47,10 @@ def constructor(cls: str) -> str:
     return f"tpnew{len(cls)}_{cls}"
 
 
+def _tester(cls: str) -> str:
+    return f"tpis{len(cls)}_{cls}"
+
+
 def method(cls: str, method: str) -> str:
     return f"_tpi{len(cls)}_{cls}_{method}"
 
@@ -54,6 +58,7 @@ def method(cls: str, method: str) -> str:
 def shown(text: str) -> str:
     """`text` with the names of the program: `Circle` for its constructor, `Circle.area` for the method of a class."""
     text = re.sub(r"\b\w+\.(?=_tpi\d+_)", "", text)
+    text = re.sub(r"\btpis\d+_\w+", "isinstance", text)
     out, at = [], 0
     while (m := _NAME.search(text, at)) is not None:
         end = m.end() + int(m.group(1))
@@ -146,8 +151,9 @@ def hierarchies(tree: ast.Module) -> list[_Class]:
     return [c for c in found.values() if c.base is None and (c.below or c.abc) and c.name not in other]
 
 
-def join(entry: Path, linked: Linked | None) -> Linked | None:
-    """The source with each hierarchy as one class, or `linked` as it is when the program has none."""
+def join(entry: Path, linked: Linked | None, *, types: bool = True) -> Linked | None:
+    """The source with each hierarchy as one class, or `linked` as it is when the program has none. `types=False`: without
+    the type check, for a report that builds nothing."""
     path = Path(entry).resolve()
     try:
         source = path.read_text(encoding="utf-8") if linked is None else linked.source
@@ -163,7 +169,7 @@ def join(entry: Path, linked: Linked | None) -> Linked | None:
         roots = hierarchies(tree)
         if not roots:
             return same
-        return _Joined(path, tree, roots, linked).run()
+        return _Joined(path, tree, roots, linked).run(types)
     except Refused as e:
         at, line = linked.locate(e.line)
         module = at.removesuffix(".py")
@@ -191,6 +197,7 @@ class _Joined:
         self.text = [x.encode() for x in _lines(linked.source)]
         self.called: set[tuple[str, str]] = set()               # (class, method) called by that class's name or `super()`
         self.skipped: set[tuple[str, str]] = set()              # methods no object runs (`unrun`)
+        self.tested: set[str] = set()                           # roots with an `isinstance` of something else than a name
         self.edits: list[tuple[int, int, int, str]] = []        # (line, start, end (bytes), text)
         self.parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for r in roots:
@@ -199,10 +206,11 @@ class _Joined:
             for c in r.all():
                 c.last = c.number + len(c.all()) - 1
 
-    def run(self) -> Linked:
+    def run(self, types: bool) -> Linked:
         for c in self.classes.values():
             self.shape(c)
-        self.type_check()
+        if types:
+            self.type_check()
         self.uses()
         for r in self.roots:
             self.unrun(r)
@@ -355,10 +363,23 @@ class _Joined:
         self.edits.append((end[0], 0, end[1], ""))
 
     def test(self, e: ast.expr, classes: list[_Class]) -> str:
-        """`isinstance(e, ...)` as a test of the number."""
+        """`isinstance(e, ...)` as a test of the number: in place for a name, in a function for anything else."""
+        ranges: list[list[int]] = []
+        for c in sorted(classes, key=lambda c: c.number):
+            if ranges and c.number <= ranges[-1][1] + 1:
+                ranges[-1][1] = max(ranges[-1][1], c.last)
+            else:
+                ranges.append([c.number, c.last])
         t = ast.unparse(e)
-        each = [f"{t}.{TAG} == {c.number}" if c.number == c.last else f"({t}.{TAG} >= {c.number} and {t}.{TAG} <= {c.last})"
-                for c in classes]
+        if not isinstance(e, ast.Name):
+            if len(ranges) > 1 and not _plain(e):
+                raise Refused(e.lineno, "isinstance", f"`isinstance({t}, ...)` with several classes: bind the tested value to a "
+                              "name first")
+            root = classes[0].root
+            self.tested.add(root.name)
+            each = [f"{_tester(root.name)}({t}, {a}, {b})" for a, b in ranges]
+            return each[0] if len(each) == 1 else f"({' or '.join(each)})"
+        each = [f"{t}.{TAG} == {a}" if a == b else f"({t}.{TAG} >= {a} and {t}.{TAG} <= {b})" for a, b in ranges]
         return f"({t} is not None and ({' or '.join(each)}))"
 
     def uses(self) -> None:
@@ -390,8 +411,6 @@ class _Joined:
                 if not all(isinstance(x, ast.Name) and x.id in named for x in of) \
                         or len({named[x.id].root.name for x in of}) != 1:           # type: ignore[attr-defined]
                     raise Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}` tests classes of more than one hierarchy")
-                if not _plain(n.args[0]):
-                    raise Refused(n.lineno, "isinstance", f"`{ast.unparse(n)}`: bind the tested value to a name first")
                 done |= {id(x) for x in of}
                 self.edit(n, end, self.test(n.args[0], [named[x.id] for x in of]))  # type: ignore[attr-defined]
             elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name) \
@@ -528,6 +547,11 @@ class _Joined:
         for c in classes:
             if c.live:
                 self.make(root, c, put)
+        if root.name in self.tested:
+            put(f"def {_tester(root.name)}({TAG}o: {root.name} | None, {TAG}a: int, {TAG}b: int) -> bool:", line)
+            put(f"    if {TAG}o is None:", line)
+            put("        return False", line)
+            put(f"    return {TAG}o.{TAG} >= {TAG}a and {TAG}o.{TAG} <= {TAG}b", line)
 
     def put_method(self, c: _Class, fn: ast.FunctionDef, put) -> None:
         for n in range(fn.lineno, (fn.end_lineno or fn.lineno) + 1):
