@@ -1022,7 +1022,7 @@ def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> R
             report.findings.append(Finding(m.rel, m.error_line, "error", None, "aot/front-end", "SyntaxError",
                                            f"the module does not parse ({m.error})", None))
             continue
-        whole = inherit.join(m.path, None, types=front_end)      # #443: a hierarchy of classes as one class
+        whole = inherit.rewrite(m.path, None, types=front_end)   # #443: hierarchies of classes, module-level lists
         if whole is None:
             found = _Pass(m, root, program_classes).run()
         elif whole.findings:

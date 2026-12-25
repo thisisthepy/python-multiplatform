@@ -122,18 +122,29 @@ typedef int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((void)_InterlockedIncrement64((volatile __int64 *)&(l)->rc))
 #define TPA_RC_DEC_IS_ZERO(l) (_InterlockedDecrement64((volatile __int64 *)&(l)->rc) == 0)
 #define TPA_RC_LOAD(l) ((int64_t)_InterlockedOr64((volatile __int64 *)&(l)->rc, 0))
+/* A pointer that is stored once (a module-level list, #443): SET is false when another thread stored one first. */
+#define TPA_ONCE_T(T) T *volatile
+#define TPA_ONCE_GET(T, p) ((T *)_InterlockedCompareExchangePointer((void *volatile *)&(p), NULL, NULL))
+#define TPA_ONCE_SET(T, p, v) (_InterlockedCompareExchangePointer((void *volatile *)&(p), (v), NULL) == NULL)
 #else
 #include <stdatomic.h>
 typedef _Atomic int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((void)atomic_fetch_add_explicit(&(l)->rc, 1, memory_order_relaxed))
 #define TPA_RC_DEC_IS_ZERO(l) (atomic_fetch_sub_explicit(&(l)->rc, 1, memory_order_acq_rel) == 1)
 #define TPA_RC_LOAD(l) (atomic_load_explicit(&(l)->rc, memory_order_relaxed))
+#define TPA_ONCE_T(T) T *_Atomic
+#define TPA_ONCE_GET(T, p) atomic_load_explicit(&(p), memory_order_acquire)
+#define TPA_ONCE_SET(T, p, v) \
+    atomic_compare_exchange_strong_explicit(&(p), &(T *){NULL}, (v), memory_order_acq_rel, memory_order_acquire)
 #endif
 #else
 typedef int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((l)->rc += 1)
 #define TPA_RC_DEC_IS_ZERO(l) (--(l)->rc == 0)
 #define TPA_RC_LOAD(l) ((l)->rc)
+#define TPA_ONCE_T(T) T *
+#define TPA_ONCE_GET(T, p) (p)
+#define TPA_ONCE_SET(T, p, v) ((p) = (v), 1)
 #endif
 
 /* Tier T1b (design 4.4.1, agent proposal, not owner-confirmed): the locks and field accesses of objects shared between

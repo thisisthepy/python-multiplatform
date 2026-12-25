@@ -2533,7 +2533,7 @@ REJECTED = {
     "list in a list": ("def f() -> int:\n    x = [[True]]\n    return 0\n", ("aot/front-end", 2, "f")),  # (S2c: not bool)
     "list method": ("def f(a: list[float]) -> None:\n    a.sort(cmp=abs)\n", ("aot/keyword", 2, "cmp")),   # (sort: S2c, no cmp=)
     "list comparison": ("def f(a: list[float], b: list[float]) -> bool:\n    return a == b\n", ("aot/front-end", 2, "f")),
-    "list module constant": ("A = [1.0]\n", ("aot/constant", 1, "A")),
+    "dict module constant": ("A = {1: 1.0}\n", ("aot/constant", 1, "A")),
     "list passed as an expression": (
         "def g(a: list[float]) -> int:\n    return 0\n\ndef f() -> int:\n    return g([1.0])\n",
         ("aot/front-end", 5, "f")),
@@ -2630,7 +2630,7 @@ SOURCE_LEVEL_ROWS = frozenset({
     "int with base",
     "list in a tuple return",
     "list method",
-    "list module constant",
+    "dict module constant",
     "list of lists annotation",
     "math attribute",
     "math function",

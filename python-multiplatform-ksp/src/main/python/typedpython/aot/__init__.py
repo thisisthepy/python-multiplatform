@@ -183,7 +183,7 @@ def linking(entry: Path) -> Iterator[Linked | None]:
 
     linked = link.link(Path(entry))
     if linked is None or not linked.findings:
-        linked = inherit.join(Path(entry), linked)          # #443: a hierarchy of classes becomes one class
+        linked = inherit.rewrite(Path(entry), linked)       # #443: hierarchies of classes, module-level lists
     if linked is None:
         yield None
         return

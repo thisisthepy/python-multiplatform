@@ -1267,6 +1267,7 @@ class _Gen:
         return self.signature(f) + " TPA_UNUSED;"
 
 
+MODULE_LIST = "tplist"                                 # #443: modlists.PREFIX
 _TP_TEMP = re.compile(r"_tp[tfr]\d+(?:__\d+)*")        # tier T1c: the tuple pass's hidden lists (fresh, never shared)
 _COL_READS = frozenset({"Len", "Index", "StrListLen", "StrListIndex", "ObjListLen", "ObjListIndex"})
 # what a critical section of a list of tuples never runs (L1 to L3): program code, a print, a program Lock or Event, a wait,
@@ -6465,6 +6466,31 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 
 
+def once(g: _Gen, f: ir.Function, text: list[str]) -> list[str]:
+    """#443: the function that makes a module-level list (modlists.py) runs its body at the first call; later ones give the
+    same list. With threads two first calls may both make one, and the one that stores it second drops its own."""
+    if not f.name.startswith(MODULE_LIST):
+        return text
+    name, head = f"tpf_{mangle(f.name)}", g.signature(f)
+    k = next(i for i, x in enumerate(text) if x.startswith(head))
+    kind = head.partition("(")[2].removesuffix("**out)").strip()          # tpa_str_list, tpa_obj_list, tpa_<kind>_list
+    op = "tpa_int_list" if kind == "tpa_int_list" else kind if kind in ("tpa_str_list", "tpa_obj_list") else kind[:-len("_list")]
+    return [*text[:k], text[k].replace(f"{name}(", f"{name}__make("), *text[k + 1:], "", head, "{",
+            f"    static TPA_ONCE_T({kind}) list_;",
+            f"    {kind} *l = TPA_ONCE_GET({kind}, list_);",
+            "    if (l == NULL) {",
+            f"        if ({name}__make(&l)) return -1;",
+            f"        if (!TPA_ONCE_SET({kind}, list_, l)) {{",
+            f"            {op}_release(l);",
+            f"            l = TPA_ONCE_GET({kind}, list_);",
+            "        }",
+            "    }",
+            f"    {op}_retain(l);",
+            "    *out = l;",
+            "    return 0;",
+            "}"]
+
+
 def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
          alloc_plan: AllocPlan | None = None) -> tuple[str | None, list[Finding]]:
     """The C text of the module and no findings, or None and the findings (every finding of every
@@ -6476,7 +6502,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         text = fn.run()
         g.findings.extend(fn.found)
         if text is not None:
-            bodies.append(text)
+            bodies.append(once(g, f, text))
     if MAIN not in g.fns:
         return None, g.findings or [Finding(program.rel, 1, "error", None, "aot/entry", "__main__",
                                             "the `__main__` block was not compiled", None)]
@@ -6625,5 +6651,5 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
         text = fn.run()
         g.findings.extend(fn.found)
         if text is not None:
-            bodies.append(text)
+            bodies.append(once(g, f, text))
     return g, bodies, g.findings
