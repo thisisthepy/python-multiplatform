@@ -74,6 +74,32 @@ if os.environ.get("TP_SANITIZE") == "1":
 
     _cbuild.compiler = _sanitized_compiler
 
+    # The job turns the leak checker off, because CPython leaks at exit. An AOT program has no CPython: every one
+    # built in this process runs with the checker on, whichever test starts it (#443).
+    if _sys.platform.startswith("linux"):
+        import subprocess as _subprocess
+        from typedpython.aot import cc as _aot_cc
+
+        _programs: set[str] = set()
+        _orig_compile = _aot_cc.compile_executable
+        _orig_popen = _subprocess.Popen.__init__
+
+        def _recorded_compile(*args, **kwargs):
+            out = _orig_compile(*args, **kwargs)
+            _programs.add(os.path.realpath(out))
+            return out
+
+        def _popen(self, args, *rest, **kwargs):
+            first = args if isinstance(args, (str, os.PathLike)) else args[0]
+            if os.path.realpath(first) in _programs:
+                env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
+                env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
+                kwargs["env"] = env
+            _orig_popen(self, args, *rest, **kwargs)
+
+        _aot_cc.compile_executable = _recorded_compile
+        _subprocess.Popen.__init__ = _popen
+
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):

@@ -2514,6 +2514,9 @@ class _Fn:
             self.emit(f"tpa_str_release((tpa_str *)(uintptr_t){w});")
         elif isinstance(t, tuple):
             self.emit(f"tpa_dict_release((tpa_dict *)(uintptr_t){w});")
+        elif isinstance(t, ir.Inst):
+            mc = mangle(t.cls)
+            self.emit(f"tpa_cls_{mc}_release((tpa_cls_{mc} *)(uintptr_t){w});")
 
     def bind_key(self, var: object, kt: object, w: str) -> bool:
         """The key word `w` (a new reference) bound to `var`; a tuple key to one name per element, left to right, then
@@ -5484,6 +5487,7 @@ class _Fn:
             c = self.tmp(f"{lt} *", "NULL")
             self.list_slots.append((shared, c))
             self.g.shared_ops.add((shared, "copy"))
+            self.emit(f"{lfn(shared, 'release')}({c}); {c} = NULL;")      # (the copy of the loop's last turn)
             self.emit(f"if (tpa_s_{shared}_copy({found[0]}, &{c})) {self.fail()}")
             found = (c, found[1])
         if self.types.get(e.array) is Type.BOOL_ARRAY:
