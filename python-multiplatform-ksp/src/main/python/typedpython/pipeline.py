@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 
-from typedpython import cbuild, cgen, cost, frontend, gate, incremental, ir, verify
+from typedpython import cbuild, cgen, cost, frontend, gate, incremental, ir, pyrefly, verify
 
 
 class CompileError(RuntimeError):
@@ -39,8 +39,29 @@ def _relative(path: Path, root: Path) -> str:
     return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
 
 
-def _gate_or_raise(path: Path) -> None:
-    errors = [d for d in gate.check([path], mode="compiled") if d.severity == "error"]
+def _gate_together(paths: list[Path]) -> dict[Path, list[gate.Diagnostic]]:
+    """The gate's errors of each module, from one Pyrefly run for all of them (#716). Empty when they cannot be checked
+    together: modules of two import roots (two of them may have one name), or a run that fails, whose module the
+    check of each alone then names."""
+    if len(paths) < 2 or len(pyrefly.import_roots([str(p) for p in paths])) != 1:
+        return {}
+    found: dict[Path, list[gate.Diagnostic]] = {p: [] for p in paths}
+    try:
+        diagnostics = gate.check(paths, mode="compiled")
+    except (pyrefly.PyreflyError, OSError, ValueError):
+        return {}
+    for d in diagnostics:
+        if d.severity == "error":
+            if Path(d.path) not in found:
+                return {}
+            found[Path(d.path)].append(d)
+    return found
+
+
+def _gate_or_raise(path: Path, errors: list[gate.Diagnostic] | None = None) -> None:
+    """`errors`: what the gate found, when it has run already."""
+    if errors is None:
+        errors = [d for d in gate.check([path], mode="compiled") if d.severity == "error"]
     if errors:
         listing = "\n".join(f"{d.path}:{d.line}:{d.column}: {d.message} [{d.rule}]" for d in errors)
         raise CompileError(f"{path.name} does not pass the gate in compiled mode:\n{listing}")
@@ -195,8 +216,18 @@ def _project(sources: list[Path], project_root: Path, cache_dir: Path, *, cost_r
     verified_module_skipped: dict[Path, dict[str, str]] = {}
     root = Path(project_root).resolve()
 
+    checked: dict[Path, list[gate.Diagnostic]] | None = None
+
     def lower(path: Path) -> ir.Module:
-        _gate_or_raise(path)
+        nonlocal checked
+        if checked is None:                         # the first module to rebuild
+            index = cache._read_index()
+            settings = {"compiler_version": compiler_version, "platform": platform, "flags": list(flags)}
+            checked = _gate_together([
+                p for p in sources
+                if {k: v for k, v in index.get(p.relative_to(root).as_posix(), {}).items() if k != "deps"}
+                != {"source": incremental._sha(p.read_bytes()), **settings}])
+        _gate_or_raise(path, checked.get(path))
         proved, diagnostics = verify.verify(frontend.lower(path))
         if cost_rule:
             proved, diagnostics = cost.apply(proved, diagnostics, _realtime(path))
