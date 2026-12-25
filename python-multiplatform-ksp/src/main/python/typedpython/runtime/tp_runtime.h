@@ -3764,6 +3764,33 @@ static TP_COLD int tp_mon_scan(PyObject *module)
     return on;
 }
 
+/* 1 = a tool listens on `code` itself (a local event: a breakpoint). */
+static inline int tp_code_monitored(const PyCodeObject *code)
+{
+    const tp_co_local_monitors *lm = (const tp_co_local_monitors *)code->_co_monitoring;
+    uint8_t any = 0;
+    if (lm == NULL) {
+        return 0;
+    }
+    for (int i = 0; i < TP_LOCAL_EVENTS; i++) {
+        any |= lm->tools[i];
+    }
+    return TP_UNLIKELY(any != 0);
+}
+
+/* The same for the `n` functions a call reaches without another check of its own (`tree`: their places in
+ * `codes`): the direct callees of a function that runs no user code, and theirs (#708). */
+static inline int tp_tree_monitored(PyObject *const *codes, const unsigned short *tree, int n)
+{
+    for (int i = 0; i < n; i++) {
+        const PyCodeObject *code = (const PyCodeObject *)codes[tree[i]];
+        if (TP_UNLIKELY(code == NULL || (code->_co_monitoring != NULL && tp_code_monitored(code)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCodeObject *code)
 {
     uint64_t v = t->mon_ver;
@@ -3781,17 +3808,7 @@ static inline int tp_traced(PyObject *module, PyThreadState *ts, tp_tls *t, PyCo
     if (TP_UNLIKELY(t->mon_on || code == NULL)) {
         return 1;
     }
-    {
-        const tp_co_local_monitors *lm = (const tp_co_local_monitors *)code->_co_monitoring;
-        uint8_t any = 0;
-        if (lm == NULL) {
-            return 0;
-        }
-        for (int i = 0; i < TP_LOCAL_EVENTS; i++) {
-            any |= lm->tools[i];
-        }
-        return TP_UNLIKELY(any != 0);
-    }
+    return tp_code_monitored(code);
 }
 
 /* ---- Parallel regions (SPEC N-15, #151, #277; runtime/API.md "Parallel regions") ------------------

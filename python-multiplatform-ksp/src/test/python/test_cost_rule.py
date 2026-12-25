@@ -232,7 +232,7 @@ def test_a_helper_is_compiled_for_its_compiled_callers_and_stays_a_python_functi
     ns: dict = {}
     exec(compile("import builtins\n" + HELPER, "h", "exec"), ns)
     assert [m.run(k) for k in (0, 1, 50)] == [ns["run"](k) for k in (0, 1, 50)]
-    # the compiled caller does not enter the Python function: its C is called
+    # the compiled caller does not enter the Python function: its C is called, except while a tool listens on it (#708)
     seen: list[str] = []
     mon = sys.monitoring
     mon.use_tool_id(4, "t")
@@ -242,7 +242,10 @@ def test_a_helper_is_compiled_for_its_compiled_callers_and_stays_a_python_functi
         m.next_state(1)
         assert seen == ["next_state"]
         m.run(5)
-        assert seen == ["next_state"] and m.__typedpython_deopts__ == 0     # (that a breakpoint is missed there: #708)
+        assert seen == ["next_state"] * 6 and m.__typedpython_deopts__ == 1
+        mon.set_local_events(4, m.next_state.__code__, 0)
+        m.run(5)
+        assert seen == ["next_state"] * 6 and m.__typedpython_deopts__ == 1
     finally:
         mon.set_local_events(4, m.next_state.__code__, 0)
         mon.free_tool_id(4)
