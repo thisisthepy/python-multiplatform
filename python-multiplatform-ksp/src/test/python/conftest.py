@@ -90,3 +90,12 @@ def pytest_runtest_makereport(item, call):
             report.outcome = "skipped"
             report.longrepr = (str(item.path), item.location[1] or 0,
                                "Skipped: Pyrefly panics in pysa.rs:300:22 on Windows (Failed to create definitions file)")
+
+
+def pytest_terminal_summary(terminalreporter):
+    """#716: how many files the type reports wrote. Runs in a child process (the CLI tests) are not counted."""
+    from typedpython import pyrefly
+    n = pyrefly.stats
+    if n["calls"]:
+        terminalreporter.write_line(
+            f"pyrefly: {n['calls']} calls, {n['processes']} processes, {n['report_files']} report files")
