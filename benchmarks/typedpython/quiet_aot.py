@@ -37,7 +37,7 @@ PROGRAMS = {
     "nbody": ("nbody", "5000000"), "spectral-norm": ("spectral_norm", "3000"), "fannkuch-redux": ("fannkuch", "11"),
     "binary-trees": ("binary_trees", "18"), "wordfreq": ("wordfreq", "5000000"), "lru-cache": ("lru_cache", "5000000"),
 }
-SCALING = ("thread_scaling", "30000")
+SCALING = ("thread_scaling", "20000")
 THREADS = (1, 2, 4, 8)
 
 

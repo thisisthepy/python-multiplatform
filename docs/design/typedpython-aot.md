@@ -3947,7 +3947,9 @@ with the others and not in the table. Not yet: `binary_trees_region.py` (it has 
 
 **Tooling.** `run.py aot-measure` records size, RSS and time in CI. `quiet_aot.py` records time on a quiet machine and thread
 scaling: `build` first, at any time, then `measure --write` alone in the quiet window. Its scaling program is
-`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads.
+`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads. Read its
+speedup, not its ratio to Rust: its ints come from the command line, so no bound is proved and they stay Python's ints of any
+size, where the Rust program uses `i64`.
 
 **Where** (leader decision D9, not owner-confirmed). Binary size is measured in CI. RSS is recorded in
 CI and also measured once locally, alone, by the coordinating session. Time and scaling need a quiet
