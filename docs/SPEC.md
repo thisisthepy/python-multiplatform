@@ -1427,7 +1427,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   is `3.15.1`. The release tag is `v` plus that version. `Status: implemented` for the derivation
   (root `build.gradle.kts`, the plugin build, `python-multiplatform/build.gradle.kts`, and the sed
   form `libraryVersionSuffix=(.+)` in `maven-central.yml`, `desktop-release.yml`, `central-bundle.sh`,
-  `assemble-desktop-release.sh`), `GP/PublishedVersionTest.kt`; no release has used an empty suffix yet.
+  `assemble-desktop-release.sh`), `GP/PublishedVersionTest.kt`. `v3.15.0` is the one release with an empty suffix: it is on GitHub, not on
+  Maven Central. The first version meant for Central is `3.15.0-1`.
 - **T-7** (#175 step 1) The Kotlin/Wasm module imports CPython's shared memory. Owner decision 2026-11-21, via
   the leader (team report `pmp-binder.md`, "## Owner decision (2026-11-21, via the leader): #175 is back in
   1.0"): "빌드 뒤에 .wasm을 고치기 >> 이걸로 가자", with the requirements relayed in that note: "the patch

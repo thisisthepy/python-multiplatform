@@ -46,8 +46,8 @@ the maintainer merges the `release` pull request). Agents do not script or chang
 
 ## Maven Central upload (#377)
 
-The first Central upload is the stable `3.15.0` (empty `libraryVersionSuffix`, SPEC T-6); no alpha
-goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads one deployment.
+The first Central upload is `3.15.0-1` (`libraryVersionSuffix=1`, SPEC T-6), planned for 2027-01-01: the upload
+of `v3.15.0` did not reach Central, and the library changed after that tag. No alpha goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads one deployment.
 
 1. Secrets (repository settings): `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`,
    `CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`. The `org.thisisthepy` namespace must be
@@ -55,9 +55,9 @@ goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads
 2. On develop, check `python-checksums.properties` against the release assets (the alpha03 run once
    failed on a stale Android x86_64 checksum), then dispatch `maven-central.yml` with `dry_run` on.
    A green dry run builds and signs a bundle with a throwaway key and uploads nothing.
-3. Set `libraryVersionSuffix=` (empty) in `gradle.properties` and merge it through develop; the
+3. Set `libraryVersionSuffix=1` in `gradle.properties` and merge it through develop; the
    `release` PR carries it to `main`.
-4. Tag the `main` merge commit `v3.15.0`. The tag must equal `v<pythonVersion>[-<suffix>]` or the
+4. Tag the `main` merge commit `v3.15.0-1`. The tag must equal `v<pythonVersion>[-<suffix>]` or the
    bundle job fails. The push starts `maven-central.yml` (and `desktop-release.yml`).
 5. The upload runs in the environment `maven-central` (add required reviewers there if wanted) with
    publishing type `AUTOMATIC` (owner, 2026-12-11: nobody presses Publish in the Central Portal):
@@ -66,5 +66,5 @@ goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads
    `publishing_type` USER_MANAGED is left only for a deliberate hold, which then waits in the
    Portal for Publish.
 6. Publishing cannot be undone. After it appears on repo1.maven.org, resolve
-   `org.thisisthepy:python-multiplatform:3.15.0` from `mavenCentral()` and drop the "Not published
+   `org.thisisthepy:python-multiplatform:3.15.0-1` from `mavenCentral()` and drop the "Not published
    yet" notes from README.md and docs/locale/README_ko.md.
