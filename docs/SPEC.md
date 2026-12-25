@@ -1869,7 +1869,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   the calling thread has a `sys.settrace` / `sys.setprofile` function (per thread, as in CPython), or any
   `sys.monitoring` tool (ids 0..5) has a global event (any event type). A direct call from an impure compiled
   function to a compiled callee re-checks, because user code in the caller may have started tracing; a pure
-  function runs no user code, so its callees are not re-checked. Local events (`set_local_events`, which pdb
+  function runs no user code, so its callees are not re-checked: its entry looks at the local events of every function
+  it reaches that way as well (#708), which costs a load for each of them. Local events (`set_local_events`, which pdb
   3.14+ and debugpy use for breakpoints) are read from the original function's code object
   (`_co_monitoring`, first member `local_monitors`); the layout is mirrored for CPython 3.14 and 3.15 and any
   other version stops the build with the `#error` "typedpython: tp_traced reads the 3.15 _co_monitoring

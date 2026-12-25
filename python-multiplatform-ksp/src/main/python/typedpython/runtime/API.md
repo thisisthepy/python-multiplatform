@@ -412,6 +412,7 @@ such root but whose call tree reaches a member of an epoch tree sets `tree_epoch
 
 ## Tracing, profiling and monitoring (entry of every function; issue #142, SPEC N-14)
     int  tp_traced(PyObject *module, PyThreadState *ts, PyCodeObject *code);       /* 1: run the interpreted original */
+    int  tp_tree_monitored(PyObject *const *codes, const unsigned short *tree, int n);   /* the same, for the callees not checked at their call (#708) */
     PyObject *tp_state.orig_code[];  /* GENERATED, module state: STRONG ref to the original's code, per interned name */
 `tp_traced` is true when the calling thread has a `sys.settrace` / `sys.setprofile` function
 (`PyThreadState.c_tracefunc` / `c_profilefunc`), when any `sys.monitoring` tool has a global event

@@ -46,6 +46,17 @@ def leaf(cb: Callable[[], None], n: float) -> float:
 def outer(cb: Callable[[], None], n: float) -> float:
     cb()
     return leaf(cb, n) + leaf(cb, n)
+
+
+@compiled
+def twice(n: int) -> float:
+    return loop(n) + loop(n)
+
+
+@compiled
+def after(cb: Callable[[], None], n: int) -> float:
+    cb()
+    return twice(n)
 """
 
 LOADER = COMPILED_SHIM + """\
@@ -171,6 +182,21 @@ def test_monitoring_local_events_only_equal_interpreted(extension):
         print(json.dumps({"c": c, "i": i}))
     """, LOCAL)
     assert_equal_and_nonempty(r)
+
+
+@pytest.mark.parametrize("call, starts", [("{}loop{}(3)", 3), ("{}twice{}(3)", 6), ("{}after{}(noop, 3)", 6)])
+def test_a_local_event_of_a_function_a_compiled_one_calls_is_seen(extension, call, starts):
+    """A breakpoint in `sq`, which a compiled function calls directly, one or two or three calls down (#708). (Red
+    before: only the function that was entered was looked at, so nothing was reported.)"""
+    r = monitoring(extension, f"""
+        c, i = sweep(lambda: {call.format("m.", "")}, lambda: {call.format("orig['", "']")}, on, off)
+        d0 = m.__typedpython_deopts__
+        {call.format("m.", "")}
+        print(json.dumps({{"c": c, "i": i, "after": m.__typedpython_deopts__ - d0}}))
+    """, LOCAL)
+    assert_equal_and_nonempty(r)
+    assert sum(kind == "m:start" for kind, _, _ in r["c"][1]) == starts
+    assert r["after"] == 0                      # cleared: the compiled path again
 
 
 def test_after_local_events_are_cleared_calls_return_to_the_compiled_path(extension):

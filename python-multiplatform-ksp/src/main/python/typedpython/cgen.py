@@ -494,10 +494,34 @@ def _all_exprs(f: ir.Function):
             yield from _walk_exprs(e)
 
 
-def _traced_call(k: int) -> str:
-    """tp_traced for the function whose interpreted original is `names[k]` (SPEC N-14). The code
-    object is a strong reference in the module state, filled at module exec."""
-    return (f"tp_traced(tp_module, tp_ts, tp_t, (PyCodeObject *)((tp_state *)PyModule_GetState(tp_module))->orig_code[{k}])")
+def _traced_call(mg: "_ModGen", f: ir.Function, then: str) -> str:
+    """`then` when a call of `f` has to run interpreted: tp_traced for its original (SPEC N-14), and a local event on
+    a function the call reaches with no check of its own (#708, `_unchecked_callees`). The code objects are strong
+    references in the module state, filled at module exec."""
+    codes = "((tp_state *)PyModule_GetState(tp_module))->orig_code"
+    own = f"tp_traced(tp_module, tp_ts, tp_t, (PyCodeObject *){codes}[{mg.name_index(f.name)}])"
+    tree = [mg.name_index(g.name) for g in _unchecked_callees(f, mg.functions, mg.bounded)]
+    if not tree:
+        return f"if ({own}) {then}"
+    return (f"{{ static const unsigned short tp_tree[] = {{{', '.join(map(str, tree))}}}; "
+            f"if ({own} || tp_tree_monitored({codes}, tp_tree, {len(tree)})) {then} }}")
+
+
+def _unchecked_callees(f: ir.Function, functions: dict[str, ir.Function], bounded: dict[str, int]) -> list[ir.Function]:
+    """The functions a call of `f` reaches by C to C calls that do not look at the callee's monitors: those made by a pure
+    function or a fast twin (`ev_Call`). They run no user code, so what the check at the entry saw still holds."""
+    out: list[ir.Function] = []
+    seen, todo = {f.name}, [f]
+    while todo:
+        g = todo.pop()
+        if not g.pure and g.name not in bounded:
+            continue                            # it checks each callee at the call
+        for e in _all_exprs(g):
+            if isinstance(e, ir.Call) and e.function in functions and e.function not in seen:
+                seen.add(e.function)
+                out.append(functions[e.function])
+                todo.append(functions[e.function])
+    return out
 
 
 def _can_deopt(e: ir.Expr, functions: dict[str, ir.Function]) -> bool:
@@ -2021,7 +2045,7 @@ class _FnGen:
         if not self.f.pure and not self.fast:
             # user code ran in this impure caller and may have started tracing since our own entry
             # (SPEC N-14): the callee runs interpreted, through the redo below
-            self.emit(f"if ({_traced_call(self.mg.name_index(callee.name))}) tp_s = 1;")
+            self.emit(_traced_call(self.mg, callee, "tp_s = 1;"))
         for v in int_args:
             # a promoted INT does not fit the callee's i64 parameter: the callee's deopt, redone below
             self.emit(f"if ({v}.big != NULL) tp_s = 1;")
@@ -3928,7 +3952,7 @@ class _FnGen:
         L.append("    (void)tp_x;")
         # arity / keywords -> the interpreted function raises CPython's own TypeError
         # tracing, profiling or monitoring active (SPEC N-14): the interpreted original, before anything
-        L.append(f"    if ({_traced_call(name_k)}) goto tp_deopt;")
+        L.append("    " + _traced_call(self.mg, f, "goto tp_deopt;"))
         L.append(f"    if (tp_nargs != {n} || (tp_kwnames != NULL && PyTuple_GET_SIZE(tp_kwnames) != 0)) goto tp_deopt;")
         # fixed-layout classes: not compiled -> interpreted; Param.cls guards (before any effect)
         classes = self.mg.uses(f)
