@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -78,8 +78,21 @@ BUILTIN_STUBS = Path(__file__).parent / "builtin_stubs"
 last_timings: dict[str, float] = {}
 
 
+# `--report-pysa` writes three small files per loaded module while it checks, prints the errors, and then copies every
+# stub it bundles into these directories (about 6,900 files, 41 MB) before it writes its index (pyrefly 1.3.2,
+# lib/report/pysa.rs write_project_file). Nothing here reads the copies. A file in the place of the directories makes
+# pyrefly stop at that step, with everything `run` reads already written (#716).
+_STUB_COPIES = ("typeshed", "typeshed_third_party", "third_party")
+
+
+def _stopped_at_stub_copy(result: "subprocess.CompletedProcess[str]", report_dir: Path) -> bool:
+    """Whether pyrefly ended where `_STUB_COPIES` stops it, and for no other reason."""
+    return (result.returncode == 1 and "When creating directory" in result.stderr
+            and str(report_dir / _STUB_COPIES[0]) in result.stderr and "panicked" not in result.stderr)
+
+
 def _remove_later(directory: str) -> float:
-    """Delete the type report's directory (about 40 MB of typeshed copies) without waiting for it.
+    """Delete the type report's directory (about 40 MB with the stub copies) without waiting for it.
 
     Deleting it inline cost 0.3-0.4 s of a 1.0 s gate. Where `rm` exists it runs detached; the
     directory is private to this run, so nothing reads it again. Returns the time spent here.
@@ -158,7 +171,18 @@ def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
         ]
         try:
             started = time.perf_counter()
+            # (not on Windows: a report is named `<module>:<id>.json`, which NTFS keeps as a stream of the file
+            # `<module>`, so only the index, written after the copies, says what the reports are called)
+            blocked = not _WINDOWS
+            if blocked:
+                report_dir.mkdir()
+                for name in _STUB_COPIES:
+                    (report_dir / name).touch()
             result = subprocess.run(argv, capture_output=True, text=True, check=False)
+            if blocked and not _stopped_at_stub_copy(result, report_dir):
+                # another pyrefly (TYPEDPYTHON_PYREFLY), or a failure of its own: the plain run decides
+                shutil.rmtree(report_dir)
+                result = subprocess.run(argv, capture_output=True, text=True, check=False)
             ran = (time.perf_counter() - started) * 1000
         except OSError as e:
             raise PyreflyError(f"cannot run {argv[0]}: {e}") from e
@@ -219,26 +243,40 @@ def _config(search_paths: Sequence[Path]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _tables(report_dir: Path) -> Iterator[tuple[str, Path]]:
+    """(source file, its table) of every module the report has from the file system: not the bundled stubs."""
+    index_file = report_dir / "pyrefly.pysa.json"
+    directory = report_dir / "type_of_expressions"
+    if index_file.exists():
+        for module in json.loads(index_file.read_text())["modules"].values():
+            source = module.get("source_path", {}).get("FileSystem")
+            if source is not None and (directory / module["info_filename"]).exists():
+                yield source, directory / module["info_filename"]
+        return
+    for table in sorted(directory.iterdir()):
+        with table.open("rb") as f:
+            head = f.read(_HEAD)                    # the source comes before the tables; a stub's is not parsed
+        if b'"source_path":{"FileSystem":' in head:
+            yield json.loads(table.read_text())["source_path"]["FileSystem"], table
+
+
+_HEAD = 4096
+
+
 def _expression_types(report_dir: Path, files: set[str]) -> list[AnyExpression]:
     """Every typed expression the report records in the given files (typeshed and deps skipped)."""
-    try:
-        index = json.loads((report_dir / "pyrefly.pysa.json").read_text())
-    except (OSError, json.JSONDecodeError) as e:
-        raise PyreflyError(f"pyrefly wrote no readable type report: {e}") from e
-
     found: list[AnyExpression] = []
-    for module in index["modules"].values():
-        source = module.get("source_path", {}).get("FileSystem")
-        if source is None or _resolve(source) not in files:
-            continue  # typeshed and dependencies: not user code
-        table_file = report_dir / "type_of_expressions" / module["info_filename"]
-        if not table_file.exists():
-            continue
-        table = json.loads(table_file.read_text())
-        for function in table["functions"].values():
-            types = function["type_table"]
-            for location, type_index in function["locations"].items():
-                found.append(_expression(_resolve(source), location, types[type_index]["string"]))
+    try:
+        for source, table_file in _tables(report_dir):
+            if _resolve(source) not in files:
+                continue  # a dependency: not user code
+            table = json.loads(table_file.read_text())
+            for function in table["functions"].values():
+                types = function["type_table"]
+                for location, type_index in function["locations"].items():
+                    found.append(_expression(_resolve(source), location, types[type_index]["string"]))
+    except (OSError, json.JSONDecodeError, KeyError) as e:
+        raise PyreflyError(f"pyrefly wrote no readable type report: {e}") from e
     return found
 
 
