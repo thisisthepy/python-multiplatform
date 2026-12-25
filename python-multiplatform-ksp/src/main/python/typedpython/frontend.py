@@ -4284,7 +4284,8 @@ class _Lowerer:
                 return ir.DictGet(Type.OBJ, d, key, None, get=True, cls=vt.cls)
             if vt not in (Type.STR, Type.STR_OPT):
                 raise Skip(line, f"`{_src(node)}` is None when the key is absent, and the values of this dict are "
-                                 f"{_vname(vt)}: give a default (`.get(k, default)`)")
+                                 f"{_vname(vt)}: annotate the dict where it is bound (`d: dict[str, int]`), or give a "
+                                 "default (`.get(k, default)`)")
             return ir.DictGet(Type.STR_OPT, d, key, None, get=True)
         if m == "pop":
             if len(args) not in (1, 2):
