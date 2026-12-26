@@ -343,7 +343,7 @@ Old §15a, §15b, §15d, §15f, §15g, §15h are closed; §15e item 4 is closed 
   and wasm-runtime coordinates the plugin bakes to that version.
 - **15.3 `stagePythonHome` has run only on `macos-aarch64`, partial.** Linux-x86_64, macOS-x86_64 and
   Windows-x86_64 are pinned as string assertions in `PythonHomeStagingTest`; Windows' `Lib/`+`DLLs/`
-  layout and `linux-aarch64` (no `libpython` in `desktopJar`, relies on `manager.loadFromSidecar`) have
+  layout and `linux-aarch64`  have
   never executed.
 - **15.4 A packaged desktop application carries no CPython prefix, implemented, end-to-end check
   pending (issue #60, SPEC L-9).** The plugin copies the staged prefix's stdlib and `libpython` into

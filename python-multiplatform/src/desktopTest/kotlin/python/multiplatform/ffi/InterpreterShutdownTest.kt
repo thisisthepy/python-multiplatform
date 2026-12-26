@@ -56,7 +56,6 @@ class InterpreterShutdownTest {
             java,
             "--enable-preview",
             "--enable-native-access=ALL-UNNAMED",
-            "-Djava.library.path=.",
             "-cp",
             System.getProperty("java.class.path"),
             ShutdownProbe::class.java.name,

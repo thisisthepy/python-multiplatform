@@ -147,9 +147,7 @@ pythonBindings {
 }
 
 /**
- * The same JVM `:python-multiplatform-gradle-plugin-fixtures:artifact`'s tests need: JDK 21 with the preview FFM API, and a
- * `java.library.path` for the `libpython` that `manager.loadLibPython` extracts next to the working
- * directory.
+ * The same JVM `:python-multiplatform-gradle-plugin-fixtures:artifact`'s tests need: JDK 21 with the preview FFM API.
  */
 tasks.named<Test>("desktopTest") {
     javaLauncher.set(
@@ -157,7 +155,7 @@ tasks.named<Test>("desktopTest") {
             languageVersion.set(JavaLanguageVersion.of(21))
         },
     )
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
     // Skiko renders offscreen here (`ImageComposeScene`), so no window and no display is needed --
     // but AWT still initialises, and on a CI box without one that is the difference between a
     // headless surface and a crash.
@@ -178,7 +176,7 @@ val desktopWindowTest by tasks.registering(Test::class) {
     testClassesDirs = unit.testClassesDirs
     classpath = unit.classpath
     javaLauncher.set(unit.javaLauncher)
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
     systemProperty("java.awt.headless", "false")
     filter.includeTestsMatching("fixture.compose.window.*")
     filter.isFailOnNoMatchingTests = true

@@ -8,15 +8,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * Covers the lookup half of the filesystem-sidecar path that lets a GraalVM native image ship
- * without a 19.4 MB copy of `libpython` baked into its image heap.
- *
- * The load half only runs when the classpath copy is absent, which on the JVM it never is -- the
- * desktop jar bundles it. So the JVM cannot exercise `System.load` here, and `runNativeUpcallDemo`
- * is what covers that end (it is the configuration with no bundled resource). What *is* worth
- * pinning down on the JVM is the path arithmetic: if `resolveSidecarLibrary` stops finding CPython
- * under `PYTHONHOME` -- a renamed directory in the standalone build, a changed version string --
- * the native image fails at startup with an `UnsatisfiedLinkError` and nothing before it complains.
+ * SPEC L-9a: the desktop's CPython library is found inside `PYTHONHOME`. If `libraryUnder` stops
+ * finding it there (a renamed directory in the standalone build, a changed version string), every
+ * start fails.
  */
 class SidecarLibraryLookupTest {
 
@@ -25,7 +19,7 @@ class SidecarLibraryLookupTest {
         val pythonHome = System.getenv("PYTHONHOME")
         assertNotNull(
             pythonHome,
-            "PYTHONHOME is unset for desktopTest; the sidecar lookup has nothing to resolve against"
+            "PYTHONHOME is unset for desktopTest; the lookup has nothing to resolve against"
         )
 
         // `taggedVersionString`, not `compactVersionString`: desktop embeds the free-threaded
@@ -38,12 +32,24 @@ class SidecarLibraryLookupTest {
             "python$tagged"
         }
 
-        val resolved = manager.resolveSidecarLibrary(libraryName)
+        val resolved = manager.libraryUnder(pythonHome, libraryName)
         assertNotNull(
             resolved,
-            "no ${System.mapLibraryName(libraryName)} found under PYTHONHOME ($pythonHome). " +
-                "A native image built without the bundled library resource would fail to start."
+            "no ${System.mapLibraryName(libraryName)} found under PYTHONHOME ($pythonHome)"
         )
         assertTrue(resolved.isFile, "${resolved.absolutePath} is not a regular file")
+    }
+
+    /** The message names the file, every path tried and what to do, whichever prefix was looked in. */
+    @Test
+    fun theErrorNamesTheFileThePathsAndTheFix() {
+        val file = System.mapLibraryName("python3.15t")
+        val missing = manager.missingLibrary("python3.15t", "/no/prefix", "PYTHONHOME")
+        for (part in listOf(file, java.io.File("/no/prefix", "lib/$file").path, java.io.File("/no/prefix", file).path,
+            "org.thisisthepy.python.multiplatform.bindings", "PYTHONHOME", "PYTHON_MULTIPLATFORM_LIBPYTHON")) {
+            assertTrue(part in missing, "'$part' is not in: $missing")
+        }
+        val unset = manager.missingLibrary("python3.15t", null, "PYTHONHOME")
+        assertTrue("PYTHONHOME is not set" in unset && file in unset, unset)
     }
 }
