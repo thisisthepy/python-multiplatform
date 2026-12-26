@@ -2861,13 +2861,31 @@ leader approved because behaviour is unchanged).
   arithmetic in the copy as well (`x * x * x` for an `x` up to 2**30).
 - *Which functions.* Only those with a TAGGED int parameter (a function whose parameters are all int64 already is
   left alone, which is the "only where the representation differs" of the approval). Module-level, not the entry,
-  returning nothing, a float, a bool or an int; an executable without threads, not strict mode. A copy whose int
+  returning nothing, a float, a bool or an int; an executable, not strict mode (with threads too since (3)). A copy whose int
   parameter is still TAGGED after the inference (the body assigns it a big value) is dropped.
 - *Measured* (Mac mini, clang, alternating runs, user time): spectral-norm 2000 as written 1.33 s to 0.15 s (Rust
   0.15 s on this machine in 9.2), code 27,116 B to 28,328 B (+4.5 %), stripped file 84,088 B to 84,096 B. nbody
   5,000,000 steps 0.49 s to 0.47 s (one narrow version, of `advance`). fannkuch 10 unchanged, no narrow version.
-- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; a program with threads (the
-  thread-escape analysis names functions by their source name); the bound is one number for every parameter.
+- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; the bound is one number for every
+  parameter.
+
+**(3) Threads, and ints that are no parameters, as built** (`aot/outline.py`, `escape.Result.copies`,
+`test_aot_narrow_threads.py`; #443 item 6; agent proposal, leader approved 2026-12-27 because behaviour is unchanged).
+
+- *Threads.* Programs with threads had no narrow versions. The arithmetic was not the reason: a call tests the caller's own
+  values, which no other thread can change. The thread-escape analysis knew functions by their source names only and
+  would have called every variable of a copy shared. It now answers for a copy as for the function it was copied from.
+- *Loops.* `n = p.n` or `n = int(sys.argv[1])` is a local, so a loop over it had nothing to test at a call. Such a loop
+  becomes a module function `<name>__loop<k>`: the locals it reads are the parameters, the locals read after it are the
+  results. Its call enters the narrow version like any other. If the loop gets none, it is left where it was.
+- *A field is never what is tested.* Another thread may write it between the test and the use. The value that was read
+  into a local is tested. A loop that reads a field inside stays where it is, any-size.
+- *Which loops.* Those that hold scalars only (arithmetic, comparisons, `if`, inner loops, calls of module functions with
+  scalars) and read a TAGGED int they do not assign, in a function without a narrow version. Not a loop inside a `try`, a
+  `with` or a loop over objects: there something could read what an unfinished loop had assigned. A name that is read
+  after the loop must be assigned on every path before it, because the loop may run no iteration.
+- *Measured* (Mac mini, 2026-12-27, not a quiet window, user time, three runs each): `thread_scaling` 10000 with one thread
+  0.67 to 0.71 s before, 0.10 to 0.11 s after. The six benchmarks have the same functions as before and the same times.
 
 **fannkuch** (leader approved (a) and (b): behaviour unchanged). What the generated C of the size-constant build
 showed: the counter `r` was a big integer, and with it `count` (it stores `r`) and the `i` of
@@ -3945,9 +3963,11 @@ spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wo
 the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
 with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
 
-**Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
-before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
-can be recorded first so the targets are concrete.
+**Tooling.** `run.py aot-measure` records size, RSS and time in CI. `quiet_aot.py` records time on a quiet machine and thread
+scaling: `build` first, at any time, then `measure --write` alone in the quiet window. Its scaling program is
+`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads. Read its
+speedup, not its ratio to Rust: its ints come from the command line, so no bound is proved and they stay Python's ints of any
+size, where the Rust program uses `i64`.
 
 **Where** (leader decision D9, not owner-confirmed). Binary size is measured in CI. RSS is recorded in
 CI and also measured once locally, alone, by the coordinating session. Time and scaling need a quiet
@@ -4024,6 +4044,49 @@ line (for example a version of the loop guarded by a test of `n` at run time); i
 (Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
 the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
+### 9.3 Time and thread scaling on a quiet machine (2026-12-27)
+
+Recorded by `quiet_aot.py measure --write` on the Mac mini (Apple silicon, 8 cores, macOS 26.5.1), alone, from 02:08 to
+02:18. The load average was 0.99 at the start. The file is
+`benchmarks/typedpython/results/2026-12-27-irackui-Macmini.local-aot-quiet.json`; it holds every run's load as well.
+
+- **Commit** of the binaries: `b328ba826`. The later commits of the pull request change how module-level lists
+  compile; none of these programs has one.
+- **Toolchains**: `Python 3.15.0rc1`, `rustc 1.98.0` (`--release`, LTO, stripped).
+- AOT and Rust ran in alternating pairs, 7 of each. A ratio is the median of the pairs, with the least and the greatest.
+
+| Benchmark | Argument | AOT | Rust | CPython | AOT / Rust (min to max) | AOT RSS | Rust RSS |
+|---|---|---|---|---|---|---|---|
+| `nbody` | 5000000 | 0.468 s | 0.276 s | 24.65 s | 1.69x (1.68 to 1.70) | 1,360 KiB | 1,424 KiB |
+| `spectral-norm` | 3000 | 0.343 s | 0.343 s | 44.00 s | 1.00x (0.99 to 1.00) | 1,456 KiB | 1,520 KiB |
+| `fannkuch-redux` | 11 | 2.997 s | 2.827 s | 72.09 s | 1.06x (1.06 to 1.07) | 1,408 KiB | 1,440 KiB |
+| `binary-trees` | 18 | 2.335 s | 1.175 s | 9.25 s | 1.99x (1.98 to 2.00) | 34,352 KiB | 17,952 KiB |
+| `wordfreq` | 5000000 | 0.676 s | 0.229 s | 3.64 s | 2.95x (2.94 to 2.98) | 8,768 KiB | 6,656 KiB |
+| `lru-cache` | 5000000 | 0.623 s | 0.235 s | 3.06 s | 2.66x (2.63 to 2.67) | 2,960 KiB | 2,224 KiB |
+
+The three programs that only compute use no more memory than Rust's. The three with objects or a dict use 1.3 to 1.9
+times as much and take 2 to 3 times as long.
+
+**Threads**: `thread_scaling` with 20000 rows, the speedup against the same program with one thread.
+
+| Threads | AOT | Speedup | Rust | Speedup |
+|---|---|---|---|---|
+| 1 | 2.274 s | 1.00x | 0.387 s | 1.00x |
+| 2 | 1.157 s | 1.97x | 0.200 s | 1.93x |
+| 4 | 0.599 s | 3.80x | 0.104 s | 3.70x |
+| 8 | 0.519 s | 4.38x | 0.073 s | 5.31x |
+
+Up to 4 threads both programs scale alike. The row for 8 is weaker evidence: the load average rose from 2.2 to 3.4
+during it, and the pairs of its ratio lie further apart (6.6 to 8.0; 5.7 to 5.9 with 1 to 4 threads).
+
+**Why one thread takes 5.9 times Rust's time here, when `spectral-norm` computes nearly the same expression as fast as
+Rust.** The difference was the narrow versions of 5.1: on that day a program with threads got none. `n` comes from
+the command line, so nothing proves `i`, `j` and the product inside 64 bits, and every `+`, `*` and `//` of the inner loop
+was any-size arithmetic: a small-int test with a big-integer path behind it. `spectral-norm` as written had the same cost
+before it had narrow versions (9.2: about 9 times Rust's time). It was a limit of the compiler, not a cost of threads. Since
+then programs with threads have narrow versions, and so have loops over ints that were read from a field (5.1 "(3)");
+this table has not been measured again on a quiet machine.
+
 ## 10. Decisions
 
 The first draft of this note listed ten choices as options. They were answered on 2026-11-16 (relayed
@@ -4085,9 +4148,8 @@ no behaviour and reports every construct of a program that would be an AOT compi
 ## 11. What this note does not establish
 
 - When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
-  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
-  scaling, and a recorded number for the object-heavy benchmark `lru_cache` (in the repository and in `aot-measure`
-  since 2026-12-13; its first CI artifact is the record).
+  size, RSS and wall ratios from shared CI runners, and 9.3 time, RSS and thread scaling on a quiet Mac, with the
+  object-heavy `lru_cache`. What is still not recorded: a quiet machine other than that Mac, and more than 8 threads.
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown
