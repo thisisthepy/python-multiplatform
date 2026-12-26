@@ -13,7 +13,7 @@ from test_aot_param_intervals import body, build_and_compare
 
 
 def loops(c: str) -> list[str]:
-    return sorted(set(re.findall(r"^static int tpf_(\w+__loop\d+)\(", c, re.M)))
+    return sorted(set(re.findall(r"^static int tpf_(\w+__loop\d+(?:__narrow)?)\(", c, re.M)))
 
 
 WORK = """
@@ -135,6 +135,11 @@ def test_a_field_another_thread_rewrites_is_read_once(tmp_path):
     """, [["1000", str(10 ** 30)], ["7", str(B + 1)]])
 
 
+def appends(c: str, name: str) -> set[str]:
+    """What appends in a function; `tpa_s_...` takes the list's lock."""
+    return set(re.findall(r"tpa_\w*append\w*", body(c, name)))
+
+
 def test_a_shared_list_keeps_its_lock_in_a_narrow_version(tmp_path):
     """The thread-escape analysis answers for `fill__narrow` as for `fill`: no append is lost."""
     c = build_and_compare(tmp_path, """
@@ -142,14 +147,14 @@ def test_a_shared_list_keeps_its_lock_in_a_narrow_version(tmp_path):
         import threading
 
 
-        def fill(out: list[int], n: int, k: int) -> None:
+        def fill(out: list[float], n: int, k: int) -> None:
             for j in range(n):
-                out.append(j * k)
+                out.append(float(j * k))
 
 
         def main() -> None:
             n = int(sys.argv[1])
-            out: list[int] = []
+            out: list[float] = []
             threads: list[threading.Thread] = []
             for k in range(4):
                 threads.append(threading.Thread(target=fill, args=(out, n, k)))
@@ -158,7 +163,7 @@ def test_a_shared_list_keeps_its_lock_in_a_narrow_version(tmp_path):
             for t in threads:
                 t.join()
             print(len(out))
-            total = 0
+            total = 0.0
             for x in out:
                 total += x
             print(total)
@@ -168,8 +173,7 @@ def test_a_shared_list_keeps_its_lock_in_a_narrow_version(tmp_path):
             main()
     """, [["20000"]])
     assert has(c, "fill__narrow")
-    calls = [set(re.findall(r"tpa_\w*(?:append|lock)\w*", body(c, f))) for f in ("fill", "fill__narrow")]
-    assert calls[0] and calls[0] == calls[1]
+    assert appends(c, "fill") == appends(c, "fill__narrow") == {"tpa_s_f64_append"}
 
 
 def test_a_list_no_thread_shares_takes_no_lock_in_a_narrow_version(tmp_path):
@@ -179,9 +183,9 @@ def test_a_list_no_thread_shares_takes_no_lock_in_a_narrow_version(tmp_path):
 
 
         def fill(n: int) -> int:
-            out: list[int] = []
+            out: list[float] = []
             for j in range(n):
-                out.append(j)
+                out.append(float(j))
             return len(out)
 
 
@@ -198,8 +202,7 @@ def test_a_list_no_thread_shares_takes_no_lock_in_a_narrow_version(tmp_path):
         if __name__ == "__main__":
             main()
     """, [["1000"]])
-    calls = [set(re.findall(r"tpa_\w*(?:append|lock)\w*", body(c, f))) for f in ("fill", "fill__narrow")]
-    assert calls[0] and calls[0] == calls[1]
+    assert appends(c, "fill") == appends(c, "fill__narrow") == {"tpa_f64_append"}
 
 
 def test_a_loop_of_main_over_an_argument_is_narrow(tmp_path):
