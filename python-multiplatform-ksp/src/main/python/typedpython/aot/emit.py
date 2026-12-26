@@ -58,7 +58,7 @@ from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
 from typedpython.aot import delplan, link
-from typedpython.aot import narrow as narrow_mod
+from typedpython.aot import outline as outline_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -258,16 +258,20 @@ class _Gen:
         self.list_elem_classes: set[str] = set()      # tier S2a: element classes of the lists of instances made
         self.program = program
         self.strict = strict
-        # Narrow versions (aot/narrow.py): an executable without threads, not in strict mode (nothing is TAGGED there),
-        # and not where the caller planned the allocations of the module as it was
+        # Narrow versions (aot/narrow.py), also of loops (aot/outline.py): an executable, not in strict mode (nothing is
+        # TAGGED there), and not where the caller planned the allocations of the module as it was
         self.versions: dict[str, str] = {}
-        if program.main is not None and not strict and alloc_plan is None and not getattr(program, "threads", None):
-            module, self.reps, self.versions = narrow_mod.expand(module)
+        self.loops: dict[str, str] = {}         # the function of a loop -> the function it was taken from
+        if program.main is not None and not strict and alloc_plan is None:
+            module, self.reps, self.versions, self.loops = outline_mod.expand(module)
         else:
             self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
         self.module = module
         self.fns = {f.name: f for f in module.functions}
         self.bodies = dict(program.bodies())
+        for name, origin in self.loops.items():
+            if origin in self.bodies:
+                self.bodies[name] = self.bodies[origin]         # (its statements keep the numbers they have there)
         for name, version in self.versions.items():
             if name in self.bodies:
                 self.bodies[version] = self.bodies[name]
@@ -292,6 +296,7 @@ class _Gen:
         self.findings.extend(self.cls_analysis.findings)
         # tier T1b: the thread-escape analysis (aot/escape.py): which sites, and so which variables, may be shared
         self.escape = escape_mod.analyze(program.tree, program.threads) if self.threaded else escape_mod.Result()
+        self.escape.copies = {version: name for name, version in self.versions.items()}
         self.shared_classes = escape_mod.shared_classes(self.escape)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)

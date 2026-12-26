@@ -2861,13 +2861,31 @@ leader approved because behaviour is unchanged).
   arithmetic in the copy as well (`x * x * x` for an `x` up to 2**30).
 - *Which functions.* Only those with a TAGGED int parameter (a function whose parameters are all int64 already is
   left alone, which is the "only where the representation differs" of the approval). Module-level, not the entry,
-  returning nothing, a float, a bool or an int; an executable without threads, not strict mode. A copy whose int
+  returning nothing, a float, a bool or an int; an executable, not strict mode (with threads too since (3)). A copy whose int
   parameter is still TAGGED after the inference (the body assigns it a big value) is dropped.
 - *Measured* (Mac mini, clang, alternating runs, user time): spectral-norm 2000 as written 1.33 s to 0.15 s (Rust
   0.15 s on this machine in 9.2), code 27,116 B to 28,328 B (+4.5 %), stripped file 84,088 B to 84,096 B. nbody
   5,000,000 steps 0.49 s to 0.47 s (one narrow version, of `advance`). fannkuch 10 unchanged, no narrow version.
-- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; a program with threads (the
-  thread-escape analysis names functions by their source name); the bound is one number for every parameter.
+- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; the bound is one number for every
+  parameter.
+
+**(3) Threads, and ints that are no parameters, as built** (`aot/outline.py`, `escape.Result.copies`,
+`test_aot_narrow_threads.py`; #443 item 6; agent proposal, leader approved 2026-12-27 because behaviour is unchanged).
+
+- *Threads.* Programs with threads had no narrow versions. The arithmetic was not the reason: a call tests the caller's own
+  values, which no other thread can change. The thread-escape analysis knew functions by their source names only and
+  would have called every variable of a copy shared. It now answers for a copy as for the function it was copied from.
+- *Loops.* `n = p.n` or `n = int(sys.argv[1])` is a local, so a loop over it had nothing to test at a call. Such a loop
+  becomes a module function `<name>__loop<k>`: the locals it reads are the parameters, the locals read after it are the
+  results. Its call enters the narrow version like any other. If the loop gets none, it is left where it was.
+- *A field is never what is tested.* Another thread may write it between the test and the use. The value that was read
+  into a local is tested. A loop that reads a field inside stays where it is, any-size.
+- *Which loops.* Those that hold scalars only (arithmetic, comparisons, `if`, inner loops, calls of module functions with
+  scalars) and read a TAGGED int they do not assign, in a function without a narrow version. Not a loop inside a `try`, a
+  `with` or a loop over objects: there something could read what an unfinished loop had assigned. A name that is read
+  after the loop must be assigned on every path before it, because the loop may run no iteration.
+- *Measured* (Mac mini, 2026-12-27, not a quiet window, user time, three runs each): `thread_scaling` 10000 with one thread
+  0.67 to 0.71 s before, 0.10 to 0.11 s after. The six benchmarks have the same functions as before and the same times.
 
 **fannkuch** (leader approved (a) and (b): behaviour unchanged). What the generated C of the size-constant build
 showed: the counter `r` was a big integer, and with it `count` (it stores `r`) and the `i` of
@@ -4062,12 +4080,12 @@ Up to 4 threads both programs scale alike. The row for 8 is weaker evidence: the
 during it, and the pairs of its ratio lie further apart (6.6 to 8.0; 5.7 to 5.9 with 1 to 4 threads).
 
 **Why one thread takes 5.9 times Rust's time here, when `spectral-norm` computes nearly the same expression as fast as
-Rust.** The difference is the narrow versions of 5.1: a program with threads gets none (5.1, "Not done"). `n` comes from
+Rust.** The difference was the narrow versions of 5.1: on that day a program with threads got none. `n` comes from
 the command line, so nothing proves `i`, `j` and the product inside 64 bits, and every `+`, `*` and `//` of the inner loop
-is any-size arithmetic: a small-int test with a big-integer path behind it. `spectral-norm` as written had the same cost
-before it had narrow versions (9.2: about 9 times Rust's time). It is a limit of the compiler, not a cost of threads. This
-program would need more than threads being allowed: a narrow version starts from the int parameters of a function, and
-`work` has none, it reads `lo`, `hi` and `n` from the fields of an object.
+was any-size arithmetic: a small-int test with a big-integer path behind it. `spectral-norm` as written had the same cost
+before it had narrow versions (9.2: about 9 times Rust's time). It was a limit of the compiler, not a cost of threads. Since
+then programs with threads have narrow versions, and so have loops over ints that were read from a field (5.1 "(3)");
+this table has not been measured again on a quiet machine.
 
 ## 10. Decisions
 
