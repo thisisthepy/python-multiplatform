@@ -208,7 +208,7 @@ class _Outliner:
             returns = Type.OBJ
             body.append(ir.ReturnTuple(values, stmt=loop.stmt))
         call = ir.Call(returns, name, tuple(ir.Local(types[n], n) for n in needs))
-        self.functions.append(ir.Function(name, params, returns, {n: types[n] for n in targets}, tuple(body), pure=False,
+        self.functions.append(ir.Function(name, params, returns, {n: types[n] for n in sorted(targets)}, tuple(body), pure=False,
                                           may_deopt=False, source_line=self.f.source_line))
         self.made[name] = self.f.name
         self.new_locals.update(locals_)

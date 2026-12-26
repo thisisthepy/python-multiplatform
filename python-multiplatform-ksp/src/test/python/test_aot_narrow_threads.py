@@ -6,7 +6,11 @@ read for which versions exist. The values are chosen so that a narrow version en
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import textwrap
 
 from test_aot_narrow_versions import B, EDGES, has
 from test_aot_param_intervals import body, build_and_compare
@@ -346,3 +350,16 @@ def test_a_loop_that_reads_a_field_stays(tmp_path):
             main()
     """, EDGES)
     assert loops(c) == []
+
+
+def test_the_generated_c_does_not_depend_on_the_hash_seed(tmp_path):
+    src = tmp_path / "prog.py"
+    src.write_text(textwrap.dedent(WORK).lstrip(), encoding="utf-8")
+    code = "import sys; from pathlib import Path; from typedpython import aot; print(aot.generate(Path(sys.argv[1])))"
+    texts = set()
+    for seed in ("1", "2", "3", "4"):
+        env = {**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": os.pathsep.join(sys.path)}
+        r = subprocess.run([sys.executable, "-c", code, str(src)], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stderr
+        texts.add(r.stdout)
+    assert len(texts) == 1

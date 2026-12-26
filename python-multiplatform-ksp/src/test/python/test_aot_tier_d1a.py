@@ -1131,9 +1131,10 @@ def test_programs_without_a_finalizer_generate_the_c_they_did_before():
     binary_trees_region, fannkuch, nbody, spectral_norm and wordfreq when narrow versions were added (#443,
     aot/narrow.py): each has a function with a big-integer parameter, which now has a second version. Refreshed for
     binary_trees (a temporary instance is released after its statement) and for fannkuch and wordfreq (`%` by an int64
-    divisor is an int64) with #443, test_aot_statement_temporaries.py and test_aot_mod_int64.py."""
+    divisor is an int64) with #443, test_aot_statement_temporaries.py and test_aot_mod_int64.py. Refreshed for
+    binary_trees_region when a loop of `main` could become a function of its own (#443, aot/outline.py)."""
     golden = {
-        "binary_trees.py": "6473eeec1b46bf3c", "binary_trees_region.py": "b007f68bbeef7cc8", "empty.py": "ee9d06054211aded",
+        "binary_trees.py": "6473eeec1b46bf3c", "binary_trees_region.py": "7cd2d482fc56a203", "empty.py": "ee9d06054211aded",
         "fannkuch.py": "86dcecbbd70c5b77", "hello.py": "bd35074c36beb90d", "nbody.py": "e229ede6ef314095",
         "spectral_norm.py": "e4ead7bb929a6e85", "wordfreq.py": "20637a2f0e3e10d2",
     }
