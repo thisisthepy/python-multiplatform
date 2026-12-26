@@ -6,12 +6,14 @@ does the steps. It needs `gh`, logged in as an account that may write to all fiv
 | Step | Repository | Version | Tag | Tagged branch | Files |
 |---|---|---|---|---|---|
 | `packpack` | pypackpack | 1.0.1 | `packpack-v1.0.1` | `main` | 50 |
-| `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | about 1,425 |
+| `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 1,425 |
 | `toolchain` | toolchain | 1.0.1 | `v1.0.1` | `main` | about 50 |
-| `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | about 8,900 |
+| `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | about 9,000 |
 | `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | about 88 |
 
-The file counts are from dry runs. packpack's is final; the others are to be replaced by their last dry run.
+The file counts of packpack and python-multiplatform are from their dry runs. The others are estimates, to be replaced by
+their last dry run. `core` has tvOS and watchOS for the first time (owner, 2026-12-26, core-extended#434: 20 components, 100
+files more) and the design systems for Windows.
 
 **Order.** toolchain needs packpack on Central, and its workflow refuses to upload without it. The Compose plugin names the
 core libraries. The small uploads go first, so that a limit reached during `core` leaves the first three published.
@@ -20,10 +22,14 @@ core libraries. The small uploads go first, so that a limit reached during `core
 
 - [ ] Version pull requests merged together: pypackpack #216, python-multiplatform #725, toolchain #200, Gemstone #312.
 - [ ] Their dry runs passed: `publish-maven.yml`, `maven-central.yml`, `publish-gradle-plugin.yml` (after #216).
-- [ ] The release pull requests to `main` merged in pypackpack, python-multiplatform and toolchain.
-- [ ] core-extended #455 and #413 merged into `extended`, and the plugin fork's version pull request after them.
-      The merge that is tagged has to be a merge commit, and nothing may be merged after it before the tag.
-- [ ] A dry run of `extended-publish.yml` passed in both Compose forks.
+- [ ] The release pull requests to `main` merged in pypackpack, python-multiplatform and toolchain (`main` is locked: with
+      `gh pr merge --admin`).
+- [ ] core-extended: `ci/fork-train-25-base-1.13.0` merged into `extended` with one pull request and a merge commit. It holds
+      #455 and #413 with their conflict resolved, and it is the tree CI ran on; #413 by itself conflicts with the train.
+- [ ] From that merge until the tag nothing else is merged into `extended`: the script tags its head, whatever that is.
+- [ ] The plugin fork's version pull request (#102) merged after it, also with a merge commit. #103 is not part of this upload.
+- [ ] A dry run of `extended-publish.yml` passed in both Compose forks. core's is part of its full CI (`extended_publish`), and
+      its bundle has the tvOS and watchOS components.
 - [ ] `python3 test_central_train.py` passes, and `central_train.py run <step>` prints no `BLOCKED` line but the date's, and
       for `toolchain` and `plugin` the step they wait for.
 
@@ -48,7 +54,7 @@ on `repo1.maven.org`. If the terminal is closed meanwhile, `watch <step> --execu
 - **`pmp` starts more than the upload.** The tag also starts `desktop-release.yml` and `stubs.yml`, which attach files to the
   GitHub release. The script does not follow them. They do not touch Maven Central.
 - **`core` and `plugin` wait for an approval.** Their environment `maven-central` has a required reviewer. The script prints
-  `WAITING FOR APPROVAL` with the link once the bundle is built.
+  `WAITING FOR APPROVAL` with the link once the bundle is built; the team leader approves it there (the owner allowed that).
 - **`core` starts two runs.** A pushed tag starts the workflow as `USER_MANAGED`, which would wait for someone to press Publish in
   the Portal. The script cancels that run at once and starts one as `AUTOMATIC`.
 
