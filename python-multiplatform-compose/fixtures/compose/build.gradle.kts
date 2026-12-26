@@ -147,9 +147,7 @@ pythonBindings {
 }
 
 /**
- * The same JVM `:python-multiplatform-gradle-plugin-fixtures:artifact`'s tests need: JDK 21 with the preview FFM API, and a
- * `java.library.path` for the `libpython` that `manager.loadLibPython` extracts next to the working
- * directory.
+ * The same JVM `:python-multiplatform-gradle-plugin-fixtures:artifact`'s tests need: JDK 21 with the preview FFM API.
  */
 tasks.named<Test>("desktopTest") {
     javaLauncher.set(

@@ -148,9 +148,7 @@ pythonBindings {
 }
 
 /**
- * The same JVM the library's own `desktopTest` needs: JDK 21 with the preview FFM API, and a
- * `java.library.path` for the `libpython` that `manager.loadLibPython` extracts out of
- * `python-multiplatform`'s desktop jar next to the working directory.
+ * The same JVM the library's own `desktopTest` needs: JDK 21 with the preview FFM API.
  *
  * `PYTHONHOME` is *not* set here -- the bindings plugin's `stagePythonHome` already points every
  * `Test` task at a staged CPython prefix, and this is the first fixture that actually exercises it.

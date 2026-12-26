@@ -177,8 +177,8 @@ if (notebookSkipped) {
 }
 
 /**
- * The same JVM `:python-multiplatform-compose:fixtures:compose`'s tests need: JDK 21 with the preview FFM API, a
- * `java.library.path` for the extracted `libpython`, and a headless AWT.
+ * The same JVM `:python-multiplatform-compose:fixtures:compose`'s tests need: JDK 21 with the preview FFM API and a
+ * headless AWT.
  */
 tasks.named<Test>("desktopTest") {
     javaLauncher.set(

@@ -197,8 +197,7 @@ val desktopFlavourSuffix = "-freethreaded"
  * Repairs the shared-library symlink stubs `tarTree` leaves in an extracted desktop prefix (#551).
  *
  * python-build-standalone ships `lib/libpython3.15t.so -> libpython3.15t.so.1.0`, and Gradle's
- * `tarTree` extracts that link as a 0-byte regular file. The jar never noticed (stageDesktopLibraries
- * drops the stub and renames the real file), but this prefix is also desktopTest's PYTHONHOME, and a
+ * `tarTree` extracts that link as a 0-byte regular file. This prefix is desktopTest's PYTHONHOME, and a
  * test that loads libpython out of the prefix the way a packaged app does (SPEC L-9,
  * PackagedPythonHomeLaunchTest) failed on Linux with "file too short" (batch run 45973628546). The
  * plugin's own staging already materialises links (PythonHomeStaging.extractTarGzMaterialisingLinks);
@@ -1282,47 +1281,6 @@ kotlin {
                 into("META-INF/LICENSE")
             }
         }
-        // Issue #74. python-build-standalone ships `libpython3.14.so -> libpython3.14.so.1.0` as a
-        // symlink. Gradle's `tarTree` extracts a symlink as an empty regular file, so the jar used
-        // to carry a 0-byte `libpython3.14.so` (the name the loader asks for) beside the real
-        // 252 MB `libpython3.14.so.1.0` that nothing asked for. Staging here:
-        //   1. drops every zero-length library (a symlink stub is never a library),
-        //   2. renames `libX.so.1.0` to `libX.so`, so the jar carries the real file under the name
-        //      `System.mapLibraryName` produces,
-        // Debug info is not stripped here (issue #86): the archives acquired above are python-build-
-        // standalone's `install_only_stripped` flavour, so the linux library already has none, and
-        // a host `strip` (absent or ELF-blind on macOS) would only be a second, unreliable mechanism.
-        val stageDesktopLibraries = tasks.register<Sync>("stageDesktopLibraries") {
-            dependsOn(downloadAllPythonBuilds)
-            val stageDir = layout.buildDirectory.dir("desktop-libs")
-            into(stageDir)
-            from("$extractedDir") {
-                include("macos-*$desktopFlavourSuffix/python/lib/libpython*.dylib")
-                include("linux-*$desktopFlavourSuffix/python/lib/libpython*.so*")
-                include("windows-*$desktopFlavourSuffix/python/python*.dll")
-                include("windows-*$desktopFlavourSuffix/python/vcruntime*.dll")
-                eachFile {
-                    if (file.length() == 0L) { exclude(); return@eachFile }
-                    val platform = relativePath.segments[0].removeSuffix(desktopFlavourSuffix)
-                    val filename = name.replace(Regex("""(\.so)(\.\d+)+$"""), "$1")
-                    // materialiseLibraryStubs made `libX.so` a real library (a link or a copy), so
-                    // `libX.so.1.0` would land on the same path a second time.
-                    if (filename != name && File(file.parentFile, filename).length() > 0L) { exclude(); return@eachFile }
-                    path = "lib/$platform/$filename"
-                }
-                includeEmptyDirs = false
-            }
-        }
-        tasks.withType<Jar>().matching { it.name == "desktopJar" }.configureEach {
-            // Issue #74: the libraries are packed from the staged tree, not straight from the
-            // extraction, so that symlinks are resolved and the linux library is stripped. (A
-            // branch for checked-in 3.13.0 GIL binaries under `lib/desktop` used to sit here; the
-            // desktop build is free-threaded only since #158, so it could not be reached.)
-            dependsOn(stageDesktopLibraries)
-            from(stageDesktopLibraries.map { it.destinationDir }) {
-                include("lib/**")
-            }
-        }
     }
 
     /* Supported platforms
@@ -1469,18 +1427,16 @@ kotlin {
                     )
                 } else if (konanTarget.family == Family.LINUX) {
                     // python-build-standalone ships libpythonX.Y.so as a symlink to libpythonX.Y.so.1.0,
-                    // which Gradle's tarTree extracts as a 0-byte file; stageDesktopLibraries resolves
-                    // it into a real libpythonX.Y.so under build/desktop-libs/lib/linux-x86_64.
-                    val stagedLinuxLibDir = layout.buildDirectory.dir("desktop-libs/lib/linux-x86_64").get().asFile.absolutePath
+                    // which Gradle's tarTree extracts as a 0-byte file; the download task's
+                    // materialiseLibraryStubs makes it a real library again in this same directory.
                     getTest(NativeBuildType.DEBUG).apply {
                         linkerOpts.addAll(listOf(
-                            "-L$stagedLinuxLibDir",
                             "-L$targetExtractDir/lib",
                             "-lpython$libVersion$desktopAbiSuffix",
                             "-Wl,-rpath,$targetExtractDir/lib"
                         ))
                         linkTaskProvider.configure {
-                            dependsOn("stageDesktopLibraries")
+                            dependsOn("downloadPython_linux_x86_64")
                         }
                     }
                 }
@@ -3021,20 +2977,12 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.CInteropProcess>().configureEac
     dependsOn(downloadAllPythonBuilds)
 }
 
-val copyDesktopPythonBinariesForTests by tasks.registering(Copy::class) {
-    // Same resolved/stripped tree the desktop jar packs (issue #74).
-    val stage = tasks.named<Sync>("stageDesktopLibraries")
-    dependsOn(stage)
-    from(stage.map { it.destinationDir })
-    into(layout.buildDirectory.dir("desktop-test-binaries"))
-}
-
 tasks.named<Test>("desktopTest") {
-    dependsOn(copyDesktopPythonBinariesForTests)
+    // PYTHONHOME below is the extracted CPython, stdlib and shared library (SPEC L-9a).
+    dependsOn(downloadAllPythonBuilds)
     // DesktopJarLibrariesTest opens the produced jar.
     dependsOn("desktopJar")
     systemProperty("pm.desktopJar", tasks.named<Jar>("desktopJar").get().archiveFile.get().asFile.absolutePath)
-    classpath += files(layout.buildDirectory.dir("desktop-test-binaries"))
     
     javaLauncher.set(
         javaToolchains.launcherFor {

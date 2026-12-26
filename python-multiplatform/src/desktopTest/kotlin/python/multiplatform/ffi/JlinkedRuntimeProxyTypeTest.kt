@@ -62,10 +62,8 @@ class JlinkedRuntimeProxyTypeTest {
     /**
      * Launches [JlinkedRuntimeProbe] in a child JVM.
      *
-     * `PYTHONHOME` is inherited from this test JVM and `-Djava.library.path=.` lets the child load
-     * the classpath copy of `libpython` it extracts into its working directory -- exactly what
-     * `PackagedPythonHomeLaunchTest`'s environment guard does. Both are held fixed on purpose: the
-     * only thing this test varies is which JDK modules exist, so that is the only thing a red can
+     * `PYTHONHOME` is inherited from this test JVM. That is held fixed on purpose: the only thing this
+     * test varies is which JDK modules exist, so that is the only thing a red can
      * be about. (Where a packaged app finds its prefix is L-9's test.)
      */
     private fun launchProbe(limitModules: String?): Outcome {
@@ -81,7 +79,6 @@ class JlinkedRuntimeProxyTypeTest {
             // java.lang.foreign is a preview API on JDK 21, which is what desktopTest runs on.
             add("--enable-preview")
             add("--enable-native-access=ALL-UNNAMED")
-            add("-Djava.library.path=.")
             add("-cp")
             add(System.getProperty("java.class.path"))
             add(JlinkedRuntimeProbe::class.java.name)

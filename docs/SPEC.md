@@ -37,7 +37,7 @@ fail, then implement.
   `iosArm64`, `iosX64`, `androidNativeX64` (compile-wired, no tests run there).
 - **P-1a** (#191) `mingwX64`, the Windows Kotlin/Native desktop target (owner, 2026-11-21: in 1.0, "mingwX64
   is a core target", relayed by the leader in team report `pmp-binder.md`). It embeds python-build-standalone's
-  free-threaded `x86_64-pc-windows-msvc` prefix (the archive the desktop jar's Windows `libpython` comes from):
+  free-threaded `x86_64-pc-windows-msvc` prefix (the archive the desktop's `PYTHONHOME` on Windows is staged from):
   cinterop compiles `Python.h` with `-DPy_GIL_DISABLED=1`, because the Windows `pyconfig.h` serves both builds
   and does not define it, and binaries link the import library `libs/python315t.lib`. At run time
   `python315t.dll` is found beside the executable or on `PATH`, and the prefix is resolved as on the other
@@ -144,21 +144,17 @@ fail, then implement.
   from the prefix a property names, or from a Compose resources directory). The
   `createDistributable` run itself is a manual check,
   `docs/platforms/desktop-packaged-app.md`.
-- **L-9a** (issue #74) Desktop packaging and loading of `libpython`: every `lib/**` entry of the desktop jar is a real
-  file (never 0 bytes -- Gradle extracts the python-build-standalone symlink `libpython3.14.so` as an empty file, so
-  symlinks are resolved and the real library is packed under the `System.mapLibraryName` name, no `.so.1.0`); desktop
-  archives are python-build-standalone's `install_only_stripped` flavour (issue #86; URL and SHA-256 pinned in
-  `python-checksums.properties`), so no linux `libpython*.so` in the jar has a `.debug_*` section (a stripped
-  3.14.7 x86_64 library is 33,106,704 bytes against 251,884,016 unstripped); no host `strip` is involved. The
-  classpath library is extracted to `<user cache>/python-multiplatform/<python version>/<platform>/` (macOS
-  `~/Library/Caches`, Windows `%LOCALAPPDATA%`, else `$XDG_CACHE_HOME` or `~/.cache`; fallback
-  `java.io.tmpdir/python-multiplatform-<user>`; override `-Dpython.multiplatform.cache`), never the working
-  directory, and reused when its size matches. The same holds for the plugin's staged prefix and the packaged
-  `python-multiplatform-home`: `stagePythonHome` extracts the archive itself and materialises every symlink/hard
-  link as a copy of its in-archive target (Gradle's `tarTree` yields 0-byte files), the staging stamp changed so
-  old prefixes are re-extracted, and the packaged copy fails the build on any 0-byte `libpython*`.
-  `Status: implemented` -- `PM/desktopTest/.../ffi/DesktopJarLibrariesTest.kt`, `ExtractLibraryCacheTest.kt`,
-  `GP/StagedPrefixLinksTest.kt`.
+- **L-9a** (#74, #729) Desktop loading of `libpython`: no artefact carries it. The JVM loads it from the prefix the
+  standard library comes from: `PYTHONHOME`, or a packaged application's own prefix (L-9), in `lib/` or, on
+  Windows, at the prefix root with the MSVC runtime beside it. `PYTHON_MULTIPLATFORM_LIBPYTHON` names another file and
+  wins. When the file is not there, start-up fails with an `UnsatisfiedLinkError` that names the file, the paths tried
+  and what to do. (Until 3.15.0 the desktop jar held a second copy for four platforms, 30.9 of its 33.3 MB, which was
+  extracted to a user cache.) The prefix is python-build-standalone's `install_only_stripped` flavour (#86; URL and
+  SHA-256 pinned in `python-checksums.properties`); no host `strip` is involved. `stagePythonHome` extracts the
+  archive itself and materialises every symlink/hard link as a copy of its in-archive target (Gradle's `tarTree`
+  yields 0-byte files), and the packaged copy fails the build on any 0-byte `libpython*`.
+  `Status: implemented` -- `PM/desktopTest/.../ffi/DesktopJarLibrariesTest.kt`, `SidecarLibraryLookupTest.kt`,
+  `PM/desktopTest/.../env/PackagedPythonHomeLaunchTest.kt`, `GP/StagedPrefixLinksTest.kt`.
 - **L-9c** (#191) Kotlin/Native desktop consumers (`macosArm64`, `linuxX64`). Leader decision 2026-10-25 on #191
   (item 3): "K/N CPython: libpython is shipped beside the executable (dynamic)". At run time (in
   `desktopNativeMain`, `DesktopNativePythonHome`), before `Py_Initialize`, a desktop native binary takes the first
