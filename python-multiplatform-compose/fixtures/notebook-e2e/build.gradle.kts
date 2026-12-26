@@ -186,7 +186,7 @@ tasks.named<Test>("desktopTest") {
             languageVersion.set(JavaLanguageVersion.of(21))
         },
     )
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
     systemProperty("java.awt.headless", "true")
 
     // The application module the notebook imports as `main`.

@@ -2989,7 +2989,7 @@ tasks.named<Test>("desktopTest") {
             languageVersion.set(JavaLanguageVersion.of(21))
         }
     )
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
     
     val platform = if (System.getProperty("os.name").contains("Mac")) {
         if (System.getProperty("os.arch") == "aarch64") "macos-aarch64" else "macos-x86_64"

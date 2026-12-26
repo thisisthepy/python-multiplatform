@@ -159,7 +159,7 @@ tasks.named<Test>("desktopTest") {
             languageVersion.set(JavaLanguageVersion.of(21))
         },
     )
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
 
     // `WalkedArtifactStubTest` reads the stubs the *build* generated -- not a fixture checked in
     // beside it. Nothing compiles a `.pyi` (`docs/design/pyi-generation-design.md` §6.2), so unlike the
