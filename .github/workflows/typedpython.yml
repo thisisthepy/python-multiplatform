@@ -186,7 +186,12 @@ jobs:
         run: |
           files=$(.venv/bin/python ../.github/scripts/typedpython/shard.py --sanitized --shard "${{ matrix.shard }}")
           env $(.venv/bin/python tools/sanitizers.py env) \
-            .venv/bin/python -m pytest -q -m "not measurement and not race_mutant" $files
+            .venv/bin/python -m pytest -q -m "not measurement and not race_mutant" --junitxml=sanitized.xml $files
+
+      - name: Every tier's tests ran
+        # Prints the tests run for each tier; a test file of which none ran fails the job (#443).
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python ../.github/scripts/typedpython/ran.py --shard "${{ matrix.shard }}" sanitized.xml
 
   app-fixture:
     # #45: a TypedPython-compiled module calling Kotlin through the upcall table, in the app
