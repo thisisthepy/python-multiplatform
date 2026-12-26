@@ -1208,14 +1208,52 @@ kotlin {
                 // `test/` would have survived the exclusions above on any machine that had built
                 // once before them.
                 doFirst { delete("$androidBuildDir/assets/") }
-                abiList.forEach { abi ->
+                // A file with the same bytes for every ABI goes into `python-common/` once (#729): most of
+                // the stdlib is pure Python, and shipping it per ABI cost 5.6 MB compressed.
+                // `PythonBootstrap.stageStdlib` lays the two trees over each other. The names are
+                // `PythonBootstrap.COMMON_ASSETS` and `stdlibRelativePath()`.
+                val stdlibs = abiList.associateWith { abi ->
+                    val arch = if (abi == "arm64-v8a") "aarch64" else "x86_64"
+                    file("$extractedDir/android-$arch$mobileFlavourSuffix/prefix/lib/python$mobileTag")
+                }
+                fun sameForEveryAbi(path: String): Boolean {
+                    val files = stdlibs.values.map { it.resolve(path).toPath() }
+                    return files.all { Files.isRegularFile(it) && Files.mismatch(files.first(), it) == -1L }
+                }
+                includeEmptyDirs = false
+                stdlibs.forEach { (abi, stdlib) ->
                     val arch = if (abi == "arm64-v8a") "aarch64" else "x86_64"
                     // `lib/python3.15t`: the free-threaded stdlib, which is where
                     // `PythonBootstrap.stdlibRelativePath()` (taggedVersionString) looks (#328).
-                    from("$extractedDir/android-$arch$mobileFlavourSuffix/prefix/lib/python$mobileTag") {
+                    from(stdlib) {
                         exclude("config-$mobileTag-$arch-linux-android/")
                         exclude("test/")
                         into("$abi/lib/python$mobileTag")
+                        eachFile {
+                            val inStdlib = file.relativeTo(stdlib).invariantSeparatorsPath
+                            if (!sameForEveryAbi(inStdlib)) return@eachFile
+                            if (abi == abiList.first()) path = "python-common/lib/python$mobileTag/$inStdlib" else exclude()
+                        }
+                    }
+                }
+                // What a device unpacks for an ABI must be that ABI's own stdlib, byte for byte.
+                doLast {
+                    stdlibs.forEach { (abi, stdlib) ->
+                        val staged = listOf("python-common", abi).flatMap { root ->
+                            val top = destinationDir.resolve("$root/lib/python$mobileTag")
+                            top.walkTopDown().filter { it.isFile }.map { it.relativeTo(top).invariantSeparatorsPath to it }
+                        }
+                        val wanted = stdlib.walkTopDown().filter { it.isFile }
+                            .map { it.relativeTo(stdlib).invariantSeparatorsPath }
+                            .filterNot { it.startsWith("test/") || it.startsWith("config-$mobileTag-") }.toSet()
+                        check(staged.size == staged.toMap().size) { "a file of $abi is both common and its own" }
+                        val got = staged.toMap()
+                        val lost = wanted - got.keys
+                        check(lost.isEmpty()) { "$abi lacks ${lost.size} stdlib files: ${lost.take(10)}" }
+                        val other = got.filter { (path, file) ->
+                            path !in wanted || Files.mismatch(stdlib.resolve(path).toPath(), file.toPath()) != -1L
+                        }.keys
+                        check(other.isEmpty()) { "$abi would get ${other.size} files that are not its own: ${other.take(10)}" }
                     }
                 }
             }

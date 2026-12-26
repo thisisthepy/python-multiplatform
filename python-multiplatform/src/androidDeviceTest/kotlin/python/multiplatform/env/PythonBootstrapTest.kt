@@ -155,18 +155,79 @@ class PythonBootstrapTest {
     @Test
     fun openBasedDirectoryDetectionAgreesWithListBased() {
         val assets = context.assets
-        val root = "${PythonBootstrap.assetAbiDirectory(assets)}/${PythonBootstrap.stdlibRelativePath()}"
-
         val byList = sortedSetOf<String>()
         val byOpen = sortedSetOf<String>()
-        collect(assets, root, byList, byOpen)
+        for (root in stdlibAssets(assets)) {
+            val before = byList.size
+            collect(assets, root, byList, byOpen)
+            assertTrue(byList.size > before, "no assets found under $root")
+        }
 
-        assertTrue(byList.isNotEmpty(), "no assets found under $root")
         assertEquals(
             byList, byOpen,
             "open()-based and list()-based file classification disagree on API " +
                 "${android.os.Build.VERSION.SDK_INT}",
         )
+    }
+
+    /** SPEC L-5: the two asset trees the stdlib is laid out from, the shared one and this ABI's. */
+    private fun stdlibAssets(assets: AssetManager): List<String> =
+        listOf(PythonBootstrap.COMMON_ASSETS, PythonBootstrap.assetAbiDirectory(assets))
+            .map { "$it/${PythonBootstrap.stdlibRelativePath()}" }
+
+    /**
+     * SPEC L-5 (#729): the unpacked tree is the shared assets and this ABI's laid over each other, no
+     * more and no less, byte for byte, and no file is in both.
+     */
+    @Test
+    fun theStagedTreeIsTheSharedAssetsAndThisAbisOwn() {
+        val assets = context.assets
+        val fromAssets = mutableMapOf<String, String>()
+        for (root in stdlibAssets(assets)) {
+            val files = sortedSetOf<String>()
+            collect(assets, root, files, sortedSetOf())
+            for (file in files) {
+                val clash = fromAssets.put(file.removePrefix("$root/"), assets.open(file).use { digest(it) })
+                assertNull(clash, "$file is in the shared assets too")
+            }
+        }
+        val stdlib = PythonBootstrap.stageStdlib(context, scratch("same-tree")).stdlibDir
+        val staged = stdlib.walkTopDown().filter { it.isFile }
+            .associate { it.relativeTo(stdlib).invariantSeparatorsPath to it.inputStream().use(::digest) }
+
+        assertEquals(fromAssets.keys.sorted(), staged.keys.sorted())
+        assertEquals(emptyList(), staged.filter { (path, hash) -> fromAssets[path] != hash }.keys.sorted())
+        assertTrue("os.py" in staged, "the pure-Python half is missing")
+        assertTrue(staged.keys.any { it.startsWith("lib-dynload/") }, "the native half is missing")
+    }
+
+    private fun digest(input: java.io.InputStream): String {
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(1 shl 16)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            sha.update(buffer, 0, read)
+        }
+        return sha.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * An app update keeps `filesDir`. The tree of the build before is replaced as a whole: a file it
+     * had and this build has not is gone, and one it had changed is this build's again.
+     */
+    @Test
+    fun theTreeOfAnOlderBuildIsReplaced() {
+        val prefix = scratch("updated")
+        val stdlib = PythonBootstrap.stageStdlib(context, prefix).stdlibDir
+        val os = File(stdlib, "os.py").readText()
+        File(stdlib, "os.py").writeText("raise ImportError('the build before')")
+        val gone = File(stdlib, "removed_since/old.py").apply { parentFile!!.mkdirs(); writeText("") }
+        PythonBootstrap.stampFile(prefix).writeText("python-multiplatform 3.15.0 ${android.os.Build.SUPPORTED_ABIS[0]} 1 1")
+
+        assertTrue(PythonBootstrap.stageStdlib(context, prefix).unpacked)
+        assertEquals(os, File(stdlib, "os.py").readText())
+        assertFalse(gone.exists(), "a file of the build before survived the update")
     }
 
     private fun collect(
@@ -203,7 +264,7 @@ class PythonBootstrapTest {
     @Test
     fun optimisedCopyIsMeasuredAgainstTheHandWrittenOne() {
         val assets = context.assets
-        val from = "${PythonBootstrap.assetAbiDirectory(assets)}/${PythonBootstrap.stdlibRelativePath()}"
+        val from = stdlibAssets(assets)
 
         val naive = LongArray(2)
         val helper = LongArray(2)
@@ -212,7 +273,7 @@ class PythonBootstrapTest {
 
         for (round in 0..1) {
             val n = scratch("naive$round")
-            naive[round] = measure { naiveFiles = copyTheOldWay(assets, from, File(n, "out")) }
+            naive[round] = measure { naiveFiles = from.sumOf { copyTheOldWay(assets, it, File(n, "out")) } }
 
             val h = scratch("helper$round")
             helper[round] = measure { helperFiles = PythonBootstrap.stageStdlib(context, h).fileCount }
