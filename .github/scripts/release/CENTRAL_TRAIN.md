@@ -3,23 +3,31 @@
 Five uploads in this order, each after the one before is on Maven Central. `central_train.py` in this directory
 does the steps. It needs `gh`, logged in as an account that may write to all five repositories, and `curl`.
 
-| Step | Repository | Version | Tag | Tagged branch | Files |
-|---|---|---|---|---|---|
-| `packpack` | pypackpack | 1.0.1 | `packpack-v1.0.1` | `main` | 50 |
-| `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 1,425 |
-| `toolchain` | toolchain | 1.0.1 | `v1.0.1` | `main` | about 50 |
-| `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | about 9,000 |
-| `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | about 88 |
+| Step | Repository | Version | Tag | Tagged branch | Files | MB |
+|---|---|---|---|---|---|---|
+| `packpack` | pypackpack | 1.0.1 | `packpack-v1.0.1` | `main` | 20 | 1.1 |
+| `toolchain` | toolchain | 1.0.1 | `v1.0.1` | `main` | 24 | 0.6 |
+| `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 524 | 96 |
+| `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 10,396 | 290 |
+| `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 88 | 5.4 |
 
-The file counts of packpack and python-multiplatform are from their dry runs. The others are estimates, to be replaced by
-their last dry run. `core` has tvOS and watchOS for the first time (owner, 2026-12-26, core-extended#434: 20 components, 100
-files more) and the design systems for Windows.
+Files and sizes were counted in the bundles of the dry runs; for the first three, without the checksums Central does not
+require. `core` has tvOS and watchOS for the first time (owner, 2026-12-26, core-extended#434: 20 components, 480 files) and
+the design systems for Windows.
+
+**The monthly limit is smaller than this upload.** Sonatype sets it where the top 10 % of publishers begin; the table on its
+[limits page](https://central.sonatype.org/publish/maven-central-publishing-limits/) gives 1,167 files, 78 MB and 7 releases a
+month for an organisation. The Usage Center has the numbers in force. Above them new releases are refused once a grace period
+has ended. By those numbers `core` needs a raised limit, and `pmp` needs one for its size. Raising it is asked of
+<central-support@sonatype.com>, before the upload.
 
 **Order.** toolchain needs packpack on Central, and its workflow refuses to upload without it. The Compose plugin names the
-core libraries. The small uploads go first, so that a limit reached during `core` leaves the first three published.
+core libraries. The small uploads go first, so that a limit reached by a larger one leaves them published. A project cannot
+use toolchain before `pmp` is there too.
 
 ## Before the day
 
+- [ ] The monthly limit is raised for `org.thisisthepy`, or the Usage Center shows that every step fits.
 - [ ] Version pull requests merged together: pypackpack #216, python-multiplatform #725, toolchain #200, Gemstone #312.
 - [ ] Their dry runs passed: `publish-maven.yml`, `maven-central.yml`, `publish-gradle-plugin.yml` (after #216).
 - [ ] The release pull requests to `main` merged in pypackpack, python-multiplatform and toolchain (`main` is locked: with
@@ -95,8 +103,8 @@ publishing it was refused. Either way the upload job fails, or gives up after an
 | Stopped at | What consumers have | What waits |
 |---|---|---|
 | `packpack` | nothing new | everything; try again an hour later, the reset hour is an assumption |
-| `pmp` | packpack | `pmp`, `toolchain` and both Compose forks |
-| `toolchain` | packpack and python-multiplatform | `toolchain` and both Compose forks |
+| `toolchain` | packpack | `toolchain`, `pmp` and both Compose forks |
+| `pmp` | packpack and toolchain, which wait for `pmp` | `pmp` and both Compose forks |
 | `core` | the python-multiplatform line, complete | both Compose forks, until the limit is raised or resets |
 | `plugin` | everything but the Compose plugin | `plugin` |
 

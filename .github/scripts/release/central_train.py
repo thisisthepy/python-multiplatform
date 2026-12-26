@@ -39,17 +39,17 @@ STEPS = {
         repo="thisisthepy/pypackpack", branch="main", workflow="publish-maven.yml", tag="packpack-v{}",
         version=lambda p: p["packpackVersion"], needs=[],
         roots=[f"{G}.python.multiplatform:packpack"]),
+    "toolchain": dict(
+        repo="thisisthepy/toolchain", branch="main", workflow="publish-gradle-plugin.yml", tag="v{}",
+        version=lambda p: p["toolchainVersion"], needs=["packpack"],
+        roots=[f"{G}.python.multiplatform:toolchain",
+               f"{G}.python.multiplatform:{G}.python.multiplatform.gradle.plugin"]),
     "pmp": dict(
         repo="thisisthepy/python-multiplatform", branch="main", workflow="maven-central.yml", tag="v{}",
         version=lambda p: "-".join(filter(None, (p["pythonVersion"], p["libraryVersionSuffix"]))), needs=[],
         roots=[f"{G}:python-multiplatform", f"{G}:python-multiplatform-ksp", f"{G}:python-multiplatform-compose",
                f"{G}:python-multiplatform-gradle-plugin", f"{G}:python-multiplatform-wasm-runtime",
                f"{G}.python.multiplatform.bindings:{G}.python.multiplatform.bindings.gradle.plugin"]),
-    "toolchain": dict(
-        repo="thisisthepy/toolchain", branch="main", workflow="publish-gradle-plugin.yml", tag="v{}",
-        version=lambda p: p["toolchainVersion"], needs=["packpack"],
-        roots=[f"{G}.python.multiplatform:toolchain",
-               f"{G}.python.multiplatform:{G}.python.multiplatform.gradle.plugin"]),
     # A pushed tag starts this workflow as USER_MANAGED, which waits for a person in the Portal. So the
     # pushed run is cancelled, before its upload (which waits for an approval), and started as AUTOMATIC.
     "core": dict(
