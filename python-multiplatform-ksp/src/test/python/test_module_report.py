@@ -46,7 +46,7 @@ def test_generated_c_is_identical_from_two_absolute_roots_and_embeds_the_relativ
     for i, root in enumerate(roots):
         root.mkdir(parents=True)
         mod = make_project(root)
-        pipeline.compile_project([mod], root, tmp_path / f"cache{i}")
+        pipeline.compile_project([mod], root, tmp_path / f"cache{i}", cost_rule=False)
     assert len(seen) == 2 and seen[0] == seen[1]
     assert 'tp_source_path[] = "app/physics/nbody.py"' in seen[0]
     assert str(tmp_path) not in seen[0]         # nothing else embeds a host path
@@ -54,7 +54,7 @@ def test_generated_c_is_identical_from_two_absolute_roots_and_embeds_the_relativ
 
 def test_compile_module_embeds_the_path_relative_to_project_root(tmp_path):
     mod = make_project(tmp_path / "r")
-    r = pipeline.compile_module(mod, tmp_path / "o2", project_root=tmp_path / "r")
+    r = pipeline.compile_module(mod, tmp_path / "o2", project_root=tmp_path / "r", cost_rule=False)
     ext = cbuild.load("nbody", r.extension)
     try:
         ext.boom("x")
@@ -62,7 +62,7 @@ def test_compile_module_embeds_the_path_relative_to_project_root(tmp_path):
         assert traceback.extract_tb(e.__traceback__)[-1].filename == "app/physics/nbody.py"
     else:
         raise AssertionError("boom did not raise")
-    d = pipeline.compile_module(mod, tmp_path / "o3")       # default root: the file's directory
+    d = pipeline.compile_module(mod, tmp_path / "o3", cost_rule=False)       # default root: the file's directory
     try:
         cbuild.load("nbody", d.extension).boom("x")
     except ValueError as e:
@@ -82,10 +82,10 @@ def test_a_moved_file_with_the_same_content_does_not_reuse_the_extension(tmp_pat
     (root / "b").mkdir()
     (root / "a" / "m.py").write_text(SRC)
     cache = tmp_path / "cache"
-    first = pipeline.compile_project([root / "a" / "m.py"], root, cache)
+    first = pipeline.compile_project([root / "a" / "m.py"], root, cache, cost_rule=False)
     assert first.modules[0].status == "rebuilt"
     shutil.move(root / "a" / "m.py", root / "b" / "m.py")
-    second = pipeline.compile_project([root / "b" / "m.py"], root, cache)
+    second = pipeline.compile_project([root / "b" / "m.py"], root, cache, cost_rule=False)
     assert second.modules[0].status == "rebuilt"
     ext = cbuild.load("m", second.modules[0].extension)
     try:
@@ -111,7 +111,7 @@ def build_one(tmp_path, rel, source, cache="cache"):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source)
-    r = pipeline.compile_project([path], root, tmp_path / cache)
+    r = pipeline.compile_project([path], root, tmp_path / cache, cost_rule=False)
     return root, path, r.modules[0]
 
 
@@ -162,7 +162,7 @@ def test_verifier_skips_carry_a_line_and_no_prefix(tmp_path):
 
 def test_structure_round_trips_through_the_cache_for_reused_modules(tmp_path):
     root, path, first = build_one(tmp_path, "pkg/mixed.py", MIXED)
-    second = pipeline.compile_project([path], root, tmp_path / "cache").modules[0]
+    second = pipeline.compile_project([path], root, tmp_path / "cache", cost_rule=False).modules[0]
     assert second.status == "reused"
     assert second.kind == first.kind == "compiled"
     assert second.skipped_items == first.skipped_items and second.skipped_items
@@ -172,10 +172,10 @@ def test_structure_round_trips_through_the_cache_for_reused_modules(tmp_path):
 def test_not_marked_and_nothing_compiled_survive_reuse(tmp_path):
     root, path, _ = build_one(tmp_path, "pkg/plain.py",
                               "@compiled\ndef f(s: str) -> str:\n    return s[1:]\n")
-    again = pipeline.compile_project([path], root, tmp_path / "cache").modules[0]
+    again = pipeline.compile_project([path], root, tmp_path / "cache", cost_rule=False).modules[0]
     assert again.status == "reused" and again.kind == "nothing_compiled" and again.skipped_items
     root2, path2, _ = build_one(tmp_path, "pkg/un.py", "def f(x: int) -> int:\n    return x\n")
-    again2 = pipeline.compile_project([path2], root2, tmp_path / "cache").modules[0]
+    again2 = pipeline.compile_project([path2], root2, tmp_path / "cache", cost_rule=False).modules[0]
     assert again2.status == "reused" and again2.kind == "not_marked"
 
 

@@ -16,10 +16,10 @@ from typedpython import pipeline
 HEAD = "from typedpython import realtime\n\n\n"
 
 
-def build(tmp_path: Path, src: str):
+def build(tmp_path: Path, src: str, **kw):
     p = tmp_path / "rt.py"
     p.write_text(HEAD + textwrap.dedent(src))
-    return pipeline.compile_module(p, tmp_path / "out")
+    return pipeline.compile_module(p, tmp_path / "out", **kw)
 
 
 def refused(tmp_path: Path, src: str) -> str:
@@ -135,7 +135,7 @@ def test_a_module_without_the_marker_is_unchanged(tmp_path):
         @compiled
         def step(n: int) -> tuple[int, int]:
             return (n, n)
-    ''')
+    ''', cost_rule=False)
     assert r.extension is not None
 
 
@@ -170,5 +170,5 @@ def test_an_unmarked_function_keeps_its_overflow_deopt(tmp_path):
         @compiled
         def step(a: int, b: int) -> int:
             return a * b
-    ''')
+    ''', cost_rule=False)
     assert r.extension is not None and r.module.functions[0].may_deopt

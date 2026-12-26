@@ -167,7 +167,6 @@ def build_source(d: Path, source: str, name: str = "methmod", runtime_dir=None):
     path = d / f"{name}.py"
     path.write_text(source)
     proved, diags = verify.verify(frontend.lower(path))
-    proved, diags = cost.apply(proved, diags)
     c = cgen.generate(proved, path, path.name)
     so = cbuild.build(c, path.stem, d / "out", runtime_dir=runtime_dir)
     return proved, diags, so
@@ -916,7 +915,7 @@ def test_binary_trees_with_check_as_a_method_compiles_and_matches(tmp_path):
 # --- the five benchmarks compile as they did --------------------------------------------------------
 
 EXPECTED = {
-    "binary_trees": {"check", "make"},
+    "binary_trees": {"check", "make", "main"},   # main: its calls are worth more than its prints (#707)
     "fannkuch": {"fannkuch"},
     "spectral_norm": {"eval_a", "mul_atv", "mul_av"},
     "wordfreq": {"next_state", "word_of", "main"},   # word_of and main: native ints, #232

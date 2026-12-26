@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, frontend
+from typedpython import aotargs, aotexc, aotthreads, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython.aot import fields as field_check
+from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -532,9 +534,7 @@ class _Checker:
                 self.stmt(b)
         elif isinstance(s, ast.While):
             self.expr(s.test)
-            if s.orelse:
-                self.rep.error(s.orelse[0], "aot/statement", "while-else", "`else` on a loop is outside the first AOT step")
-            for b in s.body + s.orelse:
+            for b in s.body:                        # (no `else`: loopelse.py)
                 self.stmt(b)
         elif isinstance(s, ast.For):
             self.for_stmt(s)
@@ -713,9 +713,7 @@ class _Checker:
             # (tier S2a: names for the elements of a list of tuples, which typedpython/tuples.py checks)
             self.rep.error(s, "aot/statement", "for", "the loop target must be one name, or names for the elements of "
                            "a list of tuples")
-        if s.orelse:
-            self.rep.error(s.orelse[0], "aot/statement", "for-else", "`else` on a loop is outside the first AOT step")
-        for b in s.body + s.orelse:
+        for b in s.body:
             self.stmt(b)
 
     def counted_loop(self, s: ast.For, it: ast.Call) -> None:
@@ -756,8 +754,6 @@ class _Checker:
                 and all(isinstance(e, ast.Name) for e in s.target.elts)):
             self.rep.error(s, "aot/statement", "for", f"zip() of {len(it.args)} is unpacked into {len(it.args)} names "
                                                      "in an AOT program (`for a, b in zip(xs, ys)`)")
-        if s.orelse:
-            self.rep.error(s.orelse[0], "aot/statement", "for-else", "`else` on a loop is outside the first AOT step")
         for b in s.body:
             self.stmt(b)
 
@@ -1173,6 +1169,12 @@ class _Checker:
                 # calls never reach here. A keyword is the keyword finding; the front end checks the digits.
                 if not c.keywords and len(c.args) not in (1, 2):
                     self.rep.error(c, "aot/call", n, "round() takes a number, and optionally a number of digits")
+            elif n == "input":                      # #443. Not in BUILTINS_USED, as `round`
+                if self.library:
+                    self.rep.error(c, "aot/library-input", n, "input() is not allowed in a library build (`aot-lib`): the "
+                                   "process's standard input is not the library's")
+                elif len(c.args) > 1:
+                    self.rep.error(c, "aot/call", n, "input() takes at most one argument")
             elif hasattr(builtins, n) or n not in self.consts:
                 self.rep.error(f, "aot/builtin", n, f"the call of `{n}` is not provided in the first AOT step "
                                "(the program's functions, float, math functions and print)")
@@ -1193,6 +1195,14 @@ class _Checker:
             elif len(c.args) > 1:
                 self.rep.error(c, "aot/call", "sys.exit", "`sys.exit` takes at most one argument")
             elif len(c.args) == 1 and isinstance(c.args[0], ast.Constant) and c.args[0].value is None:
+                return
+        elif isinstance(f, ast.Attribute) and stdin.is_stdin(f.value) and self.has_sys and "sys" not in self.shadow:
+            if self.library:
+                self.rep.error(c, "aot/library-input", "sys.stdin", "`sys.stdin` is not allowed in a library build "
+                               "(`aot-lib`): the process's standard input is not the library's")
+            elif f.attr not in ("readline", "read") or c.args:
+                self.rep.error(c, "aot/call", f"sys.stdin.{f.attr}", "an AOT program reads standard input with input(), "
+                               "`sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin`")
                 return
         elif (isinstance(f, ast.Attribute) and f.attr == "write" and isinstance(f.value, ast.Attribute)
               and f.value.attr in ("stdout", "stderr") and isinstance(f.value.value, ast.Name)
@@ -1511,13 +1521,14 @@ def _without_realtime(source: str, tree: ast.Module) -> tuple[str, dict[str, int
     return "\n".join(lines), marked
 
 
-def analyze(entry: Path, *, library: bool = False, target: str | None = None) -> Program:
+def analyze(entry: Path, *, library: bool = False, target: str | None = None, linked: Linked | None = None) -> Program:
     """Read the program. `library=True` (`typedpython aot-lib`, #455; agent proposal, not owner-confirmed): the
     module has no entry, so a missing `if __name__ == "__main__":` block is not a finding, and a block that is
     there is not part of the program (it is blanked before anything reads the source, `program.source` is the
-    blanked text, the line numbers are the file's). `analyze(entry)` is what `aot-build` has always called."""
+    blanked text, the line numbers are the file's). `analyze(entry)` is what `aot-build` has always called.
+    `linked` (#699): the joined source of a program of several modules, read in place of the file."""
     entry = Path(entry).resolve()
-    source = entry.read_text(encoding="utf-8")
+    source = entry.read_text(encoding="utf-8") if linked is None else linked.source
     rep = _Report(entry.name)
     try:
         tree = ast.parse(source, filename=str(entry))
@@ -1527,11 +1538,24 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         source, marked = _without_realtime(source, tree)
         if marked or "typedpython" in source:
             tree = ast.parse(source, filename=str(entry))
+        if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
+            before = source
+            source, wrong = optionals.rewrite(source)
+            for line, message in wrong:
+                rep.error(line, "aot/optional", "int | None", message)
+            if source is not before:
+                tree = ast.parse(source, filename=str(entry))
+                optionals.hoist(tree)
     except SyntaxError as e:
         rep.error(e.lineno or 1, "aot/syntax", "SyntaxError", f"the module does not parse ({e.msg})")
         return Program(entry, entry.name, source, ast.Module(body=[], type_ignores=[]), findings=rep.findings)
+    loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
+    dunders.normalise(tree)                     # #443: `__eq__(self, other: object)`
+    stdin.desugar(tree)                         # #443: `for line in sys.stdin`
+    optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
+    optionals.rebound_parameters(tree)          # #443: `if n is None: n = 10` of an `int | None` parameter
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
         rep.error(line, rule, name, message)
     th = aotthreads.desugar(tree, library=library, target=target)      # tier T1a: threading.Thread and Lock
@@ -1608,7 +1632,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
                               "(inheritance of a finalizer is outside the AOT mode)")
                 else:
                     rep.error(s, "aot/class", s.name, f"class `{s.name}` has a base class `{ast.unparse(bases[0])}` "
-                              "(inheritance is outside PR-O1)")
+                              "that is no class of the program (a program's class inherits from one of its own classes, `object`, "
+                              "`ABC` or an exception)")
         elif ((isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
               or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name))):
             name = s.targets[0].id if isinstance(s, ast.Assign) else s.target.id      # type: ignore[union-attr]
@@ -1651,6 +1676,10 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None) ->
         if after:
             rep.error(after[0], "aot/entry", "__main__", "the `if __name__ == \"__main__\":` block must be the last "
                       "statement of the module: CPython runs it before anything after it is defined")
+
+    # #701: no field is read before `__init__` assigned it
+    field_check.check(program.classes, tree, lambda line, name, message: rep.error(line, "aot/unset-field", name, message),
+                 library)
 
     names = {f.name for f in program.functions}
     for n, line in list(seen_names.items()):

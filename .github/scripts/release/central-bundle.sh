@@ -78,5 +78,7 @@ done | sort
 mkdir -p "$(dirname "$out")"
 out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
 rm -f "$out"
-(cd "$staging" && zip -qr "$out" . -x 'maven-metadata*' '*/maven-metadata*')
-echo "== bundle $out ($(find "$staging" -type f | wc -l | tr -d ' ') files)"
+# Central requires .md5 and .sha1, and none for a signature (central.sonatype.org/publish/requirements).
+# Gradle writes more, and every file counts against the organisation's monthly limit.
+(cd "$staging" && zip -qrD "$out" . -x 'maven-metadata*' '*/maven-metadata*' '*.sha256' '*.sha512' '*.asc.md5' '*.asc.sha1')
+echo "== bundle $out ($(unzip -Z1 "$out" | wc -l | tr -d ' ') files)"

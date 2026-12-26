@@ -1,43 +1,26 @@
-"""Cost policy: compile a function only if the C is expected to beat the interpreter (#150).
+"""Cost policy: a function that is slower compiled than interpreted stays interpreted (#150, #707; the rule is the
+leader's of 2026-12-23, the numbers and their use are an agent's).
 
-This is a policy, not a proof. `verify` proves that the C for a function is safe and keeps CPython's
-results; it says nothing about speed, and a function can pass every proof and still be slower
-compiled. The case that made this necessary: in an *impure* function a Python `int` is a CPython
-object (the front end cannot prove i64 arithmetic free of overflow where a deopt could not be
-redone), so every `+`, `//`, `%` and comparison of such code is a generic `PyNumber_*` /
-`PyObject_RichCompare` call on a boxed int. CPython 3.15's specialising interpreter runs exactly that
-faster than the generic C calls (wordfreq `word_of`: 248.6 ms compiled against 95.7 ms interpreted).
-Compiled code wins only when it does native work, so the rule asks for it.
+This is a policy, not a proof: `verify` shows that the C of a function keeps CPython's results, and says nothing about
+speed. It runs after the verifier and only removes functions, or takes them out of the module's names.
 
-The rule, applied after verification (so it only ever removes verified functions, never changes
-the IR): a function is kept when it is **pure**, or when some loop (`While`, `ForRange`; a `ForObj`
-is a loop over objects and does not count by itself, but loops nested inside it do, and so does an
-operation on `INT`s directly in its body, SPEC N-13) has a body, nested statements included, containing
-a native-typed operation:
+**What was measured** (#707; benchmarks/typedpython/cost_policy.py takes the numbers again). A call of a compiled function
+from Python costs about 60 ns whatever its body does; an interpreted call costs about 35 ns, and then every operation of the
+body about 8 ns. So `x * y` is slower compiled (0.7 times the speed), eight operations are faster (1.7 times), and a loop
+of native work wins from its first turn. Object operations are the interpreter's own functions behind a C call, without its
+specialising caches: an attribute read or `==` of two objects loses about 15 ns each time. A list parameter is copied in: a
+function that reads one element of a long list and has no loop is slower without limit (1000 elements: 30 times).
 
-  * a `BinOp`, `Compare`, `UnaryOp` or `MathCall` on I64/F64/BOOL/INT operands (an `INT` is a native
-    i64 promoted in place on overflow, SPEC N-13);
-  * an `Index` or `StoreIndex` on an array or buffer;
-  * a `Call` of a compiled function with at least one argument, all of them native.
+**The rule.** `score` adds up what one call gains and loses, in ns: `BOUNDARY` for the call, `LIST_PARAM` for each list,
+`_weight` for each operation (the mean of the branches of an `if`), and a loop counts as `TURNS` turns. A function is
+exported when its score is above zero, or its mark asks for the C (`parallel`, `fastmath`, `@realtime`).
 
-A pure function qualifies by construction: it has no object operation at all (no `GetAttr`,
-`CallObject`, OBJ `BinOp` ...), so everything it does is native, loop or not (`eval_a`, a pure
-straight-line formula, must stay compiled). The rule therefore changes no pure function.
+A function that is not exported but that an exported one calls directly is compiled all the same, for that caller: between
+two compiled functions there is no boundary. The module's name then stays the Python function (`ir.Function.exported`), so a
+call from Python runs that. One nothing compiled calls is not compiled.
 
-A rejected function stays interpreted with the diagnostic below. Because an impure function can be
-the target of a direct C `Call`, anything that calls a rejected function is rejected too (the same
-propagation `verify` uses for an unverified callee).
-
-Methods (`ir.Function.owner`, SPEC N-11) are functions here: the same rule decides each one, and a method
-that is rejected stays the original Python function in its class (it is simply not installed).
-
-Straight-line impure functions (no loop at all) are kept: they have no loop to lose to the
-interpreter, and that keeps every function that compiled before #150 compiled (fixed-layout setters,
-Kotlin calls). The rule targets loops over objects only.
-
-Native ints in impure functions (SPEC N-13, #232) landed: an `int` local of an impure function is an
-`INT`, so the loop of wordfreq's `word_of` does native work and is kept. What the rule still rejects is
-a loop whose body is only object operations.
+A method of a compiled class keeps the earlier rule (`does_native_work`): installed in its class as a whole, not measured
+yet.
 """
 from __future__ import annotations
 
@@ -50,9 +33,25 @@ from typedpython.verify import Diagnostic
 RULE = "policy/cost"
 REASON = ("only object operations in its loops: compiled C would be slower than the interpreter "
           "(#150)")
+SMALL = ("slower compiled than interpreted: a call from Python into C costs more than its few operations save (#707)")
+INTERNAL = ("called from Python it runs interpreted, where so few operations are faster; its compiled callers use the C (#707)")
+
+BOUNDARY = -26              # ns: a call from Python into C, against a call of a Python function
+LIST_PARAM = -40            # a list copied in and checked, for a short one
+ENTRY_GLOBAL = -8          # a module global read and checked at entry
+TURNS = 20                  # what a loop, or a recursion, is taken to run
+TURN = 11                   # one turn of a loop: its test, step and binding
 
 # INT (SPEC N-13, #232) counts: its arithmetic and comparisons are native while the value fits i64
 _NATIVE = (Type.I64, Type.F64, Type.BOOL, Type.INT)
+_WEIGHTS = {ir.MathCall: 20, ir.Index: 8, ir.StoreIndex: 20, ir.Len: 8, ir.Cond: 4, ir.Is: 4, ir.IsExact: 4,
+            ir.New: 14, ir.FieldGet: -6, ir.FieldSet: -14, ir.GetItem: 4, ir.StoreItem: 2, ir.Contains: 7,
+            ir.GetAttr: -19, ir.CallObject: -5, ir.ObjListAppend: -24, ir.Format: -15,
+            ir.Tuple: -5}
+_REDUCED = 30               # `a * b % m`: a product past 2**30 is a two-digit int, 50 ns slower for the interpreter to reduce
+_CALL = 24                  # a call of a compiled function: the Python call it replaces
+_QUERIES = {ir.StrQueryKind.LEN: -25, ir.StrQueryKind.ITEMS: -10, ir.StrQueryKind.WORDS: 40}
+_LOOPS = (ir.While, ir.ForRange, ir.ForObj)
 
 
 def _walk(x):
@@ -106,6 +105,77 @@ def _obj_loops(body):
             yield n
 
 
+class _Score:
+    """What one call of each function gains (ns, more than zero: faster compiled)."""
+
+    def __init__(self, module: ir.Module) -> None:
+        self.functions = {f.name: f for f in module.functions}
+        self.bodies: dict[str, float] = {}
+        self.active: list[str] = []
+        self.cyclic: set[str] = set()
+
+    def call(self, fn: ir.Function) -> float:
+        lists = sum(isinstance(p, ir.ArrayParam) and p.buffer is None for p in fn.params)
+        if lists and not any(isinstance(n, _LOOPS) for n in _walk(fn.body)):
+            return float("-inf")                    # the whole list is copied for the few elements it reads
+        return BOUNDARY + LIST_PARAM * lists + ENTRY_GLOBAL * len(fn.entry_globals) + self.body(fn)
+
+    def body(self, fn: ir.Function) -> float:
+        if fn.name not in self.bodies:
+            self.active.append(fn.name)
+            value = self.block(fn.body)
+            self.active.pop()
+            self.bodies[fn.name] = value * TURNS if fn.name in self.cyclic else value
+        return self.bodies[fn.name]
+
+    def block(self, body: tuple, after: float = 0.0) -> float:
+        """The mean over the ways through `body`, and then `after` (what follows it)."""
+        for s in reversed(body):
+            if isinstance(s, (ir.Return, ir.Raise)):
+                after = self.parts(s)
+            elif isinstance(s, (ir.Break, ir.Continue)):
+                after = 0.0
+            elif isinstance(s, ir.If):
+                after = self.expr(s.cond) + (self.block(s.then, after) + self.block(s.orelse, after)) / 2
+            elif isinstance(s, _LOOPS):
+                turn = TURN + self.block(s.body) + (self.expr(s.cond) if isinstance(s, ir.While) else 0)
+                heads = [getattr(s, f.name) for f in dataclasses.fields(s) if f.name not in ("body", "cond", "stmt")]
+                after += TURNS * turn + sum(self.expr(h) for h in heads)
+            else:
+                after += self.parts(s)
+        return after
+
+    def parts(self, s: object) -> float:
+        own = _WEIGHTS.get(type(s), 0)
+        return own + sum(self.expr(getattr(s, f.name)) for f in dataclasses.fields(s))      # type: ignore[arg-type]
+
+    def expr(self, e: object) -> float:
+        return sum(self.weight(n) for n in _walk(e))
+
+    def weight(self, n: object) -> float:
+        if isinstance(n, ir.BinOp):
+            if n.type not in _NATIVE:
+                return 0
+            reduced = (n.op in (ir.BinOpKind.MOD, ir.BinOpKind.FLOORDIV) and n.type in (Type.I64, Type.INT)
+                       and isinstance(n.left, ir.BinOp) and n.left.op is ir.BinOpKind.MUL)
+            return 8 + _REDUCED if reduced else 8
+        if isinstance(n, (ir.UnaryOp, ir.Compare)):
+            return 8
+        if isinstance(n, ir.CompareObj):            # `==` of two str objects is a specialised instruction in CPython
+            return -13 if n.op in (ir.CompareKind.EQ, ir.CompareKind.NE) else 0
+        if isinstance(n, ir.StrQuery):
+            return _QUERIES.get(n.kind, 4)
+        if isinstance(n, ir.Call):
+            callee = self.functions.get(n.function)
+            if callee is None:
+                return 0
+            if callee.name in self.active:
+                self.cyclic.update(self.active[self.active.index(callee.name):])
+                return _CALL
+            return _CALL + min(0.0, self.body(callee))
+        return _WEIGHTS.get(type(n), 0)
+
+
 def does_native_work(fn: ir.Function) -> bool:
     if fn.pure:
         return True
@@ -120,13 +190,35 @@ def does_native_work(fn: ir.Function) -> bool:
     return any(_int_op(n) for loop in _obj_loops(fn.body) for n in _walk(loop.body))
 
 
-def apply(module: ir.Module, diagnostics: list[Diagnostic]) -> tuple[ir.Module, list[Diagnostic]]:
-    """`module` without the functions the rule rejects (they move to `skipped`), and the diagnostics
-    extended by one per rejected function."""
+def _calls(fn: ir.Function) -> set[str]:
+    return {n.function for n in _walk(fn.body) if isinstance(n, ir.Call)}
+
+
+def apply(module: ir.Module, diagnostics: list[Diagnostic],
+          keep: frozenset[str] = frozenset()) -> tuple[ir.Module, list[Diagnostic]]:
+    """`module` without the functions the rule rejects (they move to `skipped`), with those only compiled callers use marked
+    not exported, and the diagnostics extended by one for each of both. `keep`: functions whose mark asks for the C."""
     reasons: dict[str, str] = {}
+    score = _Score(module)
+    functions = {f.name: f for f in module.functions}
+    slow: set[str] = set()
     for fn in module.functions:
-        if not does_native_work(fn):
-            reasons[fn.name] = f"{RULE}: {REASON}"
+        if fn.owner is not None:
+            if not does_native_work(fn):
+                reasons[fn.name] = f"{RULE}: {REASON}"
+        elif not (fn.parallel or fn.fastmath or fn.name in keep) and score.call(fn) <= 0:
+            slow.add(fn.name)
+    used = [f for f in functions if f not in slow and f not in reasons]
+    reached = set(used)
+    while used:
+        for callee in _calls(functions[used.pop()]):
+            if callee in functions and callee not in reached:
+                reached.add(callee)
+                used.append(callee)
+    internal = slow & reached
+    for name in slow - reached:
+        loops = any(isinstance(n, _LOOPS) for n in _walk(functions[name].body))
+        reasons[name] = f"{RULE}: {REASON if loops else SMALL}"
     changed = True
     while changed:                      # a direct Call needs its callee compiled
         changed = False
@@ -142,12 +234,15 @@ def apply(module: ir.Module, diagnostics: list[Diagnostic]) -> tuple[ir.Module, 
                 reasons[fn.name] = (f"{RULE}: calls '{bad[0]}', which is not compiled "
                                     f"({reasons[bad[0]]})")
                 changed = True
-    if not reasons:
+    internal -= reasons.keys()
+    if not reasons and not internal:
         return module, diagnostics
     diags = list(diagnostics)
     lines = {f.name: f.source_line for f in module.functions}
     for name, text in reasons.items():
         diags.append(Diagnostic(name, RULE, text.split(": ", 1)[1], lines[name]))
-    kept = tuple(f for f in module.functions if f.name not in reasons)
+    diags += [Diagnostic(name, RULE, INTERNAL, lines[name]) for name in sorted(internal, key=lines.__getitem__)]
+    kept = tuple(dataclasses.replace(f, exported=False) if f.name in internal else f
+                 for f in module.functions if f.name not in reasons)
     skipped = {**module.skipped, **{n: t for n, t in reasons.items()}}
     return dataclasses.replace(module, functions=kept, skipped=skipped), diags

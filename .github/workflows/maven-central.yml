@@ -124,6 +124,10 @@ jobs:
           java-version: '21'
           distribution: 'zulu'
 
+      # The build applies the fork's Compose Gradle plugins at a version Maven Central does not carry (#349).
+      - name: The fork's Compose Gradle plugins in mavenLocal
+        uses: ./.github/actions/compose-plugins-local
+
       - name: Setup uv
         # The KSP processor's typedpython-gate bundle is built with uv build.
         uses: astral-sh/setup-uv@v10.4.0

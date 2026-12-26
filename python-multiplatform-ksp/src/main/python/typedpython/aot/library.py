@@ -156,10 +156,13 @@ import sys
 from pathlib import Path
 
 from typedpython import ir, resume
-from typedpython.aot import AotError, LibraryFiles, _lower
+from typedpython.aot import AotError, LibraryFiles, _lower, linking
 from typedpython.aot import emit as emit_mod
+from typedpython.aot import inherit
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.emit import CTYPE, LIST, mangle
+from typedpython.aot.link import Linked
+from typedpython.aot.link import shown as original_name
 from typedpython.aot.program import _is_class_annotation, analyze
 from typedpython.aotcheck import Finding, annotation_names, finalizer_classes
 from typedpython.ir import Type
@@ -517,14 +520,15 @@ def _return_types(ann: ast.expr | None) -> list[str] | None:
     return None
 
 
-def export_findings(program, exports: list[str]) -> tuple[list[Finding], dict[str, ast.FunctionDef]]:
+def export_findings(program, exports: list[str], linked: bool = False) -> tuple[list[Finding], dict[str, ast.FunctionDef]]:
     """The `aot/export` findings of the export list and the function node of each valid export."""
     rel = program.rel
     found: list[Finding] = []
     defs: dict[str, ast.FunctionDef] = {}
     valid: dict[str, ast.FunctionDef] = {}
     for f in program.functions:
-        defs.setdefault(f.name, f)
+        if not linked or original_name(f.name) == f.name:           # (#699: else a function of an imported module)
+            defs.setdefault(f.name, f)
     seen: set[str] = set()
     if not exports:
         found.append(_finding(rel, 1, "aot/export", "exports", "a library exports at least one function (--export)"))
@@ -1830,6 +1834,11 @@ class _Plan:
                 mut_cls.append(fn.return_cls)
             if mut_cls:
                 for cname in dict.fromkeys(mut_cls):
+                    if any(f.name == inherit.TAG for c in g.module.classes if c.name == cname for f in c.field_decls):
+                        found.append(_finding(rel, node.lineno, "aot/library-type", cname, f"`{name}` has a class with "
+                                              f"inheritance (`{cname}` or one below it) in its signature: such a class stays "
+                                              "inside a library, its C form has one class per type", name))
+                        continue
                     found.append(_finding(
                         rel, node.lineno, "aot/library-mutable-class", cname,
                         f"`{name}` cannot export mutable class `{cname}` in a library build (TPA_THREADS "
@@ -1947,14 +1956,14 @@ def _big_list_resize_findings(g, rel: str) -> list[Finding]:
     return out
 
 
-def _prepare(module: Path, exports: list[str], prefix: str, strict_int: bool):
+def _prepare(module: Path, exports: list[str], prefix: str, strict_int: bool, linked: Linked | None):
     """The analysed program and the plan of a library; raises `AotError` with every finding of the export list, the
-    prefix and the program's own analysis."""
+    prefix and the program's own analysis. `linked` (#699): the joined source of a library of several modules."""
     module = Path(module)
     exports = list(exports)
-    program = analyze(module, library=True)
+    program = analyze(module, library=True, linked=linked)
     findings = prefix_findings(prefix, program.rel)
-    more, nodes = export_findings(program, exports)
+    more, nodes = export_findings(program, exports, linked is not None)
     findings += more
     keep = reachable(program, list(nodes))
     spans = _unreachable_spans(program, keep)
@@ -1968,23 +1977,28 @@ def explain_library(module: Path, *, exports: list[str], prefix: str, strict_int
     """`--explain-lists` for a library (#465): the groups of `list[int]` names of the functions it compiles, with the
     list parameters and results of the exports marked as crossing the boundary. Raises `AotError` as
     `generate_library` does."""
-    program, plan = _prepare(module, exports, prefix, strict_int)
-    out: list[str] = []
-    _, found = _lower(program, plan, strict_int, explain=out)
-    if found or not out:
-        raise AotError(found)
-    return out[0]
+    with linking(module) as linked:
+        program, plan = _prepare(module, exports, prefix, strict_int, linked)
+        out: list[str] = []
+        _, found = _lower(program, plan, strict_int, explain=out)
+        if found or not out:
+            raise AotError(found)
+        return out[0] if linked is None else linked.report(out[0])
 
 
 def generate_library(module: Path, *, exports: list[str], prefix: str,
                      strict_int: bool = False) -> tuple[str, str, dict]:
     """See the module docstring. Raises `AotError` with every finding. `strict_int`: an int operation that is not
     proved inside 64 bits is the finding `aot/int-unproven`, as before #462."""
-    program, plan = _prepare(module, exports, prefix, strict_int)
-    c_text, found = _lower(program, plan, strict_int)
-    if found or c_text is None or plan.result is None:
-        raise AotError(found)
-    return plan.result
+    with linking(module) as linked:
+        program, plan = _prepare(module, exports, prefix, strict_int, linked)
+        c_text, found = _lower(program, plan, strict_int)
+        if found or c_text is None or plan.result is None:
+            raise AotError(found)
+        if linked is not None:
+            for f in plan.result[2]["functions"]:
+                f["line"] = linked.locate(f["line"])[1]         # (an export is a function of the entry module)
+        return plan.result
 
 
 def build_library(module: Path, out_dir: Path, *, exports: list[str], prefix: str,
