@@ -355,10 +355,9 @@ Old §15a, §15b, §15d, §15f, §15g, §15h are closed; §15e item 4 is closed 
   `docs/platforms/desktop-packaged-app.md`. Left: Conveyor and non-Compose jpackage need the
   property set by hand; no `.pyc` is shipped; only the build host's platform is packaged (jpackage
   builds for its host anyway).
-- **15.5 The Android AAR duplicates the pure-Python stdlib per ABI, open (measured option, not
-  taken).** 790 files / 11.91 MB are byte-identical between `arm64-v8a` and `x86_64`; de-duplicating
-  saves 3.16 MB compressed but changes the published asset layout `<abi>/lib/python<X.Y>` that
-  `PythonBootstrap` and consumers read.
+- **15.5 The Android AAR carried the pure-Python stdlib once per ABI, implemented (#729, SPEC L-5).** 829
+  files were byte-identical between `arm64-v8a` and `x86_64`; they are in `python-common/` once, 5.6 MB
+  compressed less.
 
 ## 16. Bindings from resolved artefacts (the artefact walker)
 

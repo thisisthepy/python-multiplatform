@@ -100,7 +100,9 @@ fail, then implement.
   of the task.
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
-  upgrades), sets `PYTHONHOME` and starts the interpreter. `Status: implemented` (needs a device),
+  upgrades). The files every ABI shares are in `assets/python-common/lib/python<X.Y>/` once, the others in
+  `assets/<abi>/lib/python<X.Y>/`; the unpacked tree is both, and is that ABI's own stdlib byte for byte (#729,
+  checked by `copyAndroidPythonAssets` when it stages them). It then sets `PYTHONHOME` and starts the interpreter. `Status: implemented` (needs a device),
   `PM/androidDeviceTest/.../env/PythonBootstrapTest.kt`, `PythonPayloadStagingTest.kt`.
 - **L-5b** Android: `PythonBootstrap.initialize(context)` gives `ssl` the device's CA certificates, so
   `ssl.create_default_context()` verifies HTTPS servers. The embedded CPython has no CA store of its own,
@@ -1361,7 +1363,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   and against its own headers (`PY_VERSION`, and `Py_GIL_DISABLED 1` in every `pyconfig` header).
   Android unpacks under `android-<arch>-freethreaded/`, links androidNative against `-lpython3.15t`
   (`include/python3.15t`), names its JNI library `libmultiplatform_python3.15t.so` and packages
-  `libpython3.15t.so` and `assets/<abi>/lib/python3.15t/` into the AAR for arm64-v8a and x86_64; iOS
+  `libpython3.15t.so` and the stdlib (L-5) into the AAR for arm64-v8a and x86_64; iOS
   compiles and links against the 3.15t `Python.xcframework` and gives the simulator test binary
   `lib/python3.15t/`. python.org's and BeeWare's GIL mobile archives are no longer acquired.
   `Status: implemented` for Android (x86_64 emulator) and iOS (simulator), CI run 44889681538 (see T-1),

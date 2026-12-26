@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Runs the Maven Central upload of 2027-01-01, one repository after the other (see CENTRAL_TRAIN.md).
+"""Runs the Maven Central uploads, one repository after the other (see CENTRAL_TRAIN.md).
+
+The January train is packpack, toolchain and pmp. The Compose forks, core and plugin, are the February
+train: `run --execute` and `watch --execute` take them only with --february, and not before 2027-02-01.
 
   central_train.py status             what every step's branch, tag and Maven Central hold now
   central_train.py run <step>         prints what the step would do; changes nothing
@@ -11,7 +14,7 @@
 Needs `gh`, logged in with write access. Exit codes: 0 done, 1 a check failed or a run failed,
 2 usage, 3 stopped because a person has to act (approval in GitHub, or Central's monthly limit).
 
-Two rules it never breaks: it makes no tag before NOT_BEFORE, and it never restarts a job that ran.
+Two rules it never breaks: it makes no tag before its train's day (NOT_BEFORE, FEBRUARY), and it never restarts a job that ran.
 An upload job that ran has left a deployment in the Central Portal, and a second run would make
 another one.
 """
@@ -27,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 REPO1 = "https://repo1.maven.org/maven2"
 NOT_BEFORE = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)
+FEBRUARY = datetime.datetime(2027, 2, 1, tzinfo=datetime.timezone.utc)
 NO_RUNNER = "not acquired by Runner"
 MAX_RESTARTS = 8
 POLL = 120
@@ -39,23 +43,23 @@ STEPS = {
         repo="thisisthepy/pypackpack", branch="main", workflow="publish-maven.yml", tag="packpack-v{}",
         version=lambda p: p["packpackVersion"], needs=[],
         roots=[f"{G}.python.multiplatform:packpack"]),
+    "toolchain": dict(
+        repo="thisisthepy/toolchain", branch="main", workflow="publish-gradle-plugin.yml", tag="v{}",
+        version=lambda p: p["toolchainVersion"], needs=["packpack"],
+        roots=[f"{G}.python.multiplatform:toolchain",
+               f"{G}.python.multiplatform:{G}.python.multiplatform.gradle.plugin"]),
     "pmp": dict(
         repo="thisisthepy/python-multiplatform", branch="main", workflow="maven-central.yml", tag="v{}",
         version=lambda p: "-".join(filter(None, (p["pythonVersion"], p["libraryVersionSuffix"]))), needs=[],
         roots=[f"{G}:python-multiplatform", f"{G}:python-multiplatform-ksp", f"{G}:python-multiplatform-compose",
                f"{G}:python-multiplatform-gradle-plugin", f"{G}:python-multiplatform-wasm-runtime",
                f"{G}.python.multiplatform.bindings:{G}.python.multiplatform.bindings.gradle.plugin"]),
-    "toolchain": dict(
-        repo="thisisthepy/toolchain", branch="main", workflow="publish-gradle-plugin.yml", tag="v{}",
-        version=lambda p: p["toolchainVersion"], needs=["packpack"],
-        roots=[f"{G}.python.multiplatform:toolchain",
-               f"{G}.python.multiplatform:{G}.python.multiplatform.gradle.plugin"]),
     # A pushed tag starts this workflow as USER_MANAGED, which waits for a person in the Portal. So the
     # pushed run is cancelled, before its upload (which waits for an approval), and started as AUTOMATIC.
     "core": dict(
         repo="thisisthepy/compose-multiplatform-core-extended", branch="extended", workflow="extended-publish.yml",
         tag="v{}", version=lambda p: p["jetbrains.publication.version.COMPOSE"], needs=[], merge_commit=True,
-        dispatch=True, cancel_pushed=True,
+        dispatch=True, cancel_pushed=True, not_before=FEBRUARY,
         roots=[f"{C}.runtime:runtime", f"{C}.ui:ui", f"{C}.foundation:foundation", f"{C}.material:material",
                f"{C}.material:material-icons-core", f"{C}.material3:material3", f"{C}.desktop:desktop",
                f"{C}.skiko:skiko", f"{C}.skiko:skiko-awt", f"{C}.window:common", f"{C}.window:scene",
@@ -64,7 +68,7 @@ STEPS = {
     "plugin": dict(
         repo="thisisthepy/compose-multiplatform-extended", branch="extended", workflow="extended-publish.yml",
         tag="v{}", version=lambda p: p["deploy.version"], properties="gradle-plugins/gradle.properties",
-        needs=["core"], merge_commit=True, dispatch=True,
+        needs=["core"], merge_commit=True, dispatch=True, not_before=FEBRUARY,
         roots=[f"{C}:compose-gradle-plugin", f"{C}:{C}.gradle.plugin"]),
 }
 
@@ -239,8 +243,9 @@ def run_step(name, execute):
     found = problems(name, version, parents)
     if tag_commit(step, tag) is not None:
         found.append(f"the tag {tag} exists already; a tag is not moved. Use `watch {name}` for its run")
-    if now() < NOT_BEFORE:
-        found.append(f"it is before {NOT_BEFORE:%Y-%m-%d %H:%M} UTC, when the monthly limit is expected to reset")
+    not_before = step.get("not_before", NOT_BEFORE)
+    if now() < not_before:
+        found.append(f"it is before {not_before:%Y-%m-%d %H:%M} UTC, when the monthly limit is expected to reset")
     for problem in found:
         print(f"  BLOCKED: {problem}")
     make_tag = ["api", f"repos/{step['repo']}/git/refs", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit}"]
@@ -353,9 +358,12 @@ def main(argv):
     parser.add_argument("command", choices=("status", "run", "watch", "verify"))
     parser.add_argument("step", nargs="?", choices=tuple(STEPS))
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--february", action="store_true", help="the step belongs to the Compose train")
     args = parser.parse_args(argv)
     if (args.command == "status") != (args.step is None):
         parser.error("status takes no step; run, watch and verify take one")
+    if args.execute and args.step and args.february != ("not_before" in STEPS[args.step]):
+        parser.error("core and plugin are the February train and need --february; the other steps do not take it")
     try:
         if args.command == "status":
             return status()
