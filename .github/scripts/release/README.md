@@ -46,6 +46,8 @@ the maintainer merges the `release` pull request). Agents do not script or chang
 
 ## Maven Central upload (#377)
 
+The upload of 2027-01-01, with the other repositories: [CENTRAL_TRAIN.md](CENTRAL_TRAIN.md).
+
 The first Central upload is `3.15.0-1` (`libraryVersionSuffix=1`, SPEC T-6), planned for 2027-01-01: the upload
 of `v3.15.0` did not reach Central, and the library changed after that tag. No alpha goes to Central. `.github/workflows/maven-central.yml` builds, signs and uploads one deployment.
 
