@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 /**
  * SPEC L-9a: the desktop's CPython library is found inside `PYTHONHOME`. If `libraryUnder` stops
  * finding it there (a renamed directory in the standalone build, a changed version string), every
- * start fails with an `UnsatisfiedLinkError`.
+ * start fails.
  */
 class SidecarLibraryLookupTest {
 

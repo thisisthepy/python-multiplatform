@@ -16,3 +16,11 @@ package python.multiplatform.env
  * `Py_Initialize()`, which aborts the process instead of failing.
  */
 internal expect fun applyPackagedPythonHome()
+
+/**
+ * Throws an [IllegalStateException] that says what to do when CPython's shared library cannot be
+ * found (SPEC L-9a). Called before the first call into CPython, which would fail with an `Error`
+ * instead. Only the JVM desktop looks for the library itself; everywhere else it is linked in or
+ * found by the loader, and this is a no-op.
+ */
+internal expect fun requirePythonLibrary()

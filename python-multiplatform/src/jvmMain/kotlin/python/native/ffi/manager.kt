@@ -25,14 +25,11 @@ internal object manager {
 
     @Synchronized
     fun loadLibPython() {
-        // `taggedVersionString`, not `compactVersionString`: a free-threaded install ships
-        // `libpython3.14t.dylib` and has no `libpython3.14.dylib` at all.
-        val libName = "python" + Versions.currentVersion.taggedVersionString
         when (currentPlatform.os) {
             // Android ships the library in the APK's jniLibs, where the loader finds it by name.
-            OSType.Android -> System.loadLibrary("multiplatform_$libName")
+            OSType.Android -> System.loadLibrary("multiplatform_python" + Versions.currentVersion.taggedVersionString)
             OSType.Windows -> {
-                val library = desktopLibrary(libName.replace(".", ""))
+                val library = desktopLibrary()
                 // The MSVC runtime has to be resident before python*.dll resolves. Loading
                 // python*.dll by absolute path does not add its own directory to the dependency
                 // search, so the siblings are loaded explicitly.
@@ -42,7 +39,7 @@ internal object manager {
                 }
                 System.load(library.absolutePath)
             }
-            else -> System.load(desktopLibrary(libName).absolutePath)
+            else -> System.load(desktopLibrary().absolutePath)
         }
     }
 
@@ -51,7 +48,11 @@ internal object manager {
      * will take its standard library from. That is `PYTHONHOME`, or a packaged application's own
      * prefix ([PackagedPythonHome], SPEC L-9), which resolves to nothing while `PYTHONHOME` is set.
      */
-    private fun desktopLibrary(libraryName: String): File {
+    internal fun desktopLibrary(): File {
+        // `taggedVersionString`, not `compactVersionString`: a free-threaded install ships
+        // `libpython3.14t.dylib` and has no `libpython3.14.dylib` at all.
+        val tagged = Versions.currentVersion.taggedVersionString
+        val libraryName = "python" + if (currentPlatform.os == OSType.Windows) tagged.replace(".", "") else tagged
         val override = System.getenv(LIBPYTHON_OVERRIDE_ENV)
         if (!override.isNullOrBlank()) {
             val file = File(override)

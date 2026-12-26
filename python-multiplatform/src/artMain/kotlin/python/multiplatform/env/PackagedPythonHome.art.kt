@@ -10,3 +10,5 @@ package python.multiplatform.env
  * `discoverStagedPayloadRoots` already has.
  */
 internal actual fun applyPackagedPythonHome() = Unit
+
+internal actual fun requirePythonLibrary() = Unit

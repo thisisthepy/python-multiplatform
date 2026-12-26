@@ -147,8 +147,8 @@ fail, then implement.
 - **L-9a** (#74, #729) Desktop loading of `libpython`: no artefact carries it. The JVM loads it from the prefix the
   standard library comes from: `PYTHONHOME`, or a packaged application's own prefix (L-9), in `lib/` or, on
   Windows, at the prefix root with the MSVC runtime beside it. `PYTHON_MULTIPLATFORM_LIBPYTHON` names another file and
-  wins. When the file is not there, start-up fails with an `UnsatisfiedLinkError` that names the file, the paths tried
-  and what to do. (Until 3.15.0 the desktop jar held a second copy for four platforms, 30.9 of its 33.3 MB, which was
+  wins. When the file is not there, start-up fails with an `IllegalStateException` that names the file, the paths
+  tried and what to do. (Until 3.15.0 the desktop jar held a second copy for four platforms, 30.9 of its 33.3 MB, which was
   extracted to a user cache.) The prefix is python-build-standalone's `install_only_stripped` flavour (#86; URL and
   SHA-256 pinned in `python-checksums.properties`); no host `strip` is involved. `stagePythonHome` extracts the
   archive itself and materialises every symlink/hard link as a copy of its in-archive target (Gradle's `tarTree`

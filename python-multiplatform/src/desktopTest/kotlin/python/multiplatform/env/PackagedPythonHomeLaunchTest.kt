@@ -122,8 +122,8 @@ class PackagedPythonHomeLaunchTest {
         val prefix = File(stagedPrefix())
         val home = File(resources, homeDirectoryName)
         val tag = python.multiplatform.Versions.currentVersion.taggedVersionString
-        val packaged = if (File(prefix, "Lib").isDirectory) {
-            listOf("Lib", "DLLs") + prefix.list().orEmpty().filter { it.endsWith(".dll", ignoreCase = true) }
+        val packaged = if (python.multiplatform.currentPlatform.os == python.multiplatform.OSType.Windows) {
+            listOf("Lib", "DLLs").filter { File(prefix, it).exists() } + prefix.list().orEmpty().filter { it.endsWith(".dll", ignoreCase = true) }
         } else {
             listOf("lib/python$tag") + File(prefix, "lib").list().orEmpty()
                 .filter { it.startsWith("libpython$tag.") }.map { "lib/$it" }
@@ -167,8 +167,8 @@ class PackagedPythonHomeLaunchTest {
             homeProperty to launchProbe(environmentHome = null, systemProperties = mapOf(homeProperty to prefix.path)),
         )
         for ((source, outcome) in outcomes) {
-            assertTrue(outcome.exitCode != 0, outcome.output)
-            for (part in listOf("UnsatisfiedLinkError", "shared library", prefix.path, source, "PYTHON_MULTIPLATFORM_LIBPYTHON")) {
+            assertEquals(PackagedHomeProbe.REFUSED_EXIT_CODE, outcome.exitCode, outcome.output)
+            for (part in listOf("shared library", prefix.path, source, "PYTHON_MULTIPLATFORM_LIBPYTHON")) {
                 assertTrue(part in outcome.output, "'$part' is not in the error:\n${outcome.output}")
             }
         }

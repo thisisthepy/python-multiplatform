@@ -5,6 +5,7 @@ import python.multiplatform.env.PythonHomeCheck
 import python.multiplatform.env.PythonDevAgent
 import python.multiplatform.env.PythonPayload
 import python.multiplatform.env.applyPackagedPythonHome
+import python.multiplatform.env.requirePythonLibrary
 import python.multiplatform.ffi.exceptions.PyException
 import python.multiplatform.ffi.types.modules.PyModule
 import python.native.ffi.*
@@ -14,8 +15,28 @@ object Python3 {
     /**
      * Check if Python is initialized
      */
-    var isInitialized: Boolean = Py_IsInitialized() != 0
-        private set
+    var isInitialized: Boolean
+        get() {
+            libraryAsked
+            return started
+        }
+        private set(value) {
+            started = value
+        }
+
+    @kotlin.concurrent.Volatile
+    private var started = false
+
+    /**
+     * Asks CPython once whether it already runs, on the first use and not while this object is
+     * initialised: the first call into CPython loads its library, and a failure inside an object's
+     * initialiser reaches the caller once as an error and afterwards only as "could not initialize
+     * class". Here every caller gets the exception of [requirePythonLibrary].
+     */
+    private val libraryAsked: Unit by lazy {
+        requirePythonLibrary()
+        started = Py_IsInitialized() != 0
+    }
 
     /**
      * Ensure Python is initialized
