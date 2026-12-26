@@ -3945,9 +3945,11 @@ spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wo
 the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
 with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
 
-**Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
-before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
-can be recorded first so the targets are concrete.
+**Tooling.** `run.py aot-measure` records size, RSS and time in CI. `quiet_aot.py` records time on a quiet machine and thread
+scaling: `build` first, at any time, then `measure --write` alone in the quiet window. Its scaling program is
+`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads. Read its
+speedup, not its ratio to Rust: its ints come from the command line, so no bound is proved and they stay Python's ints of any
+size, where the Rust program uses `i64`.
 
 **Where** (leader decision D9, not owner-confirmed). Binary size is measured in CI. RSS is recorded in
 CI and also measured once locally, alone, by the coordinating session. Time and scaling need a quiet
@@ -4024,6 +4026,49 @@ line (for example a version of the loop guarded by a test of `n` at run time); i
 (Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
 the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
+### 9.3 Time and thread scaling on a quiet machine (2026-12-27)
+
+Recorded by `quiet_aot.py measure --write` on the Mac mini (Apple silicon, 8 cores, macOS 26.5.1), alone, from 02:08 to
+02:18. The load average was 0.99 at the start. The file is
+`benchmarks/typedpython/results/2026-12-27-irackui-Macmini.local-aot-quiet.json`; it holds every run's load as well.
+
+- **Commit** of the binaries: `b328ba826`. The later commits of the pull request change how module-level lists
+  compile; none of these programs has one.
+- **Toolchains**: `Python 3.15.0rc1`, `rustc 1.98.0` (`--release`, LTO, stripped).
+- AOT and Rust ran in alternating pairs, 7 of each. A ratio is the median of the pairs, with the least and the greatest.
+
+| Benchmark | Argument | AOT | Rust | CPython | AOT / Rust (min to max) | AOT RSS | Rust RSS |
+|---|---|---|---|---|---|---|---|
+| `nbody` | 5000000 | 0.468 s | 0.276 s | 24.65 s | 1.69x (1.68 to 1.70) | 1,360 KiB | 1,424 KiB |
+| `spectral-norm` | 3000 | 0.343 s | 0.343 s | 44.00 s | 1.00x (0.99 to 1.00) | 1,456 KiB | 1,520 KiB |
+| `fannkuch-redux` | 11 | 2.997 s | 2.827 s | 72.09 s | 1.06x (1.06 to 1.07) | 1,408 KiB | 1,440 KiB |
+| `binary-trees` | 18 | 2.335 s | 1.175 s | 9.25 s | 1.99x (1.98 to 2.00) | 34,352 KiB | 17,952 KiB |
+| `wordfreq` | 5000000 | 0.676 s | 0.229 s | 3.64 s | 2.95x (2.94 to 2.98) | 8,768 KiB | 6,656 KiB |
+| `lru-cache` | 5000000 | 0.623 s | 0.235 s | 3.06 s | 2.66x (2.63 to 2.67) | 2,960 KiB | 2,224 KiB |
+
+The three programs that only compute use no more memory than Rust's. The three with objects or a dict use 1.3 to 1.9
+times as much and take 2 to 3 times as long.
+
+**Threads**: `thread_scaling` with 20000 rows, the speedup against the same program with one thread.
+
+| Threads | AOT | Speedup | Rust | Speedup |
+|---|---|---|---|---|
+| 1 | 2.274 s | 1.00x | 0.387 s | 1.00x |
+| 2 | 1.157 s | 1.97x | 0.200 s | 1.93x |
+| 4 | 0.599 s | 3.80x | 0.104 s | 3.70x |
+| 8 | 0.519 s | 4.38x | 0.073 s | 5.31x |
+
+Up to 4 threads both programs scale alike. The row for 8 is weaker evidence: the load average rose from 2.2 to 3.4
+during it, and the pairs of its ratio lie further apart (6.6 to 8.0; 5.7 to 5.9 with 1 to 4 threads).
+
+**Why one thread takes 5.9 times Rust's time here, when `spectral-norm` computes nearly the same expression as fast as
+Rust.** The difference is the narrow versions of 5.1: a program with threads gets none (5.1, "Not done"). `n` comes from
+the command line, so nothing proves `i`, `j` and the product inside 64 bits, and every `+`, `*` and `//` of the inner loop
+is any-size arithmetic: a small-int test with a big-integer path behind it. `spectral-norm` as written had the same cost
+before it had narrow versions (9.2: about 9 times Rust's time). It is a limit of the compiler, not a cost of threads. This
+program would need more than threads being allowed: a narrow version starts from the int parameters of a function, and
+`work` has none, it reads `lo`, `hi` and `n` from the fields of an object.
+
 ## 10. Decisions
 
 The first draft of this note listed ten choices as options. They were answered on 2026-11-16 (relayed
@@ -4085,9 +4130,8 @@ no behaviour and reports every construct of a program that would be an AOT compi
 ## 11. What this note does not establish
 
 - When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
-  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
-  scaling, and a recorded number for the object-heavy benchmark `lru_cache` (in the repository and in `aot-measure`
-  since 2026-12-13; its first CI artifact is the record).
+  size, RSS and wall ratios from shared CI runners, and 9.3 time, RSS and thread scaling on a quiet Mac, with the
+  object-heavy `lru_cache`. What is still not recorded: a quiet machine other than that Mac, and more than 8 threads.
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown
