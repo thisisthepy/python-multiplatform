@@ -74,10 +74,10 @@ class PythonHomeStagingTest {
     }
 
     /**
-     * Issue #158: the desktop library embeds only the free-threaded CPython 3.15t, so the prefix a
+     * Issue #158: the desktop library runs on the free-threaded CPython 3.15t only, so the prefix a
      * consumer stages by default must be the free-threaded one. Red before: the default was read
      * from the root's `pythonFreeThreaded=false`, and the staged `lib/python3.15/` was a directory
-     * the desktop jar's `libpython3.15t` does not look in.
+     * `libpython3.15t` does not look in.
      */
     @Test
     fun theStagedPrefixDefaultsToTheFreeThreadedBuild() {

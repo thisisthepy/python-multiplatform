@@ -119,7 +119,7 @@ async def main():
 ### 플랫폼별 준비
 
 <details>
-<summary><b>데스크톱</b>, <code>PYTHONHOME</code> 에 stdlib 가 있도록 Gradle 플러그인을 적용한다</summary>
+<summary><b>데스크톱</b>, CPython 을 가져오는 Gradle 플러그인을 적용한다</summary>
 
 ```kotlin
 plugins {
@@ -128,6 +128,10 @@ plugins {
     id("org.thisisthepy.python.multiplatform.bindings") version "<version>"
 }
 ```
+
+데스크톱 라이브러리에는 CPython 이 들어 있지 않다. `libpython` 과 표준 라이브러리를 `PYTHONHOME` 에서
+읽고, 둘 다 Gradle 플러그인이 마련한다. 플러그인을 쓰지 않으면 공유 `libpython` 이 있는 free-threaded
+CPython 3.15 를 `PYTHONHOME` 으로 지정한다. 파일이 없으면 시작할 때의 오류가 찾은 경로를 알려 준다.
 
 `stagePythonHome` 이 맞는 CPython 빌드를 내려받아 릴리스의 `SHA256SUMS` 로 검증하고, 기기 전체가 쓰는
 캐시에 풀고, `run` 과 `test` 에 `PYTHONHOME` 을 설정한다. 직접 설정한 `PYTHONHOME` 은 건드리지 않는다.

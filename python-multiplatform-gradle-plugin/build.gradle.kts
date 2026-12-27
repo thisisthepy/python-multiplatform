@@ -258,15 +258,14 @@ val generateCoordinates = tasks.register("generateCoordinates") {
 
     // The CPython distribution the *library* was built against, read from the root build's own
     // `gradle.properties` rather than restated here. `StagePythonHomeTask` stages this exact
-    // upstream build for a consumer, and `desktopJar` carries the `libpython` taken from it, so a
-    // second copy of these values that drifted would pair a stdlib with an interpreter from a
-    // different build. The fallbacks match `python-multiplatform/build.gradle.kts`'s own, for the
+    // upstream build for a consumer, `libpython` and standard library, so a second copy of these
+    // values that drifted would run the library on a CPython it was not built against. The fallbacks match `python-multiplatform/build.gradle.kts`'s own, for the
     // case where this build is checked out without the root's properties beside it.
     val pythonVersionValue = rootProperty("pythonVersion", "3.15.0")
     val pbsReleaseValue = rootProperty("pythonBuildStandaloneRelease", "20261013")
     // Desktop embeds the free-threaded build only (issue #158, maintainer 2026-10-04: "Free-threaded
     // is the default and the only build. The GIL build is not kept as an option."), so there is no
-    // root property to read any more: the library's `desktopJar` always carries `libpython3.15t`.
+    // root property to read any more: the desktop library always loads `libpython3.15t`.
     val freeThreadedValue = true
 
     // The library and this plugin publish under one version since #70, so the wasm-runtime zip

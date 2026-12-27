@@ -3,6 +3,10 @@
 A desktop-only preview, published as files on this GitHub Release rather than to Maven Central.
 Android, iOS and wasm are not part of it.
 
+**Desktop needs our Gradle plugin, or a `PYTHONHOME` with `libpython`.** The desktop library no longer carries
+`libpython` (#729). The Gradle plugin downloads CPython and sets `PYTHONHOME`, and puts CPython into a
+packaged Compose Desktop app. Without the plugin, set `PYTHONHOME` to a free-threaded CPython 3.15 that has a shared `libpython`.
+
 ## What is attached
 
 | File | What it is |
