@@ -7,6 +7,8 @@ Pyrefly is used as a CLI, not embedded. Two outputs are read:
   have type `Any`. That report is a Pyrefly-versioned format, which is why pyproject.toml pins
   Pyrefly exactly.
 """
+import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -14,9 +16,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # Pyrefly error kinds that mean "an Any got in". Pyrefly leaves several of them off by default.
@@ -78,8 +82,21 @@ BUILTIN_STUBS = Path(__file__).parent / "builtin_stubs"
 last_timings: dict[str, float] = {}
 
 
+# `--report-pysa` writes three small files per loaded module while it checks, prints the errors, and then copies every
+# stub it bundles into these directories (about 6,900 files, 41 MB) before it writes its index (pyrefly 1.3.2,
+# lib/report/pysa.rs write_project_file). Nothing here reads the copies. A file in the place of the directories makes
+# pyrefly stop at that step, with everything `run` reads already written (#716).
+_STUB_COPIES = ("typeshed", "typeshed_third_party", "third_party")
+
+
+def _stopped_at_stub_copy(result: "subprocess.CompletedProcess[str]", report_dir: Path) -> bool:
+    """Whether pyrefly ended where `_STUB_COPIES` stops it, and for no other reason."""
+    return (result.returncode == 1 and "When creating directory" in result.stderr
+            and str(report_dir / _STUB_COPIES[0]) in result.stderr and "panicked" not in result.stderr)
+
+
 def _remove_later(directory: str) -> float:
-    """Delete the type report's directory (about 40 MB of typeshed copies) without waiting for it.
+    """Delete the type report's directory (about 40 MB with the stub copies) without waiting for it.
 
     Deleting it inline cost 0.3-0.4 s of a 1.0 s gate. Where `rm` exists it runs detached; the
     directory is private to this run, so nothing reads it again. Returns the time spent here.
@@ -138,8 +155,139 @@ def _unalias(text: str, aliases: dict[str, str]) -> str:
     return text
 
 
+# --- the same input gives the result it gave before (#716) -----------------------------------------------------------
+
+# What `run` did in this process: calls, pyrefly processes started, files their reports had. Read by the test suite's
+# summary (conftest.py); not part of the gate's contract.
+stats = {"calls": 0, "processes": 0, "report_files": 0}
+
+_CACHE_SIZE = 256           # results kept, the oldest dropped first
+_TREE_LIMIT = 4000          # a search path with more entries than this is not hashed, and the run not kept
+_ENVIRONMENT = ("PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV")
+
+
+@dataclass(frozen=True)
+class _Kept:
+    bases: list[str]                                # the files, then the search paths, as they were called then
+    report: Report
+    outside: dict[str, tuple[int, int] | None]      # a module read from no search path (an installed one) -> its stamp
+
+
+_cache: "OrderedDict[str, _Kept]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _stamp(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _version() -> list[object]:
+    """What says that it is the same pyrefly: the command, its file and, for the installed package, its version."""
+    argv = command()
+    found = shutil.which(argv[0]) or argv[0]
+    version = None
+    if len(argv) > 1:
+        try:
+            version = importlib.metadata.version("pyrefly")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return [argv, found, _stamp(found), version]
+
+
+def _tree(root: Path) -> str | None:
+    """A hash of everything an import can find under `root`: the names, and the text of each module. None when it is too
+    large or holds a link to a directory; the run is then not kept."""
+    h = hashlib.sha256()
+    seen = 0
+    try:
+        for directory, dirs, names in os.walk(root):
+            seen += len(dirs) + len(names)
+            if seen > _TREE_LIMIT:
+                return None
+            # (a stub package is `name-stubs`; no other directory whose name is no identifier can be imported)
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and d.removesuffix("-stubs").isidentifier())
+            if any(os.path.islink(os.path.join(directory, d)) for d in dirs):
+                return None
+            h.update(f"D{os.path.relpath(directory, root)}\0".encode())
+            for name in sorted(names):
+                if name.endswith((".py", ".pyi")):
+                    text = Path(directory, name).read_bytes()
+                    h.update(f"F{name}\0{len(text)}\0".encode() + text)
+                elif name.endswith((".so", ".pyd")) or name == "py.typed":
+                    h.update(f"N{name}\0".encode())
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _key(files: list[str], roots: list[str]) -> str | None:
+    """The input of a run as one hash, without where its directories are: callers check copies in temporary ones. None
+    when it cannot be told in full."""
+    trees: dict[str, str | None] = {root: _tree(Path(root)) for root in dict.fromkeys(roots)}
+    if None in trees.values():
+        return None
+    first = {root: i for i, root in reversed(list(enumerate(roots)))}       # equal directories stay equal
+    places = []
+    for f in files:
+        i = next(i for i, root in enumerate(roots) if Path(f).is_relative_to(root))
+        # (pyrefly leaves out files in directories with some names, hidden ones for example)
+        places.append([i, Path(f).relative_to(roots[i]).as_posix(),
+                       sorted({p for p in Path(f).parts[1:-1] if not p.isidentifier() and p.startswith(".")
+                               or p in ("node_modules", "venv", "site-packages")})])
+    environment = {k: v for k, v in os.environ.items() if k in _ENVIRONMENT or k.startswith("PYREFLY_")}
+    installed = [[d, _stamp(d)] for d in sys.path if d]
+    return hashlib.sha256(json.dumps([
+        places, [[first[root], trees[root]] for root in roots], _config([]), _WINDOWS, _version(), sorted(environment.items()),
+        installed, os.getcwd(),
+    ]).encode()).hexdigest()
+
+
+def _moved(report: Report, old: list[str], new: list[str]) -> Report:
+    """A copy of a kept report, for the same files in the directories they are in now."""
+    names = {o: n for o, n in zip(old, new)}
+    pattern = re.compile("(?:" + "|".join(re.escape(o) for o in sorted(names, key=len, reverse=True)) + r")(?![\w-])")
+
+    def move(text: str) -> str:
+        return pattern.sub(lambda m: names[m.group()], text) if old != new else text
+    return Report([Error(move(e.path), e.line, e.column, e.kind, move(e.message)) for e in report.errors],
+                  [replace(a, path=move(a.path)) for a in report.any_expressions],
+                  {move(p): dict(t) for p, t in report.expression_types.items()},
+                  {move(p): dict(t) for p, t in report.expression_spans.items()})
+
+
 def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
-    originals = [str(Path(p).resolve()) for p in paths]
+    """Pyrefly's errors and types for `paths`. The same input gives the kept result, without a pyrefly process: the same
+    text in the files and in everything under the search paths, the same config, pyrefly and environment."""
+    stats["calls"] += 1
+    files = [_resolve(str(p)) for p in paths]
+    roots = [_resolve(str(p)) for p in [*search_paths, *import_roots(files), BUILTIN_STUBS]]
+    key, bases = _key(files, roots), [*files, *roots]
+    if key is not None:
+        with _cache_lock:
+            kept = _cache.get(key)
+        if kept is not None and all(_stamp(p) == stamp for p, stamp in kept.outside.items()):
+            last_timings.clear()
+            last_timings.update(pyrefly_ms=0.0, parse_ms=0.0, cleanup_ms=0.0)
+            return _moved(kept.report, kept.bases, bases)
+    outside: dict[str, tuple[int, int] | None] = {}
+    report = _run(files, search_paths, outside)
+    if key is not None:
+        for p in [p for p in outside if any(Path(p).is_relative_to(root) for root in roots)]:
+            del outside[p]                          # its text is in the key
+        with _cache_lock:
+            _cache[key] = _Kept(bases, _moved(report, bases, bases), outside)
+            while len(_cache) > _CACHE_SIZE:
+                _cache.popitem(last=False)
+    return report
+
+
+def _run(paths: Sequence[str], search_paths: Sequence[Path], outside: dict[str, tuple[int, int] | None]) -> Report:
+    """One pyrefly process. `outside` receives every module it read from the file system, with its stamp."""
+    originals = list(paths)
     work = tempfile.mkdtemp(prefix="typedpython-")
     try:
         aliases = _one_letter_aliases(originals, Path(work))
@@ -158,7 +306,20 @@ def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
         ]
         try:
             started = time.perf_counter()
+            # (not on Windows: a report is named `<module>:<id>.json`, which NTFS keeps as a stream of the file
+            # `<module>`, so only the index, written after the copies, says what the reports are called)
+            blocked = not _WINDOWS
+            if blocked:
+                report_dir.mkdir()
+                for name in _STUB_COPIES:
+                    (report_dir / name).touch()
+            stats["processes"] += 1
             result = subprocess.run(argv, capture_output=True, text=True, check=False)
+            if blocked and not _stopped_at_stub_copy(result, report_dir):
+                # another pyrefly (TYPEDPYTHON_PYREFLY), or a failure of its own: the plain run decides
+                shutil.rmtree(report_dir)
+                stats["processes"] += 1
+                result = subprocess.run(argv, capture_output=True, text=True, check=False)
             ran = (time.perf_counter() - started) * 1000
         except OSError as e:
             raise PyreflyError(f"cannot run {argv[0]}: {e}") from e
@@ -177,7 +338,8 @@ def run(paths: Sequence[Path], search_paths: Sequence[Path] = ()) -> Report:
             for e in raw_errors
         ]
         started = time.perf_counter()
-        types = _expression_types(report_dir, set(files))
+        types = _expression_types(report_dir, set(files), outside)
+        stats["report_files"] += sum(len(names) for _, _, names in os.walk(report_dir))
         if aliases:
             types = [AnyExpression(_unalias(t.path, aliases), t.line, t.column, t.stop_line, t.stop_column,
                                    _unalias(t.type, aliases)) for t in types]
@@ -219,26 +381,43 @@ def _config(search_paths: Sequence[Path]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _expression_types(report_dir: Path, files: set[str]) -> list[AnyExpression]:
-    """Every typed expression the report records in the given files (typeshed and deps skipped)."""
-    try:
-        index = json.loads((report_dir / "pyrefly.pysa.json").read_text())
-    except (OSError, json.JSONDecodeError) as e:
-        raise PyreflyError(f"pyrefly wrote no readable type report: {e}") from e
+def _tables(report_dir: Path) -> Iterator[tuple[str, Path]]:
+    """(source file, its table) of every module the report has from the file system: not the bundled stubs."""
+    index_file = report_dir / "pyrefly.pysa.json"
+    directory = report_dir / "type_of_expressions"
+    if index_file.exists():
+        for module in json.loads(index_file.read_text())["modules"].values():
+            source = module.get("source_path", {}).get("FileSystem")
+            if source is not None and (directory / module["info_filename"]).exists():
+                yield source, directory / module["info_filename"]
+        return
+    for table in sorted(directory.iterdir()):
+        with table.open("rb") as f:
+            head = f.read(_HEAD)                    # the source comes before the tables; a stub's is not parsed
+        if b'"source_path":{"FileSystem":' in head:
+            yield json.loads(table.read_text())["source_path"]["FileSystem"], table
 
+
+_HEAD = 4096
+
+
+def _expression_types(
+    report_dir: Path, files: set[str], outside: dict[str, tuple[int, int] | None],
+) -> list[AnyExpression]:
+    """Every typed expression the report records in the given files (typeshed and deps skipped)."""
     found: list[AnyExpression] = []
-    for module in index["modules"].values():
-        source = module.get("source_path", {}).get("FileSystem")
-        if source is None or _resolve(source) not in files:
-            continue  # typeshed and dependencies: not user code
-        table_file = report_dir / "type_of_expressions" / module["info_filename"]
-        if not table_file.exists():
-            continue
-        table = json.loads(table_file.read_text())
-        for function in table["functions"].values():
-            types = function["type_table"]
-            for location, type_index in function["locations"].items():
-                found.append(_expression(_resolve(source), location, types[type_index]["string"]))
+    try:
+        for source, table_file in _tables(report_dir):
+            outside[_resolve(source)] = _stamp(source)
+            if _resolve(source) not in files:
+                continue  # a dependency: not user code
+            table = json.loads(table_file.read_text())
+            for function in table["functions"].values():
+                types = function["type_table"]
+                for location, type_index in function["locations"].items():
+                    found.append(_expression(_resolve(source), location, types[type_index]["string"]))
+    except (OSError, json.JSONDecodeError, KeyError) as e:
+        raise PyreflyError(f"pyrefly wrote no readable type report: {e}") from e
     return found
 
 

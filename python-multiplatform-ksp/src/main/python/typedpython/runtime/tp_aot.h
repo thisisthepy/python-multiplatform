@@ -38,6 +38,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>             /* _O_BINARY and _setmode: standard input (tp_aot_str.h) */
+#include <io.h>
 #endif
 
 /* Issue #464: an AOT build must compute the floats CPython computes, even when a caller compiles the
@@ -120,18 +122,29 @@ typedef int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((void)_InterlockedIncrement64((volatile __int64 *)&(l)->rc))
 #define TPA_RC_DEC_IS_ZERO(l) (_InterlockedDecrement64((volatile __int64 *)&(l)->rc) == 0)
 #define TPA_RC_LOAD(l) ((int64_t)_InterlockedOr64((volatile __int64 *)&(l)->rc, 0))
+/* A pointer that is stored once (a module-level list, #443): SET is false when another thread stored one first. */
+#define TPA_ONCE_T(T) T *volatile
+#define TPA_ONCE_GET(T, p) ((T *)_InterlockedCompareExchangePointer((void *volatile *)&(p), NULL, NULL))
+#define TPA_ONCE_SET(T, p, v) (_InterlockedCompareExchangePointer((void *volatile *)&(p), (v), NULL) == NULL)
 #else
 #include <stdatomic.h>
 typedef _Atomic int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((void)atomic_fetch_add_explicit(&(l)->rc, 1, memory_order_relaxed))
 #define TPA_RC_DEC_IS_ZERO(l) (atomic_fetch_sub_explicit(&(l)->rc, 1, memory_order_acq_rel) == 1)
 #define TPA_RC_LOAD(l) (atomic_load_explicit(&(l)->rc, memory_order_relaxed))
+#define TPA_ONCE_T(T) T *_Atomic
+#define TPA_ONCE_GET(T, p) atomic_load_explicit(&(p), memory_order_acquire)
+#define TPA_ONCE_SET(T, p, v) \
+    atomic_compare_exchange_strong_explicit(&(p), &(T *){NULL}, (v), memory_order_acq_rel, memory_order_acquire)
 #endif
 #else
 typedef int64_t tpa_rc_t;
 #define TPA_RC_INC(l) ((l)->rc += 1)
 #define TPA_RC_DEC_IS_ZERO(l) (--(l)->rc == 0)
 #define TPA_RC_LOAD(l) ((l)->rc)
+#define TPA_ONCE_T(T) T *
+#define TPA_ONCE_GET(T, p) (p)
+#define TPA_ONCE_SET(T, p, v) ((p) = (v), 1)
 #endif
 
 /* Tier T1b (design 4.4.1, agent proposal, not owner-confirmed): the locks and field accesses of objects shared between
@@ -339,6 +352,49 @@ static inline void tpa_fld_st_f64(double *p, double v)
 #endif
 #endif
 
+/* ---- `int | None`, `float | None`, `bool | None` (#713) ---------------------------------------------------------
+ * None is NULL. Any other value is a pointer to a counted object of the hidden class (typedpython/optionals.py), 8-byte
+ * aligned, or the number itself in the word, told apart by the low three bits:
+ *   ...1  an int in [-2**62, 2**62 - 1] in the upper 63 bits (the word of a small `tpa_int`, tp_aot_int.h), a bool, or a
+ *         float whose exponent bits 62 and 61 differ (|x| from 2**-511 up to 2**513): bit 61 is left out, it is the
+ *         opposite of bit 62;
+ *   010   0.0;   110   -0.0.
+ * Every bit pattern that does not fit goes to an object, so no value changes. */
+#define TPA_HELD(p) (((uintptr_t)(p) & 7u) != 0)
+#define TPA_HELD_I64_FITS(v) ((v) >= -INT64_C(4611686018427387904) && (v) <= INT64_C(4611686018427387903))
+#define TPA_HELD_I64(v) (((uint64_t)(int64_t)(v) << 1) | 1u)
+#define TPA_HELD_TO_I64(p) ((int64_t)((uint64_t)(uintptr_t)(p) & ~UINT64_C(1)) / 2)
+
+static inline uint64_t tpa_held__bits(double v) TPA_UNUSED;
+static inline uint64_t tpa_held__bits(double v) { uint64_t b; memcpy(&b, &v, sizeof b); return b; }
+static inline int tpa_held_f64_fits(double v) TPA_UNUSED;
+static inline int tpa_held_f64_fits(double v)
+{
+    uint64_t b = tpa_held__bits(v);
+    return (((b >> 62) ^ (b >> 61)) & 1u) != 0 || (b << 1) == 0;
+}
+static inline uint64_t tpa_held_f64(double v) TPA_UNUSED;
+static inline uint64_t tpa_held_f64(double v)
+{
+    uint64_t b = tpa_held__bits(v);
+    if ((b << 1) == 0) {
+        return b == 0 ? 2u : 6u;
+    }
+    return (b << 3) | ((b >> 63) << 2) | (((b >> 62) & 1u) << 1) | 1u;
+}
+static inline double tpa_held_to_f64(uint64_t w) TPA_UNUSED;
+static inline double tpa_held_to_f64(uint64_t w)
+{
+    uint64_t b;
+    double v;
+    if ((w & 1u) == 0) {
+        return w == 2u ? 0.0 : -0.0;
+    }
+    b = (w >> 3) | (((w >> 2) & 1u) << 63) | (((w >> 1) & 1u) << 62) | ((~(w >> 1) & 1u) << 61);
+    memcpy(&v, &b, sizeof v);
+    return v;
+}
+
 /* ------------------------------------------------------------------------------------------
  * The current exception: a class of the built-ins this runtime raises and a message.
  * ------------------------------------------------------------------------------------------ */
@@ -360,7 +416,8 @@ static inline void tpa_fld_st_f64(double *p, double v)
 #define TPA_RuntimeError 14      /* tier S2b: a dict changed size during iteration (tp_aot_dict.h) */
 #define TPA_AssertionError 15
 #define TPA_MemoryError 16
-#define TPA_SystemExit 17
+#define TPA_EOFError 17          /* input() at the end of standard input (tp_aot_str.h) */
+#define TPA_SystemExit 18
 
 struct tpa_str;
 /* Tier S3d: the head every user exception object starts with (the generated struct of an exception class is
@@ -437,11 +494,12 @@ static inline const char *tpa_exc_name(int kind)
     case TPA_RuntimeError: return "RuntimeError";
     case TPA_AssertionError: return "AssertionError";
     case TPA_MemoryError: return "MemoryError";
+    case TPA_EOFError: return "EOFError";
     case TPA_SystemExit: return "SystemExit";
     }
 #if defined(TPA_EXC_USER_NAMES)
-    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
-        return tpa_exc_user_quals[kind - 18];
+    if (kind >= 19 && kind - 19 < TPA_EXC_USER_N) {
+        return tpa_exc_user_quals[kind - 19];
     }
 #endif
     return "SystemError";
@@ -451,8 +509,8 @@ static inline const char *tpa_exc_name(int kind)
 static inline const char *tpa_exc_short_name(int kind)
 {
 #if defined(TPA_EXC_USER_NAMES)
-    if (kind >= 18 && kind - 18 < TPA_EXC_USER_N) {
-        return tpa_exc_user_names[kind - 18];
+    if (kind >= 19 && kind - 19 < TPA_EXC_USER_N) {
+        return tpa_exc_user_names[kind - 19];
     }
 #endif
     return tpa_exc_name(kind);

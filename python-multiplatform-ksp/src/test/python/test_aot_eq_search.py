@@ -138,7 +138,7 @@ def _cls(eq: str) -> str:
 
 @pytest.mark.parametrize("eq, words", [
     # not provably a bool, or the CPython fallbacks (NotImplemented, the reflected operand) could apply
-    ("    def __eq__(self, other: object) -> bool:\n        return True\n", "object"),
+    ("    def __eq__(self, other: object) -> bool:\n        return NotImplemented\n", "object"),
     ("    def __eq__(self, other):\n        return self.n == other.n\n", "__eq__"),
     ("    def __eq__(self, other: 'C'):\n        return self.n == other.n\n", "__eq__"),
     ("    def __eq__(self, other: 'C') -> int:\n        return self.n\n", "__eq__"),
@@ -151,8 +151,9 @@ def test_an_eq_that_is_not_provably_a_bool_is_refused(tmp_path: Path, eq: str, w
 
 
 @pytest.mark.parametrize("use, words", [
-    ("a == b", "not directly a condition"),                 # the instances compared themselves
-    ("a in (a, b)", "not directly a condition"),
+    ("a in (a, b)", "by identity before"),                  # (a == b of the instances: test_aot_str_methods.py)
+    ("(a, 1) == (b, 1)", "by identity before"),
+    ("a == 1", "not directly a condition"),
     ("xs < xs", "no order"),                                # lists of instances have no order
     ("xs <= xs", "no order"),
 ])

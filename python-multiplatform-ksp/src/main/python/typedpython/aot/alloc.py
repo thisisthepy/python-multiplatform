@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from typedpython import ir
+from typedpython import ir, optionals
 from typedpython.aot.classes import EXPR_CHILD_ATTRS, EXPR_CHILD_SEQS, ClassAnalysis, _walk_stmts
 from typedpython.aot.program import MAIN
 
@@ -914,6 +914,8 @@ class _RegionAnalysis:
                 why = "exception object"                       # tier S3d: the record outlives the function
             if why is None and decl is not None and decl.native:
                 why = "thread object"                          # tier T1a: the runtime holds it past the function
+            if why is None and optionals.held(c) is not None:
+                why = "a number held in the pointer"            # #713: no allocation to save
             if why is not None:
                 self.plan.region_reasons[(self.fn.name, c)] = why
             else:

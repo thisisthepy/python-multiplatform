@@ -214,7 +214,7 @@ class BinOpKind(Enum):
     AND = "&"              # SPEC N-16: I64, INT and OBJ operands
     OR = "|"
     XOR = "^"
-    POW = "**"             # AOT mode (Tier K PR5): I64 and F64 operands
+    POW = "**"             # I64 and F64 operands (AOT Tier K PR5; extension #679), OBJ in an impure function
 
 
 @dataclass(frozen=True)
@@ -640,6 +640,53 @@ class CheckExact(Expr):
     cls: str
 
 
+class StrQueryKind(Enum):
+    LEN = "len"                 # len(s), I64
+    WORDS = "words"             # len(s.split()), I64
+    ITEMS = "items"             # len(words) of a list, I64 (`obj` is exactly a list, not a str)
+    STARTS = "startswith"       # s.startswith(<str constant>), BOOL
+    ENDS = "endswith"           # s.endswith(<str constant>), BOOL
+
+
+@dataclass(frozen=True)
+class StrQuery(Expr):
+    """Extension mode (#670): a question about the object `obj` answered natively when `type(obj) is str`,
+    whose methods no code can replace. Anything else (a subclass may override split, None raises) is a
+    deopt, so the node is legal only in a pure function, the same rule as Unbox. LEN, WORDS and ITEMS also hold
+    `length`, the read of the name `len`: a deopt when it is not the interpreter's own function. STARTS
+    and ENDS hold `text`, a str constant. Runs no user code."""
+
+    kind: StrQueryKind
+    obj: Expr
+    length: Expr | None = None
+    text: Expr | None = None
+
+
+@dataclass(frozen=True)
+class StrSplit(Expr):
+    """Extension mode (#670): `obj.split()` (type OBJ, a new list) of an object that is exactly a str;
+    anything else is a deopt. Runs no user code."""
+
+    obj: Expr
+
+
+@dataclass(frozen=True)
+class ListSize(Expr):
+    """Extension mode (#670): the current length (I64) of the list `obj` a compiled `for` walks, as CPython's
+    list iterator reads it before every step (no `len`). Not exactly a list: a deopt."""
+
+    obj: Expr
+
+
+@dataclass(frozen=True)
+class ListItem(Expr):
+    """Extension mode (#670): item `index` of the list `obj` (type OBJ, a new reference), for the same loop. Not
+    exactly a list, or past its end: a deopt."""
+
+    obj: Expr
+    index: Expr
+
+
 @dataclass(frozen=True)
 class CheckMethod(Expr):
     """`obj` itself (type OBJ), after checking that `obj.method` is the compiled method `cls.method`
@@ -926,6 +973,16 @@ class FieldSet(Stmt):
     obj: Expr
     cls: str
     field: str
+    value: Expr
+
+
+@dataclass(frozen=True)
+class ObjListAppend(Stmt):
+    """`xs.append(value)` (extension mode, #667) where `xs` is a local bound only by `[]` (an exact list this
+    function made, `frontend.obj_lists`) and `value` is OBJ (a scalar arrives through Box): PyList_Append, which
+    runs no Python code. An effect (the list may have been passed on), never a deopt."""
+
+    obj: Expr
     value: Expr
 
 
@@ -1408,6 +1465,16 @@ class StrWrite(Expr):
 
 
 @dataclass(frozen=True)
+class StdinRead(Expr):
+    """Text of standard input (type STR, #443). `what`: "input" (`input()`, `input(prompt)`: `prompt` is written to standard
+    output first; a line without its newline, EOFError at the end), "readline" (`sys.stdin.readline()`: the line with its
+    newline, "" at the end) or "read" (`sys.stdin.read()`: the rest). `prompt` is a STR, only with "input"."""
+
+    what: str
+    prompt: Expr | None = None
+
+
+@dataclass(frozen=True)
 class StrMethod(Expr):
     """`recv.<name>(args)` of a STR receiver (tier S1b): split, join, strip, lstrip, rstrip, lower, upper,
     startswith, endswith, find, replace, isalpha, isdigit (design 4.3.1). `args` are the arguments in order, None for
@@ -1644,13 +1711,16 @@ class ForDict(Stmt):
     CPython's `next`: RuntimeError("dictionary changed size during iteration") when the length differs from the one
     at the start, "dictionary keys changed during iteration" when more entries come than it held. `kinds` are the
     dict's; the variables are locals of the key type and of the value type. (A dict of int never holds a bool key:
-    the front end refuses a bool key where one could be inserted, so the loop yields ints.)"""
+    the front end refuses a bool key where one could be inserted, so the loop yields ints.)
+    A set is iterated only when `sorted_after`: the loop that builds the list of `sorted(s)`, whose body only appends
+    the item to a list sorted after the loop, so the order of the set's table is not seen (#695)."""
 
     kinds: DictKinds
     value: Expr
     key_var: "str | tuple[str, ...] | None"     # (a tuple of names: a tuple key, one name per element)
     value_var: str | None
     body: tuple[Stmt, ...]
+    sorted_after: bool = False
 
 
 @dataclass(frozen=True)
@@ -2091,6 +2161,9 @@ class Function:
     # back end does not replace a module global with it; it installs a descriptor in the class dict
     # (cgen.py "Methods"). None: a module-level function.
     owner: str | None = None
+    # False (cost.py, #707): compiled for its compiled callers only. The module's name stays the Python function, which is
+    # faster when called from Python. Set by the cost policy; the front end leaves it True.
+    exported: bool = True
     # SPEC N-12a: OBJ locals that are virtual objects (scalar-replaced `New(C, ...)`: no object is
     # allocated, the fields live in C locals). Set only by `verify`, which recomputes the set and
     # rejects a function whose declared entries differ (`verify/virtual-escape`). The front end
@@ -2125,6 +2198,14 @@ class Function:
     dict_kinds: dict[str, DictKinds] = field(default_factory=dict)
     return_kinds: DictKinds | None = None
     return_view: str | None = None      # a returned view ("keys", ...): the DICT returned is the view's dict
+    # #673: the body starts with `import math` (extension mode, a pure function). The wrapper runs that
+    # import once, through the builtins' `__import__`, right before the impl; the impl uses the math module
+    # natively. When the result is not the math module captured at the extension's init, and on any redo
+    # after the import, the wrapper calls `import_resume` (the body after the import, taking the parameters
+    # and `math`) instead: the import never runs twice. A C-to-C caller calls such a function only as an
+    # object (through its wrapper).
+    imports_math: bool = False
+    import_resume: "Resume | None" = None
 
 
 @dataclass(frozen=True)
@@ -2293,3 +2374,44 @@ def region_field_layout(kinds: list[set]) -> tuple | None:
         else:
             return None
     return tuple(out)
+
+
+# --- redo calls ---------------------------------------------------------------------------------------
+
+def _gives_another_type(e: Expr) -> bool:
+    """#688: a node whose deopt can stand for a CPython result of another type than the node's: a power, unless its
+    exponent is a constant that keeps the type (`x ** 2`, `x ** -1.0` but not `n ** -1`, `x ** 0.5`), and the deopt
+    that stands for the int an empty float sum is (`Unbox` of a boxed int constant as a float)."""
+    if isinstance(e, BinOp) and e.op is BinOpKind.POW:
+        k = e.right.operand if isinstance(e.right, ToFloat) else e.right
+        if not isinstance(k, Const):
+            return True
+        return k.value < 0 if e.type is Type.I64 else not float(k.value).is_integer()
+    if isinstance(e, StrQuery):
+        return True                 # #670: a str subclass or a replaced `len` answers with any object
+    return isinstance(e, Unbox) and e.type is Type.F64 and isinstance(e.operand, Box) \
+        and e.operand.operand.type is Type.I64
+
+
+def redo_changes_type(fn: Function, functions, _seen: set[str] | None = None) -> bool:
+    """#688: may the interpreted redo of the pure function `fn` return a value that is not of `fn.returns`, for
+    arguments of the declared types? Then a caller with effects cannot go on natively after redoing `fn` alone
+    (`Call.redo`), and calls it as an object. `functions`: name -> Function, for the functions `fn` calls."""
+    seen = set() if _seen is None else _seen
+    if fn.name in seen:
+        return False
+    seen.add(fn.name)
+    todo: list[object] = list(fn.body)
+    while todo:
+        x = todo.pop()
+        if isinstance(x, tuple):
+            todo.extend(x)
+        elif isinstance(x, (Expr, Stmt)):
+            if isinstance(x, Expr) and _gives_another_type(x):
+                return True
+            if isinstance(x, Call):
+                callee = functions.get(x.function)
+                if isinstance(callee, Function) and redo_changes_type(callee, functions, seen):
+                    return True
+            todo.extend(getattr(x, name) for name in x.__dataclass_fields__)
+    return False

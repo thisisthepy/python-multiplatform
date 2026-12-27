@@ -3,11 +3,15 @@
 A desktop-only preview, published as files on this GitHub Release rather than to Maven Central.
 Android, iOS and wasm are not part of it.
 
+**Desktop needs our Gradle plugin, or a `PYTHONHOME` with `libpython`.** The desktop library no longer carries
+`libpython` (#729). The Gradle plugin downloads CPython and sets `PYTHONHOME`, and puts CPython into a
+packaged Compose Desktop app. Without the plugin, set `PYTHONHOME` to a free-threaded CPython 3.15 that has a shared `libpython`.
+
 ## What is attached
 
 | File | What it is |
 |---|---|
-| `python-multiplatform-maven-repo-@VERSION@.zip` | A Maven repository (`maven-repo/org/thisisthepy/...`): the library's desktop artifact (it carries `libpython` for macOS arm64/x86_64, Linux x86_64 and Windows x86_64), the KSP processor with its `typedpython-gate` zip, and the Gradle plugin `org.thisisthepy.python.multiplatform.bindings` |
+| `python-multiplatform-maven-repo-@VERSION@.zip` | A Maven repository (`maven-repo/org/thisisthepy/...`): the library's desktop artifact (without `libpython`: the Gradle plugin downloads CPython), the KSP processor with its `typedpython-gate` zip, and the Gradle plugin `org.thisisthepy.python.multiplatform.bindings` |
 | `typedpython-0.1.0-py3-none-any.whl` | TypedPython, the compiler from annotated Python to C extension modules |
 | `python-multiplatform-ksp-@VERSION@-typedpython-gate.zip` | The TypedPython gate bundle on its own (also inside the repository zip) |
 | `python-multiplatform-examples-@VERSION@.zip` | The two examples below |
@@ -59,4 +63,5 @@ reason any function stayed interpreted.
 
 - Android, iOS and wasm artifacts, and publishing to Maven Central.
 - The wasm runtime zip (it needs a CPython Emscripten build).
-- Linux arm64 and Windows arm64 desktops have no `libpython` in the desktop artifact.
+- Windows arm64 desktops: there is no CPython build for them to download.
+- Linux arm64 desktops: the plugin downloads a CPython for them, which nobody has run yet.

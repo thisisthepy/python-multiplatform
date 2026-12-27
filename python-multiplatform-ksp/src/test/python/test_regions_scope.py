@@ -22,7 +22,7 @@ import types
 import pytest
 
 from test_cgen import runtime_dir, need_runtime
-from typedpython import cbuild, cgen, cost, frontend, verify
+from typedpython import cbuild, cgen, frontend, verify
 
 SOURCE = textwrap.dedent('''\
     """typedpython scope region test module."""
@@ -171,7 +171,6 @@ def built(tmp_path_factory):
     path = d / "regscope.py"
     path.write_text(SOURCE)
     proved, diags = verify.verify(frontend.lower(path))
-    proved, diags = cost.apply(proved, diags)
     text = cgen.generate(proved, path, path.name)
     so = cbuild.build(text, "regscope", d / "out", runtime_dir=runtime_dir())
     ref = types.ModuleType("regscoperef")

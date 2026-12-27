@@ -5,6 +5,13 @@ on:
   # 명시적으로 실행하기"). ci.yml holds the one concurrency group for the repository.
   workflow_call:
 
+env:
+  # Maven Central answers this organisation's runners with 429 at times. Gradle tries a request three
+  # times, a second apart, and then drops the repository for the build; here it tries eight times and
+  # starts four seconds apart (the same values as compose-multiplatform-extended#97).
+  GRADLE_OPTS: >-
+    -Dorg.gradle.internal.repository.max.tentatives=8 -Dorg.gradle.internal.repository.initial.backoff=4000 -Dorg.gradle.internal.network.retry.max.attempts=8 -Dorg.gradle.internal.network.retry.initial.backOff=4000
+
 jobs:
   test:
     name: Desktop Tests (${{ matrix.os }})
@@ -154,6 +161,20 @@ jobs:
       # klibs; Text and Button go through the B3 compiler plugin, whose unrewritten marker would throw.
       - name: Compose on Kotlin/Native (macosArm64), host test
         run: ./gradlew :python-multiplatform-compose:fixtures:compose-native:macosArm64Test --rerun --console=plain
+
+      # A failed Kotlin/Native test prints only "kotlin.AssertionError at null:-1" in the log; the result XML
+      # carries the message (#675).
+      - name: Upload the Kotlin/Native test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-native-macos-reports
+          path: |
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/reports/tests/macosArm64Test
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/test-results/macosArm64Test
+            python-multiplatform-compose/fixtures/compose-native/build/reports/tests/macosArm64Test
+            python-multiplatform-compose/fixtures/compose-native/build/test-results/macosArm64Test
+
       # SPEC B-6b (#191, from #172 item 5): input-method composition decoded by Compose's AWT layer, in a
       # real window. The macOS runner has a display; the task fails if no window test matched.
       - name: Real-window input method test (Compose host fixture)
@@ -278,6 +299,21 @@ jobs:
       - name: Compile the Compose host for Linux x86_64 Kotlin/Native
         run: ./gradlew :python-multiplatform-compose:compileKotlinLinuxX64 --rerun --console=plain
 
+      # A failed Kotlin/Native test prints only "kotlin.AssertionError at null:-1" in the log; the result XML
+      # carries the message (#675).
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-native-linux-reports
+          path: |
+            python-multiplatform/build/reports/tests/linuxX64Test
+            python-multiplatform/build/test-results/linuxX64Test
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/reports/tests/linuxX64Test
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/test-results/linuxX64Test
+            python-multiplatform-compose/fixtures/compose-native/build/reports/tests/linuxX64Test
+            python-multiplatform-compose/fixtures/compose-native/build/test-results/linuxX64Test
+
   desktop-native-windows:
     # SPEC P-1a (#191): the Windows Kotlin/Native desktop target. mingwX64Test links the free-threaded
     # python315t.lib, finds python315t.dll on PATH and the stdlib through PYTHONHOME (both set by the
@@ -366,6 +402,19 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ./gradlew :python-multiplatform-compose:fixtures:compose-native:compileTestKotlinMingwX64 --console=plain -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+
+      # A failed Kotlin/Native test prints only "kotlin.AssertionError at null:-1" in the log; the result XML
+      # carries the message (#675).
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-native-windows-reports
+          path: |
+            python-multiplatform/build/reports/tests/mingwX64Test
+            python-multiplatform/build/test-results/mingwX64Test
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/reports/tests/mingwX64Test
+            python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/build/test-results/mingwX64Test
 
   # The dev agent's protocol on the other desktop OSes (#238). Its socket options differ per platform
   # (SO_EXCLUSIVEADDRUSE on Windows, SO_REUSEADDR on POSIX), and the port-takeover and restart tests are

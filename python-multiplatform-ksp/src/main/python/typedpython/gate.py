@@ -90,6 +90,8 @@ def check(
     original_of = mirror.copies
     run_of = {c: runs[o] for c, o in original_of.items()}
 
+    powers = {c: _numeric_power_returns(r.text, report.expression_spans.get(c, {})) for c, r in run_of.items()}
+
     reported: set[tuple[str, int, int]] = set()
     for e in report.errors:
         run = run_of.get(e.path)
@@ -97,6 +99,8 @@ def check(
             diagnostics.append(Diagnostic(
                 mirror.original(e.path), e.line, e.column, f"pyrefly/{e.kind}", "error", e.message,
             ))
+            continue
+        if e.kind == "no-any-return-explicit" and (e.line, e.column) in powers[e.path]:
             continue
         position = run.remap.to_original(e.line, e.column)
         if position is None:
@@ -246,6 +250,44 @@ def _discarded_values(tree: ast.Module) -> set[tuple[Position, Position]]:
                     (value.end_lineno, value.end_col_offset + 1),
                 ))
     return spans
+
+
+def _numeric_power_returns(
+    text: str, types: dict[tuple[int, int, int, int], str],
+) -> set[Position]:
+    """Where a function declared to return int or float returns exactly one `x ** y` of that numeric type (#681).
+
+    typeshed types `int ** int` and `float ** float` as Any, because the value decides: a negative exponent
+    makes an int power a float, a negative base to a fractional power is complex. Refusing the plain
+    `return a ** b` adds nothing: `r: int = a ** b; return r` passes, and the compiled function redoes the
+    call in the interpreter when the result is not of the declared type.
+    """
+    def numeric(node: ast.expr) -> str | None:
+        inner = node.operand if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)) else node
+        if isinstance(inner, ast.Constant):                 # the report lists no literals, and no `-x`
+            return type(inner.value).__name__ if type(inner.value) in (int, float) else None
+        spelled = types.get((inner.lineno, inner.col_offset + 1, inner.end_lineno or 0, (inner.end_col_offset or 0) + 1))
+        return spelled if spelled in ("int", "float") else None
+
+    found: set[Position] = set()
+
+    def visit(node: ast.AST, returns: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.returns.id if isinstance(child.returns, ast.Name) else None)
+                continue
+            if isinstance(child, ast.Return) and isinstance(child.value, ast.BinOp) \
+                    and isinstance(child.value.op, ast.Pow):
+                operands = {numeric(child.value.left), numeric(child.value.right)}
+                if None not in operands and returns == ("float" if "float" in operands else "int"):
+                    found.add((child.value.lineno, child.value.col_offset + 1))
+            visit(child, returns)
+
+    try:
+        visit(ast.parse(text), None)
+    except SyntaxError:
+        pass                                                # Pyrefly has already reported the parse error
+    return found
 
 
 def _is_signature(spelled: str) -> bool:

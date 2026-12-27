@@ -608,11 +608,9 @@ DEFAULT_MODE_ROWS = [
     ("def f() -> list[float]:\n    return [1.0, 2.0]\n", "list display is not supported"),
     ("def g(x: float) -> tuple[float, float]:\n    return x, x\n\ndef f(x: float) -> float:\n    a, b = g(x)\n"
      "    return a\n", "tuple unpacking is only supported from a display"),
-    ("def f(x: float) -> float:\n    return 1.0 if x > 0.0 else 2.0\n", "conditional expression is not supported"),
     ("def g(n: int) -> list[float]:\n    return [0.0] * n\n\ndef f(n: int) -> float:\n    a = g(n)\n    return a[0]\n",
      "a list local is a native array only when created by"),
     ("def f(n: int) -> float:\n    a = [0.0] * n\n    b = a\n    return b[0]\n", "is used other than by indexing, len()"),
-    ("def f(x: float) -> float:\n    return abs(x)\n", "`abs(x)` is object"),
     ("import sys\ndef f() -> int:\n    return int(sys.argv[1])\n", "`int(sys.argv[1])` is object"),
 ]
 
@@ -631,7 +629,7 @@ def test_the_default_mode_still_skips_these_as_before(default_mode_modules, sour
 
 def test_the_default_verifier_does_not_define_the_aot_nodes(tmp_path):
     """The IR of an AOT program is refused by the default verifier: Print, ReturnTuple, Unpack, ListDisplay,
-    Cond, ArgvInt and ArgvLen are nodes of the AOT mode only."""
+    ArgvInt and ArgvLen are nodes of the AOT mode only (a float `Cond` is in both modes since #677)."""
     m = aot_ir(tmp_path, """
         import sys
 
@@ -651,7 +649,8 @@ def test_the_default_verifier_does_not_define_the_aot_nodes(tmp_path):
     assert {f.name for f in m.functions} == {"pair", "f", "g"}
     unproved, diagnostics = verify.verify(m)
     names = {d.message.split()[2] for d in diagnostics if d.rule == "verify/unknown-node"}
-    assert {"ReturnTuple", "Unpack", "ListDisplay", "Cond", "ArgvInt", "Print"} <= names, names
+    assert {"ReturnTuple", "Unpack", "ListDisplay", "ArgvInt", "Print"} <= names, names
+    assert "Cond" not in names, names
     assert not unproved.functions
 
 

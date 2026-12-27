@@ -115,8 +115,8 @@ object PythonBootstrap {
      * into the APK by `toolchain`'s `stagePythonBundleAndroid`. It is a different tree from the one
      * [stageStdlib] unpacks and is deliberately kept separate rather than merged into it:
      *
-     * - **The stdlib is ABI-scoped and this is not.** `assets/<abi>/lib/python<X.Y>` exists once
-     *   per ABI because it carries `lib-dynload`'s native extension modules. A resource payload is
+     * - **The stdlib is ABI-scoped in part and this is not.** `assets/<abi>/lib/python<X.Y>` exists
+     *   once per ABI because it carries `lib-dynload`'s native extension modules. A resource payload is
      *   pure data and source, identical on every ABI, and giving it an ABI directory would ship it
      *   as many times as the APK has ABIs.
      * - **They change on different schedules.** The stdlib changes when this library's version
@@ -180,8 +180,9 @@ object PythonBootstrap {
     )
 
     /**
-     * Unpacks `assets/<abi>/lib/python<X.Y>/` into `<prefix>/lib/python<X.Y>/`, unless a stamp
-     * says the same build already did.
+     * Unpacks `assets/python-common/lib/python<X.Y>/`, the files every ABI shares, and
+     * `assets/<abi>/lib/python<X.Y>/`, the rest, into `<prefix>/lib/python<X.Y>/`, unless a stamp
+     * says the same build already did. No file is in both.
      *
      * ### Why a stamp rather than a probe
      *
@@ -232,14 +233,18 @@ object PythonBootstrap {
         }
 
         val counter = Counter()
-        copyAssetTree(context.assets, "$abi/$relative", stdlibDir, ByteArray(COPY_BUFFER_BYTES), counter)
-        if (counter.files == 0) {
-            throw IOException(
-                "assets/$abi/$relative is empty, so no CPython standard library was staged. The " +
-                    "library module's copyAndroidPythonAssets task stages it under the ABI " +
-                    "directory; check that the configured version (${Versions.currentVersion}) " +
-                    "matches what was extracted into the AAR."
-            )
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        for (root in listOf(COMMON_ASSETS, abi)) {
+            val before = counter.files
+            copyAssetTree(context.assets, "$root/$relative", stdlibDir, buffer, counter)
+            if (counter.files == before) {
+                throw IOException(
+                    "assets/$root/$relative is empty, so the CPython standard library is incomplete. The " +
+                        "library module's copyAndroidPythonAssets task stages what every ABI shares under " +
+                        "$COMMON_ASSETS and the rest under the ABI directory; check that the configured " +
+                        "version (${Versions.currentVersion}) matches what was extracted into the AAR."
+                )
+            }
         }
         stampFile(prefix).writeText(stamp)
 
@@ -441,6 +446,8 @@ object PythonBootstrap {
         var bytes = 0L
     }
 
+    /** The asset directory of the stdlib files that are the same for every ABI (#729). */
+    internal const val COMMON_ASSETS = "python-common"
     private const val PYTHONHOME = "PYTHONHOME"
     private const val TMPDIR = "TMPDIR"
     private const val SSL_CERT_FILE = "SSL_CERT_FILE"

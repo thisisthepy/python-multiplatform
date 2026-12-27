@@ -43,3 +43,7 @@ path = "src/bin/lru_cache.rs"
 [[bin]]
 name = "lru_cache_rc"
 path = "src/bin/lru_cache_rc.rs"
+
+[[bin]]
+name = "thread_scaling"
+path = "src/bin/thread_scaling.rs"

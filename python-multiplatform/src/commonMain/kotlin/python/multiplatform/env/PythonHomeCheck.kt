@@ -57,7 +57,7 @@ internal object PythonHomeCheck {
      *
      * Checks both stdlib layouts CPython's own build systems produce -- `lib/pythonX.Y/` on macOS
      * and Linux, `Lib/` on Windows -- since desktop compiles one source set for all three and
-     * decides which applies at runtime, not at compile time (see `manager.resolveSidecarLibrary`,
+     * decides which applies at runtime, not at compile time (see `manager.libraryUnder`,
      * which probes the same two shapes for the shared library).
      */
     internal fun diagnose(home: String): String? {

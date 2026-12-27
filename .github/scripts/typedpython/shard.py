@@ -10,7 +10,11 @@ Every call for a real shard first checks the whole split: the shards are pairwis
 union is exactly the set of test files pytest would find by name (test_*.py and *_test.py under
 src/test/python). A file that belonged to no shard, or to two, ends the job with an error instead of
 silently not running. Files are dealt out in sorted order, so adding a test file moves later files to
-the other shard but can never drop one."""
+the other shard but can never drop one.
+
+With `--sanitized` the split is of the files the ASan + UBSan job runs: SANITIZED and every
+test_aot_*.py. A new AOT test file is in that job without an edit of the workflow (#443: a list written
+by hand there left out the tiers S, T and `__del__`)."""
 from __future__ import annotations
 
 import argparse
@@ -19,10 +23,17 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[3] / "python-multiplatform-ksp"
 TESTS = PROJECT / "src" / "test" / "python"
+SANITIZED = ("test_cgen.py", "test_runtime.py", "test_pipeline.py", "test_interval_proofs.py", "test_virtual_objects.py")
 
 
-def test_files() -> list[str]:
-    found = set(TESTS.rglob("test_*.py")) | set(TESTS.rglob("*_test.py"))
+def test_files(sanitized: bool = False) -> list[str]:
+    if sanitized:
+        found = set(TESTS.rglob("test_aot_*.py")) | {TESTS / f for f in SANITIZED}
+        gone = [f for f in SANITIZED if not (TESTS / f).is_file()]
+        if gone:
+            raise SystemExit(f"shard.py: SANITIZED names files that do not exist: {gone}")
+    else:
+        found = set(TESTS.rglob("test_*.py")) | set(TESTS.rglob("*_test.py"))
     return sorted(p.relative_to(PROJECT).as_posix() for p in found)
 
 
@@ -31,8 +42,8 @@ def shard(files: list[str], k: int, n: int) -> list[str]:
     return [f for i, f in enumerate(files) if i % n == k - 1]
 
 
-def check(n: int) -> None:
-    files = test_files()
+def check(n: int, sanitized: bool = False) -> None:
+    files = test_files(sanitized)
     if not files:
         raise SystemExit(f"shard.py: no test files under {TESTS}")
     parts = [shard(files, k, n) for k in range(1, n + 1)]
@@ -59,9 +70,10 @@ def main(argv: list[str]) -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--shard", help="'all', or K/N for shard K of N")
     group.add_argument("--check", type=int, metavar="N", help="check the split into N shards")
+    parser.add_argument("--sanitized", action="store_true", help="split the files of the ASan + UBSan job")
     args = parser.parse_args(argv)
     if args.check is not None:
-        check(args.check)
+        check(args.check, args.sanitized)
         return 0
     if args.shard == "all":
         return 0
@@ -71,8 +83,8 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"shard.py: --shard must be 'all' or K/N, got {args.shard!r}") from None
     if not 1 <= k <= n:
         raise SystemExit(f"shard.py: shard {k} of {n} does not exist")
-    check(n)
-    print("\n".join(shard(test_files(), k, n)))
+    check(n, args.sanitized)
+    print("\n".join(shard(test_files(args.sanitized), k, n)))
     return 0
 
 

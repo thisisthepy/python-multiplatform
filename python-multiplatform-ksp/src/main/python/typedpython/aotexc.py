@@ -29,6 +29,7 @@ _TREE: tuple[tuple[str, str | None], ...] = (
     ("RuntimeError", "Exception"),
     ("AssertionError", "Exception"),
     ("MemoryError", "Exception"),
+    ("EOFError", "Exception"),
     ("SystemExit", "BaseException"),
 )
 
@@ -61,7 +62,7 @@ RAISABLE = frozenset(CLASSES) - {"SystemExit", "UnicodeEncodeError", "UnicodeDec
 # builtin exception classes outside the table (their str / args / exit rules differ, or AOT never raises them)
 OUTSIDE = frozenset({"KeyboardInterrupt", "StopIteration", "StopAsyncIteration", "OSError", "IOError", "EnvironmentError",
                      "RecursionError", "NotImplementedError", "AttributeError", "NameError", "UnboundLocalError",
-                     "ImportError", "ModuleNotFoundError", "EOFError", "FloatingPointError", "BufferError",
+                     "ImportError", "ModuleNotFoundError", "FloatingPointError", "BufferError",
                      "GeneratorExit", "SyntaxError", "SystemError", "ReferenceError", "FileNotFoundError",
                      "PermissionError", "TimeoutError", "ExceptionGroup", "BaseExceptionGroup", "Warning",
                      "UserWarning", "DeprecationWarning", "RuntimeWarning"})

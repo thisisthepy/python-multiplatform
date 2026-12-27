@@ -37,7 +37,8 @@ its staging root as an AGP asset source. `PythonBootstrap.stagePayload` unpacks 
 
 Kept separate from `stageStdlib` rather than merged into it, for two reasons:
 
-- **The stdlib is ABI-scoped and the payload is not.** `assets/<abi>/lib/python<X.Y>` exists per ABI
+- **The stdlib is ABI-scoped in part and the payload is not.** What every ABI shares is in
+  `assets/python-common/lib/python<X.Y>` (#729), and `assets/<abi>/lib/python<X.Y>` exists per ABI
   because of `lib-dynload`'s native extension modules. A resource payload is source and data,
   identical on every ABI; giving it an ABI directory ships it once per ABI in the APK.
 - **They change on different schedules.** One stamp covering both re-unpacks 800-odd stdlib files

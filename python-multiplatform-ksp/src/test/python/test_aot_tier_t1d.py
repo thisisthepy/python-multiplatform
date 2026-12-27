@@ -212,6 +212,29 @@ def test_event_wait_returns_after_a_set_even_when_cleared_at_once(tmp_path: Path
     """, status=0)
 
 
+def test_a_shared_list_printed_in_a_loop_keeps_no_copy(tmp_path: Path):
+    """The text of a list another thread may change is made from a copy under the list's lock. (Red before: each turn of
+    the loop left the copy of the turn before; the leak checker of the ASan job sees it.)"""
+    threaded_diff(tmp_path, """
+        def add(xs: list[int], ys: list[float], zs: list[str]) -> None:
+            xs.append(1)
+            ys.append(0.5)
+            zs.append("z")
+
+
+        def main() -> None:
+            xs: list[int] = []
+            ys: list[float] = []
+            zs: list[str] = []
+            for i in range(4):
+                t = threading.Thread(target=add, args=(xs, ys, zs))
+                t.start()
+                t.join()
+                print(xs, ys, zs)
+                print(str(xs) + f"{ys} {zs}")
+    """, status=0)
+
+
 def test_join_timeout_forms(tmp_path: Path):
     """`join(timeout)` returns None whether or not the thread ended; a negative timeout is 0; NaN is a ValueError and a
     timeout past the clock an OverflowError, even for a thread that has ended (measured on CPython 3.15t); the

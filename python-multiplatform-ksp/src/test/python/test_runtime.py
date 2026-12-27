@@ -1214,4 +1214,5 @@ def test_binop_obj_maps_the_six_kinds_to_the_python_operators(rt):
     assert rt.binop_obj(I64_MAX, 1, 0) == 2**63
     assert rt.binop_obj(I64_MIN, -1, 4) == 2**63
     assert exc_of(rt.binop_obj, 1, 0, 4)[1:3] == (ZeroDivisionError, str(exc_of(operator.floordiv, 1, 0)[2]))
-    assert exc_of(rt.binop_obj, 1, 2, 22)[1] is SystemError       # 6..11 in-place (#150), 12..15 shifts (#232), 16..21 bitwise (#289)
+    assert rt.binop_obj(2, -1, 22) == 0.5 and rt.binop_obj(3, 4, 23) == 81       # 22, 23: ** (#679)
+    assert exc_of(rt.binop_obj, 1, 2, 24)[1] is SystemError       # 6..11 in-place (#150), 12..15 shifts (#232), 16..21 bitwise (#289)

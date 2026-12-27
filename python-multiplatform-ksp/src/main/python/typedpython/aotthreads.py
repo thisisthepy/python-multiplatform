@@ -2082,6 +2082,18 @@ def _at_loc(new: ast.AST, like: ast.AST) -> ast.AST:
     return new
 
 
+def module_slots(tree: ast.Module) -> tuple[set[str], bool] | None:
+    """The names `slots` takes at the module level of a program with threads, and whether it takes every use of them; None for
+    a program without threads. `tree` is left as it is."""
+    d = _Desugar(copy.deepcopy(tree))
+    if d.imports() is None:
+        return None
+    names = {got[0] for s in d.tree.body if (got := d.slot_ann(s)) is not None}
+    before = len(d.found)
+    d.slots()
+    return names, len(d.found) == before
+
+
 def desugar(tree: ast.Module, *, library: bool = False, target: str | None = None) -> Result:
     """Rewrite `tree` in place (see the module docstring). A module that does not import `threading` is left untouched."""
     d = _Desugar(tree)

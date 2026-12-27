@@ -680,12 +680,17 @@ def read_cpu_model(cpuinfo_path: Path | None = None) -> str:
     return platform.processor() or platform.machine() or "unknown"
 
 
-def _cmd_version(cmd: list[str]) -> str:
+# A sanitizer CI job preloads its runtime into the interpreter; the tools asked for their version run without it.
+_SANITIZER_ENV = ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS", "LSAN_OPTIONS")
+
+
+def _cmd_version(cmd: list[str], timeout: float = 60) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in _SANITIZER_ENV}
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
         out = (r.stdout.strip() or r.stderr.strip()).splitlines()
         return out[0] if out else "unknown"
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return "unknown"
 
 

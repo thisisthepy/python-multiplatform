@@ -75,10 +75,8 @@ declaration form surfaces as a failing test, not as a binary that dies at a cust
 
 ## The stdlib is staged by the Gradle plugin, and `PYTHONHOME` is set when the JVM starts
 
-`desktopJar` carries `libpython` for four platforms under `lib/<platform>/` and **no standard
-library**, verified, not assumed: the published jar's `lib/` tree is 14 entries, all of them
-shared libraries. `Py_Initialize()` therefore dies with `Failed to import encodings module` until
-`PYTHONHOME` names a prefix that has one.
+`desktopJar` carries neither `libpython` (SPEC L-9a, #729) nor a standard library. Both come from the
+CPython prefix `PYTHONHOME` names.
 
 Supplying that prefix is `python-multiplatform-gradle-plugin`'s `stagePythonHome` task, not a
 runtime helper, and the reason is specific to this platform rather than a preference. **A JVM
@@ -109,9 +107,7 @@ The section above is about `PYTHONHOME` **the environment variable**. A packaged
   if it exists. `applyPackagedPythonHome` checks the result with `PythonHomeCheck` and hands it to
   `Py_SetPythonHome` before `Py_Initialize()`. That writes CPython's path configuration directly;
   it is not an environment variable, so there is nothing `PythonHomeCheck` could fail to see.
-- `manager.loadLibPython` loads `libpython` from that prefix ahead of the classpath copy. The
-  classpath copy is extracted into the *working directory* and loaded via `java.library.path`,
-  which this repo's tests make work with `-Djava.library.path=.` and a launched app does not have.
+- `manager.loadLibPython` loads `libpython` from that prefix.
 
 `Py_SetPythonHome` is deprecated since 3.11 in favour of `PyConfig.home`, but `PyConfig` is a
 struct whose layout the Stable ABI does not promise, and the function is in the Stable ABI, so its
@@ -171,10 +167,7 @@ does not exist until `Py_Initialize()` has built it.
 
 ## CPython is loaded from disk, not from the image
 
-`manager.kt` extracts `libpython` from a classpath resource, but a native image bakes registered
-resources into the image heap: that copy was 19.4 MB of a 35.4 MB binary, written straight back out
-to a temp file at startup. The library resource is therefore *not* registered, and `manager.kt`
-falls back to `$PYTHONHOME/lib/` (`PYTHON_MULTIPLATFORM_LIBPYTHON` overrides an absolute path).
-`PYTHONHOME` has to point at a real prefix regardless, `Py_Initialize` needs the matching stdlib,
-so nothing is lost, and the binary is 16.7 MB. Loading the library out of the same prefix as the
-stdlib also removes the version-skew hazard the jar copy had.
+`manager.kt` loads `libpython` from `$PYTHONHOME/lib/` or the packaged prefix, in a native image as on
+a JVM (`PYTHON_MULTIPLATFORM_LIBPYTHON` overrides it with an absolute path). The prefix has to be on
+disk regardless, `Py_Initialize` needs its stdlib. As a resource the library was baked into the image
+heap, 19.4 MB of a 35.4 MB binary.

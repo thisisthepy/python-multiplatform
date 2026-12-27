@@ -81,8 +81,9 @@ TABLE = [
     # aot/class-shape
     ("aot/class-shape", "class C(metaclass=M):\n    pass\n", (ERR, None, "metaclass", 1)),
     ("aot/class-shape", "class C:\n    x: int\n\ndef f() -> None:\n    C.y = 1\n", (ERR, None, "C.y", 5)),
-    # aot/inheritance (pending S)
-    ("aot/inheritance", "class B:\n    pass\n\nclass D(B):\n    pass\n", (PEND, "S", "B", 4)),
+    # aot/inheritance: from a class of the program (test_aot_inherit.py), not from anything else
+    ("aot/inheritance", "class D(Other):\n    pass\n", (PEND, "S", "Other", 1)),
+    ("aot/inheritance", "class A:\n    pass\n\nclass B:\n    pass\n\nclass D(A, B):\n    pass\n", (ERR, None, "D", 7)),
     # aot/signal
     ("aot/signal", "def f() -> None:\n    try:\n        pass\n    except KeyboardInterrupt:\n        pass\n",
      (ERR, None, "KeyboardInterrupt", 4)),

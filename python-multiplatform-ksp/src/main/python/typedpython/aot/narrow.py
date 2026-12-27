@@ -17,7 +17,8 @@ The copy is the same program text under a stronger assumption, so it computes th
 exceptions: an operation the re-proof does not prove inside 64 bits is big-integer arithmetic in the copy as well.
 
 Which functions: a module-level function (not a method, not the entry) that returns nothing, a float, a bool, an
-int or a tuple of those, in a program without threads (the thread-escape analysis names functions by their source name). A copy whose
+int or a tuple of those. In a program with threads the arguments a call tests are the caller's own values, which no other
+thread can change, and the thread-escape analysis answers for a copy as for the function (`escape.Result.copies`). A copy whose
 int parameter the inference still makes TAGGED (the body assigns it a TAGGED value) is dropped. Only an executable:
 a library's exports are entered from outside.
 

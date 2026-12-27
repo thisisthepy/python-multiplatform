@@ -1006,6 +1006,120 @@ static TPA_UNUSED int tpa_str_print(tpa_str *s)
     return 0;
 }
 
+#if !defined(TPA_LIBRARY)
+/* Standard input (#443). CPython 3.15 reads it as UTF-8 with surrogateescape (UTF-8 mode, observed on 3.15.0rc1t), and
+ * ends a line at LF only; on Windows CR LF and CR are read as LF (create_stdio: newline None there, "\n" elsewhere). A line
+ * is read under the stream's lock. */
+#if defined(_WIN32)
+#define tpa_stdin__lock() _lock_file(stdin)
+#define tpa_stdin__unlock() _unlock_file(stdin)
+
+/* One byte. A console gives UTF-16, which arrives here as UTF-8; a line that starts with Ctrl-Z is the end. */
+static int tpa_stdin__byte(void)
+{
+    static int console = -1;
+    static char buf[4096];
+    static int n = 0, at = 0;
+    static wchar_t high = 0;
+    if (console < 0) {
+        DWORD mode;
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        console = (h != NULL && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) ? 1 : 0;
+        if (!console) {
+            _setmode(_fileno(stdin), _O_BINARY);
+        }
+    }
+    if (!console) {
+        return _getc_nolock(stdin);
+    }
+    while (at >= n) {
+        wchar_t w[1024];
+        DWORD got = 0, k = 0;
+        if (high != 0) {
+            w[k++] = high;
+            high = 0;
+        }
+        if (!ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), w + k, 1000, &got, NULL) || got == 0 || w[k] == 0x1A) {
+            return EOF;
+        }
+        got += k;
+        if (w[got - 1] >= 0xD800 && w[got - 1] <= 0xDBFF) {
+            high = w[--got];
+        }
+        at = 0;
+        n = WideCharToMultiByte(CP_UTF8, 0, w, (int)got, buf, (int)sizeof buf, NULL, NULL);
+    }
+    return (unsigned char)buf[at++];
+}
+
+static int tpa_stdin__next(void)
+{
+    static int after_cr = 0;
+    int c = tpa_stdin__byte();
+    if (after_cr && c == '\n') {
+        c = tpa_stdin__byte();
+    }
+    after_cr = c == '\r';
+    return after_cr ? '\n' : c;
+}
+#else
+#define tpa_stdin__lock() flockfile(stdin)
+#define tpa_stdin__unlock() funlockfile(stdin)
+#define tpa_stdin__next() getc_unlocked(stdin)
+#endif
+
+/* what: 0 input() (the line without its newline, EOFError at the end), 1 sys.stdin.readline(), 2 sys.stdin.read(). What was
+ * printed is flushed first: a terminal shows it before the program waits. */
+static TPA_UNUSED int tpa_stdin_read(int what, tpa_str **out)
+{
+    char *p = NULL;
+    uint32_t *cps;
+    size_t n = 0, cap = 0, m;
+    int c = 0, rc, failed;
+    fflush(stderr);
+    fflush(stdout);
+    tpa_stdin__lock();
+    while ((what == 2 || c != '\n') && (c = tpa_stdin__next()) != EOF) {
+        if (n == cap) {
+            char *q = (char *)realloc(p, cap = cap ? cap * 2 : 128);
+            if (q == NULL) {
+                tpa_stdin__unlock();
+                free(p);
+                return tpa_raise(TPA_MemoryError, "");
+            }
+            p = q;
+        }
+        p[n++] = (char)c;
+    }
+    failed = ferror(stdin);
+    if (c == EOF) {
+        clearerr(stdin);            /* a terminal can go on after its end */
+    }
+    tpa_stdin__unlock();
+    if (failed) {
+        free(p);
+        return tpa_raise(TPA_RuntimeError, "input(): lost sys.stdin");
+    }
+    if (n == 0) {
+        free(p);
+        return what == 0 ? tpa_raise(TPA_EOFError, "EOF when reading a line") : tpa_str_from_ascii("", 0, out);
+    }
+    if (what == 0 && p[n - 1] == '\n') {
+        n -= 1;
+    }
+    cps = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    if (cps == NULL) {
+        free(p);
+        return tpa_raise(TPA_MemoryError, "");
+    }
+    m = tpa_int__argv_decode(p, n, cps);
+    rc = tpa_str_from_cps(cps, m, out);
+    free(cps);
+    free(p);
+    return rc;
+}
+#endif
+
 /* sys.stderr.write(s): backslashreplace, nothing to refuse. */
 static TPA_UNUSED void tpa_str_write_err(tpa_str *s)
 {

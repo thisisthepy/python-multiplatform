@@ -148,9 +148,7 @@ pythonBindings {
 }
 
 /**
- * The same JVM the library's own `desktopTest` needs: JDK 21 with the preview FFM API, and a
- * `java.library.path` for the `libpython` that `manager.loadLibPython` extracts out of
- * `python-multiplatform`'s desktop jar next to the working directory.
+ * The same JVM the library's own `desktopTest` needs: JDK 21 with the preview FFM API.
  *
  * `PYTHONHOME` is *not* set here -- the bindings plugin's `stagePythonHome` already points every
  * `Test` task at a staged CPython prefix, and this is the first fixture that actually exercises it.
@@ -161,7 +159,7 @@ tasks.named<Test>("desktopTest") {
             languageVersion.set(JavaLanguageVersion.of(21))
         },
     )
-    jvmArgs("--enable-preview", "-Djava.library.path=.")
+    jvmArgs("--enable-preview")
 
     // `WalkedArtifactStubTest` reads the stubs the *build* generated -- not a fixture checked in
     // beside it. Nothing compiles a `.pyi` (`docs/design/pyi-generation-design.md` §6.2), so unlike the

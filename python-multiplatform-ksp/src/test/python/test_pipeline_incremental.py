@@ -66,7 +66,7 @@ def counts(monkeypatch):
 
 def run(project, tmp_path):
     return pipeline.compile_project(
-        [project / "a.py", project / "b.py", project / "c.py"], project, tmp_path / "cache")
+        [project / "a.py", project / "b.py", project / "c.py"], project, tmp_path / "cache", cost_rule=False)
 
 
 def status(result):
@@ -134,10 +134,10 @@ def test_module_with_nothing_compiled_has_no_extension_and_is_reused(tmp_path):
     root.mkdir()
     (root / "plain.py").write_text("@compiled\ndef f(s: str) -> str:\n    return s[1:]\n")
     cache = tmp_path / "cache"
-    first = pipeline.compile_project([root / "plain.py"], root, cache)
+    first = pipeline.compile_project([root / "plain.py"], root, cache, cost_rule=False)
     m = first.modules[0]
     assert m.extension is None and m.status == "rebuilt" and m.skipped
-    second = pipeline.compile_project([root / "plain.py"], root, cache)
+    second = pipeline.compile_project([root / "plain.py"], root, cache, cost_rule=False)
     assert second.modules[0].status == "reused" and second.modules[0].reasons == []
     assert second.modules[0].extension is None
 
@@ -162,7 +162,7 @@ def test_interface_describes_the_verified_module_not_the_lowered_one(tmp_path, m
         return seen["lowered"]
 
     monkeypatch.setattr(frontend, "lower", lower_with_a_bad_function)
-    r = pipeline.compile_project([root / "dep.py"], root, tmp_path / "cache")
+    r = pipeline.compile_project([root / "dep.py"], root, tmp_path / "cache", cost_rule=False)
     dep = r.modules[0]
     assert "bad" in dep.skipped, dep.skipped
     assert [f.name for f in seen["lowered"].functions] == ["ok", "bad"]

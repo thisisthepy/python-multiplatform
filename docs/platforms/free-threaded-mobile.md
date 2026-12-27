@@ -122,7 +122,8 @@ as workflow artifacts (`python-<version>t-aarch64-linux-android`, `python-<versi
 - Android unpacks under `extracted/<v>/android-<arch>-freethreaded/`, links androidNative
   with `-lpython3.15t` against `include/python3.15t`, names the JNI library
   `libmultiplatform_python3.15t.so` (what `manager.loadLibPython` asks for), and packages
-  `libpython3.15t.so` and `assets/<abi>/lib/python3.15t/` into the AAR for arm64-v8a and x86_64.
+  `libpython3.15t.so` and the stdlib, `assets/python-common/lib/python3.15t/` for what both ABIs share and
+  `assets/<abi>/lib/python3.15t/` for the rest, into the AAR for arm64-v8a and x86_64.
 - iOS compiles and links against the 3.15t `Python.xcframework`; the simulator test binary
   gets `lib/python3.15t/` from `Python.xcframework/lib/python3.15t` and the slice's
   `lib-arm64/python3.15t`. The plugin's iOS consumer wiring stages the same framework (SPEC T-2a).

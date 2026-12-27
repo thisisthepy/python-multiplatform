@@ -20,12 +20,10 @@ import javax.inject.Inject
  * ### The gap this closes
  *
  * §15c published the library to `mavenLocal()` and built a genuine external JVM consumer against
- * it. Everything worked *except* start-up: `desktopJar` carries `libpython` for four host
- * platforms under `lib/<platform>/`, and `manager.loadLibPython` finds it there with no wiring at
- * all, but it carries **no standard library**, and `Py_Initialize()` dies with
- * `Fatal Python error: Failed to import encodings module` until `PYTHONHOME` names a prefix that
- * has one. Verified rather than read: the published jar's `lib/` tree is 14 entries, every one of
- * them a shared library.
+ * it. Everything worked *except* start-up: `desktopJar` carries **no standard library**, and
+ * `Py_Initialize()` dies with `Fatal Python error: Failed to import encodings module` until
+ * `PYTHONHOME` names a prefix that has one. Since #729 the jar carries no `libpython` either, and
+ * `manager.loadLibPython` loads it from the same prefix (SPEC L-9a).
  *
  * Every path that *produces* such a prefix (`downloadAllPythonBuilds` and its per-platform
  * `downloadPython_*` tasks) lives in `python-multiplatform/build.gradle.kts` and is reachable only
@@ -42,9 +40,8 @@ import javax.inject.Inject
  *
  * - **The bytes do not have to ship in the artifact.** A desktop `PYTHONHOME` may name any path on
  *   the machine, so the prefix can be fetched once per machine and shared by every project on it,
- *   instead of being multiplied into an artifact every consumer downloads. That matters here more
- *   than usual: `desktopJar` is already 87.7 MB for four platforms' `libpython`, and the four
- *   platforms' stdlibs measure a further 43.5 MB compressed (macos-aarch64 8.1, macos-x86_64 7.1,
+ *   instead of being multiplied into an artifact every consumer downloads. The four
+ *   platforms' stdlibs measure 43.5 MB compressed (macos-aarch64 8.1, macos-x86_64 7.1,
  *   linux-x86_64 8.2, windows-x86_64 20.1), for payload of which any one consumer uses exactly
  *   one quarter. Putting per-platform payload into the artifact every platform resolves is the
  *   defect §15d diagnosed when `allMetadataJar` reached 87.4 MB, and it was fixed by *narrowing*
@@ -88,15 +85,10 @@ internal object PythonHomeStaging {
 /**
  * This library's name for the host, or null when the host is not one it ships for.
  *
- * The four returned names are not free-form: `manager.platformDirectory()` builds the same strings
- * to locate `lib/<platform>/libpython*` inside `desktopJar`, and `desktopTargets` in
- * `python-multiplatform/build.gradle.kts` keys the download tasks by them.
+ * The returned names are not free-form: `desktopTargets` in `python-multiplatform/build.gradle.kts`
+ * keys the download tasks by them.
  *
- * `linux-aarch64` is included even though `desktopJar` carries no `libpython` for it, and that is
- * not an oversight: `manager.loadFromSidecar` falls back to loading the interpreter *out of
- * `PYTHONHOME`* whenever the classpath has no library for the running platform, so a staged prefix
- * is the whole of what that host needs. Staging is the only reason it can work at all, this is
- * not verified on such a host, see this file's own note in ROADMAP §15g.
+ * `linux-aarch64` is included, but nothing here has been run on such a host; see ROADMAP §15g.
  */
 internal fun hostDesktopPlatform(osName: String, osArch: String): String? {
     val arch = when (osArch.lowercase()) {
@@ -131,9 +123,7 @@ internal fun pbsTripleFor(platform: String): String = when (platform) {
  * The release asset holding a CPython prefix for [platform].
  *
  * Byte-for-byte the name `downloadPython_*` builds in `python-multiplatform/build.gradle.kts`. The
- * two must agree: a consumer that stages a *different* upstream build than the `libpython` in
- * `desktopJar` was taken from can pair a stdlib and an interpreter that disagree about ABI while
- * both calling themselves the same version.
+ * two must agree, so that a consumer runs the upstream build this library was tested with.
  */
 internal fun pbsAssetName(
     pythonVersion: String,

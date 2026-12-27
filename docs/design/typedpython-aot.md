@@ -65,11 +65,22 @@ Python code can call a compiled function with anything, or change a class or a g
 
 - **Input.** An entry module and the modules it imports, all inside the project. `import` of anything
   else is accepted only for the provided standard-library modules of section 4.5.
+  First step in (#699, approach approved by the leader 2026-12-23, not owner-confirmed): `aot-build` joins the entry
+  module and the modules beside it that it imports into one source (`typedpython/aot/link.py`). The names of an
+  imported module get a private spelling, which diagnostics and the program's output never show, and each joined line
+  maps to its file and line. Functions, classes and constants. `aot-lib` links the same way and exports
+  functions of the entry module only (import cannot add an export). Refused: an import cycle
+  (indirect too), assigning to another module's name, a module as a value, `import *`, relative imports, packages.
 - **Module bodies.** Each module body compiles to an initialiser run once, in import order, before the
   entry module's body. `if __name__ == "__main__":` is resolved at compile time.
 - **Globals.** A module global is a static slot with one type for the whole program. A global assigned
   values of two types, or assigned from outside its module, is a compile error at first. The dict
   watcher and the epoch of the default mode disappear: there is no module dict.
+  A module-level list that is only read (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent
+  proposal, not owner-confirmed; `typedpython/aot/modlists.py`): `NAMES = ["a", "b"]`, a list of lists, `[0] * N`, or a
+  comprehension of int arithmetic over `range`. It is one object, made at its first read and shared by every function and
+  thread. A program that may change it is refused where it may (`aot/module-list`): a store, `del`, a changing method, or a
+  use that lets it out (returned, stored in a field or a container, passed to a parameter that is not only read).
 - **Functions.** Positional parameters with annotations, as today. Default values, keyword arguments
   and `*args` can be added later because every call site is visible; they are not needed for a first
   version.
@@ -111,8 +122,24 @@ start early. Tier names are for this note only.
 - Not accepted: `id()`, the default identity `hash()`, `weakref`, `__dict__`, `getattr` / `setattr`
   with a non-constant name, class attributes assigned after the class body, `is` between ints, floats
   or strings (its result depends on CPython's caching).
-- Inheritance and method overriding are not needed for the benchmarks. A single-inheritance version
-  with a class id for dispatch is a later step and is required by user exception classes (4.3).
+- **Inheritance** (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent proposal, not
+  owner-confirmed). Single inheritance between classes of the program, over several modules too, with overriding,
+  `super()`, `Base.method(self, ...)`, `isinstance`, `ABC` and `@abstractmethod`. `typedpython/aot/inherit.py` turns a
+  hierarchy into one class before any other pass reads the source: the fields of all its classes, and a number for the
+  class of the object. An overridden method becomes one that tests the number and calls the method of that class; one
+  nothing overrides stays a direct call. `isinstance` is a range test, since a class and those below it have
+  consecutive numbers. Lists, dicts, `C | None`, reference counts, the cycle collector and threads need nothing new. The
+  price is memory: an object has room for the fields of every class of its hierarchy, not only of its own.
+  - One layout hides a wrong class from the later passes, so the program as written is type checked by Pyrefly
+    first, once more with the narrowing of fields and items taken out (`isinstance(h.s, B)`, then a call that changes
+    `h.s`, then `h.s.r`): bind the value to a name instead. `# type: ignore` has no effect there. #701 is
+    checked for each class by itself.
+  - A method that is only `raise NotImplementedError` counts as abstract when no object of the program runs it.
+  - Refused with a reason: several base classes, `__eq__`, `__ne__` or `__del__` in a hierarchy, an override with other
+    parameters, defaults or result, one field name with two types, a class of a hierarchy as a value (`type(x) is C`), an
+    overridden `__enter__` or `__exit__`, and such a class in the signature of a library's export.
+  - A program without inheritance is not touched, so the benchmarks' compiled set is what it was. User exception
+    classes keep their own rewrite (4.3).
 - `__del__`: accepted only on classes the compiler proves acyclic, where reference counting runs it at
   the same point CPython does (section 6.3). Otherwise a compile error.
 - Enough for: binary-trees.
@@ -164,6 +191,30 @@ the earlier "after 1.0" is withdrawn). This step changes nothing in a program th
   `repr("\x7f\u00ad\U0001F600\n") == "'\\x7f\\xad\U0001F600\\n'"` with the emoji printed as itself); `chr`, `sys.argv[i]` (decoded as CPython decodes it: UTF-8 with `surrogateescape` on
   POSIX, the UTF-16 `wmain` arguments on Windows, which the int parser already reads), f-strings anywhere (not only in
   `print`), with `{s}`, `{s!r}`, `{x!r}` and the existing `{e}` / `{e:.Nf}`.
+- `__str__(self) -> str`, `__repr__(self) -> str` and `__eq__` of a class of the program (#443, approved by the leader
+  2026-12-23): `print`, `str`, `repr` and f-strings call them (`str` falls back to `__repr__`), a `list[C]` shows the
+  `__repr__` of its items, and `p == q` / `p != q` of two instances of one class calls `__eq__`, or is the identity without
+  one. `print(a, p, b)` is written argument by argument, as CPython does, so what a `__str__` prints or raises comes in its
+  place. `__eq__(self, other: object)` is compiled as `other: C`, with `isinstance(other, C)` folded (`typedpython/dunders.py`);
+  comparing with anything but a `C` is refused. Refused too: the text of an instance with neither method (CPython shows its
+  address) and of a `list[C]` when a class holds a `list[C]` (it could hold itself) (`aot/repr`).
+- `int | None`, `float | None`, `bool | None` (#443, item approved by the leader 2026-12-23; this form of it is an agent
+  proposal): the source is rewritten inside its lines (`typedpython/optionals.py`) so that a value is None or an instance of
+  a hidden class holding the number, and everything said of a `C | None` holds for it: parameters (constant defaults too),
+  returns, fields, locals (annotated, or given such a value or None and a number), and the proof that it is not None before
+  it is used as a number. `==`, `!=`, truth, `print`, `str`, `repr` and f-strings take it unproved, as CPython does;
+  `x or 0` gives a number. Refused: a field used as a number without a name, `is` between numbers, `x and y` as a value, a
+  loop or unpacking that binds one, containers of them, and all of it in a library build. The hidden class has a C form
+  of its own (#713, agent proposal): a number that fits beside a tag bit (an int inside 63 bits, a bool, a float whose
+  magnitude is 0 or from 2**-511 up to 2**513) is in the pointer itself (`TPA_HELD`, `tp_aot.h`); any other is an object.
+  `d.get(k)` without a default gives one for a dict of int, float or bool values whose type is annotated (a name, a field,
+  a parameter, a result) or shown by its display, also in `d.get(k) or 0`. `x if x is not None else 0` is a number.
+- Standard input (#443, order approved by the leader 2026-12-23): `input()`, `input(prompt)` with a `str`,
+  `sys.stdin.readline()`, `sys.stdin.read()` and `for line in sys.stdin` (rewritten to a `readline()` loop,
+  `typedpython/stdin.py`). As CPython 3.15 in its UTF-8 mode: a byte that is not UTF-8 is a lone surrogate, never an error; a
+  line ends at LF (on Windows CR LF and CR are LF too); the end is `EOFError` for `input()` and `""` for the others. What was
+  printed is flushed before each read. Not the same: a terminal has no line editing of its own, and a closed standard input
+  is `RuntimeError` for every form, with another text than CPython's. A library build refuses them (`aot/library-input`).
 - Consumers: `print` of a `str` (also with other values, `sep` and `end`), `sys.stdout.write` and `sys.stderr.write`
   (their int result is the length, as CPython's text stream returns), `ord`, `int(s)` for any `str` (the parser of
   `int(sys.argv[i])`, with the reference's `repr` of the string in the error message).
@@ -807,7 +858,11 @@ conditions, so a variable has its declared type). The accumulator is hidden and 
 bound once the comprehension is complete and `xs = [x + 1 for x in xs]` iterates the old list. The first iterable is
 evaluated first, and a dict comprehension's key before its value (through a temporary of the key type). A
 comprehension anywhere else (an operand, an argument) is refused as "bind it to a name first", and so are `:=` and a
-comprehension, generator or lambda inside one. Second step in (agent proposal, not confirmed): `enumerate` and
+comprehension, generator or lambda inside one. (#695: `sorted()` and the other reducer calls in the header of a `for`,
+and a comprehension that is its whole iterable, are bound to a hidden name for the program. `sorted()` of tuples of
+int, str and bool needs no key; of a dict's `items()` the dict's key decides, since no two are equal, so any value
+type is taken. `sorted(s)` of a set visits the set only to build the list it then sorts, so the order of CPython's set
+table is not seen; with a key, which can tie, it is still aot/set-order.) Second step in (agent proposal, not confirmed): `enumerate` and
 `zip` as the iterable of a `for` loop or of a comprehension clause (typedpython/loops.py), each unpacked into names.
 `for i, x in enumerate(it, start)` takes any iterable a loop takes and an int constant start; it is the loop over
 `it` with a hidden counter bound to `i` before the body, so a `continue` counts and `i` keeps its last value after
@@ -1056,6 +1111,11 @@ last line, as every tier does.
   fall through of the body, outside the handlers' coverage (an exception in `else` is not caught by that `try`'s handlers).
 - Loops: `break` / `continue` out of a `try` body with a `finally` goes through the finally with the action code; with no
   `finally` it is the plain `goto`. `return` in a `try` body with a `finally` stores the value and jumps to the `finally`.
+- `else` on a loop (#443, order approved by the leader 2026-12-23; `typedpython/loopelse.py`, the first pass on the tree): a
+  hidden bool is set at each `break` of the loop, and the `else` is an `if not` after it. With a `break` inside a `finally`
+  or `with`, the flag is cleared where the `break` was stopped (an `except` around, a `continue`). The verifier knows which
+  names each value of the flag has assigned, so `for ...: r = x; break` with `else: return` leaves `r` assigned. The
+  extension mode still leaves such a function interpreted.
 - `assert` is `if (!cond) { raise AssertionError(msg) }` through the same `raise` path.
 - Deopt, regions, guards: none involved. AOT has no deopt; a region-owning function frees its region once at `tp_cleanup`,
   which every exit, including a handled exception that continues the function, reaches exactly once (the rule of
@@ -2801,13 +2861,31 @@ leader approved because behaviour is unchanged).
   arithmetic in the copy as well (`x * x * x` for an `x` up to 2**30).
 - *Which functions.* Only those with a TAGGED int parameter (a function whose parameters are all int64 already is
   left alone, which is the "only where the representation differs" of the approval). Module-level, not the entry,
-  returning nothing, a float, a bool or an int; an executable without threads, not strict mode. A copy whose int
+  returning nothing, a float, a bool or an int; an executable, not strict mode (with threads too since (3)). A copy whose int
   parameter is still TAGGED after the inference (the body assigns it a big value) is dropped.
 - *Measured* (Mac mini, clang, alternating runs, user time): spectral-norm 2000 as written 1.33 s to 0.15 s (Rust
   0.15 s on this machine in 9.2), code 27,116 B to 28,328 B (+4.5 %), stripped file 84,088 B to 84,096 B. nbody
   5,000,000 steps 0.49 s to 0.47 s (one narrow version, of `advance`). fannkuch 10 unchanged, no narrow version.
-- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; a program with threads (the
-  thread-escape analysis names functions by their source name); the bound is one number for every parameter.
+- *Not done.* A function that returns a list, a str or an object, alone or in a tuple; the bound is one number for every
+  parameter.
+
+**(3) Threads, and ints that are no parameters, as built** (`aot/outline.py`, `escape.Result.copies`,
+`test_aot_narrow_threads.py`; #443 item 6; agent proposal, leader approved 2026-12-27 because behaviour is unchanged).
+
+- *Threads.* Programs with threads had no narrow versions. The arithmetic was not the reason: a call tests the caller's own
+  values, which no other thread can change. The thread-escape analysis knew functions by their source names only and
+  would have called every variable of a copy shared. It now answers for a copy as for the function it was copied from.
+- *Loops.* `n = p.n` or `n = int(sys.argv[1])` is a local, so a loop over it had nothing to test at a call. Such a loop
+  becomes a module function `<name>__loop<k>`: the locals it reads are the parameters, the locals read after it are the
+  results. Its call enters the narrow version like any other. If the loop gets none, it is left where it was.
+- *A field is never what is tested.* Another thread may write it between the test and the use. The value that was read
+  into a local is tested. A loop that reads a field inside stays where it is, any-size.
+- *Which loops.* Those that hold scalars only (arithmetic, comparisons, `if`, inner loops, calls of module functions with
+  scalars) and read a TAGGED int they do not assign, in a function without a narrow version. Not a loop inside a `try`, a
+  `with` or a loop over objects: there something could read what an unfinished loop had assigned. A name that is read
+  after the loop must be assigned on every path before it, because the loop may run no iteration.
+- *Measured* (Mac mini, 2026-12-27, not a quiet window, user time, three runs each): `thread_scaling` 10000 with one thread
+  0.67 to 0.71 s before, 0.10 to 0.11 s after. The six benchmarks have the same functions as before and the same times.
 
 **fannkuch** (leader approved (a) and (b): behaviour unchanged). What the generated C of the size-constant build
 showed: the counter `r` was a big integer, and with it `count` (it stores `r`) and the `i` of
@@ -2918,6 +2996,10 @@ review 2026-11-20, not owner-confirmed).
   - Fields in declaration order: `float` as `double`, `bool` as `uint8_t`, `int` as `int64_t` (RAW) or
     `tpa_int` (TAGGED, owned), native lists as counted handles (owned), `D` as `tpa_cls_<D> *` (non-null,
     owned), and `D | None` as `tpa_cls_<D> *` (`NULL` represents `None`, owned).
+  - No slot is read before it is stored (#701, leader-approved 2026-12-23, `typedpython/aot/fields.py`): a class whose
+    `__init__` may return with a field unassigned, reads one first, or lets `self` out first is `aot/unset-field`.
+    A path that raises is not asked, a method called on `self` is followed, and a field with a value in the class body
+    or that nothing reads is left alone. A field assigned only after construction is refused, though CPython runs it.
   - Allocation sets `rc = 1` (failing with `MemoryError` on `NULL`). If `__init__` raises after setting
     some reference fields, the constructor releases those initialized fields and frees the struct.
   - Release decrements `rc`; at zero it releases owned reference fields and frees the struct. To avoid
@@ -3881,9 +3963,11 @@ spectral-norm, fannkuch-redux, and since 2026-12-13 binary-trees (tier O) and wo
 the index arena (`rust/src/bin/lru_cache.rs`); the reference-counted shape is `rust/src/bin/lru_cache_rc.rs`, built
 with the others and not in the table. Not yet: `binary_trees_region.py` (it has no Rust counterpart of its own).
 
-**Tooling.** `run.py` gains size and RSS columns and a result file per run. No measurement exists
-before tier K is implemented; until then the only numbers are the Rust and default-mode columns, which
-can be recorded first so the targets are concrete.
+**Tooling.** `run.py aot-measure` records size, RSS and time in CI. `quiet_aot.py` records time on a quiet machine and thread
+scaling: `build` first, at any time, then `measure --write` alone in the quiet window. Its scaling program is
+`py/thread_scaling.py` beside `rust/src/bin/thread_scaling.rs`, one sum split over 1, 2, 4 and 8 threads. Read its
+speedup, not its ratio to Rust: its ints come from the command line, so no bound is proved and they stay Python's ints of any
+size, where the Rust program uses `i64`.
 
 **Where** (leader decision D9, not owner-confirmed). Binary size is measured in CI. RSS is recorded in
 CI and also measured once locally, alone, by the coordinating session. Time and scaling need a quiet
@@ -3960,6 +4044,49 @@ line (for example a version of the loop guarded by a test of `n` at run time); i
 (Since then designed and built as the narrow versions of 5.1: spectral-norm 2000 ran in 0.15 s beside Rust's 0.15 s on
 the same machine, not quiet; 5.1 "(2) as built" has the numbers.)
 
+### 9.3 Time and thread scaling on a quiet machine (2026-12-27)
+
+Recorded by `quiet_aot.py measure --write` on the Mac mini (Apple silicon, 8 cores, macOS 26.5.1), alone, from 02:08 to
+02:18. The load average was 0.99 at the start. The file is
+`benchmarks/typedpython/results/2026-12-27-irackui-Macmini.local-aot-quiet.json`; it holds every run's load as well.
+
+- **Commit** of the binaries: `b328ba826`. The later commits of the pull request change how module-level lists
+  compile; none of these programs has one.
+- **Toolchains**: `Python 3.15.0rc1`, `rustc 1.98.0` (`--release`, LTO, stripped).
+- AOT and Rust ran in alternating pairs, 7 of each. A ratio is the median of the pairs, with the least and the greatest.
+
+| Benchmark | Argument | AOT | Rust | CPython | AOT / Rust (min to max) | AOT RSS | Rust RSS |
+|---|---|---|---|---|---|---|---|
+| `nbody` | 5000000 | 0.468 s | 0.276 s | 24.65 s | 1.69x (1.68 to 1.70) | 1,360 KiB | 1,424 KiB |
+| `spectral-norm` | 3000 | 0.343 s | 0.343 s | 44.00 s | 1.00x (0.99 to 1.00) | 1,456 KiB | 1,520 KiB |
+| `fannkuch-redux` | 11 | 2.997 s | 2.827 s | 72.09 s | 1.06x (1.06 to 1.07) | 1,408 KiB | 1,440 KiB |
+| `binary-trees` | 18 | 2.335 s | 1.175 s | 9.25 s | 1.99x (1.98 to 2.00) | 34,352 KiB | 17,952 KiB |
+| `wordfreq` | 5000000 | 0.676 s | 0.229 s | 3.64 s | 2.95x (2.94 to 2.98) | 8,768 KiB | 6,656 KiB |
+| `lru-cache` | 5000000 | 0.623 s | 0.235 s | 3.06 s | 2.66x (2.63 to 2.67) | 2,960 KiB | 2,224 KiB |
+
+The three programs that only compute use no more memory than Rust's. The three with objects or a dict use 1.3 to 1.9
+times as much and take 2 to 3 times as long.
+
+**Threads**: `thread_scaling` with 20000 rows, the speedup against the same program with one thread.
+
+| Threads | AOT | Speedup | Rust | Speedup |
+|---|---|---|---|---|
+| 1 | 2.274 s | 1.00x | 0.387 s | 1.00x |
+| 2 | 1.157 s | 1.97x | 0.200 s | 1.93x |
+| 4 | 0.599 s | 3.80x | 0.104 s | 3.70x |
+| 8 | 0.519 s | 4.38x | 0.073 s | 5.31x |
+
+Up to 4 threads both programs scale alike. The row for 8 is weaker evidence: the load average rose from 2.2 to 3.4
+during it, and the pairs of its ratio lie further apart (6.6 to 8.0; 5.7 to 5.9 with 1 to 4 threads).
+
+**Why one thread takes 5.9 times Rust's time here, when `spectral-norm` computes nearly the same expression as fast as
+Rust.** The difference was the narrow versions of 5.1: on that day a program with threads got none. `n` comes from
+the command line, so nothing proves `i`, `j` and the product inside 64 bits, and every `+`, `*` and `//` of the inner loop
+was any-size arithmetic: a small-int test with a big-integer path behind it. `spectral-norm` as written had the same cost
+before it had narrow versions (9.2: about 9 times Rust's time). It was a limit of the compiler, not a cost of threads. Since
+then programs with threads have narrow versions, and so have loops over ints that were read from a field (5.1 "(3)");
+this table has not been measured again on a quiet machine.
+
 ## 10. Decisions
 
 The first draft of this note listed ten choices as options. They were answered on 2026-11-16 (relayed
@@ -4021,9 +4148,8 @@ no behaviour and reports every construct of a program that would be an AOT compi
 ## 11. What this note does not establish
 
 - When this note was first written no size, memory or time number for AOT existed. Sections 9.1 and 9.2 now record
-  size, RSS and wall ratios from shared CI runners. What is still not recorded: time on a quiet machine, thread
-  scaling, and a recorded number for the object-heavy benchmark `lru_cache` (in the repository and in `aot-measure`
-  since 2026-12-13; its first CI artifact is the record).
+  size, RSS and wall ratios from shared CI runners, and 9.3 time, RSS and thread scaling on a quiet Mac, with the
+  object-heavy `lru_cache`. What is still not recorded: a quiet machine other than that Mac, and more than 8 threads.
 - Float formatting (`repr`, f-string specs) must reproduce CPython's digits exactly. A shortest
   round-trip algorithm gives the same `repr` digits; fixed-precision formatting through the platform's
   `printf` is correctly rounded on current glibc, musl, Apple libc and UCRT, but that has to be shown

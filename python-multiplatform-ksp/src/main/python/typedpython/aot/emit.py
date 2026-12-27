@@ -53,12 +53,12 @@ import dataclasses
 import functools
 import re
 
-from typedpython import ir, resume
+from typedpython import ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
-from typedpython.aot import delplan
-from typedpython.aot import narrow as narrow_mod
+from typedpython.aot import delplan, link
+from typedpython.aot import outline as outline_mod
 from typedpython.aot import rep as rep_mod
 from typedpython.aot import unicode as unicode_mod
 from typedpython.aot.alloc import AllocPlan
@@ -258,16 +258,20 @@ class _Gen:
         self.list_elem_classes: set[str] = set()      # tier S2a: element classes of the lists of instances made
         self.program = program
         self.strict = strict
-        # Narrow versions (aot/narrow.py): an executable without threads, not in strict mode (nothing is TAGGED there),
-        # and not where the caller planned the allocations of the module as it was
+        # Narrow versions (aot/narrow.py), also of loops (aot/outline.py): an executable, not in strict mode (nothing is
+        # TAGGED there), and not where the caller planned the allocations of the module as it was
         self.versions: dict[str, str] = {}
-        if program.main is not None and not strict and alloc_plan is None and not getattr(program, "threads", None):
-            module, self.reps, self.versions = narrow_mod.expand(module)
+        self.loops: dict[str, str] = {}         # the function of a loop -> the function it was taken from
+        if program.main is not None and not strict and alloc_plan is None:
+            module, self.reps, self.versions, self.loops = outline_mod.expand(module)
         else:
             self.reps = rep_mod.infer(module, strict=strict, closed=program.main is not None)
         self.module = module
         self.fns = {f.name: f for f in module.functions}
         self.bodies = dict(program.bodies())
+        for name, origin in self.loops.items():
+            if origin in self.bodies:
+                self.bodies[name] = self.bodies[origin]         # (its statements keep the numbers they have there)
         for name, version in self.versions.items():
             if name in self.bodies:
                 self.bodies[version] = self.bodies[name]
@@ -292,6 +296,7 @@ class _Gen:
         self.findings.extend(self.cls_analysis.findings)
         # tier T1b: the thread-escape analysis (aot/escape.py): which sites, and so which variables, may be shared
         self.escape = escape_mod.analyze(program.tree, program.threads) if self.threaded else escape_mod.Result()
+        self.escape.copies = {version: name for name, version in self.versions.items()}
         self.shared_classes = escape_mod.shared_classes(self.escape)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)
@@ -426,7 +431,7 @@ class _Gen:
         elif n in self.sites_by_bind:
             site = self.sites_by_bind[n]
             body = [f"tpa_thread *t = tpa_thread_new({_c_string(site.name)[0] if site.name is not None else 'NULL'}, "
-                    f"{_c_string(site.target)[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
+                    f"{_c_string(link.shown(site.target, qualified=False))[0]}, {1 if site.daemon else 0}, (void *)v_c, tpa_thr_run_{mangle(site.carrier)}, "
                     f"tpa_thr_drop_{mangle(site.carrier)});",
                     'if (t == NULL) { return tpa_raise(TPA_MemoryError, ""); }',
                     f"tpa_cls_{mangle(site.carrier)}_retain(v_c);",       # the control block's reference
@@ -752,17 +757,19 @@ class _Gen:
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
+            # (#713: the number of an `int | None` is in the pointer itself when it fits; that is no object to count)
+            there = "p != NULL && !TPA_HELD(p)" if optionals.held(decl.name) else "p != NULL"
             out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) TPA_UNUSED;")
-            out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if (p != NULL) {{ TPA_RC_INC(p); }} }}")
+            out.append(f"static inline void tpa_cls_{mc}_retain(tpa_cls_{mc} *p) {{ if ({there}) {{ TPA_RC_INC(p); }} }}")
             if decl.is_exc or decl.native in _NAT or decl.name in self.del_set:
                 out.append(f"static void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
             else:
                 # The count is taken down in line, and only an object whose count reached zero pays a call (`_dead`):
                 # most releases of a program leave the object alive (a field store, a name going out of use).
-                out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
+                out.append(f"{'TPA_COLD' if optionals.held(decl.name) else 'static'} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p);")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) TPA_UNUSED;")
                 out.append(f"static inline void tpa_cls_{mc}_release(tpa_cls_{mc} *p) "
-                           f"{{ if (p != NULL && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
+                           f"{{ if ({there} && TPA_RC_DEC_IS_ZERO(p)) {{ tpa_cls_{mc}_dead(p); }} }}")
         out.append("")
         for decl in self.module.classes:
             mc = mangle(decl.name)
@@ -815,7 +822,8 @@ class _Gen:
             trash = any(fd.type in (Type.OBJ, Type.OBJ_LIST) and fd.cls is not None for fd in decl.field_decls)
             if trash:
                 out.append(f"static void tpa_cls_{mc}_drop(void *v);")
-            out.append(f"static void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
+            rare = "TPA_COLD" if optionals.held(decl.name) else "static"         # (#713: most have no object)
+            out.append(f"{rare} void tpa_cls_{mc}_dead(tpa_cls_{mc} *p)")        # the count of `p` reached zero
             out.append("{")
             if tf is not None:
                 out.append("    for (;;) {")
@@ -995,6 +1003,10 @@ class _Gen:
                         c_params.append(f"{ct} a_{mangle(p.name)}")
                     call_args.append(f"a_{mangle(p.name)}")
             c_params.append(f"tpa_cls_{mc} **out")
+            kind = optionals.held(decl.name)
+            if kind is not None:
+                out += self._emit_held(mc, kind, kind == "int" and self.reps.field(decl.name, "v") == TAGGED)
+                continue
             out.append(f"static int tpa_cls_{mc}_new({', '.join(c_params)}) TPA_UNUSED;")
             out.append(f"static int tpa_cls_{mc}_new({', '.join(c_params)})")
             out.append("{")
@@ -1037,6 +1049,33 @@ class _Gen:
                 out += self._emit_del_vt(decl)
         out.append("")
         return out
+
+    def _emit_held(self, mc: str, kind: str, tagged: bool) -> list[str]:
+        """#713: the value of an `int | None` (`float`, `bool`) that is not None, without an allocation when the number fits
+        beside a tag bit (`TPA_HELD*`, tp_aot.h): the word is then no pointer. A number that does not fit is a counted
+        object as any instance is."""
+        t = f"tpa_cls_{mc}"
+        ct = "tpa_int" if tagged else {"int": "int64_t", "float": "double", "bool": "int"}[kind]
+        if tagged:              # (a small `tpa_int` is a tagged word already)
+            fits, word, back = "tpa_int_is_small(v)", "(uint64_t)v", "(tpa_int)(uintptr_t)p"
+        elif kind == "int":
+            fits, word, back = "TPA_HELD_I64_FITS(v)", "TPA_HELD_I64(v)", "TPA_HELD_TO_I64(p)"
+        elif kind == "float":
+            fits, word, back = "tpa_held_f64_fits(v)", "tpa_held_f64(v)", "tpa_held_to_f64((uint64_t)(uintptr_t)p)"
+        else:
+            fits, word, back = "1", "TPA_HELD_I64(v)", "(int)TPA_HELD_TO_I64(p)"
+        return [f"static inline {ct} {t}_get(const {t} *p) TPA_UNUSED;",
+                f"static inline {ct} {t}_get(const {t} *p) {{ return TPA_HELD(p) ? {back} : p->f_v; }}",
+                f"static inline int {t}_new({ct} v, {t} **out) TPA_UNUSED;",
+                f"TPA_COLD int {t}_box({ct} v, {t} **out)", "{",
+                f"    {t} *obj = ({t} *)calloc(1, sizeof({t}));",
+                "    if (obj == NULL) {", '        return tpa_raise(TPA_MemoryError, "");', "    }",
+                "    obj->rc = 1;",
+                "    tpa_int_retain(v);" if tagged else "",
+                "    obj->f_v = v;", "    *out = obj;", "    return 0;", "}",
+                f"static inline int {t}_new({ct} v, {t} **out)", "{",
+                f"    if ({fits}) {{ *out = ({t} *)(uintptr_t)({word}); return 0; }}",
+                f"    return {t}_box(v, out);", "}"]
 
     def _emit_del_vt(self, decl: ir.ClassDecl) -> list[str]:
         """PR-D1a: the class record the explicit-stack release reads (runtime `tpa_del_drop`): the finalizer call and the
@@ -1233,6 +1272,7 @@ class _Gen:
         return self.signature(f) + " TPA_UNUSED;"
 
 
+MODULE_LIST = "tplist"                                 # #443: modlists.PREFIX
 _TP_TEMP = re.compile(r"_tp[tfr]\d+(?:__\d+)*")        # tier T1c: the tuple pass's hidden lists (fresh, never shared)
 _COL_READS = frozenset({"Len", "Index", "StrListLen", "StrListIndex", "ObjListLen", "ObjListIndex"})
 # what a critical section of a list of tuples never runs (L1 to L3): program code, a print, a program Lock or Event, a wait,
@@ -2480,6 +2520,9 @@ class _Fn:
             self.emit(f"tpa_str_release((tpa_str *)(uintptr_t){w});")
         elif isinstance(t, tuple):
             self.emit(f"tpa_dict_release((tpa_dict *)(uintptr_t){w});")
+        elif isinstance(t, ir.Inst):
+            mc = mangle(t.cls)
+            self.emit(f"tpa_cls_{mc}_release((tpa_cls_{mc} *)(uintptr_t){w});")
 
     def bind_key(self, var: object, kt: object, w: str) -> bool:
         """The key word `w` (a new reference) bound to `var`; a tuple key to one name per element, left to right, then
@@ -2960,6 +3003,11 @@ class _Fn:
             self.emit(f"if (tpa_str_print({s})) {self.fail()}")
         return f"(({s})->len)"
 
+    def ev_StdinRead(self, e: ir.StdinRead) -> str:
+        if e.prompt is not None:
+            self.emit(f"if (tpa_str_print({self.str_value(e.prompt, 'the prompt of input()')})) {self.fail()}")
+        return self.pstr(f"tpa_stdin_read({('input', 'readline', 'read').index(e.what)}, @)")
+
     def fstring_parts(self, f: ir.FString) -> list[str] | None:
         """Every part of an f-string as a borrowed str, evaluated in order (all of them before anything is built)."""
         parts = []
@@ -3312,6 +3360,13 @@ class _Fn:
         region_obj = self.expr_region_cls(e.obj) is not None      # PR-O2b: the object lives in a region
         obj = pre if pre is not None else self.ev(e.obj)
         mf = mangle(e.field)
+        if optionals.held(e.cls) is not None:           # #713: never changes, so no lock
+            got = f"tpa_cls_{mangle(e.cls)}_get({obj})"
+            if fd.type is Type.I64 and self.g.reps.field(e.cls, e.field) == TAGGED:
+                t = self.tslot()
+                self.emit(f"tpa_int_set(&{t}, {got});")
+                return t
+            return got
         lk, ul = self.fld_guard(e.obj, e.cls, obj, fd)               # tier T1b: a field of an object that may be shared
         if fd.type in (Type.F64, Type.BOOL):
             if lk:
@@ -5438,6 +5493,7 @@ class _Fn:
             c = self.tmp(f"{lt} *", "NULL")
             self.list_slots.append((shared, c))
             self.g.shared_ops.add((shared, "copy"))
+            self.emit(f"{lfn(shared, 'release')}({c}); {c} = NULL;")      # (the copy of the loop's last turn)
             self.emit(f"if (tpa_s_{shared}_copy({found[0]}, &{c})) {self.fail()}")
             found = (c, found[1])
         if self.types.get(e.array) is Type.BOOL_ARRAY:
@@ -6405,17 +6461,43 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
     q = (qualifier + ".") if qualifier else ""
     ids = range(min(named), max(named) + 1)
     first = min(named)
-    assert first == 18, first                      # the ids after the 17 built-ins (aotexc.CLASSES)
+    assert first == 19, first                      # the ids after the 18 built-ins (aotexc.CLASSES)
 
     def bare(i: int) -> str:
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else n
+        return QUEUE_EXC_NAMES[n][0] if n in QUEUE_EXC_NAMES else link.shown(n, qualified=False)
 
     def qual(i: int) -> str:                       # (tier T1d: `queue.Empty` is `_queue.Empty`, the others `queue.X`)
         n = named.get(i, "SystemError")
-        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else q + n
+        original = link.shown(n)                   # (#699: a class of an imported module, already `module.Class`)
+        return QUEUE_EXC_NAMES[n][1] if n in QUEUE_EXC_NAMES else original if original != n else q + n
     return ["#define TPA_EXC_USER_NAMES " + ", ".join(f'"{bare(i)}"' for i in ids),
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
+
+
+def once(g: _Gen, f: ir.Function, text: list[str]) -> list[str]:
+    """#443: the function that makes a module-level list (modlists.py) runs its body at the first call; later ones give the
+    same list. With threads two first calls may both make one, and the one that stores it second drops its own."""
+    if not f.name.startswith(MODULE_LIST):
+        return text
+    name, head = f"tpf_{mangle(f.name)}", g.signature(f)
+    k = next(i for i, x in enumerate(text) if x.startswith(head))
+    kind = head.partition("(")[2].removesuffix("**out)").strip()          # tpa_str_list, tpa_obj_list, tpa_<kind>_list
+    op = "tpa_int_list" if kind == "tpa_int_list" else kind if kind in ("tpa_str_list", "tpa_obj_list") else kind[:-len("_list")]
+    return [*text[:k], text[k].replace(f"{name}(", f"{name}__make("), *text[k + 1:], "", head, "{",
+            f"    static TPA_ONCE_T({kind}) list_;",
+            f"    {kind} *l = TPA_ONCE_GET({kind}, list_);",
+            "    if (l == NULL) {",
+            f"        if ({name}__make(&l)) return -1;",
+            f"        if (!TPA_ONCE_SET({kind}, list_, l)) {{",
+            f"            {op}_release(l);",
+            f"            l = TPA_ONCE_GET({kind}, list_);",
+            "        }",
+            "    }",
+            f"    {op}_retain(l);",
+            "    *out = l;",
+            "    return 0;",
+            "}"]
 
 
 def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
@@ -6429,7 +6511,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         text = fn.run()
         g.findings.extend(fn.found)
         if text is not None:
-            bodies.append(text)
+            bodies.append(once(g, f, text))
     if MAIN not in g.fns:
         return None, g.findings or [Finding(program.rel, 1, "error", None, "aot/entry", "__main__",
                                             "the `__main__` block was not compiled", None)]
@@ -6578,5 +6660,5 @@ def emit_functions(module: ir.Module, program: Program, names: set[str], *, stri
         text = fn.run()
         g.findings.extend(fn.found)
         if text is not None:
-            bodies.append(text)
+            bodies.append(once(g, f, text))
     return g, bodies, g.findings

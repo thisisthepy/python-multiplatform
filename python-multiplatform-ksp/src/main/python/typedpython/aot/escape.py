@@ -73,6 +73,8 @@ class Result:
     transfers: dict[int, str] = field(default_factory=dict)          # site id -> why it is a transfer
     var_pts: dict[tuple[str, str], frozenset[int]] = field(default_factory=dict)
     threads: bool = False
+    # function -> the function of the source it is a copy of (`aot/narrow.py`): the same text on the same objects
+    copies: dict[str, str] = field(default_factory=dict)
 
     def is_shared_site(self, i: int) -> bool:
         return i in self.shared
@@ -81,6 +83,7 @@ class Result:
         """May the variable `name` of function `fn` hold a shared object? Unknown names say yes (a compiler temporary)."""
         if not self.threads:
             return False
+        fn = self.copies.get(fn, fn)
         key = MAIN_FN if fn.endswith("__tp_main") else fn
         pts = self.var_pts.get((key, name))
         if pts is None:

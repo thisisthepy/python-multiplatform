@@ -49,6 +49,15 @@ def test_collect_aot_metadata_and_read_cpu_model(tmp_path):
     assert "shared runner" in meta["shared_runner_note"].lower()
 
 
+def test_version_commands_run_without_the_sanitizer_runtime_and_end(monkeypatch):
+    mod = _load_run_module()
+    monkeypatch.setenv("ASAN_OPTIONS", "detect_leaks=0")
+    monkeypatch.setenv("TP_VERSION_PROBE", "kept")
+    show = "import os; print(os.environ.get('ASAN_OPTIONS'), os.environ.get('TP_VERSION_PROBE'))"
+    assert mod._cmd_version([sys.executable, "-c", show]) == "None kept"
+    assert mod._cmd_version([sys.executable, "-c", "import time; time.sleep(60)"], timeout=0.5) == "unknown"
+
+
 def test_format_aot_report():
     mod = _load_run_module()
     metadata = {

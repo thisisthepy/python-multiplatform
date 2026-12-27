@@ -15,8 +15,11 @@ from typedpython import cbuild
 from typedpython.__main__ import main
 
 A = decorate_compiled(textwrap.dedent("""\
-    def inc(n: int) -> int:
-        return n + 1
+    def total(n: int) -> int:
+        t = 0
+        for i in range(n):
+            t += i
+        return t
     """))
 PLAIN = "def hello() -> str:\n    return 'hi'\n"
 NOTHING = "@compiled\ndef f(s: str) -> str:\n    return s[1:]\n"

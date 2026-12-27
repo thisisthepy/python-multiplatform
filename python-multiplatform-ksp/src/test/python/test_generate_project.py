@@ -56,7 +56,7 @@ def counts(monkeypatch):
 
 def gen(project, cache):
     return pipeline.generate_project(
-        [project / "a.py", project / "b.py", project / "pkg" / "plain.py"], project, cache)
+        [project / "a.py", project / "b.py", project / "pkg" / "plain.py"], project, cache, cost_rule=False)
 
 
 def by_stem(result):
@@ -105,7 +105,7 @@ def test_key_ignores_toolchain(project, tmp_path, monkeypatch):
 
 def test_emitted_c_is_what_compile_project_builds(project, tmp_path):
     c_mod = by_stem(gen(project, tmp_path / "ccache"))["b"]
-    built = by_stem(pipeline.compile_project([project / "b.py"], project, tmp_path / "bcache"))["b"]
+    built = by_stem(pipeline.compile_project([project / "b.py"], project, tmp_path / "bcache", cost_rule=False))["b"]
     so = cbuild.build(c_mod.c_source.read_text(), "b", tmp_path / "slot")
     assert cbuild.load("b", so).twice(21) == 42
     assert built.extension is not None and built.c_source is None

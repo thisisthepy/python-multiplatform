@@ -14,6 +14,13 @@ on:
         type: boolean
         default: false
 
+env:
+  # Maven Central answers this organisation's runners with 429 at times. Gradle tries a request three
+  # times, a second apart, and then drops the repository for the build; here it tries eight times and
+  # starts four seconds apart (the same values as compose-multiplatform-extended#97).
+  GRADLE_OPTS: >-
+    -Dorg.gradle.internal.repository.max.tentatives=8 -Dorg.gradle.internal.repository.initial.backoff=4000 -Dorg.gradle.internal.network.retry.max.attempts=8 -Dorg.gradle.internal.network.retry.initial.backOff=4000
+
 jobs:
   test:
     # ubuntu and macOS run the whole suite in one job. Windows runs it in six shards: MSVC compilation
@@ -142,9 +149,16 @@ jobs:
     # conftest.py) and the interpreter runs with the ASan runtime preloaded; any report fails the run.
     # Linux only: macOS refuses to load the ASan runtime into the framework Python (the cgen
     # sanitizer test has a launcher-based macOS path of its own).
-    name: TypedPython tests under ASan + UBSan (ubuntu-latest)
+    #
+    # Every test_aot_*.py runs here, in shards (shard.py --sanitized). conftest.py turns the leak checker
+    # on for the AOT programs they build, and test_aot_sanitizers.py requires that it finds a leak.
+    name: TypedPython tests under ASan + UBSan (ubuntu-latest, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20      # about 1 minute normally
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
     defaults:
       run:
         working-directory: python-multiplatform-ksp
@@ -166,13 +180,18 @@ jobs:
         # REQUIRES both reports. If this step passes, the setup below can detect faults.
         run: .venv/bin/python tools/sanitizers.py selfcheck
 
-      - name: cgen, runtime and pipeline tests, sanitized
+      - name: cgen, runtime, pipeline and AOT tests, sanitized
         # detect_leaks=0: CPython itself leaks at exit. LD_PRELOAD is applied to this one command
         # only (tools/sanitizers.py env prints it); the gate's pyrefly runs without it.
         run: |
+          files=$(.venv/bin/python ../.github/scripts/typedpython/shard.py --sanitized --shard "${{ matrix.shard }}")
           env $(.venv/bin/python tools/sanitizers.py env) \
-            .venv/bin/python -m pytest -q -m "not measurement and not race_mutant" \
-              src/test/python/test_cgen.py src/test/python/test_runtime.py src/test/python/test_pipeline.py src/test/python/test_interval_proofs.py src/test/python/test_virtual_objects.py src/test/python/test_aot_build.py src/test/python/test_aot_lib.py src/test/python/test_aot_int.py src/test/python/test_aot_repr.py src/test/python/test_aot_tier_o1.py src/test/python/test_aot_tier_o2a.py src/test/python/test_aot_tier_o2b.py src/test/python/test_aot_tier_o2c.py
+            .venv/bin/python -m pytest -q -m "not measurement and not race_mutant" --junitxml=sanitized.xml $files
+
+      - name: Every tier's tests ran
+        # Prints the tests run for each tier; a test file of which none ran fails the job (#443).
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python ../.github/scripts/typedpython/ran.py --shard "${{ matrix.shard }}" sanitized.xml
 
   app-fixture:
     # #45: a TypedPython-compiled module calling Kotlin through the upcall table, in the app

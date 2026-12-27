@@ -246,6 +246,7 @@ _LOWERED_FROM = {
     ir.StoreIndex: (ast.Assign, ast.AnnAssign, ast.AugAssign),
     ir.FieldSet: (ast.Assign, ast.AnnAssign, ast.AugAssign),
     ir.StoreItem: (ast.Assign, ast.AnnAssign, ast.AugAssign),
+    ir.ObjListAppend: (ast.Expr,),
     ir.ExprStmt: (ast.Expr,),
     ir.Return: (ast.Return,),
     ir.If: (ast.If, ast.While),
@@ -652,12 +653,29 @@ def _linemap(func: ast.FunctionDef, text: str, fn: ast.FunctionDef):
     return tuple(out)
 
 
+def import_math_resume(fn: ast.FunctionDef, qname: str) -> ir.Resume:
+    """#673: the continuation of a function whose first statement is `import math` (`ir.Function.
+    import_resume`): the statements after the import, as a function of the positional parameters, in
+    order, then `math` (the object the wrapper's import returned). The wrapper calls it with its own
+    arguments, so it never imports again."""
+    params = tuple(x.arg for x in [*fn.args.posonlyargs, *fn.args.args]) + ("math",)
+    name = f"__tp_resume_{qname.replace('.', '_')}_import"
+    func = _skeleton(f"def {name}({', '.join(params)}): pass", fn).body[0]
+    func.body = _copy_all(fn.body[1:])
+    ast.fix_missing_locations(func)
+    text = ast.unparse(func)
+    short = qname.split(".")[-1]
+    source = (f"{text}\n{name}.__code__ = {name}.__code__.replace("
+              f"co_name={short!r}, co_qualname={qname!r})\n")
+    return ir.Resume(-1, name, params, source, _linemap(func, text, fn))
+
+
 def resume_sources(module: ir.Module) -> str:
     """Python source to append to the module's source (what the exec slot runs at import): the
     prelude, then every continuation of every function. "" when no function has a resume."""
     parts = []
     for f in module.functions:
-        for r in f.resumes:
+        for r in (*f.resumes, *((f.import_resume,) if f.import_resume is not None else ())):
             parts.append(f"__tp_resume_def({r.source!r}, {r.linemap!r})\n")
     if not parts:
         return ""
