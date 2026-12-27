@@ -38,6 +38,16 @@ fun makeCounter(start: Long): Counter = Counter(start)
  * generator's `tp_traverse` field-detection path (docs/design/object-lifetime.md). */
 class RefHolder(var primary: PyObject?, var secondary: PyObject?)
 
+/** A button as UI code writes it: its callback is a Kotlin function type, not a `PyObject` (#737). */
+class ClickTarget {
+    var onClick: () -> Unit = {}
+
+    /** What the binding layer makes of a Python callable given for a `() -> Unit`: a Kotlin function that calls it. */
+    fun clickedBy(callback: PyObject) {
+        onClick = { callback() }
+    }
+}
+
 /**
  * A `PyObject`-typed parameter reached from a proxy that renders on the *plain* owner: [Counter]
  * has no `PyObject` field, so `hasTraverse` is false for it and its proxy is a `_PmObject`. That is
