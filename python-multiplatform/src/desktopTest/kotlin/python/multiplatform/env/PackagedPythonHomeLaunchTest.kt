@@ -19,8 +19,7 @@ import kotlin.test.assertTrue
  * It has to be a child process. This test JVM's interpreter was initialised from `PYTHONHOME` by an
  * earlier test (or will be by a later one), `Py_Initialize` runs once per process, and a JVM cannot
  * remove a variable from its own native environment. The child is launched the way a packaged app
- * is: the same class path, no `-Djava.library.path=.` (which is what lets this build's own tests load
- * the classpath copy of `libpython` out of the working directory), and `PYTHONHOME` removed.
+ * is: the same class path, no `java.library.path`, and `PYTHONHOME` removed.
  *
  * Before L-9 the first two tests fail with the child aborting in `Py_Initialize`
  * (`Fatal Python error: ... Failed to import encodings module`, non-zero exit, no `PROBE_OK`), and
@@ -68,15 +67,9 @@ class PackagedPythonHomeLaunchTest {
     private val composeResourcesProperty = "compose.application.resources.dir"
     private val homeDirectoryName = "python-multiplatform-home"
 
-    /**
-     * @param dotOnLibraryPath adds `-Djava.library.path=.`, which is how this build's own test JVMs
-     *   load the classpath copy of `libpython` (extracted into the working directory). Only the
-     *   environment-`PYTHONHOME` guard uses it; a packaged app has no such flag.
-     */
     private fun launchProbe(
         environmentHome: String?,
         systemProperties: Map<String, String>,
-        dotOnLibraryPath: Boolean = false,
     ): Outcome {
         val workDir = newScratchDir()
         val log = File(workDir, "probe.log")
@@ -86,7 +79,6 @@ class PackagedPythonHomeLaunchTest {
             // java.lang.foreign is a preview API on JDK 21, which is what desktopTest runs on.
             add("--enable-preview")
             add("--enable-native-access=ALL-UNNAMED")
-            if (dotOnLibraryPath) add("-Djava.library.path=.")
             systemProperties.forEach { (key, value) -> add("-D$key=$value") }
             add("-cp")
             add(System.getProperty("java.class.path"))
@@ -124,13 +116,19 @@ class PackagedPythonHomeLaunchTest {
     @Test
     fun aJvmWithoutPythonHomeImportsTheStdlibFromComposeResources() {
         // Exactly what `createDistributable` produces: `$APPDIR/resources/python-multiplatform-home`
-        // and Compose's own `-Dcompose.application.resources.dir=$APPDIR/resources`. The prefix is
-        // linked rather than copied to keep this test from writing 25 MB per run.
+        // and Compose's own `-Dcompose.application.resources.dir=$APPDIR/resources`. A copy of what the
+        // plugin packages, not a link: the app has to start without the prefix it was built from.
         val resources = newScratchDir()
-        Files.createSymbolicLink(
-            File(resources, homeDirectoryName).toPath(),
-            File(stagedPrefix()).toPath(),
-        )
+        val prefix = File(stagedPrefix())
+        val home = File(resources, homeDirectoryName)
+        val tag = python.multiplatform.Versions.currentVersion.taggedVersionString
+        val packaged = if (python.multiplatform.currentPlatform.os == python.multiplatform.OSType.Windows) {
+            listOf("Lib", "DLLs").filter { File(prefix, it).exists() } + prefix.list().orEmpty().filter { it.endsWith(".dll", ignoreCase = true) }
+        } else {
+            listOf("lib/python$tag") + File(prefix, "lib").list().orEmpty()
+                .filter { it.startsWith("libpython$tag.") }.map { "lib/$it" }
+        }
+        for (path in packaged) File(prefix, path).copyRecursively(File(home, path))
         val outcome = launchProbe(
             environmentHome = null,
             systemProperties = mapOf(composeResourcesProperty to resources.path),
@@ -158,6 +156,24 @@ class PackagedPythonHomeLaunchTest {
         assertTrue(homeProperty in line, "the refusal does not say where the path came from: $line")
     }
 
+    /** SPEC L-9a: a prefix with a standard library and no `libpython` is refused by name. */
+    @Test
+    fun aPrefixWithoutTheSharedLibraryIsAnErrorNamingFilePathAndFix() {
+        val prefix = newScratchDir()
+        val tag = python.multiplatform.Versions.currentVersion.taggedVersionString
+        File(prefix, "lib/python$tag/os.py").apply { parentFile.mkdirs(); writeText("") }
+        val outcomes = mapOf(
+            "PYTHONHOME" to launchProbe(environmentHome = prefix.path, systemProperties = emptyMap()),
+            homeProperty to launchProbe(environmentHome = null, systemProperties = mapOf(homeProperty to prefix.path)),
+        )
+        for ((source, outcome) in outcomes) {
+            assertEquals(PackagedHomeProbe.REFUSED_EXIT_CODE, outcome.exitCode, outcome.output)
+            for (part in listOf("shared library", prefix.path, source, "PYTHON_MULTIPLATFORM_LIBPYTHON")) {
+                assertTrue(part in outcome.output, "'$part' is not in the error:\n${outcome.output}")
+            }
+        }
+    }
+
     @Test
     fun anEnvironmentPythonHomeStillWinsOverTheProperty() {
         // Guard (green before L-9 as well): a developer's or a test task's PYTHONHOME must not be
@@ -166,7 +182,6 @@ class PackagedPythonHomeLaunchTest {
         val outcome = launchProbe(
             environmentHome = prefix,
             systemProperties = mapOf(homeProperty to File(newScratchDir(), "ignored").path),
-            dotOnLibraryPath = true,
         )
         assertEquals(0, outcome.exitCode, outcome.output)
         val line = outcome.output.lineSequence().firstOrNull { it.startsWith("PROBE_OK ") }

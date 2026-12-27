@@ -101,3 +101,5 @@ internal actual fun applyPackagedPythonHome() {
         ?: throw IllegalStateException("Py_DecodeLocale could not decode the bundled Python home '${home.path}'.")
     python.native.ffi.bindings.Py_SetPythonHome(wide)
 }
+
+internal actual fun requirePythonLibrary() = Unit

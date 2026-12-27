@@ -40,8 +40,7 @@ In the app image the directory is `$APPDIR/resources/python-multiplatform-home`;
 check (SPEC L-3). On desktop it checks the resolved prefix with the same `PythonHomeCheck`
 (throwing a catchable `IllegalStateException` that names the path and the property it came from)
 and passes it to `Py_SetPythonHome` as a `wchar_t` string. Before that, when the bindings load,
-`manager.loadLibPython` loads `libpython` from the same prefix instead of extracting the classpath
-copy into the working directory.
+`manager.loadLibPython` loads `libpython` from the same prefix (SPEC L-9a).
 
 ## Why this design
 
@@ -57,10 +56,8 @@ mechanism for the stdlib was considered and not taken:
   schedule. A stamp that survives a partial clean-up which removed part of `encodings/` would be an
   abort at `Py_Initialize` rather than a re-extraction. (Not observed here; a reason not to take the
   risk for the one tree whose absence is fatal.)
-- `libpython` has to be a file for `System.load` anyway. Loading it from the classpath copy means
-  extracting 19.4 MB into the working directory and finding it through `java.library.path`, this
-  repo's tests pass `-Djava.library.path=.`, a launched app has no such flag and may have `/` as its
-  working directory. Loading it from the packaged prefix also pairs it with its own stdlib.
+- `libpython` has to be a file for `System.load` anyway, and loading it from the packaged prefix pairs
+  it with its own stdlib.
 - jpackage builds an image for the host it runs on, so only one platform's prefix is ever packaged;
   the cost `PythonHomeStaging`'s KDoc measured against shipping four platforms' stdlibs in the
   *library* jar does not arise.

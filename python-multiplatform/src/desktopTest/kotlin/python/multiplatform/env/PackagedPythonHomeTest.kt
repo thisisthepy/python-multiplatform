@@ -220,8 +220,7 @@ class PackagedPythonHomeTest {
 
     @Test
     fun theSharedLibraryIsFoundUnderLibOrAtThePrefixRoot() {
-        // `lib/` on macOS and Linux, the prefix root on Windows -- the same two shapes
-        // `resolveSidecarLibrary` probes under PYTHONHOME.
+        // `lib/` on macOS and Linux, the prefix root on Windows.
         val unixPrefix = newScratchDir()
         val name = "python3.14"
         val unixLibrary = File(unixPrefix, "lib/${System.mapLibraryName(name)}").apply { parentFile.mkdirs(); writeText("x") }
@@ -237,8 +236,7 @@ class PackagedPythonHomeTest {
     @Test
     fun theRealStagedPrefixHoldsTheLibraryThisBuildLoads() {
         // The prefix the plugin packages is a subset of this one, so if `libraryUnder` cannot find
-        // the interpreter here, a packaged app falls back to the classpath copy -- which it extracts
-        // into the working directory, a directory a launched app does not own.
+        // the interpreter here, a packaged app does not start (SPEC L-9a).
         val home = assertNotNull(System.getenv("PYTHONHOME"), "PYTHONHOME is unset for desktopTest")
         val tagged = python.multiplatform.Versions.currentVersion.taggedVersionString
         val name = if (python.multiplatform.currentPlatform.os == python.multiplatform.OSType.Windows) {

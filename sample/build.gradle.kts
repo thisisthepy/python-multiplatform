@@ -418,10 +418,7 @@ tasks.register<JavaExec>("runNativeImageUpcallDemo") {
     description = "Runs the upcall verification entry point on the plain JVM (pre native-image sanity check)"
     dependsOn(desktopMainCompilation.compileTaskProvider, pythonMultiplatformDesktopJar)
     mainClass.set("org.thisisthepy.python.multiplatform.demo.NativeImageMainKt")
-    // libpython is packaged as a resource only by python-multiplatform's `desktopJar` task (see
-    // its Jar block copying `lib/<platform>/libpython*`); the project dependency's default
-    // runtime variant resolves to raw class/resource directories that never went through that
-    // packaging step, so manager.kt's classpath resource lookup fails without the jar itself.
+    // The jar a consumer gets, not the project's class directories.
     classpath = files(
         desktopMainCompilation.output.allOutputs,
         pythonMultiplatformDesktopJar,
@@ -435,10 +432,8 @@ tasks.register<JavaExec>("runNativeImageUpcallDemo") {
 
 // `:sample:run` (Compose Desktop's own task) needs the same two things the task above needs, and
 // used to get neither: `Py_Initialize()` aborts with "Failed to import encodings module" without
-// a PYTHONHOME holding a real stdlib, and `manager.loadLibPython` finds no `libpython` on the
-// classpath because a project dependency resolves to class directories rather than to
-// `desktopJar` -- it falls back to `$PYTHONHOME/lib`, which only exists once the archive has been
-// extracted. Both fixed here rather than in `runNativeImageUpcallDemo`'s style (an explicit
+// a PYTHONHOME holding a real stdlib, and `manager.loadLibPython` loads `libpython` from the same
+// prefix (SPEC L-9a), which only exists once the archive has been extracted. Both fixed here rather than in `runNativeImageUpcallDemo`'s style (an explicit
 // classpath), because `run`'s classpath is Compose's to build.
 tasks.matching { it.name == "run" }.configureEach {
     dependsOn(":python-multiplatform:downloadAllPythonBuilds")

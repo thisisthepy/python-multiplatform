@@ -99,3 +99,5 @@ internal actual fun applyPackagedPythonHome() {
     }
     setPythonHome(home.path)
 }
+
+internal actual fun requirePythonLibrary() = Unit

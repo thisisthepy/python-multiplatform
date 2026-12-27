@@ -12,8 +12,7 @@ The project currently uses `python-build-standalone` (maintained by Astral). For
     carries debug info (251,884,016 bytes); the `install_only_stripped` one is 33,106,704 bytes with no `.debug_*`
     section (it keeps `.symtab`, so `file` still says "not stripped"). The stripped flavour exists for every desktop
     target and both GIL and free-threaded builds, for 3.14.7 and 3.15.0rc1 in release `20260807`, so no platform falls
-    back. The archives are pinned in `python-checksums.properties` and agree with the release's `SHA256SUMS`; the
-    desktop jar's build check (`DesktopJarLibrariesTest`) fails if a linux library in it has `.debug_info`. A host
+    back. The archives are pinned in `python-checksums.properties` and agree with the release's `SHA256SUMS`. A host
     `strip` (absent or ELF-blind on macOS) is not used.
 *   **URL Pattern:** `https://github.com/astral-sh/python-build-standalone/releases/download/<release-tag>/<asset-name>`
 

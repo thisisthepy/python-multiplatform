@@ -23,10 +23,8 @@ class PythonHomeStagingTest {
 
     @Test
     fun theHostPlatformNamesMatchTheDirectoryNamesTheLibraryAlreadyUses() {
-        // These four names are not free: `manager.platformDirectory()` in `jvmMain` builds the
-        // same strings to find `lib/<platform>/libpython*` inside `desktopJar`, and
-        // `desktopTargets` in `python-multiplatform/build.gradle.kts` keys the download tasks by
-        // them. A fifth spelling here would stage a prefix the loader cannot pair with a library.
+        // These names are not free: `desktopTargets` in `python-multiplatform/build.gradle.kts` keys
+        // the download tasks, and the pinned checksums, by them.
         assertEquals("macos-aarch64", hostDesktopPlatform("Mac OS X", "aarch64"))
         assertEquals("macos-x86_64", hostDesktopPlatform("Mac OS X", "x86_64"))
         assertEquals("linux-x86_64", hostDesktopPlatform("Linux", "amd64"))

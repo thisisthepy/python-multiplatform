@@ -4,6 +4,7 @@ import python.multiplatform.OSType
 import python.multiplatform.currentPlatform
 import python.native.ffi.Panama
 import python.native.ffi.bindings
+import python.native.ffi.manager
 import java.io.ByteArrayOutputStream
 import java.nio.ByteOrder
 
@@ -30,16 +31,30 @@ import java.nio.ByteOrder
  */
 internal actual fun applyPackagedPythonHome() {
     val home = PackagedPythonHome.resolve() ?: return
+    verifyPackagedPrefix(home.path, home.source)
+    val wide = encodeWideString(home.path, windows = currentPlatform.os == OSType.Windows)
+    bindings.Py_SetPythonHome(Panama.allocateBytesFreeable(wide))
+}
+
+private fun verifyPackagedPrefix(path: String, source: String) {
     try {
-        PythonHomeCheck.verifyOrThrow(home.path)
+        PythonHomeCheck.verifyOrThrow(path)
     } catch (e: IllegalStateException) {
         throw IllegalStateException(
-            "The Python home this application was packaged with (${home.source}) is unusable: ${e.message}",
+            "The Python home this application was packaged with ($source) is unusable: ${e.message}",
             e,
         )
     }
-    val wide = encodeWideString(home.path, windows = currentPlatform.os == OSType.Windows)
-    bindings.Py_SetPythonHome(Panama.allocateBytesFreeable(wide))
+}
+
+internal actual fun requirePythonLibrary() {
+    // The prefix first: "it does not exist" says more than "it has no libpython".
+    PackagedPythonHome.resolve()?.let { verifyPackagedPrefix(it.path, it.source) }
+    try {
+        manager.desktopLibrary()
+    } catch (e: UnsatisfiedLinkError) {
+        throw IllegalStateException(e.message, e)
+    }
 }
 
 /**
