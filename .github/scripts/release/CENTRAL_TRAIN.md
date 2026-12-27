@@ -9,18 +9,20 @@ the repositories, and `curl`.
 |---|---|---|---|---|---|---|---|
 | January | `packpack` | pypackpack | 1.0.1 | `packpack-v1.0.1` | `main` | 20 | 1.1 |
 | January | `toolchain` | toolchain | 1.0.1 | `v1.0.1` | `main` | 24 | 0.6 |
-| January | `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 524 | 96 |
+| January | `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 524 | 59.3 |
 | February | `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 10,396 | 290 |
 | February | `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 88 | 5.4 |
 
 Files and sizes were counted in the bundles of the dry runs; for the first three, without the checksums Central does not
-require. `core` has tvOS and watchOS for the first time (core-extended#434: 20 components, 480 files) and the design systems
+require. `pmp` is the bundle of run 52048880782 on cb6e447f, the first without `libpython` in the desktop jar (#733; it was
+96 MB with it). `core` has tvOS and watchOS for the first time (core-extended#434: 20 components, 480 files) and the design systems
 for Windows.
 
 **The monthly limit.** Sonatype sets it where the top 10 % of publishers begin; the table on its
 [limits page](https://central.sonatype.org/publish/maven-central-publishing-limits/) gives 1,167 files, 78 MB and 7 releases a
 month for an organisation. The Usage Center has the numbers in force. Above them new releases are refused once a grace period
-has ended. The January train has to fit into them as a whole. `core` cannot: it needs a raised limit, asked of
+has ended. The January train has to fit into them as a whole, and does by the
+table: 568 files, 61.0 MB and 3 releases. `core` cannot: it needs a raised limit, asked of
 <central-support@sonatype.com>.
 
 **Order.** toolchain needs packpack on Central, and its workflow refuses to upload without it. The small uploads go first, so
@@ -32,7 +34,8 @@ Compose plugin names the core libraries.
 
 ## Before January
 
-- [ ] The three bundles together are inside the limit the Usage Center shows (the size of `pmp` is not yet, #377).
+- [ ] The three bundles together (568 files, 61.0 MB) are inside the limit the Usage Center shows. They are inside the one on the
+      limits page.
 - [ ] Version pull requests merged together: pypackpack #216, python-multiplatform #725, toolchain #200, Gemstone #312.
 - [ ] Their dry runs passed: `publish-maven.yml`, `maven-central.yml`, `publish-gradle-plugin.yml` (after #216).
 - [ ] The release pull requests to `main` merged in pypackpack, python-multiplatform and toolchain (`main` is locked: with
