@@ -141,6 +141,7 @@ private fun proxyTraverse(self: CPointer<CPyObject>?, visit: visitproc?, arg: CO
     // body is guarded. There is no error indicator to set from here that CPython would read
     // usefully during a collection; a non-zero return is the only channel, and it aborts the
     // traversal rather than reporting anything.
+    if (!KotlinFieldCycles.visible) return 0 // SPEC M-3, #737
     try {
         val slot = handleSlot(self) ?: return 0
         val handle = slot.pointed.value

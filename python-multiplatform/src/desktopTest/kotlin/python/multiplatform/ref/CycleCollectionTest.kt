@@ -1,5 +1,6 @@
 package python.multiplatform.ref
 
+import python.multiplatform.ffi.KotlinFieldCycles
 import python.multiplatform.ffi.Python3
 import python.multiplatform.ffi.PyObject
 import python.multiplatform.ffi.ProxyTypeFactory
@@ -100,6 +101,7 @@ class CycleCollectionTest {
 
     @BeforeTest
     fun setUp() {
+        KotlinFieldCycles.visible = true // the slots are tested here; off by default, KotlinFieldCyclesTest
         if (!Python3.isInitialized) Python3.initialize()
         // Registered unconditionally. Nesting this inside the isInitialized check meant it only
         // ran when this test happened to be the one that started the interpreter -- true in
@@ -123,6 +125,7 @@ class CycleCollectionTest {
 
     @AfterTest
     fun tearDown() {
+        KotlinFieldCycles.visible = false
         HandleTable.releaseAll()
     }
 

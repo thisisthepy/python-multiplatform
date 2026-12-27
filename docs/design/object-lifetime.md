@@ -124,6 +124,11 @@ Each side sees a live root it cannot reason about, and concludes the other is re
 
 ### The resolution
 
+> **Switched off since #737.** `tp_traverse` reports no Kotlin field now (`KotlinFieldCycles.visible`). The reasoning below
+> misses one case: Kotlin itself may hold `K`. CPython then counts `K`'s reference to `P` as internal to the cycle,
+> and `gc.collect()` empties `P` while Kotlin can still reach it. A cycle through a Kotlin field is not freed until a
+> repair can tell the two apart (SPEC M-3).
+
 Make the Kotlin object's Python references visible to `tp_traverse`. `PK`'s traverse reaches
 through the handle and enumerates the `PyObject`-typed fields of `K`; CPython then sees the
 cycle as internal and can collect it.

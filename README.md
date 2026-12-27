@@ -43,8 +43,8 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
   methods, reads and writes properties, and `await`s `suspend` functions with cancellation.
 - 📦 **Bind prebuilt libraries**: the Gradle plugin walks jars (Compose included) and generates the
   bindings and `.pyi` stubs, with default-argument omission and value-class support.
-- ♻️ **No manual memory management**: wrappers release their Python reference when collected; reference
-  cycles that cross the boundary are collected by Python's cyclic GC.
+- ♻️ **No manual memory management**: wrappers release their Python reference when collected. One known
+  limit: a cycle through a `PyObject` field of a Kotlin object is not freed until the field is emptied (#737).
 - 🧪 **Measured**: every boundary mechanism ships with overhead tests; the cost table is rendered from
   real runs ([cost table](docs/investigations/cost-table.md)).
 
@@ -240,7 +240,7 @@ Honest summary, see the [roadmap](docs/roadmap/ROADMAP.md) for what is left to d
 | Area | State |
 |---|---|
 | Interpreter lifecycle, object model, downcall surface | ✅ implemented |
-| Object lifetime and cross-boundary cycle collection | ✅ desktop · 🟡 other targets |
+| Object lifetime | ✅ implemented · 🟡 cycles through a Kotlin field are not freed (#737) |
 | Upcalls (classes, properties, `suspend`, cancellation) | ✅ desktop · 🟡 other targets |
 | Binding prebuilt jars, Compose from Python | ✅ desktop · ⏳ Android / iOS / wasm |
 | Binding Kotlin/Native klibs | 🟡 scanner only |

@@ -358,13 +358,17 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
 - **M-2** On Android below API 33 (no `java.lang.ref.Cleaner`), a `PhantomReference` path does the same.
   `Status: implemented`, `PM/jvmTest/.../PhantomCleanerRegistryTest.kt`,
   `PM/androidDeviceTest/.../AndroidCleanerPathTest.kt`.
-- **M-3** Reference cycles that cross the boundary (Python → Kotlin proxy → Python) are collected by
-  Python's cyclic GC, including on threads CPython created and for Python subclasses of proxies.
-  `Status: implemented` on desktop (`PM/desktopTest/.../ref/CycleCollectionTest.kt`,
-  `python-multiplatform-ksp/fixtures/app/.../RefHolderCycleCollectionTest.kt`); `partial` elsewhere, tests exist for
-  native, Android and wasm (`PM/nativeTest/.../CycleCollectionTest.kt`,
-  `PM/androidDeviceTest/.../CycleCollectionTest.kt`, `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`)
-  but `docs/roadmap/ROADMAP.md` §7 records remaining per-target gaps.
+- **M-3** What a Kotlin object holds in a `PyObject` field is never cleared by Python's cyclic GC. A cycle that
+  closes through such a field (field → list or callback → proxy → the same Kotlin object) is therefore **not freed**,
+  on any target. CPython cannot see whether Kotlin holds the object too, and until #737 it emptied lists and
+  callbacks that Kotlin still used. The way out is the application's: set the field to `null`, `close()` the
+  `PyObject`, or let the callback hold the proxy by `weakref`. Cycles through ordinary Python attributes of a
+  proxy are collected as before, including on threads CPython created and for Python subclasses of proxies. A
+  Kotlin function-type field was never visited and behaves the same.
+  `Status: implemented`, `PM/commonTest/.../ref/KotlinFieldCyclesTest.kt`,
+  `python-multiplatform-ksp/fixtures/app/.../RefHolderCycleCollectionTest.kt`; the slots themselves:
+  `PM/desktopTest/.../ref/CycleCollectionTest.kt`, its native and Android copies, and
+  `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`. Freeing these cycles again without clearing what Kotlin holds: #737.
 - **M-4** Handles given to Python never alias a reused slot; owned results release when Python drops
   them. `Status: implemented`, `PM/commonTest/.../reflection/HandleTableTest.kt`,
   `ProxyHandleLifetimeTest.kt`, `OwnedResultLifetimeTest.kt`.

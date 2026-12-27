@@ -10,6 +10,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.wasm.unsafe.Pointer
+import python.multiplatform.ffi.KotlinFieldCycles
 import python.multiplatform.ffi.ProxyType
 import python.multiplatform.ffi.ProxyTypeFactory
 import python.multiplatform.ffi.PyObject
@@ -43,6 +44,7 @@ class WasmCycleCollectionTest {
 
     @BeforeTest
     fun setUp() {
+        KotlinFieldCycles.visible = true // the slots are tested here; off by default, KotlinFieldCyclesTest
         if (!Python3.isInitialized) Python3.initialize(silent = true)
         // Registered unconditionally. Nesting this inside the isInitialized check makes it run only
         // when this test happens to be the one that starts the interpreter -- true in isolation,
@@ -63,6 +65,7 @@ class WasmCycleCollectionTest {
 
     @AfterTest
     fun tearDown() {
+        KotlinFieldCycles.visible = false
         HandleTable.releaseAll()
     }
 

@@ -5,6 +5,7 @@ package python.multiplatform.ref
 import kotlinx.cinterop.*
 import python.multiplatform.currentThreadId
 import python.multiplatform.embedsFreeThreadedPython
+import python.multiplatform.ffi.KotlinFieldCycles
 import python.multiplatform.ffi.ProxyTypeFactory
 import python.multiplatform.ffi.PyObject
 import python.multiplatform.ffi.PythonTestFixture
@@ -112,6 +113,7 @@ class CycleCollectionTest {
 
     @BeforeTest
     fun setUp() {
+        KotlinFieldCycles.visible = true // the slots are tested here; off by default, KotlinFieldCyclesTest
         // Registered unconditionally, and deliberately not behind an "is the interpreter already
         // up?" check. Nesting registration inside such a check makes it run only when this test
         // is the one that starts the interpreter -- true in isolation, false in a full suite run.
@@ -133,6 +135,7 @@ class CycleCollectionTest {
 
     @AfterTest
     fun tearDown() {
+        KotlinFieldCycles.visible = false
         HandleTable.releaseAll()
     }
 
