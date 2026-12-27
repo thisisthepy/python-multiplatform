@@ -1,5 +1,6 @@
 package fixture.app
 
+import fixture.library.RefHolder
 import python.multiplatform.ffi.Python3
 import python.multiplatform.ffi.upcall.PythonProxySource
 import python.multiplatform.ffi.upcall.UpcallBootstrap
@@ -99,6 +100,32 @@ class RefHolderCycleCollectionTest {
             "a self-cycle closing through the Kotlin object's own PyObject field must be collected " +
                 "by CPython's cyclic collector, not leaked forever",
         )
+    }
+
+    /**
+     * The same cycle while Kotlin still holds the object. What Kotlin can reach is not garbage: the list in
+     * `primary` must keep its content, whether or not Python has a name left for the proxy.
+     */
+    @Test
+    fun aCycleWhoseObjectKotlinStillHoldsKeepsItsPythonSide() {
+        settledBaseline()
+        Python3.exec(
+            """
+            from fixture.library import RefHolder
+            _rh = RefHolder(None, None)
+            _rh.primary = [_rh, "kept"]
+            """.trimIndent(),
+        )
+        val handle = Python3.eval("_rh._pm_handle").toString().toLong()
+        val held = HandleTable.resolveRaw(handle) as RefHolder  // as a Kotlin singleton would hold it
+
+        Python3.exec("_rh = None\nimport gc\ngc.collect()")
+
+        assertTrue(
+            held.primary.toString().endsWith("'kept']"),
+            "gc.collect() emptied a list that Kotlin still reaches through RefHolder.primary: ${held.primary}",
+        )
+        held.primary = null
     }
 
     /** Negative control: no cycle, so refcounting alone -- not tp_traverse -- must release it. */
