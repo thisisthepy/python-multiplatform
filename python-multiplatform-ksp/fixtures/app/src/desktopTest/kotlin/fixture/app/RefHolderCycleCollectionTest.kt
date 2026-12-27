@@ -1,5 +1,6 @@
 package fixture.app
 
+import fixture.library.RefHolder
 import python.multiplatform.ffi.Python3
 import python.multiplatform.ffi.upcall.PythonProxySource
 import python.multiplatform.ffi.upcall.UpcallBootstrap
@@ -14,6 +15,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
+ * What happens to a cycle that closes through a Kotlin object's own `PyObject` field (SPEC M-3, #737): the collector
+ * leaves it, because Kotlin may hold the object too. The history below is of the time when it was freed.
+ *
  * ROADMAP §7's last open item, proved against a *real* KSP-exposed class rather than the
  * hand-built proxy `CycleCollectionTest` (python-multiplatform desktopTest) constructs through
  * direct C-API calls.
@@ -69,7 +73,7 @@ class RefHolderCycleCollectionTest {
     }
 
     @Test
-    fun aSelfCycleThroughARealKspExposedClassIsCollected() {
+    fun aSelfCycleThroughAKotlinFieldIsNotFreedUntilTheFieldIsEmptied() {
         assertTrue(
             ClassLookup.require("fixture.library.RefHolder").hasTraverse,
             "premise: RefHolder must carry a generated traverse function or this proves nothing",
@@ -93,12 +97,75 @@ class RefHolderCycleCollectionTest {
             "constructing one RefHolder must root exactly one Kotlin object",
         )
 
+        val held = HandleTable.resolveRaw(Python3.eval("_rh._pm_handle").toString().toLong()) as RefHolder
         Python3.exec("_rh = None\nimport gc\ngc.collect()")
         assertEquals(
-            baseline, HandleTable.liveCount,
-            "a self-cycle closing through the Kotlin object's own PyObject field must be collected " +
-                "by CPython's cyclic collector, not leaked forever",
+            baseline + 1, HandleTable.liveCount,
+            "the collector cannot know whether Kotlin holds the object too, so it must leave the cycle (SPEC M-3, #737)",
         )
+
+        held.primary!!.close()
+        held.primary = null
+        assertEquals(baseline, HandleTable.liveCount, "emptying the field must free the object")
+    }
+
+    /**
+     * The same cycle while Kotlin still holds the object. What Kotlin can reach is not garbage: the list in
+     * `primary` must keep its content, whether or not Python has a name left for the proxy.
+     */
+    @Test
+    fun aCycleWhoseObjectKotlinStillHoldsKeepsItsPythonSide() {
+        settledBaseline()
+        Python3.exec(
+            """
+            from fixture.library import RefHolder
+            _rh = RefHolder(None, None)
+            _rh.primary = [_rh, "kept"]
+            """.trimIndent(),
+        )
+        val handle = Python3.eval("_rh._pm_handle").toString().toLong()
+        val held = HandleTable.resolveRaw(handle) as RefHolder  // as a Kotlin singleton would hold it
+
+        Python3.exec("_rh = None\nimport gc\ngc.collect()")
+
+        assertTrue(
+            held.primary.toString().endsWith("'kept']"),
+            "gc.collect() emptied a list that Kotlin still reaches through RefHolder.primary: ${held.primary}",
+        )
+        held.primary = null
+    }
+
+    /**
+     * The same with a callback: its closure names the proxy, as a handler does that changes the widget it sits on.
+     * Only a field declared as `PyObject` is concerned. A Kotlin function type is not a field `tp_traverse` knows.
+     */
+    @Test
+    fun aCallbackKotlinHoldsKeepsItsClosure() {
+        settledBaseline()
+        Python3.exec(
+            """
+            from fixture.library import RefHolder
+            def _make():
+                button = RefHolder(None, None)
+                def clicked():
+                    return button is not None
+                button.primary = clicked
+                return button
+            _rh = _make()
+            """.trimIndent(),
+        )
+        val held = HandleTable.resolveRaw(Python3.eval("_rh._pm_handle").toString().toLong()) as RefHolder
+
+        Python3.exec("_rh = None\nimport gc\ngc.collect()")
+
+        val callback = held.primary!!
+        // Looked at before the call: calling a function whose closure was cleared can end the process.
+        assertTrue(
+            callback.getAttr("__closure__").toString().startsWith("(<cell"),
+            "gc.collect() cleared the closure of a callback Kotlin still holds",
+        )
+        assertEquals("True", callback().toString())
+        held.primary = null
     }
 
     /** Negative control: no cycle, so refcounting alone -- not tp_traverse -- must release it. */

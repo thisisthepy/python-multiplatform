@@ -119,6 +119,7 @@ object ProxyType {
     }
 
     fun traverse(selfPtr: Int, visitPtr: Int, argPtr: Int): Int {
+        if (!KotlinFieldCycles.visible) return 0 // SPEC M-3, #737
         val slot = python.native.ffi.bindings.PyObject_GetTypeData(selfPtr, proxyTypePtr)
         if (slot == 0) return 0
         val handle = Pointer(slot.toUInt()).loadLong()
