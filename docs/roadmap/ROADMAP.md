@@ -59,8 +59,11 @@ are deliberate (`ffiAllocUtf8`/`ffiFreeUtf8`/`ffiReadUtf8`, `echoCriticalNamed`)
 
 Closed for the ordinary case: wrappers release on GC on every target
 (`PM/commonTest/.../ref/GCLeakTest.kt`, `OwnershipLeakTest.kt`, `PM/jvmTest/.../ref/PhantomCleanerRegistryTest.kt`,
-`PM/androidInstrumentedTest/.../ref/AndroidCleanerPathTest.kt`), and cross-boundary cycles with a
-Python-side edge are collected (§7, SPEC M-3).
+`PM/androidInstrumentedTest/.../ref/AndroidCleanerPathTest.kt`), and what a Kotlin field
+holds is never cleared by CPython's collector (SPEC M-3).
+
+- **4.0 Cycles through a `PyObject` field of a Kotlin object, open (#737).** They are not freed since `tp_traverse` stopped
+  reporting those fields, because it reported them also when Kotlin still held the object.
 
 - **4.1 Cycles that close entirely on the Kotlin side, open.** `HandleTable` holds every entry
   strongly by construction (`PM/commonMain/kotlin/python/multiplatform/reflection/HandleTable.kt`,

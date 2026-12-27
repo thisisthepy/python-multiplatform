@@ -61,6 +61,7 @@ object ProxyCallbacks {
      */
     @JvmStatic
     fun traverse(handle: Long): LongArray {
+        if (!KotlinFieldCycles.visible) return EMPTY // SPEC M-3, #737
         return try {
             val obj = HandleTable.resolveRaw(handle) ?: return EMPTY
             val cls = ClassLookup.find(obj::class.qualifiedName ?: "") ?: return EMPTY

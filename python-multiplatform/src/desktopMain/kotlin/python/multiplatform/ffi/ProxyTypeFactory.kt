@@ -63,6 +63,7 @@ object ProxyType {
 
     @JvmStatic
     fun tp_traverse(selfPtr: Long, visitPtr: Long, argPtr: Long): Int {
+        if (!KotlinFieldCycles.visible) return 0 // SPEC M-3, #737
         // CPython이 이 콜백을 부를 때 이미 GIL을 쥔 상태이므로
         // 다시 PyGILState_Ensure(withGIL)를 호출하지 않는다.
         // 이 콜백 안에서 GIL을 놓아서도 안 된다.
