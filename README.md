@@ -161,7 +161,7 @@ The design is in [docs/design/typedpython.md](docs/design/typedpython.md).
 ### Platform setup
 
 <details>
-<summary><b>Desktop</b>, apply the Gradle plugin so <code>PYTHONHOME</code> has a stdlib</summary>
+<summary><b>Desktop</b>, apply the Gradle plugin which brings CPython</summary>
 
 ```kotlin
 plugins {
@@ -170,6 +170,10 @@ plugins {
     id("org.thisisthepy.python.multiplatform.bindings") version "<version>"
 }
 ```
+
+The library carries no CPython on desktop: it loads `libpython` and the standard library from
+`PYTHONHOME`. The Gradle plugin provides both. Without the plugin, set `PYTHONHOME` to a free-threaded
+CPython 3.15 that has a shared `libpython`; the error at the start names the file it looked for.
 
 `stagePythonHome` downloads the matching CPython build, verifies it against the release's
 `SHA256SUMS`, caches it machine-wide and sets `PYTHONHOME` on `run` and `test`. A `PYTHONHOME` you set
