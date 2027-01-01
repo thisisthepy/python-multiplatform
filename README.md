@@ -50,8 +50,16 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
 
 ## 🚀 Quick start
 
-> **Not published yet.** No release is on Maven Central or JitPack today. Build from source (below);
-> coordinates will be announced when a release exists.
+The libraries are on Maven Central since 1 January 2027, so `mavenCentral()` is the only repository they need:
+
+| Coordinates | What |
+|---|---|
+| `org.thisisthepy:python-multiplatform:3.15.0-1` | the runtime and the object model, for every target |
+| `org.thisisthepy:python-multiplatform-compose:3.15.0-1` | Compose from Python (Android, desktop, Kotlin/Native desktop) |
+| plugin `org.thisisthepy.python.multiplatform.bindings`, `3.15.0-1` | generates the bindings Python sees |
+| plugin `org.thisisthepy.python.multiplatform`, `1.0.1` | packs your Python code and its packages into the app ([toolchain](https://github.com/thisisthepy/toolchain)) |
+
+To run the sample app, build from source:
 
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform
