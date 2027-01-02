@@ -20,6 +20,8 @@ Single source of truth for PR-O1 (docs/design/typedpython-aot.md 6.3.1):
 """
 from __future__ import annotations
 
+import dataclasses
+import re
 from dataclasses import dataclass, field
 
 from typedpython import aotweak, ir
@@ -27,16 +29,21 @@ from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
 
+def _child_fields(base: type, seq: bool) -> tuple[str, ...]:
+    """The names of the fields of every `base` node of the IR that hold an expression (`seq`: a tuple of them)."""
+    nodes = [c for c in vars(ir).values() if isinstance(c, type)]
+    names = {c.__name__ for c in nodes if issubclass(c, ir.Expr)}
+    return tuple(sorted({f.name for c in nodes if issubclass(c, base) for f in dataclasses.fields(c)
+                         if names & set(re.findall(r"\w+", str(f.type))) and ("tuple[" in str(f.type)) is seq}))
+
+
 # The child expressions of every `ir.Expr` node, by attribute name: a single child (`EXPR_CHILD_ATTRS`,
-# an `Expr` or None) and a tuple of children (`EXPR_CHILD_SEQS`). Every expression walker of the AOT
-# analyses (`_expr_uses_any`, `_check_init_escape` here, `aot/alloc.py`) reads these two tuples, so a node
-# is never visible to one walker and invisible to another (review of #501: `NewArray.length` / `.fill` and
-# `CallObject.callee` were missing from four hand-written copies). When a node with a new child attribute
-# is added to `typedpython.ir`, add the attribute here.
-EXPR_CHILD_ATTRS = ("left", "right", "operand", "value", "obj", "index", "cond", "then", "orelse",
-                    "length", "fill", "callee", "np",
-                    "count", "start", "stop", "step")       # (tier S2a: ListRepeat.count, ListSlice bounds)
-EXPR_CHILD_SEQS = ("args", "elements", "parts")
+# an `Expr` or None) and a tuple of children (`EXPR_CHILD_SEQS`); the same for the statements. Read from the IR itself, so a
+# node is never invisible to a walker (review of #501; the nodes of a dict and a set were missing from a list kept by hand).
+EXPR_CHILD_ATTRS, EXPR_CHILD_SEQS = _child_fields(ir.Expr, False), _child_fields(ir.Expr, True)
+STMT_CHILD_ATTRS, STMT_CHILD_SEQS = _child_fields(ir.Stmt, False), _child_fields(ir.Stmt, True)
+# The statements that hold a loop body.
+LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
 
 
 def _expr_uses_any(expr: ir.Expr, names: set[str]) -> bool:
@@ -69,7 +76,7 @@ def _walk_stmts(stmts: tuple[ir.Stmt, ...]):
             for h in s.handlers:
                 yield from _walk_stmts(h.body)
             yield from _walk_stmts(s.final)
-        elif isinstance(s, (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList)):
+        elif isinstance(s, LOOPS):
             yield from _walk_stmts(s.body)
 
 
@@ -100,8 +107,8 @@ def _check_init_escape(fn: ir.Function) -> str | None:
                 if sub is not None:
                     return sub
             return None
-        if isinstance(e, ir.ListDisplay):
-            for a in e.elements:
+        if isinstance(e, (ir.ListDisplay, ir.ObjListDisplay, ir.DictDisplay)):
+            for a in e.values if isinstance(e, ir.DictDisplay) else e.elements:
                 if _expr_uses_any(a, aliases):
                     return f"`self` escapes into a list in `{fn.name}`"
                 sub = _expr_escapes(a)
@@ -141,6 +148,13 @@ def _check_init_escape(fn: ir.Function) -> str | None:
             val = getattr(s, "value", None)
             if isinstance(val, ir.Expr):
                 res = _expr_escapes(val)
+                if res is not None:
+                    return res
+        else:                                           # an item of a container, a condition, the source of a loop
+            for e in _stmt_exprs(s):
+                if isinstance(e, ir.Local) and e.name in aliases:
+                    return f"`self` is stored into a container in `{fn.name}`"
+                res = _expr_escapes(e)
                 if res is not None:
                     return res
     return None
@@ -448,14 +462,9 @@ def _escapes_param(fns: dict[str, ir.Function], fn: ir.Function, index: int, mem
             continue
         if isinstance(st, ir.Assign) and st.target == name:
             continue
-        for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "array"):
-            v = getattr(st, attr, None)
-            if isinstance(v, ir.Expr) and esc(v):
-                memo[key] = True
-                return True
-            if isinstance(v, tuple) and any(isinstance(x, ir.Expr) and esc(x) for x in v):
-                memo[key] = True
-                return True
+        if any(esc(v) for v in _stmt_exprs(st)):
+            memo[key] = True
+            return True
     return False
 
 
@@ -490,14 +499,12 @@ def _all_exprs(e: ir.Expr):
 
 
 def _stmt_exprs(st: ir.Stmt):
-    for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "obj", "values"):
+    """The expressions a statement itself evaluates (not those of the statements nested in it)."""
+    for attr in STMT_CHILD_ATTRS + STMT_CHILD_SEQS:
         v = getattr(st, attr, None)
-        if isinstance(v, ir.Expr):
-            yield v
-        elif isinstance(v, tuple):
-            for x in v:
-                if isinstance(x, ir.Expr):
-                    yield x
+        for x in v if isinstance(v, tuple) else (v,):
+            if isinstance(x, ir.Expr):
+                yield x
 
 
 def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],
