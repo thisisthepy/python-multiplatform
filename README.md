@@ -156,6 +156,26 @@ async def main():
 Both snippets come from the [`sample/`](sample/) app. The Kotlin package name is the Python module
 name, unchanged.
 
+A Kotlin property or parameter of a function type takes a Python function, which Kotlin then calls as often as it likes:
+
+```kotlin
+class Button {
+    var onClick: (() -> Unit)? = null
+    fun click() { onClick?.invoke() }
+}
+```
+
+```python
+button = Button()
+button.onClick = lambda: print('clicked')
+button.click()
+button.click()           # every click, from any thread
+button.onClick = None    # Kotlin lets go of the function
+```
+
+If the callback refers to the button itself, set the property to `None` when you are done: neither language's collector
+frees such a cycle by itself yet (#737).
+
 ### TypedPython: compile a Python function
 
 Mark a function `@compiled` and TypedPython builds it into a CPython extension module. The file
@@ -280,6 +300,7 @@ Honest summary, see the [roadmap](docs/roadmap/ROADMAP.md) for what is left to d
 | Binding prebuilt jars, Compose from Python | ✅ desktop · ⏳ Android / iOS / wasm |
 | Binding Kotlin/Native klibs | 🟡 scanner only |
 | `.pyi` stub generation | 🟡 partial |
+| Python callbacks in function types of your own classes | ✅ desktop from the release after 3.15.0-1 · ❌ 3.15.0-1: `button.onClick = f` raises a cast error |
 | Free-threaded CPython 3.15t (the only build on desktop since #158, on Android / iOS since #328 and on wasm since #175) | 🟡 desktop · 🟡 Android / iOS (compiled, not yet run on emulator or simulator) · ⏳ wasm |
 
 ## 🧱 The ecosystem

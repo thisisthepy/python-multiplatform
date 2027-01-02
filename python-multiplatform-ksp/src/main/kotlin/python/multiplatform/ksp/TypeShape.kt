@@ -77,6 +77,27 @@ fun castExpression(shape: TypeShape, argsExpr: String): String {
     }
 }
 
+/**
+ * [shape] of the function type [functionType] (`kotlin.Function1<kotlin.Long, kotlin.Unit>`, no `?`), read so that a
+ * Python callable is taken too: `PythonCallback` holds it, and the lambda around it has the declared parameters. What the
+ * callable returns is read as [result], the way an argument of an upcall is.
+ */
+fun callbackShape(shape: TypeShape, functionType: String, parameters: List<TypeShape>, result: TypeShape): TypeShape {
+    val declared = parameters.mapIndexed { i, p -> "p$i: " + p.rendered + if (p.nullable) "?" else "" }.joinToString(", ")
+    val types = (parameters + result).joinToString(", ") { "\"${tagFor(it)}\" to \"${it.rendered.replace("$", "\\$")}\"" }
+    val values = parameters.mapIndexed { i, p -> wrapReturnExpression(p, "p$i") }.joinToString(", ")
+    val call = "c.call($values)"
+    val body = if (result.qualifiedName == "kotlin.Unit") "$call; Unit" else castExpression(result, call)
+    val lambda = "{ " + (if (parameters.isEmpty()) "" else "$declared -> ") + "$body }"
+    val convert = "if (v is $PYTHON_OBJECT) $PYTHON_CALLBACK(v, listOf($types)).let { c -> $lambda } else v as $functionType"
+    return shape.copy(
+        customReadTemplate = if (shape.nullable) "(%s)?.let { v -> $convert }" else "(%s).let { v -> $convert }",
+    )
+}
+
+private const val PYTHON_OBJECT = "python.multiplatform.ffi.PyObject"
+private const val PYTHON_CALLBACK = "python.multiplatform.ffi.upcall.PythonCallback"
+
 /** Wraps a call-result expression [callExpr] into the canonical boundary representation for
  * [shape]'s [Tag]. The inverse widening to [castExpression]'s narrowing. */
 fun wrapReturnExpression(shape: TypeShape, callExpr: String): String = when (shape.qualifiedName) {
