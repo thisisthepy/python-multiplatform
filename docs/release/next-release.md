@@ -1,7 +1,6 @@
 # Notes of the next release (draft of 2027-01-03; the owner sets version and date)
 
-What `develop` has and [3.15.0-1](https://github.com/thisisthepy/python-multiplatform/releases/tag/v3.15.0-1) does not. Entries marked (*) are
-in the test run of 2027-01-03 and not merged yet.
+What `develop` has and [3.15.0-1](https://github.com/thisisthepy/python-multiplatform/releases/tag/v3.15.0-1) does not.
 
 ## Before you update
 
@@ -39,22 +38,21 @@ inside CPython, are not affected.
 
 - **Call a C library from Python code, with and without Python (#443).** Declare its functions with `typedpython.extern`. In CPython they are
   called in the shared library, and `aot-build --link-lib` links the static one into the executable. Text, bytes, lists, errors and objects of the library
-  work, and files can lie beside the program or (*) inside it. The names are a proposal and may still change.
+  work, and files can lie beside the program or inside it. The names are a proposal and may still change.
 - **`@spec`: a requirement that is its own test (#736).** Write a sentence and a check, and `typedpython spec` tries it with 200 made values and
-  shows the smallest one that fails. `--compiled` runs the same on compiled code. It has no dependency, and pytest finds the specs too. (*) A spec
+  shows the smallest one that fails. `--compiled` runs the same on compiled code. It has no dependency, and pytest finds the specs too. A spec
   that passed is not run again until something it depends on changes, and `specs.toml` lists the requirements. "Tested only" in its output means what it says: tried, not proved.
 - **Weak references** (`weakref.ref`) in compiled programs (#748).
-- (*) `sys.argv[1:]` and `print(..., flush=True)` in compiled programs, and a loop in the main block of a program of several files (#777, #772).
+- `sys.argv[1:]` and `print(..., flush=True)` in compiled programs, and a loop in the main block of a program of several files (#777, #772).
 - Repaired: cycles that were made only inside a loop over a dict were never freed (#749); `float(n)` and `math.log` of very large whole numbers behave as in CPython.
 
-(*) The guide has a page with examples of all this, in English and Korean (#774).
+The guide has a page with examples of all this, in English and Korean (#774).
 
 ## Known limits
 
 - A reference cycle through a field declared as `PyObject` in a Kotlin object is still not freed. Set the field to null, close the
   `PyObject`, or let the callback hold the proxy by `weakref` (#737).
 - A library made with `aot-lib` cannot call a C library yet.
-- On Windows `aot-build` can leave a `.lib` and an `.exp` file beside a program that links a C library; they are not needed. (A repair is in the next test run, #778.)
 
 ## Not tried yet
 
