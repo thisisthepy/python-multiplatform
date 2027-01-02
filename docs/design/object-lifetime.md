@@ -181,24 +181,50 @@ An entry of the handle table that belongs to a class with a generated traverse f
 
 **What it does not free.** Only cycles through fields that a traverse function names: public, of type `PyObject`. Not:
 
-- **A field of a Kotlin function type** (`var onClick: () -> Unit`), the commonest case in UI code. CPython never learns of
-  it, so `PK` never looks unreachable. It can be added where the field holds the binding layer's own wrapper of a Python
-  callable: that wrapper would name its `PyObject` through an interface, and the generated function would ask the field
-  for it. A callable captured inside another Kotlin lambda stays out of reach.
 - Private fields, and a `PyObject` inside a Kotlin collection or a second Kotlin object.
 - **Kotlin/Wasm**, until it is shown that its objects can be held weakly there. It stays as it is now: not freed, never emptied.
+
+**Callbacks: `button.onClick = clicked`.** A field of a Kotlin function type is the case users meet, so it is part of this
+design. Who holds the callable today depends on how it crossed:
+
+| how the callable reached the field | who holds it | a cycle through it |
+|---|---|---|
+| inside a composition or `PythonCallables.withScope` | the scope, strongly | ends when the scope closes; nothing to repair |
+| `() -> Unit` or `Runnable`, no scope open | a one-shot (SPEC B-5c) | ends at the first run; never run, it stays for the life of the process. **A second click is refused.** |
+| another function type, no scope open | nobody | refused at once |
+| the app's own lambda around a `PyObject`: `onClick = { callback() }` | the lambda | not freed, and no generated code can see into it |
+
+So outside a composition the lifetime is only half of the trouble: a callback in a field works once. Both end with one more
+kind of holder, **owned by the field**:
+
+1. The binding layer makes the function as an object of its own class, which also implements an internal interface naming
+   its `PyObject`. Nothing else holds it, no scope and no table entry. When Kotlin drops it, its cleaner gives the callable
+   back. It may run any number of times.
+2. It is used where the callable goes into a *property* of a function type. A parameter keeps today's rules, since a
+   dispatcher that is handed thousands of `Runnable`s should give each back at its run and not at Kotlin's next collection.
+3. The generated traverse function asks each public field of a function type whether it holds such an object, and if so
+   visits its `PyObject`. From there on states, finaliser and guard are those above.
+
+The app's own lambda stays out of reach. The guide should then say: take a function type, not a `PyObject`, for a callback.
 
 **To settle before the code**
 
 - The cost of the guard: one field and one null check in every read of `PyObject.pointer`, which every downcall makes. It is
   measured first (`docs/investigations/cost-table.md`); if it shows, the proposal falls.
 - How `tp_traverse` learns that a new collection has begun, for *suspect*: `gc.callbacks` reports start and stop.
+- **A finaliser that brings `PK` back.** `__del__` of `P` may store `PK` somewhere. In the round that makes the entry suspect
+  this is harmless: the entry is still strong, and the next collection finds `PK` reachable. CPython runs `__del__` once per
+  object, so in the second round only an object that the first round's `__del__` put into the island can do it again, after
+  the entry became weak. Kotlin may then collect `K` under a living proxy. Calls on it raise, they do not crash, but the
+  rule in 4 is broken. Possible answer: become weak only in the round after one that added nothing to the island. Open.
 - Uses of `W.pointer` outside an attached section are to be found and moved inside.
 
 **Tests, written first**, each on desktop, Native and Android: the cycle is freed after both collectors ran; the same cycle
 with `K` held by Kotlin keeps its list, over several collections; `K` dropped after `P` went back to Python leaves a proxy that
 still answers, before and after either collector; the same object freed, used and freed again (the finaliser's second
-run); two proxies of one object; a thread that takes `P` out while another collects.
+run); two proxies of one object; a thread that takes `P` out while another collects; `__del__` of `P` storing `PK` while the
+entry is suspect, and a `__del__` added by it storing `PK` while the entry is weak; a callback in a function-type property
+that runs twice, is freed with its button, and is kept while Kotlin holds the button.
 
 ### What is still hard
 
