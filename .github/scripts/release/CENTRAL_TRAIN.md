@@ -76,8 +76,8 @@ on `repo1.maven.org`. If the terminal is closed meanwhile, `watch <step> --execu
 
 - **`pmp` starts more than the upload.** The tag also starts `desktop-release.yml` and `stubs.yml`, which attach files to the
   GitHub release. The script does not follow them. They do not touch Maven Central.
-- **`core` and `plugin` are refused in January.** With `--execute` they need `--february` too, and the script makes their tags
-  not before 2027-02-01 00:00 UTC.
+- **`core` and `plugin` are refused until the owner names their day.** With `--execute` they need `--compose` too, and the
+  script makes their tags only from `COMPOSE_DAY` on, which a pull request sets.
 - **`core` and `plugin` wait for an approval.** Their environment `maven-central` has a required reviewer. The script prints
   `WAITING FOR APPROVAL` with the link once the bundle is built; the team leader approves it there (the owner allowed that).
 - **`core` starts two runs.** A pushed tag starts the workflow as `USER_MANAGED`, which would wait for someone to press Publish in
