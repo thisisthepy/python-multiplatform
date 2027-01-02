@@ -25,6 +25,9 @@ LIBRARY = r"""
 #endif
 static int64_t calls;
 API int64_t add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+API int64_t rc(void) { return 11; }
+API int64_t out(int64_t x) { return x + 1; }
+API int64_t t0(int64_t x) { return x + 2; }
 API int64_t least(void) { return INT64_MIN; }
 API double half(double x) { return x / 2; }
 API uint8_t flip(uint8_t x) { return x ? 0 : 4; }
@@ -137,8 +140,8 @@ if __name__ == "__main__":
     except UnicodeEncodeError as e:
         print("encode:", e)
     ys = evens(5)
-    none: list[int] = []
-    print(ys, max(ys), total(ys), total(none), evens(0))
+    none = evens(0)
+    print(ys, len(ys), total(ys), total(none), none)
     print(ys[4] + 1, grow(3))
     big = [1, 2, 3]
     big[1] = 2 ** 70
@@ -148,7 +151,8 @@ if __name__ == "__main__":
         print("refused:", e)
     big[1] = 5
     fs, no = [1.5, -2.0], [0.0] * 0
-    print(total(big), scaled(fs, 2.0), scaled(no, 1.0))
+    twos, nothing = scaled(fs, 2.0), scaled(no, 1.0)
+    print(total(big), twos[0], twos[1], len(nothing))
     print(lent())
 '''
 
@@ -284,7 +288,29 @@ def test_bytes(tmp_path, built):
 def test_a_call_is_not_removed_or_moved(tmp_path, built):
     """`next_number` has an effect that the compiler cannot see; an unused result is a call all the same."""
     c = aot.generate(write(tmp_path, PROGRAM))
-    assert "extern int64_t next_number(int64_t);" in c and "ctypes" not in c
+    assert "extern int64_t tpn_next_number(int64_t) __asm__" in c and "ctypes" not in c
+
+
+def test_a_name_of_the_generated_code(tmp_path, built):
+    names = {"rc": "", "out": "x: int", "t0": "x: int"}
+    text = 'from typedpython import extern\nlib = extern.library("mathlib")\n'
+    for n, p in names.items():
+        text += f'\n\n@lib.function("{n}")\ndef f_{n}({p}) -> int: ...\n'
+    program = write(tmp_path, text + '\n\nif __name__ == "__main__":\n    print(f_rc(), f_out(f_t0(1)), f_out(1) + f_rc())\n')
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout == "11 4 13\n" == cpython(program, built).stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="MSVC cannot rename a symbol")
+def test_a_name_of_a_c_header(tmp_path):
+    """Declared with other types than the header's: another name to the compiler, the same one to the linker."""
+    program = write(tmp_path, HEAD + '@lib.function("abs")\ndef f(x: float) -> float: ...\n\n\n@lib.function("sqrt")\n'
+                                     'def g(x: int) -> int: ...\n\n\nif __name__ == "__main__":\n    print(1)\n    if len("a") > 1:\n'
+                                     '        print(f(1.0), g(1))\n')
+    (tmp_path / "m.c").write_text("int unused_m;\n")
+    subprocess.run([*cbuild.compiler(), "-c", str(tmp_path / "m.c"), "-o", str(tmp_path / "m.o")], check=True)
+    exe = aot.build(program, tmp_path / "prog", link_libs=[str(tmp_path / "m.o")])
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout == "1\n"
 
 
 def test_a_program_of_two_modules(tmp_path, built):
@@ -336,6 +362,7 @@ END = '\n\nif __name__ == "__main__":\n    print(1)\n'
     ('NAME = "f"\n\n\n@lib.function(NAME)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
     ('@lib.function("f", fallible=True)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
     ('@lib.function("a b")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
+    ('@lib.function("int")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("tpa_raise")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("f")\ndef f(a: int) -> int: ...\n\n\n@lib.function("f")\ndef g(a: float) -> int: ...\n', "aot/extern-symbol"),
     ('def f(a: int) -> int:\n    return __tp_extern("f", a)\n', "aot/reserved"),
@@ -394,6 +421,10 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
     @lib.function("add")
     def right(a: int, b: int) -> int: ...
 
+    for declared in (lambda a, b=1: 0, lambda *, a: 0, lambda *a: 0, lambda **a: 0, lambda a, /: 0):
+        with pytest.raises(TypeError, match="takes plain parameters without defaults"):
+            lib.function("add")(declared)
+    assert lib._calls is extern.library("mathlib")._calls           # two modules, one library: one lock
     with pytest.raises(TypeError, match=r"of type `list\[str\]`"):
         add(1, ["2"])
     with pytest.raises(ImportError, match="has no symbol 'nothing'"):

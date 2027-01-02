@@ -2051,12 +2051,16 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     standard input, `math`, `time` (3, 4.5).
   - *Libraries:* a shared library with a C header and a JSON description of its exports (8).
   - *Native libraries* (agent proposal, the names are not confirmed; `docs/design/typedpython-aot-native-library.md`): `from typedpython import
-    extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with parameters and a
-    result of `int` (int64), `float` and `bool`. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and
-    never a shared one; the executable calls it directly. In CPython the same text calls the shared library through `ctypes` at the first
-    call, from the folder of the source file or of `TYPEDPYTHON_EXTERN_PATH`. An int argument outside 64 bits is the same
-    `OverflowError` in both. Not yet: `str`, `bytes`, lists, handles, errors of the library, `aot-lib`, and a program
-    with threads unless the library is declared `thread_safe=True`. Test: `test_aot_extern.py`.
+    extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with plain parameters without
+    defaults. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and never a shared one; the executable calls it
+    directly. In CPython the same text calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
+    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
+    memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
+    `void <name>_free(void *)`, also when the copy raises. The same errors in both: `OverflowError` for an int argument or a list element
+    outside 64 bits, `UnicodeEncodeError` and `UnicodeDecodeError`, `RuntimeError` for a negative length or a null pointer with a length. An
+    argument is read only, for the length of the call. Not yet: handles, errors of the library, `aot-lib`, a program with threads unless
+    the library is declared `thread_safe=True`, and a list argument in any program with threads. Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,
   `sys`, `time`, `threading`, `queue`, `abc`, `collections.abc` (for annotations), `typedpython` (`realtime`, `extern`) and the program's own modules.

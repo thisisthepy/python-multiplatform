@@ -263,14 +263,28 @@ _EXTERN_SCALAR = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
 _EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t", Type.F64_ARRAY: "double"}
 
 
-def _extern_declaration(f: ir.Function) -> str:
+def _extern_declaration(f: ir.Function) -> list[str]:
     call = _extern_call(f)
     assert call is not None
-    takes = [_EXTERN_SCALAR.get(a.type) or f"const {_EXTERN_MEMORY[a.type]} *, int64_t" for a in call.args]
+    takes = [t for a in call.args for t in ([_EXTERN_SCALAR[a.type]] if a.type in _EXTERN_SCALAR
+                                            else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
     if call.free is None:
-        return f"extern {_EXTERN_SCALAR[call.type]} {call.symbol}({', '.join(takes) or 'void'});"
-    return (f"extern void {call.symbol}({', '.join([*takes, f'{_EXTERN_MEMORY[call.type]} **, int64_t *'])});\n"
-            f"extern void {call.free}(void *);")
+        return [_foreign(_EXTERN_SCALAR[call.type], call.symbol, takes)]
+    return [_foreign("void", call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
+            _foreign("void", call.free, ["void *"])]
+
+
+def _foreign(result: str, symbol: str, takes: list[str]) -> str:
+    """The declaration of the C function `symbol` as `tpn_<symbol>`: its own name may be one of the generated code (`rc`) or
+    one that a C header declares with other types (`abs`). MSVC cannot rename a symbol: a function of ours calls it there, and
+    a name of a header stays an error of the compiler."""
+    types = ", ".join(takes) or "void"
+    given = [f"a{i}" for i in range(len(takes))]
+    own = ", ".join(f"{t} {a}" for t, a in zip(takes, given)) or "void"
+    back = "" if result == "void" else "return "
+    return (f"#if defined(_MSC_VER) && !defined(__clang__)\nextern {result} {symbol}({types});\n"
+            f"static {result} tpn_{symbol}({own}) {{ {back}{symbol}({', '.join(given)}); }}\n"
+            f"#else\nextern {result} tpn_{symbol}({types}) __asm__(TPA_LABEL({symbol}));\n#endif")
 
 
 class _Gen:
@@ -4250,7 +4264,7 @@ class _Fn:
             args.append(f"(uint8_t)({v})" if a.type is Type.BOOL else v)
         if e.free is not None:
             return self.extern_memory(e, args, _c_string(result_message(shown))[0])
-        call = f"{e.symbol}({', '.join(args)})"
+        call = f"tpn_{e.symbol}({', '.join(args)})"
         t = self.tmp(CTYPE[e.type])
         self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
         return t
@@ -4266,7 +4280,7 @@ class _Fn:
             return self.bad("aot/type", "list", "a list is made where no list name receives it")
         t = self.pslot() if kind is None else self.list_tmp(kind)
         self.emit(f"{n} = 0;")
-        self.emit(f"{e.symbol}({', '.join([*args, '&' + p, '&' + n])});")
+        self.emit(f"tpn_{e.symbol}({', '.join([*args, '&' + p, '&' + n])});")
         if kind is None:
             self.emit(f"{bad} = tpa_extern_bytes({p}, {n}, {int(e.type is Type.STR)}, {who}, &{t});")
         else:
@@ -4277,7 +4291,7 @@ class _Fn:
                 self.emit(f"if ({bad}) {{ tpa_int_list_release({t}); {t} = NULL; }}")
             else:
                 self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {t}->d[{i}] = {p}[{i}]; }}")
-        self.emit(f"if ({p} != NULL) {{ {e.free}({p}); }}")
+        self.emit(f"if ({p} != NULL) {{ tpn_{e.free}({p}); }}")
         self.emit(f"if ({bad}) {self.fail()}")
         return t
 
@@ -6662,7 +6676,10 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    out += dict.fromkeys(line for f in g.fns.values() if _extern_call(f) is not None for line in _extern_declaration(f).split("\n"))
+    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
+    if foreign:
+        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
     out += prototypes
     out.append("")
     out += class_ctors

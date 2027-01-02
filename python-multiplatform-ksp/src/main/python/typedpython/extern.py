@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import os
 import sys
 import threading
@@ -38,6 +39,10 @@ VARIABLE = "TYPEDPYTHON_EXTERN_PATH"
 def type_message(function: str, kind: str) -> str:
     return (f"`{function}` has a parameter or result of type `{kind}`; an extern function takes and returns int, float, bool, "
             "str, bytes, list[int] and list[float]")
+
+
+def plain_message(function: str) -> str:
+    return f"the extern function `{function}` takes plain parameters without defaults"
 
 
 def overflow_message(function: str, parameter: str) -> str:
@@ -64,6 +69,9 @@ def file_name(name: str) -> str:
     return f"lib{name}.dylib" if sys.platform == "darwin" else f"lib{name}.so"
 
 
+_locks: dict[str, threading.RLock] = {}        # by the library: two modules may declare one
+
+
 class Library:
     """A native library. Its functions are called by one thread at a time; `thread_safe`: its author says that any may."""
 
@@ -71,7 +79,7 @@ class Library:
         self.name, self.thread_safe = name, thread_safe
         self._loaded: typing.Any = None
         self._loading = threading.Lock()
-        self._calls = contextlib.nullcontext() if thread_safe else threading.RLock()
+        self._calls: typing.Any = contextlib.nullcontext() if thread_safe else _locks.setdefault(name, threading.RLock())
 
     def _load(self, beside: str) -> typing.Any:
         import ctypes
@@ -99,6 +107,9 @@ def library(name: str, *, thread_safe: bool = False) -> Library:
 def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typing.Any]:
     name, code = declared.__name__, declared.__code__
     parameters = code.co_varnames[:code.co_argcount]
+    if declared.__defaults__ or code.co_kwonlyargcount or code.co_posonlyargcount \
+            or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+        raise TypeError(plain_message(name))
     native: typing.Any = None
     free: typing.Any = None
     kinds: list[typing.Any] = []
