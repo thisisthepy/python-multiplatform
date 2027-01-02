@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -6911,6 +6911,9 @@ class _Lowerer:
         found = self.aot_str_builtin(name, node)
         if found is not None:
             return found
+        if name == aotextern.CALL and isinstance(args[0], ast.Constant):
+            self.impure = True              # what a native library does is not known
+            return ir.ExternCall(self.sig.returns, self.fn.name, str(args[0].value), tuple(self.value(a) for a in args[1:]))
         if name == "int" and self.builtin("int"):
             if len(args) == 1 and isinstance(args[0], ast.Subscript) and self.is_sys_argv(args[0].value) \
                     and not isinstance(args[0].slice, ast.Slice):

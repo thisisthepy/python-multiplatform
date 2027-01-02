@@ -1126,6 +1126,17 @@ class TimeCall(Expr):
 
 
 @dataclass(frozen=True)
+class ExternCall(Expr):
+    """The call of the C function `symbol` of a native library (AOT mode, `aotextern.py`). It stands only as the value of the
+    one `Return` of the function that declares it, and `args` are that function's parameters in order. The type is I64 (any
+    int64), F64 or BOOL. `function`: the declared name, for the message of an argument that does not fit in 64 bits."""
+
+    function: str
+    symbol: str
+    args: tuple[Expr, ...]
+
+
+@dataclass(frozen=True)
 class TimeSleep(Stmt):
     """`time.sleep(seconds)` (AOT mode). `seconds` is F64."""
 

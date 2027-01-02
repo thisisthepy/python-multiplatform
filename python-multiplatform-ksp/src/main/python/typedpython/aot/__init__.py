@@ -229,12 +229,14 @@ def linking(entry: Path) -> Iterator[Linked | None]:
 
 
 def generate(entry: Path, *, strict_int: bool = False, target: str | None = None,
-             allow_collector: tuple[str, ...] = (), collector: list[str] | None = None) -> str:
+             allow_collector: tuple[str, ...] = (), collector: list[str] | None = None,
+             libraries: list[str] | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
     operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
     (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`).
     `allow_collector` (#735): the names of the modules of the program whose classes may form a reference cycle; `collector` takes the names
-    of those that do, so that a build can say who brought the cycle collector in."""
+    of those that do, so that a build can say who brought the cycle collector in.
+    `libraries`: the names of the native libraries the program calls are appended to it (`aotextern.py`)."""
     from typedpython.aot import program as program_mod
 
     with linking(entry) as linked:
@@ -245,6 +247,8 @@ def generate(entry: Path, *, strict_int: bool = False, target: str | None = None
                                   collector=collector)
         if findings or c_text is None:
             raise AotError(findings)
+        if libraries is not None:
+            libraries += sorted({f.library for f in program.foreign.functions})
         return c_text
 
 
@@ -305,19 +309,25 @@ def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
 
 def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,
           defines: tuple[str, ...] = (), target: str | None = None, allow_collector: tuple[str, ...] = (),
-          collector: list[str] | None = None) -> Path:
+          collector: list[str] | None = None, link_libs: list[str] | None = None,
+          link_folders: list[Path] | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
     path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
     (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default.
-    `allow_collector` and `collector`: see `generate`."""
+    `allow_collector` and `collector`: see `generate`. `link_libs`, `link_folders`: the static
+    libraries and objects of `--link-lib`, and the folders of `-L`; raises `aotextern.LinkError` when they do not fit the program."""
+    from typedpython import aotextern
     from typedpython.aot import cc
 
-    c_text = generate(entry, strict_int=strict_int, target=target, allow_collector=allow_collector, collector=collector)
+    libraries: list[str] = []
+    c_text = generate(entry, strict_int=strict_int, target=target, allow_collector=allow_collector, collector=collector,
+                      libraries=libraries)
+    inputs = aotextern.link_inputs(libraries, link_libs or [], link_folders or [])
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
         emit_c.write_text(c_text, encoding="utf-8")
-    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines))
+    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs))
 
 
 @dataclass(frozen=True)
