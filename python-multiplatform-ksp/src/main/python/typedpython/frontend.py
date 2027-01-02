@@ -2690,6 +2690,19 @@ class _Lowerer:
         return isinstance(node, ast.Name) and self.is_list_name(node.id) and self.list_type(node.id) is Type.OBJ_LIST
 
     def print_stmt(self, call: ast.Call) -> list[ir.Stmt]:
+        """`print` with `flush=True` or `flush=False` (#775), the rest as `print_parts` does it."""
+        flush = next((k for k in call.keywords if k.arg == "flush"), None)
+        if flush is None:
+            return self.print_parts(call)
+        if not (isinstance(flush.value, ast.Constant) and type(flush.value.value) is bool):
+            raise Skip(flush.value.lineno, "print's `flush` is `True` or `False`, written there, in an AOT program")
+        rest = ast.copy_location(ast.Call(call.func, call.args, [k for k in call.keywords if k is not flush]), call)
+        out = self.print_parts(rest)
+        last = out[-1]
+        assert isinstance(last, ir.Print)
+        return [*out[:-1], dataclasses.replace(last, flush=True)] if flush.value.value else out
+
+    def print_parts(self, call: ast.Call) -> list[ir.Stmt]:
         """AOT mode: `print(a, b, ..., sep=..., end=...)` as `ir.Print`. The arguments are lowered in order, then
         `sep` and `end` in source order; each argument is an int, float, bool or str value (tier S1), `sep` and `end`
         a str or None. Not an effect: nothing here changes how the function's ints are typed."""
@@ -2726,7 +2739,7 @@ class _Lowerer:
         for k in call.keywords:
             if k.arg not in ("sep", "end"):
                 raise Skip(k.value.lineno, f"print(..., {k.arg or '**'}=...) is not supported in an AOT "
-                                           "program (positional arguments, `sep` and `end`)")
+                                           "program (positional arguments, `sep`, `end` and `flush`)")
             if k.arg in extra:
                 raise Skip(k.value.lineno, f"print() is given `{k.arg}` twice")
             if isinstance(k.value, ast.Constant) and k.value.value is None:

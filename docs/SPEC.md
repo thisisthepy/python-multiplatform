@@ -2225,7 +2225,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     `== != < <= > >=` (code point order), `in` / `not in`, `len`, indexing, slicing with any bounds and step,
     `for ch in s`, truth value, the conditional expression, `min` / `max` of two strs, `str()` / `repr()`
     of an int (any size), float, bool or str, `ord`, `chr`, `sys.argv[i]` (decoded as CPython decodes it), `sys.argv[n:]` with a whole number from 0 written there, and a loop or `in` over
-    `sys.argv` itself (#775),
+    `sys.argv` itself (#775), `print(..., flush=True)`,
     `int(s)`, f-strings anywhere with `{e}`, `{e!s}`, `{e!r}`, `{e=}` and `{e:.Nf}`, `print` of strs with
     `sep=` and `end=`, `sys.stdout.write` and `sys.stderr.write` (their value is the length). Output is
     CPython 3.15's UTF-8 mode: standard output encodes with surrogateescape (U+DC80..U+DCFF become their raw

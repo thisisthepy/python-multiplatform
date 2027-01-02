@@ -774,10 +774,10 @@ class _Checker:
             if k.arg in ("sep", "end"):
                 if not (isinstance(k.value, ast.Constant) and k.value.value is None):
                     self.expr(k.value)
-            else:
+            elif not (k.arg == "flush" and isinstance(k.value, ast.Constant) and type(k.value.value) is bool):
                 self.rep.error(k.value, "aot/print-keyword", k.arg or "**",
                                f"print(..., {k.arg or '**'}=...) is outside the AOT mode "
-                               "(positional arguments, sep and end; no file or flush)")
+                               "(positional arguments, sep, end and a written `flush=True`; no file)")
         for a in call.args:
             if isinstance(a, ast.Starred):
                 self.rep.error(a, "aot/print-arg", "*", "a starred argument of print is outside the first AOT step")

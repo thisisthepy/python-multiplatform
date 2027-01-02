@@ -5996,6 +5996,8 @@ class _Fn:
             self.emit("tpa_print_end();")
         else:
             self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if s.flush:
+            self.emit("fflush(stdout);")
         if self.g.threaded:
             self.emit("tpa_out_unlock();")
 

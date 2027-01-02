@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -67,3 +68,30 @@ def test_a_list_that_a_program_could_change_is_refused(tmp_path):
         (tmp_path / "p.py").write_text(f"import sys\n\n\ndef main() -> None:\n{body}\n\n\nif __name__ == \"__main__\":\n    main()\n", encoding="utf-8")
         with pytest.raises(aot.AotError):
             aot.generate(tmp_path / "p.py")
+
+
+def test_a_flushed_line_arrives_before_the_program_goes_on(tmp_path):
+    """`print(..., flush=True)`: a reader of a pipe has the line while the program waits for its input."""
+    (tmp_path / "p.py").write_text("""import sys
+
+
+def main() -> None:
+    print("name", end="? ", flush=True)
+    name = sys.stdin.readline()
+    print("hello", name, end="", flush=False)
+
+
+if __name__ == "__main__":
+    main()
+""", encoding="utf-8")
+    exe = aot.build(tmp_path / "p.py", tmp_path / "p")
+    with subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as run:
+        timer = threading.Timer(20, run.kill)
+        timer.start()
+        assert run.stdout.read(6) == b"name? "
+        out, _ = run.communicate(b"Ada\n")
+        timer.cancel()
+    assert out.replace(b"\r\n", b"\n") == b"hello Ada\n"
+    (tmp_path / "p.py").write_text("def main(x: bool) -> None:\n    print(1, flush=x)\n\n\nif __name__ == \"__main__\":\n    main(True)\n", encoding="utf-8")
+    with pytest.raises(aot.AotError, match="flush"):
+        aot.generate(tmp_path / "p.py")
