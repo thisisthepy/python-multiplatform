@@ -97,8 +97,9 @@ fail, then implement.
   registers `stagePythonHome`, which downloads the matching CPython, verifies it against the release
   `SHA256SUMS`, caches it machine-wide and sets `PYTHONHOME` on `run`/`test`. A user-set `PYTHONHOME`
   is never overridden; `pythonBindings { stagePythonHome.set(false) }` disables it.
-  `Status: partial`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); no end-to-end test
-  of the task.
+  `Status: implemented`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); end to end,
+  `python-multiplatform-gradle-plugin/fixtures/artifact/.../StagedPythonHomeTest.kt` asserts that the interpreter runs on the
+  staged free-threaded prefix (`desktop.yml` runs it).
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
   upgrades). The files every ABI shares are in `assets/python-common/lib/python<X.Y>/` once, the others in
@@ -1423,8 +1424,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `Provider<Directory>` carrying the extraction task (`cpythonIncludeDirectories` extension; see
   `docs/platforms/python-version-acquisition.md` §7). The default flavour of every accessor is the one
   the library embeds for that target (`CPythonIncludeLayout.embeddedFlavour`: free-threaded on every
-  target; agent proposal, not confirmed). Android and iOS have no GIL layout. `Status: partial` (only the
-  embedded flavour is extracted),
+  target; agent proposal, not confirmed). Only the embedded flavour is extracted: Android and iOS have no GIL layout, and
+  the headers of the GIL build on the desktop are not a goal. `Status: implemented`,
   `GP/CPythonIncludeDirectoriesTest.kt`.
 - **T-4** `python-multiplatform` publishes the CPython version it embeds: extension `pythonMultiplatform`,
   Gradle attributes `org.thisisthepy.python.version` / `org.thisisthepy.python.free-threaded` on every
