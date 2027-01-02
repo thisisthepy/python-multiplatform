@@ -349,6 +349,22 @@ def program_text(fn: typing.Callable, style: str = "raise") -> str:
     return ast.unparse(out)
 
 
+def _project_modules(fn: typing.Callable) -> list[Path]:
+    """The files beside the spec's that it imports, also through each other: the program of several modules that `aot-build` joins."""
+    folder = Path(inspect.getsourcefile(fn) or "").resolve().parent
+    found: dict[str, Path] = {}
+    todo = [ast.parse(program_text(fn))]
+    while todo:
+        for n in ast.walk(todo.pop()):
+            names = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""] if isinstance(n, ast.ImportFrom) else []
+            for name in names:
+                file = folder / f"{name}.py"
+                if name.isidentifier() and name not in found and file.is_file():
+                    found[name] = file
+                    todo.append(ast.parse(file.read_text(encoding="utf-8")))
+    return list(found.values())
+
+
 def _prelude() -> str:
     return f"class {SKIP}(Exception):\n    pass\n\n"
 
@@ -620,6 +636,8 @@ class Harness:
             hook = _EXIT_C if exit_hook else ""
             src = self.work / "spec_prog.py"
             self.dialect = "raise"
+            for file in _project_modules(self.fn):
+                shutil.copyfile(file, self.work / file.name)
             try:
                 src.write_text(aot_source(self.fn, _hints(self.fn), "raise"), encoding="utf-8")
                 self.exe = Path(_build("aot", src, self.work / "spec_prog", self.compiler, hook))
@@ -734,7 +752,7 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
     from typedpython.spec import Result
     from typedpython.spec.engine import EDGE_RUNS, MAX_REJECTED_PER_VALUE
     from typedpython.spec.shrink import shrink
-    from typedpython.spec.values import Choices, SpecTypeError, draw, parameters
+    from typedpython.spec.values import Choices, Draws, SpecTypeError, draw, parameters
 
     if seed is None:
         seed = random.SystemRandom().randrange(2**32)
@@ -775,14 +793,16 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
                 return found(ch, args, got, 1, "")
             return result("tested", 1, shown(args), None, list(ch.chosen), "the example gives the same outcome in both")
         valid = run = 0
+        draws = Draws(seed, min(EDGE_RUNS, count))
         while valid < count and run < count * MAX_REJECTED_PER_VALUE:
-            ch = Choices(seed=f"{seed}:{run}", run=run, edge_runs=min(EDGE_RUNS, count))
+            ch = draws.next()
             run += 1
             args, got = one(ch)
             if got:
                 break
             if h.python(args)[0] != "skip":
                 valid += 1
+                draws.met(ch)
         else:
             if valid == 0:
                 return result("no-value", run, detail=f"assume never held in {run} tries")

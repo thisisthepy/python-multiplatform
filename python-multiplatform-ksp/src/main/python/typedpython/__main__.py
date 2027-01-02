@@ -111,6 +111,10 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--compiler", type=Path, default=None,
                              help="with --compiled: the source directory (holding typedpython/) of another "
                                   "compiler, for replaying a defect of an older commit")
+    if argv[:1] == ["spec"] and "--compiled" in argv:       # the mode may be left out before a file: `--compiled spec_x.py`
+        after = argv.index("--compiled") + 1
+        if after < len(argv) and argv[after] not in ("aot", "module") and not argv[after].startswith("-"):
+            argv = [*argv[:after], "aot", *argv[after:]]
     args = parser.parse_args(argv)
     if args.command == "spec":
         if args.compiled:

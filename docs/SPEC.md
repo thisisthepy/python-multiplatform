@@ -2249,12 +2249,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
       not as a product, then edge and random values are mixed.
     - Shrinking (`shrink.py`): works on the choices, never on the value: delete spans, zero spans, lower a choice (0, small
       values, bisection); accepted when it fails with the same exception type at the same line in the spec or below it;
-      at most 1500 reruns.
+      at most 1500 reruns. Equal choices are also lowered together, so that two equal letters become `'aa'` (#775).
     - `run_spec(spec, seed=, count=200, timeout=10.0, replay=)` gives a `Result(id, status, tries, seed, arguments, error,
       choices, detail)`; status is `tested`, `violated`, `unwritten`, `no-value` (assume never held, with the number tried;
       at most 10 tries per wanted value), `timeout` or `error`. The spec runs in a child process that the parent kills when
       a value gives no answer for `timeout` seconds; the value is known to the parent. The child runs without `-O` whatever the
-      parent does, so `assert` always works; `sys.exit` in the body is a violation; values are drawn afresh for each run, so
+      parent does, so `assert` always works; `sys.exit` in the body is a violation; where `assume` leaves out most values, three runs of
+      four change only a part of values that it let through (#775), and a run that still tries fewer than asked says so; values are drawn afresh for each run, so
       a spec that mutates its argument reports the original; the child's `PYTHONHASHSEED` is 0 unless set.
     - `collect(paths)`: files named `spec_*.py` or `*_spec.py` in directories and any file named explicitly; an error for
       two equal ids or none.
@@ -2275,7 +2276,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
   input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
   `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
-  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  because the mode compiles no `assert`, on it. The program is built together with the modules beside the spec's file that it imports (#775). What a mode cannot compile is `not-compiled: <reason>`, never a
   pass; a `@dataclass` is lowered to a plain class with `__init__`, `__eq__` and its own methods (one with a base class,
   `__post_init__` or an option but `eq` is not compiled). Module
   `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
