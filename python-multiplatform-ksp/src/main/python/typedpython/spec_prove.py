@@ -4,8 +4,8 @@ docs/design/spec-framework.md sections 3 to 5; agent proposal, not owner-confirm
 It walks through the IR of the spec and of the functions it calls with unknowns in the place of the arguments, and follows each way
 through them whose conditions may be true. A way is left out only with a proof that `spec_linear.check` accepts. So far: int, bool, list[int],
 if, loops, calls that are not recursive, and exceptions. An IR node that has no meaning here ends the attempt (`Unknown`), as does
-the time limit; nothing of that is ever "proved". Of a list of ints it knows the length, which list it is, and that an element read twice
-is the same while the list does not change; two lists that are arguments are two lists. A loop is replaced by what stays true while it runs: candidates are
+the time limit; nothing of that is ever "proved". Of a list of ints it knows the length, which list it is, that an element read twice
+is the same while the list does not change, and comparisons that hold for each element before some place (`Every`); two lists that are arguments are two lists. A loop is replaced by what stays true while it runs: candidates are
 made from the comparisons of the program, and those that the loop does not keep are dropped. That it ends needs a whole number that
 is never negative and goes down each time; without one the proof holds "if it ends".
 """
@@ -50,6 +50,18 @@ class Items:
     content: int
 
 
+ANY = "any"                  # the name of an element in an `Every`
+
+
+@dataclass(frozen=True)
+class Every:
+    """Each element of the list content `content` before the place `upto` fulfils `fact` (`<= 0`, with `ANY` for the element)."""
+
+    content: int
+    upto: Lin
+    fact: Lin
+
+
 Value = Lin | bool | Ref | None
 
 
@@ -58,6 +70,7 @@ class State:
     env: dict[str, Value]
     facts: tuple[Lin, ...] = ()         # each `<= 0`
     lists: dict[int, Items] = field(default_factory=dict)
+    every: tuple[Every, ...] = ()
 
     def get(self, name: str) -> typing.Any:
         """The value of a variable or, as `len 3`, the length of a list."""
@@ -87,6 +100,13 @@ class Left:
 
 
 END = Left("end")
+
+
+def put(fact: Lin, value: Lin) -> Lin:
+    """`fact` of an `Every`, said of the element `value`."""
+    return Lin({n: k for n, k in fact.terms.items() if n != ANY}, fact.const) + value * fact.terms.get(ANY, 0)
+
+
 Way = tuple[Left, State]
 _TURN = {ir.CompareKind.EQ: "==", ir.CompareKind.NE: "!=", ir.CompareKind.LT: "<", ir.CompareKind.LE: "<=",
          ir.CompareKind.GT: ">", ir.CompareKind.GE: ">="}
@@ -280,13 +300,24 @@ class Prover:
                     yield True, some
         elif type(e) in (ir.NewArray, ir.ListDisplay, ir.CopyArray, ir.ListConcat, ir.ListRepeat, ir.ListSlice) \
                 and e.type is ir.Type.I64_ARRAY:
-            for n, one in self.made(e, s):
+            for n, one, fill, shown in self.made(e, s):
                 if isinstance(n, Raised):
                     yield n, one
                     continue
                 self.lists += 1
-                content = self.items(e.src, one)[1].content if type(e) is ir.CopyArray else self.content()
-                yield Ref(self.lists), one.with_list(self.lists, Items(n, content))
+                old = self.items(e.src, one)[1] if type(e) in (ir.CopyArray, ir.ListSlice) else None        # type: ignore[attr-defined]
+                new = Items(n, old.content if old is not None and type(e) is ir.CopyArray else self.content())
+                one = one.with_list(self.lists, new)
+                if old is not None and new.content != old.content:
+                    one = self.carried(one, old, new)
+                if fill is not None:
+                    each = Lin({ANY: 1})
+                    one = replace(one, every=(*one.every, Every(new.content, n, each - fill), Every(new.content, n, fill - each)))
+                if not all(isinstance(v, Lin) for v in shown):
+                    raise Unknown("an element that is not an int")
+                for at, v in enumerate(shown):
+                    self.elements[new.content, (), at] = v
+                yield Ref(self.lists), one
         else:
             raise Unknown(f"`{type(e).__name__}` of the IR, which has no meaning here")
 
@@ -302,10 +333,24 @@ class Prover:
             raise Unknown(f"`{name}`, which is not a list of ints here")
         return which.number, s.lists[which.number]
 
-    def changed_list(self, name: str, more: "int | Lin", s: State) -> State:
-        """`s` after the list got `more` elements; what its elements are is not known any more."""
+    def changed_list(self, name: str, more: "int | Lin", s: State, value: Lin | None = None) -> State:
+        """`s` after the list got `more` elements. What each element fulfilled still holds when it holds for the new `value`; without
+        one, the elements are some of those before, in any order."""
         number, items = self.items(name, s)
-        return s.with_list(number, Items(items.length + more, self.content()))
+        after = s.with_list(number, Items(items.length + more, self.content()))
+        return self.carried(after, items, after.lists[number], value)
+
+    def carried(self, s: State, old: Items, new: Items, value: Lin | None = None) -> State:
+        facts = []
+        for e in s.every:
+            if e.content != old.content or not self.sure(s, old.length - e.upto):
+                continue
+            over = put(e.fact, value) if value is not None else Lin()
+            if not over.terms and over.const > 0:
+                facts.append(e.fact - over)                     # the new one is above the limit by a known number: a wider limit
+            elif self.sure(s, over):
+                facts.append(e.fact)
+        return replace(s, every=(*s.every, *(Every(new.content, new.length, f) for f in facts)))
 
     def place(self, name: str, i: typing.Any, s: State) -> Iterator[tuple[typing.Any, State]]:
         """Where `name[i]` is, counted from the start, or an IndexError."""
@@ -322,39 +367,59 @@ class Prover:
             if isinstance(at, Raised):
                 yield at, one
                 continue
-            key = (self.items(name, one)[1].content, tuple(sorted(at.terms.items())), at.const)
-            if key not in self.elements:
-                self.elements[key] = self.fresh("element")
-            yield self.elements[key], one
+            content = self.items(name, one)[1].content
+            v = self.element(content, at)
+            yield v, one.knowing(*(put(e.fact, v) for e in one.every if e.content == content and self.sure(one, at - e.upto + 1)))
 
-    def made(self, e: typing.Any, s: State) -> Iterator[tuple[typing.Any, State]]:
-        """The length of a new list."""
+    def element(self, content: int, at: Lin) -> Lin:
+        key = (content, tuple(sorted(at.terms.items())), at.const)
+        if key not in self.elements:
+            self.elements[key] = self.fresh("element")
+        return self.elements[key]
+
+    def sure(self, s: State, fact: Lin) -> bool:
+        """Is `fact <= 0` proved in `s`?"""
+        no = -fact + 1
+        return self.impossible((*s.facts, no)) if no.terms else no.const > 0
+
+    def sure_of_each(self, s: State, content: int, upto: Lin, fact: Lin, last: bool = True) -> bool:
+        """Is `fact` proved for each element of `content` before `upto`?"""
+        v = self.fresh("each")
+        known = [put(e.fact, v) for e in s.every if e.content == content and self.sure(s, upto - e.upto)]
+        if known and self.sure(s.knowing(*known), put(fact, v)) or self.sure(s, upto):
+            return True
+        # or for those before the last one, and for that one
+        return last and self.sure(s, put(fact, self.element(content, upto - 1))) and self.sure_of_each(s, content, upto - 1, fact, False)
+
+    def made(self, e: typing.Any, s: State) -> Iterator[tuple[typing.Any, State, Lin | None, tuple[typing.Any, ...]]]:
+        """The length of a new list, and what is known of its elements: the one that all are, and the elements from the first on."""
         if type(e) is ir.ListDisplay:
             for got, one in self.values(e.elements, s):
-                yield (got if isinstance(got, Raised) else Lin({}, len(got))), one
+                yield (got, one, None, ()) if isinstance(got, Raised) else (Lin({}, len(got)), one, None, got)
         elif type(e) is ir.CopyArray:
-            yield self.items(e.src, s)[1].length, s
+            yield self.items(e.src, s)[1].length, s, None, ()
         elif type(e) is ir.ListConcat:
-            yield self.items(e.left, s)[1].length + self.items(e.right, s)[1].length, s
+            yield self.items(e.left, s)[1].length + self.items(e.right, s)[1].length, s, None, ()
         elif type(e) is ir.NewArray:
             for got, one in self.values(tuple(x for x in (e.length, e.fill, e.start, e.step) if x is not None), s):
                 if isinstance(got, Raised):
-                    yield got, one
+                    yield got, one, None, ()
                 else:
                     for some, two in self.compare(">", got[0], Lin(), one):
-                        yield (got[0] if some else Lin()), two
+                        fill = got[1] if e.fill is not None and isinstance(got[1], Lin) else None
+                        yield (got[0] if some else Lin()), two, fill, ()
         elif type(e) is ir.ListSlice and e.step is None:
             n = self.items(e.src, s)[1].length
             for got, one in self.values(tuple(x for x in (e.start, e.stop) if x is not None), s):
                 if isinstance(got, Raised):
-                    yield got, one
+                    yield got, one, None, ()
                     continue
                 first = got[0] if e.start is not None else Lin()
                 last = got[-1] if e.stop is not None else n
                 for a, two in self.cut(first, n, one):
                     for b, three in self.cut(last, n, two):
                         for some, four in self.compare(">", b, a, three):
-                            yield (b - a if some else Lin()), four
+                            yield (b - a if some else Lin()), four, None, ()
         else:
             raise Unknown(f"`{type(e).__name__}` of the IR, which has no meaning here")
 
@@ -374,15 +439,28 @@ class Prover:
         for got, one in self.values(tuple(getattr(x, n) for n in given[type(x)]), s):
             if isinstance(got, Raised):
                 yield Left("raise", got.kind), one
+            elif type(x) in (ir.StoreIndex, ir.ListAppend, ir.ListInsert) and not all(isinstance(v, Lin) for v in got):
+                raise Unknown("an element that is not an int")
             elif type(x) in (ir.StoreIndex, ir.ListDelete):
                 for at, two in self.place(x.array, got[-1], one):
                     yield (Left("raise", at.kind), two) if isinstance(at, Raised) else \
-                        (END, self.changed_list(x.array, -1 if type(x) is ir.ListDelete else 0, two))
+                        (END, self.changed_list(x.array, -1, two) if type(x) is ir.ListDelete else
+                         self.changed_list(x.array, 0, two, got[0]))
             else:
                 n = self.items(x.array, one)[1].length
-                more = 1 if type(x) in (ir.ListAppend, ir.ListInsert) else -n if type(x) is ir.ListClear else \
-                    self.items(x.other, one)[1].length if type(x) is ir.ListExtend else 0
-                yield END, self.changed_list(x.array, more, one)
+                if type(x) is ir.ListExtend:
+                    number, _ = self.items(x.array, one)
+                    yield END, one.with_list(number, Items(n + self.items(x.other, one)[1].length, self.content()))
+                elif type(x) in (ir.ListAppend, ir.ListInsert):
+                    before = self.items(x.array, one)[1].content
+                    two = self.changed_list(x.array, 1, one, got[-1])
+                    if type(x) is ir.ListAppend:                # (the others stay where they are)
+                        now = self.items(x.array, two)[1].content
+                        self.elements |= {(now, *key[1:]): v for key, v in list(self.elements.items()) if key[0] == before}
+                        self.elements[now, tuple(sorted(n.terms.items())), n.const] = got[-1]
+                    yield END, two
+                else:
+                    yield END, self.changed_list(x.array, -n if type(x) is ir.ListClear else 0, one)
 
     def arithmetic(self, op: ir.BinOpKind, a: Lin, b: Lin, s: State) -> Iterator[tuple[typing.Any, State]]:
         kind = ir.BinOpKind
@@ -577,6 +655,22 @@ class Prover:
                         add({n: -f for n, f in factors.items()}, rb - ra + k)
         return list(out.values())
 
+    def each_templates(self, entry: State, changed: set[str]) -> Iterator[tuple[int, str, tuple[dict[str, int], Lin]]]:
+        """What may hold for each element of a list: (the list, the name of the place before which it does, the comparison)."""
+        ints = [n for n in sorted(entry.names()) if isinstance(entry.get(n), Lin)]
+        zero: list[tuple[dict[str, int], Lin]] = [({}, Lin())]
+        against = zero + [({n: 1}, Lin()) if n in changed else ({}, entry.get(n)) for n in ints if not n.startswith(LEN)]
+        for number in sorted(entry.lists):
+            name = f"{LEN}{number}"
+            # the length of a list that changes, or a name that may go along one that does not
+            for where in [name] if name in changed else [n for n in ints if n in changed and not n.startswith(LEN)]:
+                for factors, rest in against:
+                    if where in factors:
+                        continue
+                    for less in (1, 0):                         # below it, or at most it; the same above
+                        yield number, where, ({**{n: -f for n, f in factors.items()}, ANY: 1}, -rest + less)
+                        yield number, where, ({**factors, ANY: -1}, rest + less)
+
     def linear(self, e: ir.Expr, entry: State, changed: set[str]) -> tuple[dict[str, int], Lin] | None:
         if type(e) is ir.Const and type(e.value) is int:
             return {}, Lin({}, e.value)
@@ -615,7 +709,7 @@ class Prover:
                 facts = (*facts, -items.length)
             else:
                 env[n] = self.fresh(n)
-        return State(env, facts, lists)
+        return State(env, facts, lists, entry.every)
 
     def ended_turns(self, x: ir.While | ir.ForRange, at: State, span: tuple[Lin, Lin, int] | None) -> tuple[list[State], list[Way]]:
         """The states after one more turn from `at`, and the ways that leave the loop inside it."""
@@ -705,6 +799,14 @@ class Prover:
             return self.impossible((*s.facts, no)) if no.terms else no.const > 0
 
         known = changed & entry.names()
+
+        def each_holds(number: int, where: str, t: tuple[dict[str, int], Lin], s: State) -> bool:
+            return self.sure_of_each(s, s.lists[number].content, s.get(where), at_any(t, s))
+
+        def at_any(t: tuple[dict[str, int], Lin], s: State) -> Lin:
+            return at(({n: f for n, f in t[0].items() if n != ANY}, t[1]), s) + Lin({ANY: t[0][ANY]})
+
+        each = [(n, where, t) for n, where, t in self.each_templates(entry, known) if each_holds(n, where, t, entry)][:MOST_CANDIDATES]
         candidates = [t for t in candidates if set(t[0]) <= known and holds(t, entry)][:MOST_CANDIDATES]
         head = self.head(entry, changed)
         k = self.fresh("turn")                                  # its number: a name with a fixed step is start + step * turn
@@ -713,12 +815,14 @@ class Prover:
             d = head.get(n) - entry.get(n) - k * step
             turn = (*turn, d, -d)
         while True:
-            start = replace(head, facts=(*head.facts, *turn, *(at(t, head) for t in candidates)))
+            start = replace(head, facts=(*head.facts, *turn, *(at(t, head) for t in candidates)), every=(
+                *head.every, *(Every(head.lists[i].content, head.get(where), at_any(t, head)) for i, where, t in each)))
             back, out = self.ended_turns(x, start, span)
             kept = [t for t in candidates if all(holds(t, s) for s in back)]
-            if len(kept) == len(candidates):
+            kept_each = [c for c in each if all(each_holds(*c, s) for s in back)]
+            if len(kept) == len(candidates) and len(kept_each) == len(each):
                 break
-            candidates = kept
+            candidates, each = kept, kept_each
         if span is None:
             measures = [t for t in self.templates(x, entry, changed) if set(t[0]) <= known]
             # some whole number that is >= 0 in each turn and goes down

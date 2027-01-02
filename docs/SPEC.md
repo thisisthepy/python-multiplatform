@@ -2339,12 +2339,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     calls that are not recursive. A product of two unknowns is any number. Anything else, more than 4,000 ways through the
     code and more than 10 seconds end the attempt with "not proved".
     Of a list it knows the length, which names are the same list, where an index is outside, and that a place read twice has one
-    value while the list does not change; not what its elements are. Two arguments that are lists are two lists. New lists,
+    value while the list does not change, and comparisons that hold for each element before some place (`x <= best` for each `x`);
+    such a comparison is tried for the lists and numbers that a loop changes. Two arguments that are lists are two lists. New lists,
     slices without a step, `append`, `insert`, `pop`, `del`, `clear`, `sort`, `reverse`, `+=`, `in` and `count` are read.
   - **Proofs.** A way through the code is left out only when its conditions cannot be true together: `refute` gives the reason as
     sums of the conditions, and `check`, which only adds, multiplies and rounds, must accept it. After a loop only what every
     turn keeps is used. A loop ends when a whole number that is never negative goes down in each turn.
-  - Not yet: what holds for every element of a list, str, float, dicts, objects, the extension-module mode, proofs kept between runs. Test: `test_spec_prove.py` (the three traps
+  - Not yet: comparisons between neighbours (that a list is sorted), str, float, dicts, objects, the extension-module mode, proofs kept between runs. Test: `test_spec_prove.py` (the three traps
     of the design are not proved; of specs made by chance one that is proved must hold for every small value).
 
 ---

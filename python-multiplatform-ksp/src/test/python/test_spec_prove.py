@@ -114,6 +114,41 @@ def s(xs: list[int]) -> None:
     assume(len(xs) > 0)
     assert largest(xs) >= xs[0]
 """,
+    "the largest of all": """
+def largest(xs: list[int]) -> int:
+    best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+def s(xs: list[int]) -> None:
+    assume(len(xs) > 0)
+    best = largest(xs)
+    for x in xs:
+        assert x <= best
+""",
+    "what is kept": """
+def over(xs: list[int], low: int) -> list[int]:
+    return [x for x in xs if x > low]
+
+def s(xs: list[int], low: int) -> None:
+    found = over(xs, low)
+    found.sort()
+    for x in found:
+        assert x > low
+""",
+    "a place for each": """
+def s(n: int, i: int) -> None:
+    assume(0 <= i < n)
+    a = [0] * n
+    a[i] = 5
+    for x in a:
+        assert 0 <= x <= 5
+    b = [7, 8]
+    b.append(n)
+    assert b[1] == 8 and b[2] == n
+""",
     "a list that grows": """
 def evens(xs: list[int]) -> list[int]:
     out: list[int] = []
@@ -214,6 +249,11 @@ NOT = {
     "changed by another name": "def s(xs: list[int]) -> None:\n    ys = xs\n    n = len(xs)\n    ys.append(1)\n    assert len(xs) == n\n",
     "emptied in a loop": "def s(xs: list[int], n: int) -> None:\n    assume(len(xs) > 0)\n    for i in range(n):\n        if i == 7:\n"
                          "            xs.clear()\n    assert xs[0] == xs[0]\n",
+    "the largest but one": "def largest(xs: list[int]) -> int:\n    best = xs[0]\n    for i in range(len(xs) - 1):\n"
+                           "        if xs[i] > best:\n            best = xs[i]\n    return best\n\n"
+                           "def s(xs: list[int]) -> None:\n    assume(len(xs) > 0)\n    best = largest(xs)\n    for x in xs:\n"
+                           "        assert x <= best\n",
+    "one that is stored": "def s(n: int) -> None:\n    assume(n > 2)\n    a = [0] * n\n    a[1] = n\n    for x in a:\n        assert x <= 2\n",
     "past the end": "def s(xs: list[int]) -> None:\n    for i in range(len(xs)):\n        assert xs[i + 1] == xs[i + 1]\n",
     "a list of text": "def s(xs: list[str]) -> None:\n    assert len(xs) >= 0\n",
     "a float": "def s(x: float) -> None:\n    assert x == x\n",
@@ -331,7 +371,11 @@ def made_with_list(rng: random.Random) -> str:
         else:
             lines += ["try:", f"    n = {one}[{number()}]", "except IndexError:", f"    n = len({one})"]
     lines.append("assert " + rng.choice([f"len({rng.choice(lists)}) {rng.choice(['<=', '>=', '=='])} {rng.choice(['0', '1', '2', 'size', 'size + 1', f'len({rng.choice(lists)})'])}",
-                                         f"n {rng.choice(['<=', '>='])} {number()}", f"{rng.choice(lists)}[0] == {rng.choice(lists)}[0]"]))
+                                         f"n {rng.choice(['<=', '>='])} {number()}", "all", f"{rng.choice(lists)}[0] == {rng.choice(lists)}[0]"]))
+    if lines[-1] == "assert all":
+        lines[-1:] = [f"for v in {rng.choice(lists)}:", f"    assert v {rng.choice(['<=', '>='])} {rng.choice(['n', 'a', 'size', '3', '-1'])}"]
+        if rng.random() < 0.5:
+            lines[-2:-2] = [f"for v in {lines[-2].split()[-1]}", f"    if v {rng.choice(['<', '>'])} n:", "        n = v"]
     return "def s(xs: list[int], a: int) -> None:\n    n = 0\n    size = len(xs)\n" + "".join(f"    {line}\n" for line in lines)
 
 
