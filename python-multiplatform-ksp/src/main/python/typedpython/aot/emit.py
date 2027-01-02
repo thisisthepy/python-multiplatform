@@ -3800,7 +3800,22 @@ class _Fn:
                                  " (the divisor may be -1, and INT64_MIN // -1 is 2**63)")
         return self.bad("aot/operator", sym, f"the int operator `{sym}` is outside the first AOT step")
 
+    def log_of_int(self, func: str, n: ir.Expr) -> str:
+        """`math.log(n)` of an int: CPython answers it also where the int is too large for a float, and has another message."""
+        v = self.ev(n)
+        if n.type is Type.I64 and self.rep(n) == TAGGED:
+            x, e2 = self.tmp("double"), self.tmp("int64_t")
+            self.emit(f"if (tpa_int_log_arg({v}, &{x}, &{e2})) {self.fail()}")
+            t = self.fallible("double", f"tpa_math_{func}({x}, @)")
+            self.emit(f"if ({e2} != 0) {{ double l_ = 0; (void)tpa_math_{func}(2.0, &l_); {t} = fma(l_, (double){e2}, {t}); }}")
+            return t
+        self.emit(f"if (({v}) <= 0) {{ tpa_raise(TPA_ValueError, TPA_MATH_MSG_POSITIVE_INT); {self.fail()} }}")
+        return self.fallible("double", f"tpa_math_{func}((double)({v}), @)")
+
     def ev_MathCall(self, e: ir.MathCall) -> str:
+        if e.func in (ir.MathFunc.LOG, ir.MathFunc.LOG2, ir.MathFunc.LOG10) and isinstance(e.args[0], ir.ToFloat) \
+                and not e.args[0].explicit and e.args[0].operand.type in (Type.I64, Type.BOOL):
+            return self.log_of_int(e.func.value, e.args[0].operand)
         args = self.float_args(e.args)
         if any(a.type is not Type.F64 for a in e.args):
             return self.bad("aot/type", e.func.value, "a math function takes floats")
