@@ -262,8 +262,8 @@ def _lower_dataclass(cls: ast.ClassDef, slots: bool) -> ast.ClassDef:
     src = f"def __init__(self{params}) -> None:{init}\n"
     if eq and "__eq__" not in own:
         cond = " and ".join(f"self.{n} == other.{n}" for n in names) or "True"
-        src += (f"def __eq__(self, other: '{cls.name}') -> bool:\n    return {cond}\n" if not slots else
-                f"def __eq__(self, other: object) -> bool:\n    return isinstance(other, {cls.name}) and {cond}\n")
+        src += (f"def __eq__(self, other: '{cls.name}') -> bool:\n    return self is other or {cond}\n" if not slots else
+                f"def __eq__(self, other: object) -> bool:\n    return self is other or isinstance(other, {cls.name}) and {cond}\n")
     body = [ast.AnnAssign(s.target, s.annotation, None, 1) for s in fields]
     if slots:
         body.insert(0, ast.parse(f"__slots__ = {tuple(names)!r}").body[0])
@@ -583,7 +583,10 @@ class Harness:
             try:
                 src.write_text(aot_source(self.fn, _hints(self.fn), "raise"), encoding="utf-8")
                 self.exe = Path(_build("aot", src, self.work / "spec_prog", self.compiler, hook))
-            except NotCompiled as first:                      # an older compiler may lack stdin and exceptions
+            except NotCompiled as first:
+                if self.compiler is None:                     # the weaker form would hide what this compiler cannot do
+                    raise
+                # an older compiler may lack stdin and exceptions
                 self.dialect = "codes"
                 try:
                     src.write_text(aot_source(self.fn, _hints(self.fn), "codes"), encoding="utf-8")
@@ -709,7 +712,7 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
         h = harness or Harness(spec, mode, compiler=compiler, timeout=timeout)
     except NotCompiled as e:
         return result(STATUS_NOT_COMPILED, detail=f"not compiled: {e}")
-    what = f"{mode}" + (f", {h.dialect} dialect" if mode == "aot" else "")
+    what = mode + (", return codes only, messages not compared" if mode == "aot" and h.dialect == "codes" else "")
 
     def one(ch: Choices):
         args = [draw(t, ch) for t in params.values()]

@@ -98,6 +98,10 @@ def test_what_cannot_be_compiled_is_not_compiled_and_never_a_pass(tmp_path):
         @spec("an import the mode does not have is refused", id="N-2")
         def uses_json(n: int) -> None:
             assert json.loads(json.dumps(n)) == n
+
+        @spec("a message the mode cannot make is refused, not left out", id="N-3")
+        def message(n: int) -> None:
+            assert n != n, f"{n:,}"
     """)
     for s in found.values():
         r = spec_compiled.run_compiled(s, "aot", seed=1, count=5)
@@ -152,11 +156,21 @@ def test_a_dataclass_keeps_its_own_methods_or_is_not_compiled(tmp_path):
         def ends(s: Span) -> None:
             assert s.end() - s.size == s.start
 
+        @dataclass
+        class Weight:
+            kg: float
+
+        @spec("a weight equals itself, also a NaN", id="D-3")
+        def itself(w: Weight) -> None:
+            other = w
+            assert w == other
+
         @spec("the value is reset", id="D-2")
         def reset(c: Checked) -> None:
             assert c.n == 0
     """)
     assert spec_compiled.run_compiled(found["ends"], "aot", seed=1, count=20).status == "tested"
+    assert spec_compiled.run_compiled(found["itself"], "aot", seed=1, count=20).status == "tested"
     r = spec_compiled.run_compiled(found["reset"], "aot", seed=1, count=5)
     assert r.status == spec_compiled.STATUS_NOT_COMPILED and "__post_init__" in r.detail, r
 
