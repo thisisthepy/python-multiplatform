@@ -35,6 +35,9 @@ _CONTAINERS = (Type.OBJ_LIST, Type.DICT, Type.DICT_LIST)
 _ITEMS_OF = (ir.ObjListIndex, ir.DictListIndex)
 
 
+MAIN = "__tp_main"                                # `program.MAIN`, which imports this package
+
+
 class Unknown(Exception):
     """Something this analysis does not read."""
 
@@ -206,17 +209,14 @@ class _Analysis:
         for c in self.classes.values():
             if c.has_del and self.fns[f"{c.name}.__del__"].stores:
                 raise Unknown(f"`{c.name}.__del__` stores references")
-        for f in self.fns.values():
-            if not f.callers:
-                self._enter_worst(f)
+        for name, f in self.fns.items():
+            if MAIN not in self.fns or name == MAIN or name.rpartition(".")[2].startswith("__") and not name.endswith(".__init__"):
+                self._enter_worst(f)                # the start of a program, an export, or a method Python calls by itself
         self._settle()
-        for f in self.fns.values():                 # functions that only call each other
-            if f.entry is None:
-                self._enter_worst(f)
-                self._settle()
         self.why = {}
-        for name in self.fns:                       # the facts are final: which stores are shown with them
-            _Reader(self, self.fns[name], final=True).run()
+        for f in self.fns.values():                 # the facts are final: which stores are shown with them
+            if f.entry is not None:                 # (None: nothing calls it)
+                _Reader(self, f, final=True).run()
 
     def _settle(self) -> None:
         steps = 0
