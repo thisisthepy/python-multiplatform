@@ -2229,8 +2229,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     front end's `is not None` narrowing) and the Windows console output (WriteConsoleW).
 
 - **N-18** TypedPython `@spec`: a requirement that is also a test, stage 1, plain CPython half (#736; design
-  `docs/design/spec-framework.md` on branch `feat/736-spec-design`, 12 row 1). `Status: implemented` for the plain-CPython
-  half; the comparison with the compiled code (row 1's other half) is not done yet.
+  `docs/design/spec-framework.md` on branch `feat/736-spec-design`, 12 row 1). `Status: implemented`; the comparison with the compiled code is the
+  next item.
   - **Owner decisions (2027-01-02):** `@spec` is part of TypedPython, not a separate package and not on PyPI; the command is
     `typedpython spec`; the package `typedpython/spec/` imports nothing else of typedpython and nothing outside the standard
     library; no Hypothesis, as a dependency or optional, and no code taken from it or another project (values and shrinking are
@@ -2262,9 +2262,23 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     - pytest: `-p typedpython.spec.pytest_plugin`; one spec is one item (also in `test_*.py`); a violation, timeout, error
       and `no-value` fail (the last differs from the command line, which exits 0 for it); unwritten ones are a separate
       category in the summary.
-  - **Not done:** the comparison of compiled code with CPython, numbers, fingerprints and stored results (stages 2 to 5).
+  - **Not done:** numbers, fingerprints and stored results (stages 2 to 5).
   - Tests: `test_spec_values.py`, `test_spec_run.py` (17 shrink cases, design bugs 1 to 3 for 20 seeds, traps 1 and 2),
     `test_spec_pytest.py`.
+- **N-18, compiled half** `@spec` against the compiler (#736, `docs/design/spec-framework.md` sections 4, 5;
+  agent proposal, not owner-confirmed). `typedpython spec --compiled [aot|module] [--compiler DIR]` runs each spec
+  that holds in CPython again on compiled code, on the values `run_spec` draws for the same seed, and a
+  different outcome (normal end, skipped by `assume`, failed `assert`, exception type and message, the argument
+  `sys.exit` gives to C `exit()`) is the status `compiler-differs`, shrunk by the package's shrinker, with a
+  replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
+  input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
+  `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
+  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  pass; a `@dataclass` is lowered to a plain class with `__init__`, `__eq__` and its own methods (one with a base class,
+  `__post_init__` or an option but `eq` is not compiled). Module
+  `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
+  (bug 9 and the `sys.exit` bugs 1, 2 with the compilers before their fixes; bug 3 needs CPython 3.15.2, which
+  raises on a NaN timeout, so the test models it).
 
 ---
 
