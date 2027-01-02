@@ -424,3 +424,60 @@ def test_the_verdicts_agree_with_the_cycles_cpython_finds(name: str):
         assert mine == []
     elif name not in HARMLESS:
         assert mine
+
+
+BACK = '''import queue
+import threading
+
+
+class N:
+    a: "N | None"
+
+    def __init__(self, a: "N | None") -> None:
+        self.a = a
+
+
+class H:
+    n: "N | None"
+
+    def __init__(self) -> None:
+        self.n = None
+
+
+def work(p: N, qu: queue.Queue[N], xs: list[N], h: H) -> None:
+    {work}
+
+
+def main() -> None:
+    h = H()
+    xs: list[N] = []
+    qu: queue.Queue[N] = queue.Queue()
+    x = N(None)
+    t = threading.Thread(target=work, args=(x, qu, xs, h))
+    t.start()
+    t.join()
+    y = {read}
+    if y is not None:
+        {tie}
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+@pytest.mark.parametrize("work, read, tie", [
+    ("qu.put(N(p))", "qu.get()", "x.a = y"),
+    ("xs.append(N(p))", "xs[0]", "x.a = y"),
+    ("h.n = N(p)", "h.n", "x.a = y"),
+    ("qu.put(p)", "qu.get()", "x.a = y"),
+    ("xs.append(p)", "xs[0]", "x.a = y"),
+    ("p.a = N(None)\n    qu.put(p)", "qu.get().a", "y.a = x"),
+])
+def test_what_comes_back_from_a_thread_may_lead_to_what_was_given(tmp_path: Path, work: str, read: str, tie: str):
+    """Each closes a cycle in CPython: an object another thread could reach is tied to one that came from there."""
+    p = tmp_path / "prog.py"
+    p.write_text(BACK.format(work=work, read=read, tie=tie), encoding="utf-8")
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(p)
+    assert {f.rule for f in raised.value.findings} == {"aot/thread-cycle"}
