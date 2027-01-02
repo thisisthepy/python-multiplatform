@@ -42,6 +42,12 @@ def private(module: str, name: str) -> str:
     return f"tpm{len(module)}_{module}_{name}"
 
 
+def owner(name: str) -> str | None:
+    """The module of a private spelling; None for a name of the entry module."""
+    m = _PRIVATE.match(name)
+    return name[m.end():m.end() + int(m.group(1))] if m is not None else None
+
+
 def shown(name: str, module: str | None = None, qualified: bool = True) -> str:
     """`name`, or any text that holds private spellings, with the original names: `m.f`, or `f` in the module `module`
     and with `qualified` False."""

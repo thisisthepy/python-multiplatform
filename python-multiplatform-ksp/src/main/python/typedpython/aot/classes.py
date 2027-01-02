@@ -215,6 +215,8 @@ class ClassAnalysis:
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
     del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
     del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
+    # #735: a group of classes that can form a cycle -> (what is stored to, function, statement, line), for the error
+    cycles: dict[frozenset[str], tuple[str, str, int | None, int]] = field(default_factory=dict)
     final_set: frozenset[str] = frozenset()                               # classes from which a `__del__` is reached
     weak_targets: frozenset[str] = frozenset()                            # #735: referenced by a `weakref.ref`
     findings: list[Finding] = field(default_factory=list)
@@ -339,6 +341,7 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
     findings: list[Finding] = []
     cyclic_classes: set[str] = set()
     cycle_reasons: dict[str, str] = {}
+    cycles: dict[frozenset[str], tuple[str, str, int | None, int]] = {}
     shown: acyclic.Result | None = None             # #735: the stores of the whole program, read at the first group that needs it
     groups = [set(comp) for comp in sccs if len(comp) > 1 or comp[0] in edges[comp[0]]]
     for comp in sccs:
@@ -359,6 +362,8 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
             shown = acyclic.analyze(module, groups, edges)
         if frozenset(members) in shown.shown:
             continue
+        cycles[frozenset(members)] = shown.why.get(frozenset(members)) or (
+            f"the stores of the program could not all be read ({shown.unknown})", "", None, lines.get(comp[0], 1))
         for cname in comp:
             culprit = cname if closing[cname] else culprits[0]
             if culprit in self_escapes:
@@ -399,6 +404,7 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
                                         funcs_by_name, findings, cycle_reasons)
 
     return ClassAnalysis(
+        cycles=cycles,
         del_set=frozenset(del_set),
         final_set=frozenset(c for c in del_set if any(classes[h].has_del for h in _leads_to(c, edges))),
         weak_targets=frozenset(t for c in classes if (t := aotweak.target(c)) is not None),

@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 from typedpython import aotweak, ir
 from typedpython.aot.rep import children, walk
+from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
 _CONTAINERS = (Type.OBJ_LIST, Type.DICT, Type.DICT_LIST)
@@ -168,7 +169,8 @@ class _Fn:
 @dataclass
 class Result:
     shown: set[frozenset[str]] = field(default_factory=set)                         # the groups without a cycle
-    why: dict[frozenset[str], tuple[str, str, int]] = field(default_factory=dict)   # group -> (what, function, line) of a store not shown
+    # group -> (what is stored to, function, the number of the statement, the function's line) of the first store not shown
+    why: dict[frozenset[str], tuple[str, str, int | None, int]] = field(default_factory=dict)
     unknown: str | None = None
 
 
@@ -203,7 +205,7 @@ class _Analysis:
                     grew = True
         self.of_interest = of_interest
         self.fns = {f.name: _Fn(f) for f in module.functions}
-        self.why: dict[frozenset[str], tuple[str, str, int]] = {}
+        self.why: dict[frozenset[str], tuple[str, str, int | None, int]] = {}
         self.todo: list[str] = []
         self.has_try = any(isinstance(n, ir.Try) for f in module.functions for s in f.body for n in walk(s))
         self.native = {c.name for c in module.classes if c.native and c.native != aotweak.NATIVE}
@@ -325,9 +327,48 @@ class _Analysis:
             if f.fn.name not in self.todo:
                 self.todo.append(f.fn.name)
 
-    def not_shown(self, groups: list[frozenset[str]], what: str, fn: ir.Function) -> None:
+    def not_shown(self, groups: list[frozenset[str]], what: str, fn: ir.Function, at: int | None) -> None:
         for g in groups:
-            self.why.setdefault(g, (what, fn.name, fn.source_line))
+            self.why.setdefault(g, (what, fn.name, at, fn.source_line))
+
+
+def refusals(analysis, program, allowed: set[str], entry: str) -> tuple[list[Finding], set[str]]:
+    """#735, the owner's decision: an AOT program has no cycle collector, so a class that can form a cycle is an error, unless every class of its
+    group is in a module of `allowed`. Returns the errors, and the modules that bring the collector in."""
+    from typedpython import resume
+    from typedpython.aot.link import owner
+
+    found: list[Finding] = []
+    used: set[str] = set()
+    bodies = program.bodies()
+    for group, (what, fn, at, line) in analysis.cycles.items():
+        mods = {c: owner(c) or entry for c in group}
+        if set(mods.values()) <= allowed:
+            used |= set(mods.values())
+            continue
+        mine = {c for c in group if mods[c] not in allowed}
+        fields = [f"{c}.{fd.name}" for c in sorted(group) for fd in analysis.classes[c].field_decls if _held(fd) in group]
+        own = [x for x in fields if x.partition(".")[0] in mine]
+        if fn in bodies and at is not None:
+            stmts = resume.statements(bodies[fn])
+            if 0 <= at < len(stmts):
+                line = stmts[at].lineno
+        cls = min(mine)
+        where = f"in `{'__main__' if fn == MAIN else fn}`, line {line}, {what} is given an object that may already lead back to it" if fn else what
+        others = "" if len(own) == len(fields) else f" (of these {_list(own)} {'is' if len(own) == 1 else 'are'} yours to change)"
+        back = own[-1] if own else fields[-1]
+        to = _held(analysis.field_map[tuple(back.split("."))])      # type: ignore[index]
+        found.append(Finding(program.rel, line, "error", None, "aot/cycle-possible", cls,
+                             f"`{cls}` can form a reference cycle through {_list(fields)}{others}: {where}. An AOT program has no cycle "
+                             f"collector, so such objects would never be freed. Make the reference that leads back a weak one (for example "
+                             f"`{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older",
+                             "__main__" if fn == MAIN else fn or None))
+    return found, used
+
+
+def _list(names: list[str]) -> str:
+    names = [f"`{n}`" for n in names]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def _classes_in(kinds: object):
@@ -343,6 +384,7 @@ class _Reader:
 
     def __init__(self, a: _Analysis, f: _Fn, final: bool = False) -> None:
         self.a, self.f, self.fn, self.final = a, f, f.fn, final
+        self.at: int | None = None                  # the source statement being read
         self.exit: State | None = None
         self.broken: State | None = None
         self.caught: set[str] = set()
@@ -390,7 +432,7 @@ class _Reader:
         if a in st.weak:
             raise Unknown("a store into a weak reference")
         if not st.apart(b, a) and self.final:
-            self.a.not_shown(groups, what, self.fn)
+            self.a.not_shown(groups, what, self.fn, self.at)
         for p in self.params:
             o = st.env.get(p)
             if o is not None and not st.apart(b, o):
@@ -723,6 +765,8 @@ class _Reader:
         for s in body:
             if self.st is None:
                 return
+            if s.stmt is not None:
+                self.at = s.stmt
             self.stmt(s)
             self.sweep()
 

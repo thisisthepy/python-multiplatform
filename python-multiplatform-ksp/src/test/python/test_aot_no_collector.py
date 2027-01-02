@@ -1,0 +1,152 @@
+"""SPEC N-17, PR-O2c (#735): an AOT program has no cycle collector. A class that can form a reference cycle is the error
+`aot/cycle-possible`, unless it is in a module named with `--allow-collector`, for code the user cannot change."""
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from typedpython import aot, aotcheck
+from typedpython.__main__ import main as cli
+
+LIB = '''class Node:
+    v: int
+    next: "Node | None"
+    prev: "Node | None"
+
+    def __init__(self, v: int) -> None:
+        self.v = v
+        self.next = None
+        self.prev = None
+
+
+def tie(a: Node, b: Node) -> None:
+    a.next = b
+    b.prev = a
+'''
+APP = '''import lib
+
+
+def main() -> None:
+    for i in range(3000):
+        a = lib.Node(i)
+        b = lib.Node(2)
+        lib.tie(a, b)
+    print(a.v + b.v)
+
+
+if __name__ == "__main__":
+    main()
+'''
+OWN = LIB + APP.split("import lib\n", 1)[1].replace("lib.", "")
+SPAN_LIB = '''class Base:
+    def __init__(self) -> None:
+        self.other: "Base | None" = None
+'''
+TREE = '''class Tree:
+    def __init__(self, v: int) -> None:
+        self.v = v
+        self.kids: list["Tree"] = []
+
+    def add(self, kid: "Tree") -> None:
+        self.kids.append(kid)
+
+
+if __name__ == "__main__":
+    t = Tree(1)
+    t.add(Tree(2))
+    print(len(t.kids))
+'''
+
+
+def _files(tmp_path: Path, **sources: str) -> Path:
+    for name, text in sources.items():
+        (tmp_path / f"{name}.py").write_text(text, encoding="utf-8")
+    return tmp_path / "app.py"
+
+
+def _errors(entry: Path, **options) -> list[aotcheck.Finding]:
+    with pytest.raises(aot.AotError) as raised:
+        aot.generate(entry, **options)
+    return raised.value.findings
+
+
+def test_a_class_that_can_form_a_cycle_is_an_error(tmp_path: Path):
+    (f,) = _errors(_files(tmp_path, app=OWN))
+    assert (f.rule, f.name, f.line, f.function) == ("aot/cycle-possible", "Node", 14, "tie")
+    for part in ("`Node.next` and `Node.prev`", "line 14", "weakref.ref[Node]"):
+        assert part in f.message
+
+
+def test_the_error_names_the_file_of_another_module(tmp_path: Path):
+    (f,) = _errors(_files(tmp_path, app=APP, lib=LIB))
+    assert (f.rule, Path(f.path).name, f.line) == ("aot/cycle-possible", "lib.py", 14)
+    assert "tpm" not in f.message
+
+
+def test_an_allowed_module_brings_the_collector_and_the_build_says_so(tmp_path: Path, capfd):
+    entry = _files(tmp_path, app=APP, lib=LIB)
+    exe = tmp_path / "prog"
+    assert cli(["aot-build", str(entry), "-o", str(exe), "--allow-collector", "lib"]) == 0
+    assert "the program has the cycle collector, for lib" in capfd.readouterr().err
+    got = subprocess.run([str(exe)], capture_output=True, text=True)
+    want = subprocess.run([sys.executable, str(entry)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout, got.stderr) == (0, want.stdout, "")
+
+
+def test_a_program_without_such_a_class_has_no_collector(tmp_path: Path, capfd):
+    entry = _files(tmp_path, app=TREE)
+    used: list[str] = []
+    assert "tpa_gc" not in aot.generate(entry, collector=used)
+    assert used == []
+
+
+def test_an_allowed_module_that_makes_no_cycle_brings_nothing(tmp_path: Path):
+    entry = _files(tmp_path, app=APP.replace("        lib.tie(a, b)\n", ""), lib=LIB)
+    used: list[str] = []
+    assert "tpa_gc" not in aot.generate(entry, allow_collector=("lib",), collector=used)
+    assert used == []
+
+
+def test_the_programs_own_module_cannot_be_named(tmp_path: Path, capsys):
+    entry = _files(tmp_path, app=OWN)
+    for command in (["aot-build", str(entry), "-o", str(tmp_path / "x")], ["aot-check", str(entry)],
+                    ["aot-lib", str(entry), "--export", "tie", "--prefix", "p", "-o", str(tmp_path)]):
+        with pytest.raises(SystemExit) as stopped:
+            cli([*command, "--allow-collector", "app"])
+        assert stopped.value.code == 2
+        assert "weakref.ref" in capsys.readouterr().err
+
+
+def test_a_name_that_is_no_module_of_the_program_is_an_error(tmp_path: Path):
+    found = _errors(_files(tmp_path, app=APP, lib=LIB), allow_collector=("libb",))
+    assert [f.rule for f in found] == ["aot/allow-collector", "aot/cycle-possible"]
+
+
+def test_a_cycle_through_the_users_class_names_the_users_field(tmp_path: Path):
+    app = '''from lib import Base
+
+
+class Mine(Base):
+    def __init__(self) -> None:
+        super().__init__()
+        self.link: Base | None = None
+
+
+if __name__ == "__main__":
+    a = Mine()
+    b = Mine()
+    a.link = b
+    b.link = a
+    print(a.link is b)
+'''
+    (f,) = _errors(_files(tmp_path, app=app, lib=SPAN_LIB), allow_collector=("lib",))
+    assert f.rule == "aot/cycle-possible"
+    assert "`Mine.link`" in f.message and "yours to change" in f.message
+    assert Path(f.path).name == "app.py"
+
+
+def test_aot_check_reports_it(tmp_path: Path):
+    entry = _files(tmp_path, app=APP, lib=LIB)
+    assert [f.rule for f in aotcheck.check(entry).findings if f.kind == "error"] == ["aot/cycle-possible"]
+    assert not [f for f in aotcheck.check(entry, allow_collector=("lib",)).findings if f.kind == "error"]

@@ -62,13 +62,14 @@ def _tuple_shared(program):
 
 
 def _lower(program, library=None, strict_int: bool = False, explain: list | None = None,
-           explain_alloc_out: list | None = None
-           ) -> tuple[str | None, list[Finding]]:
+           explain_alloc_out: list | None = None, allow_collector: tuple[str, ...] = (),
+           linked: Linked | None = None, collector: list[str] | None = None) -> tuple[str | None, list[Finding]]:
     """Run the front end and the verifier in their AOT mode on the program's file; emit C or return
     the findings. Every line number is the file's own. `explain` (a list, #465): instead of emitting C, the text of
     `Representation.explain` is appended to it (the groups of `list[int]` names; nothing is generated). `library` (`aot.library`, #455) is None for a program
     with an entry: what `aot-build` has always done. For a library it names the functions to compile (the
-    exports and what they reach) and the emitter of the library's C; the entry is then not expected."""
+    exports and what they reach) and the emitter of the library's C; the entry is then not expected. `allow_collector` (#735):
+    the modules whose classes may form a cycle; those that do are appended to `collector`."""
     from typedpython import aotweak, frontend, optionals, verify
     from typedpython.aot import emit as emit_mod
     from typedpython.aot.program import MAIN
@@ -176,7 +177,34 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
                                    None if library is None else set(library.reachable))
             if rt:
                 return None, rt
-    return emit_fn(proved, program)
+    c_text, findings = emit_fn(proved, program)
+    if explain is None and explain_alloc_out is None and program.classes:
+        refused = _collector(proved, program, library, allow_collector, linked, collector)
+        said = {f.name for f in findings}
+        findings = [*findings, *(f for f in refused if f.name not in said)]
+    return (None if findings else c_text), findings
+
+
+def _collector(proved, program, library, allow: tuple[str, ...], linked: Linked | None, used: list[str] | None) -> list[Finding]:
+    """#735: the errors for the classes that can form a cycle and are not in a module of `allow`."""
+    from typedpython.aot import acyclic, classes
+
+    entry = program.path.stem
+    modules = {entry} | ({Path(name).stem for name, _ in linked.lines} if linked is not None else set())
+    unknown = [Finding(program.rel, 1, "error", None, "aot/allow-collector", m, f"`{m}` is allowed the cycle collector and is no module of "
+                       f"this program ({', '.join(sorted(modules))})", None) for m in allow if m not in modules]
+    if library is not None:
+        proved = dataclasses.replace(proved, functions=tuple(f for f in proved.functions if f.name in library.reachable))
+    analysis = classes.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes})
+    found, mods = acyclic.refusals(analysis, program, _allowed(allow, modules), entry)
+    if used is not None:
+        used += sorted(mods)
+    return unknown + found
+
+
+def _allowed(allow: tuple[str, ...], modules: set[str]) -> set[str]:
+    """The modules the collector is allowed for (the tests of the collector itself replace this)."""
+    return set(allow) & modules
 
 
 @contextmanager
@@ -199,17 +227,21 @@ def linking(entry: Path) -> Iterator[Linked | None]:
         raise AotError([linked.original(f) for f in e.findings]) from None
 
 
-def generate(entry: Path, *, strict_int: bool = False, target: str | None = None) -> str:
+def generate(entry: Path, *, strict_int: bool = False, target: str | None = None,
+             allow_collector: tuple[str, ...] = (), collector: list[str] | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
     operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
-    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
+    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`).
+    `allow_collector` (#735): the names of the modules of the program whose classes may form a reference cycle; `collector` takes the names
+    of those that do, so that a build can say who brought the cycle collector in."""
     from typedpython.aot import program as program_mod
 
     with linking(entry) as linked:
         program = program_mod.analyze(Path(entry), target=target, linked=linked)
         if program.findings:
             raise AotError(program.findings)
-        c_text, findings = _lower(program, strict_int=strict_int)
+        c_text, findings = _lower(program, strict_int=strict_int, allow_collector=allow_collector, linked=linked,
+                                  collector=collector)
         if findings or c_text is None:
             raise AotError(findings)
         return c_text
@@ -271,13 +303,15 @@ def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
 
 
 def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,
-          defines: tuple[str, ...] = (), target: str | None = None) -> Path:
+          defines: tuple[str, ...] = (), target: str | None = None, allow_collector: tuple[str, ...] = (),
+          collector: list[str] | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
     path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
-    (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default."""
+    (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default.
+    `allow_collector` and `collector`: see `generate`."""
     from typedpython.aot import cc
 
-    c_text = generate(entry, strict_int=strict_int, target=target)
+    c_text = generate(entry, strict_int=strict_int, target=target, allow_collector=allow_collector, collector=collector)
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
@@ -296,21 +330,24 @@ class LibraryFiles:
 
 
 def generate_library(module: Path, *, exports: list[str], prefix: str,
-                     strict_int: bool = False) -> tuple[str, str, dict]:
+                     strict_int: bool = False, allow_collector: tuple[str, ...] = (),
+                     collector: list[str] | None = None) -> tuple[str, str, dict]:
     """The C text of the library, its header and its description for `module` (a module with no entry; an
     `if __name__ == "__main__":` block is not compiled) exporting the functions `exports` under `prefix`;
     raises AotError. See `typedpython.aot.library`."""
     from typedpython.aot import library
 
-    return library.generate_library(Path(module), exports=exports, prefix=prefix, strict_int=strict_int)
+    return library.generate_library(Path(module), exports=exports, prefix=prefix, strict_int=strict_int,
+                                    allow_collector=allow_collector, collector=collector)
 
 
 def build_library(module: Path, out_dir: Path, *, exports: list[str], prefix: str,
-                  emit_c: Path | None = None, strict_int: bool = False) -> LibraryFiles:
+                  emit_c: Path | None = None, strict_int: bool = False, allow_collector: tuple[str, ...] = (),
+                  collector: list[str] | None = None) -> LibraryFiles:
     """Compile `module` to the shared library `lib<prefix>.so` (`.dylib` on macOS, `<prefix>.dll` on Windows)
     and write `<prefix>.h` and `<prefix>.json` beside it in `out_dir`. `emit_c` also keeps the generated C
     there. See `typedpython.aot.library`."""
     from typedpython.aot import library
 
     return library.build_library(Path(module), Path(out_dir), exports=exports, prefix=prefix, emit_c=emit_c,
-                                 strict_int=strict_int)
+                                 strict_int=strict_int, allow_collector=allow_collector, collector=collector)
