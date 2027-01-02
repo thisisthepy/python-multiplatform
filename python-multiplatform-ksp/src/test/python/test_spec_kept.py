@@ -34,7 +34,7 @@ def unique(stem):
 
 def spec_file(tmp_path, body=BODY, name="spec_a.py", head=HEAD):
     path = tmp_path / name
-    path.write_text(head + textwrap.dedent(body), encoding="utf-8")
+    path.write_text(head + textwrap.dedent(body), encoding="utf-8", newline="\n")
     return path
 
 
@@ -336,9 +336,10 @@ def test_line_ends_of_a_checkout_do_not_change_the_fingerprint_and_a_non_ascii_f
     path = spec_file(tmp_path, '@spec("sentence with \u00e9 and \u4e2d", id="A-1")\ndef a(n: int):\n    assert n == n or n != n\n',
                      name="spec_\u00e9.py")
     go(capsys, path)
+    assert b"\r" not in path.read_bytes()
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
     code, out = go(capsys, path)
-    assert code == 0 and len(fake.calls) == 1 and "kept" in out
+    assert code == 0 and len(fake.calls) == 1 and "kept" in out, (out, sorted(tmp_path.rglob("*")))
 
 
 def test_a_kept_pass_of_a_spec_that_imports_only_the_listed_modules(tmp_path, capsys, fake):

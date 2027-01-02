@@ -16,6 +16,7 @@ import pytest
 
 from typedpython import aot, aotlink, cbuild, extern
 from typedpython.__main__ import main
+from typedpython.aot import cc
 
 MAIN_PY = Path(extern.__file__).parents[1]
 
@@ -1279,13 +1280,24 @@ def test_the_bytes_of_a_file_of_the_program(tmp_path, built, capfd):
     assert [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], run.stderr         # (an empty file lies anywhere)
     for name, options in (("beside", {"beside": files}), ("inside", {"inside": files}), ("both", {"beside": files[:1], "inside": files[1:]})):
         exe = aot.build(program, tmp_path / name / "prog", link_libs=given(built), **options)
-        assert len(list(exe.parent.iterdir())) == 1 + len(options.get("beside", []))
+        assert sorted(f.name for f in exe.parent.iterdir()) == sorted([exe.name, *(f.name for f in options.get("beside", []))])
         run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
         got = run.stdout.splitlines()
         assert run.returncode == 0 and [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], (name, run.stdout, run.stderr)
     exe.parent.joinpath("weights é.bin").unlink()
     run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
     assert run.returncode == 1 and run.stderr.splitlines()[-1] == "ValueError: there is no file `weights é.bin` beside the program"
+
+
+def test_msvc_writes_no_import_library_beside_the_program(tmp_path, monkeypatch):
+    """A linked object with `__declspec(dllexport)` makes the linker write prog.lib and prog.exp: into the folder of the objects."""
+    monkeypatch.setattr(cbuild, "_is_msvc", lambda: True)
+    monkeypatch.setattr(cbuild, "msvc_env", dict)
+    monkeypatch.setattr(cbuild, "_msvc_cl", lambda env: "cl")
+    cmd, _ = cc.command(tmp_path / "work" / "program.c", tmp_path / "out" / "prog.exe", tmp_path / "work", inputs=("m.lib",), system=("ws2_32.lib",))
+    at = cmd.index("/link")
+    assert cmd[at + 1:] == [f"/IMPLIB:{tmp_path / 'work' / 'program.lib'}"]
+    assert {"m.lib", "ws2_32.lib", f"/Fe{tmp_path / 'out' / 'prog.exe'}"} <= set(cmd[:at])
 
 
 def test_what_data_refuses(tmp_path, built, capsys):
