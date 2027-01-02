@@ -50,7 +50,8 @@ python-multiplatform 은 **진짜 CPython 인터프리터**를 Kotlin Multiplatf
 
 ## 🚀 빠른 시작
 
-2027년 1월 1일부터 Maven Central 에 있다. 저장소는 `mavenCentral()` 하나면 된다.
+2027년 1월 1일부터 라이브러리와 Gradle 플러그인이 Maven Central 에 있다. 저장소는 플러그인까지 `mavenCentral()` 하나면 되고,
+Android 타깃에는 `google()` 도 필요하다.
 
 | 좌표 | 내용 |
 |---|---|
@@ -58,6 +59,32 @@ python-multiplatform 은 **진짜 CPython 인터프리터**를 Kotlin Multiplatf
 | `org.thisisthepy:python-multiplatform-compose:3.15.0-1` | Python 에서 쓰는 Compose (Android, 데스크톱, Kotlin/Native 데스크톱) |
 | 플러그인 `org.thisisthepy.python.multiplatform.bindings`, `3.15.0-1` | Python 이 보는 바인딩을 생성한다 |
 | 플러그인 `org.thisisthepy.python.multiplatform`, `1.0.1` | Python 코드와 패키지를 앱에 담는다 ([toolchain](https://github.com/thisisthepy/toolchain)) |
+
+```kotlin
+// settings.gradle.kts
+pluginManagement { repositories { mavenCentral(); google() } }                  // google(): Android 만
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
+
+// build.gradle.kts
+plugins {
+    kotlin("multiplatform") version "2.4.20"
+    id("org.thisisthepy.python.multiplatform.bindings") version "3.15.0-1"
+}
+kotlin {
+    jvm("desktop")
+    sourceSets.commonMain.dependencies { implementation("org.thisisthepy:python-multiplatform:3.15.0-1") }
+}
+```
+
+빈 프로젝트에서 Kotlin 2.4.20 (라이브러리를 빌드한 버전), Gradle 9.5.0, AGP 9.2.0, JDK 21 로 확인했다.
+
+- Kotlin Multiplatform **앱**에서 Python 이 Kotlin 을 부르려면 `pythonBindings { role.set("app") }` 를 더한다. 없으면 모듈을
+  라이브러리로 보고 `FunctionTable` 을 만들지 않는다. 전체 예제는
+  [시작하기](https://thisisthepy.github.io/python-multiplatform/getting-started.html)에 있다.
+- **Android** 는 앱과 공유 모듈 모두 `compileSdk` 37.1 이 필요하다:
+  `compileSdk { version = release(37) { minorApiLevel = 1 } }`. 37 이면 `checkDebugAarMetadata` 에서 빌드가 멈춘다.
+- 플러그인 `org.thisisthepy.python.multiplatform` 은 `PATH` 에 [`uv`](https://docs.astral.sh/uv/) 가 있어야 하고, Python 코드를
+  담기 전에 타입을 검사한다. 타입 표기가 없는 함수가 있으면 빌드가 멈춘다.
 
 예제 앱은 소스에서 빌드한다.
 
