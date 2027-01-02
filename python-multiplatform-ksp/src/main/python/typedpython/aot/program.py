@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython import aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -86,6 +86,7 @@ class Program:
     main: ast.If | None = None
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    foreign: aotextern.Externs = field(default_factory=aotextern.Externs)     # the functions of native libraries
     realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
     threads: dict[str, object] = field(default_factory=dict)  # tier T1a: bind function name -> aotthreads.Site
     uses_threading: bool = False                             # tier T1a: the program imports `threading`
@@ -996,6 +997,8 @@ class _Checker:
                 if why is not None:
                     self.rep.error(c, "aot/keyword", f.attr, why)
                     return
+        if isinstance(f, ast.Name) and f.id == aotextern.CALL:            # written by aotextern.take
+            return
         if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
             for a in c.args:
                 self.expr(a)
@@ -1538,6 +1541,13 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         source, marked = _without_realtime(source, tree)
         if marked or "typedpython" in source:
             tree = ast.parse(source, filename=str(entry))
+        before, (source, foreign) = source, aotextern.take(source, tree, rep.error)     # functions of a native library
+        if source != before:
+            tree = ast.parse(source, filename=str(entry))
+        if library and (foreign.functions or foreign.beside):
+            line, name = ((foreign.functions[0].line, foreign.functions[0].function) if foreign.functions
+                          else (next(iter(foreign.beside.values())), "extern.beside"))
+            rep.error(line, "aot/extern-library", name, "a library (`aot-lib`) cannot call an extern function yet")
         if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
             before = source
             source, weak = aotweak.rewrite(source)          # #735: `weakref.ref`
@@ -1558,6 +1568,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
+    for line, rule, name, message in aotextern.lower(tree):    # handles of a native library
+        rep.error(line, rule, name, message)
     optionals.rebound_parameters(tree)          # #443: `if n is None: n = 10` of an `int | None` parameter
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
         rep.error(line, rule, name, message)
@@ -1567,7 +1579,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     for line, rule, name, message in aotexc.desugar(tree):     # tier S3d: user exception classes become plain classes
         rep.error(line, rule, name, message)
     aotwith.finish(tree)                                       # tier S3e: the class tests of `__exit__`
-    program = Program(entry, entry.name, source, tree, realtime=marked, threads={s.bind: s for s in th.sites},
+    program = Program(entry, entry.name, source, tree, foreign=foreign, realtime=marked, threads={s.bind: s for s in th.sites},
                       uses_threading=th.used)
 
     # -- module level

@@ -1126,6 +1126,29 @@ class TimeCall(Expr):
 
 
 @dataclass(frozen=True)
+class ExternCall(Expr):
+    """The call of the C function `symbol` of a native library (AOT mode, `aotextern.py`). It stands only as the value of the
+    one `Return` of the function that declares it, and `args` are that function's parameters in order. The type is I64 (any
+    int64), F64, BOOL, or STR, BYTES, I64_ARRAY or F64_ARRAY: a fresh copy of what the library made, which `free` (a C
+    function of the library) gives back. `function`: the declared name, for messages. `last_error`: for a function that may
+    fail (`fallible=True`), the C function that tells the error; it becomes the class of `raises` that it names. `kinds`: empty, or a letter for
+    each argument and for the result: `h` a handle (`void *` in C, an int here), `v` no result (0 here), `-` the type as it is.
+    `lock`: the library, when only one thread at a time may call it."""
+
+    function: str
+    symbol: str
+    args: tuple[Expr, ...]
+    free: str | None = None
+    last_error: str | None = None
+    raises: tuple[str, ...] = ()
+    kinds: str = ""
+    lock: str = ""
+
+
+EXTERN_TYPES = (Type.I64, Type.F64, Type.BOOL, Type.STR, Type.BYTES, Type.I64_ARRAY, Type.F64_ARRAY)
+
+
+@dataclass(frozen=True)
 class TimeSleep(Stmt):
     """`time.sleep(seconds)` (AOT mode). `seconds` is F64."""
 

@@ -466,7 +466,7 @@ class Representation:
                     self.union(target, (f.name, src), f.name, cur, f"{how} made from `{src}`")
                 else:
                     self.mark_big(target, f.name, cur, f"{how} made from `{src}`, which is not a list of this function")
-        elif not isinstance(value, (ir.NewArray, ir.ListDisplay)):
+        elif not isinstance(value, (ir.NewArray, ir.ListDisplay, ir.ExternCall)):
             self.mark_big(target, f.name, cur, f"{how} of an expression that is not understood")
 
     @staticmethod
@@ -594,7 +594,7 @@ class Representation:
             return RAW
         if isinstance(e, ir.Local):
             return r.names.get(e.name, RAW)
-        if isinstance(e, (ir.Len, ir.ArgvLen, ir.BoolToInt, ir.StrLen, ir.StrOrd, ir.BytesIndex, ir.StrWrite, ir.StrListLen, ir.StrMethod,
+        if isinstance(e, (ir.Len, ir.ArgvLen, ir.ExternCall, ir.BoolToInt, ir.StrLen, ir.StrOrd, ir.BytesIndex, ir.StrWrite, ir.StrListLen, ir.StrMethod,
                           ir.ObjListLen, ir.DictLen, ir.DictListLen)):
             return RAW
         if isinstance(e, (ir.Index, ir.ListPop)):          # (ListPop: tier S2a, an element as Index reads it)

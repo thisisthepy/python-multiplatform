@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -504,6 +504,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
         optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
+        aotextern.lower(tree)                   # handles of a native library (the program check reports refusals)
         optionals.rebound_parameters(tree)      # #443: `if n is None: n = 10` of an `int | None` parameter
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
@@ -2951,6 +2952,15 @@ class _Lowerer:
         e = self.array_expr(value_node, t, f"local `{name}: {TYPE_NAME[t]}`")
         return self.take() + [ir.Assign(name, e)]
 
+    def extern_call(self, node: ast.Call) -> ir.Expr:
+        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", "the kinds", "the library, when
+        one thread at a time may call it", its parameters)`, as aotextern.take writes it."""
+        symbol, free, last, raises, kinds, lock = (str(a.value) for a in node.args[:6] if isinstance(a, ast.Constant))
+        given = node.args[6:]
+        args = tuple(ir.Local(self.arrays[a.id], a.id) if isinstance(a, ast.Name) and a.id in self.arrays else self.value(a)
+                     for a in given)
+        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()), kinds, lock)
+
     def array_expr(self, node: ast.expr, want: Type, what: str) -> ir.Expr:
         """The IR of the list `node` of type `want` (AOT mode): `Local` of a list name, `NewArray`,
         `CopyArray`, `ListDisplay` or a `Call` of a program function; else Skip."""
@@ -2980,6 +2990,9 @@ class _Lowerer:
                 raise Skip(line, f"`list()` of a range is a list of int, but {what} is {TYPE_NAME[want]}")
             start, n, step = (self.value(a) for a in node.args)
             return ir.NewArray(want, n, None, True, start, step)
+        if self.info.aot and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == aotextern.CALL:
+            self.impure = True              # what a native library does is not known
+            return self.extern_call(node)
         kind = _creation_kind(node)
         if kind == "iota":
             if not (self.builtin("list") and self.builtin("range")):
@@ -6911,6 +6924,9 @@ class _Lowerer:
         found = self.aot_str_builtin(name, node)
         if found is not None:
             return found
+        if name == aotextern.CALL and isinstance(args[0], ast.Constant):
+            self.impure = True              # what a native library does is not known
+            return self.extern_call(node)
         if name == "int" and self.builtin("int"):
             if len(args) == 1 and isinstance(args[0], ast.Subscript) and self.is_sys_argv(args[0].value) \
                     and not isinstance(args[0].slice, ast.Slice):

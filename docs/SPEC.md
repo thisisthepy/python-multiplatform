@@ -97,8 +97,9 @@ fail, then implement.
   registers `stagePythonHome`, which downloads the matching CPython, verifies it against the release
   `SHA256SUMS`, caches it machine-wide and sets `PYTHONHOME` on `run`/`test`. A user-set `PYTHONHOME`
   is never overridden; `pythonBindings { stagePythonHome.set(false) }` disables it.
-  `Status: partial`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); no end-to-end test
-  of the task.
+  `Status: implemented`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); end to end,
+  `python-multiplatform-gradle-plugin/fixtures/artifact/.../StagedPythonHomeTest.kt` asserts that the interpreter runs on the
+  staged free-threaded prefix (`desktop.yml` runs it).
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
   upgrades). The files every ABI shares are in `assets/python-common/lib/python<X.Y>/` once, the others in
@@ -1423,8 +1424,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `Provider<Directory>` carrying the extraction task (`cpythonIncludeDirectories` extension; see
   `docs/platforms/python-version-acquisition.md` §7). The default flavour of every accessor is the one
   the library embeds for that target (`CPythonIncludeLayout.embeddedFlavour`: free-threaded on every
-  target; agent proposal, not confirmed). Android and iOS have no GIL layout. `Status: partial` (only the
-  embedded flavour is extracted),
+  target; agent proposal, not confirmed). Only the embedded flavour is extracted: Android and iOS have no GIL layout, and
+  the headers of the GIL build on the desktop are not a goal. `Status: implemented`,
   `GP/CPythonIncludeDirectoriesTest.kt`.
 - **T-4** `python-multiplatform` publishes the CPython version it embeds: extension `pythonMultiplatform`,
   Gradle attributes `org.thisisthepy.python.version` / `org.thisisthepy.python.free-threaded` on every
@@ -2050,9 +2051,35 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - *Programs:* several modules in one directory, module constants, module-level lists that are only read, `sys.argv`,
     standard input, `math`, `time` (3, 4.5).
   - *Libraries:* a shared library with a C header and a JSON description of its exports (8).
+  - *Native libraries* (agent proposal, the names are not confirmed; `docs/design/typedpython-aot-native-library.md`): `from typedpython import
+    extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with plain parameters without
+    defaults. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and never a shared one; the executable calls it
+    directly. What that library needs of the system is `--system-lib NAME` and, on macOS, `--framework NAME`. The file `<entry>.link.toml`
+    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib`, `framework` and `beside`, in the table
+    `[common]` and in tables of targets (`[macos]`, `[linux]`, `[windows]`, also with `-arm64` or `-x86_64`); the command line adds to it,
+    and a path in it starts at its folder. An unknown table or key, and a file with tables of targets but none for this computer, are
+    errors (`aot/link-file`, `aot/link-target`). `extern.beside("name")`, with a string literal that names a file without a folder,
+    is the path of that file in the folder of the executable, and in CPython in the folder of the file that calls it. The path is without
+    links; whether the file is there is not looked at. `aot-build --beside FILE`, or `beside` in the link file, copies a file there, and
+    leaves one that has the same size and time. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
+    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
+    memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
+    `void <name>_free(void *)`, also when the copy raises. The same errors in both: `OverflowError` for an int argument or a list element
+    outside 64 bits, `UnicodeEncodeError` and `UnicodeDecodeError`, `RuntimeError` for a negative length or a null pointer with a length. An
+    argument is read only, for the length of the call. `fallible=True` declares a C function that returns `int32_t`, 0 for success, and
+    gives any result through `out`, which is not read after a failure. The error is then what the library's `int32_t
+    <name>_last_error(const char **class_name, const char **message)` tells for the calling thread: the class if `raises=(...)` names it,
+    else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. A
+    class with `...` as its body under `@lib.handle(release="symbol")` stands for an object of the library, `void *` in C: functions of that
+    library take and give it, and `void symbol(void *)` gets the pointer once, when the last reference goes or at the end of a `with`. A use
+    after that is a `ValueError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
+    (`void` in C). In a program with threads
+    one thread at a time calls a library, its `free`, `release` and `last_error` included, unless it is declared with
+    `thread_safe=True`; and a list argument is copied under the lock of the list. Not yet: `aot-lib`. Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,
-  `sys`, `time`, `threading`, `queue`, `abc`, `collections.abc` (for annotations) and the program's own modules.
+  `sys`, `time`, `threading`, `queue`, `abc`, `collections.abc` (for annotations), `typedpython` (`realtime`, `extern`) and the program's own modules.
 
   **Measured:** size, memory and time beside Rust, design section 9.
 
