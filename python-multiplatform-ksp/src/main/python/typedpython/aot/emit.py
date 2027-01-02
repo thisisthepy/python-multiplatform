@@ -263,7 +263,20 @@ def _extern_declaration(f: ir.Function) -> str:
     c = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
     call = _extern_call(f)
     assert call is not None
-    return f"extern {c[call.type]} {call.symbol}({', '.join(c[a.type] for a in call.args) or 'void'});"
+    return _foreign(c[call.type], call.symbol, [c[a.type] for a in call.args])
+
+
+def _foreign(result: str, symbol: str, takes: list[str]) -> str:
+    """The declaration of the C function `symbol` as `tpn_<symbol>`: its own name may be one of the generated code (`rc`) or
+    one that a C header declares with other types (`abs`). MSVC cannot rename a symbol: a function of ours calls it there, and
+    a name of a header stays an error of the compiler."""
+    types = ", ".join(takes) or "void"
+    given = [f"a{i}" for i in range(len(takes))]
+    own = ", ".join(f"{t} {a}" for t, a in zip(takes, given)) or "void"
+    back = "" if result == "void" else "return "
+    return (f"#if defined(_MSC_VER) && !defined(__clang__)\nextern {result} {symbol}({types});\n"
+            f"static {result} tpn_{symbol}({own}) {{ {back}{symbol}({', '.join(given)}); }}\n"
+            f"#else\nextern {result} tpn_{symbol}({types}) __asm__(TPA_LABEL({symbol}));\n#endif")
 
 
 class _Gen:
@@ -4229,7 +4242,7 @@ class _Fn:
                 self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
                 v = n
             args.append(f"(uint8_t)({v})" if a.type is Type.BOOL else v)
-        call = f"{e.symbol}({', '.join(args)})"
+        call = f"tpn_{e.symbol}({', '.join(args)})"
         t = self.tmp(CTYPE[e.type])
         self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
         return t
@@ -6615,7 +6628,10 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    out += [_extern_declaration(f) for f in g.fns.values() if _extern_call(f) is not None]
+    foreign = [_extern_declaration(f) for f in g.fns.values() if _extern_call(f) is not None]
+    if foreign:
+        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
     out += prototypes
     out.append("")
     out += class_ctors

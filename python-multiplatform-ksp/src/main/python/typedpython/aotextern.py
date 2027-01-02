@@ -17,12 +17,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython.extern import type_message
+from typedpython.extern import plain_message, type_message
 
 CALL = "__tp_extern"
 TYPES = ("int", "float", "bool")
 _SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_OWN = ("tpa_", "tpf_", "tp_", "tpx_")      # the program's own C names
+_OWN = ("tpa_", "tpf_", "tp_", "tpx_", "tpn_")      # the program's own C names
+_C_WORDS = frozenset("""auto break case char const continue default do double else enum extern float for goto if inline int long register
+restrict return short signed sizeof static struct switch typedef union unsigned void volatile while""".split())
 
 
 @dataclass
@@ -105,12 +107,11 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
     if symbol is None:
         error(d.lineno, "aot/extern-dynamic", s.name, "the library name and the symbol of an extern declaration must be string "
               "literals" + (" (`fallible`, `raises` and handles are not supported yet)" if d.keywords else ""))
-    elif not _SYMBOL.fullmatch(symbol) or symbol.startswith(_OWN) or symbol == "main":
+    elif not _SYMBOL.fullmatch(symbol) or symbol.startswith(_OWN) or symbol == "main" or symbol in _C_WORDS:
         error(d.lineno, "aot/extern-symbol", s.name, f"`{symbol}` cannot be the symbol of an extern function")
         symbol = None
     if len(s.decorator_list) != 1 or not plain:
-        error(s.lineno, "aot/extern-stub", s.name, f"the extern function `{s.name}` takes plain parameters without defaults and no "
-              "other decorator")
+        error(s.lineno, "aot/extern-stub", s.name, plain_message(s.name) + " and no other decorator")
         symbol = None
     for t in (*(a.annotation for a in args.args), s.returns):
         kind = ast.unparse(t).strip("'\"") if t is not None else "no annotation"
@@ -165,7 +166,8 @@ def link_inputs(libraries: list[str], given: list[str], folders: list[Path]) -> 
                 raise LinkError(f"aot/link-input: the link input `{one}` does not exist")
             files.append(path.resolve())
             continue
-        hit = next((p for f in folders if (p := f / static_name(one)).is_file()), None)
+        names = [static_name(one), f"lib{one}.a"]                   # (a GCC on Windows makes the second)
+        hit = next((p for f in folders for n in names if (p := f / n).is_file()), None)
         if hit is None:
             raise LinkError(f"aot/link-input: `{static_name(one)}` is in none of the folders of `-L`"
                             + (": " + ", ".join(map(str, folders)) if folders else " (none was given)"))
