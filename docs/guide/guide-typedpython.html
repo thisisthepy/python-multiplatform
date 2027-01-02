@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compile Python with types · python-multiplatform</title>
+<meta name="description" content="Real CPython inside Kotlin Multiplatform: Kotlin calls Python, Python calls Kotlin, on every target.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<span hidden data-title-en="Compile Python with types · python-multiplatform" data-title-ko="타입이 있는 파이썬 컴파일 · python-multiplatform"></span>
+<header class="site-header">
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="9" height="9" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="13" width="9" height="9" rx="2.5" fill="var(--accent)"/><path d="M11 6.5h4.5a2 2 0 0 1 2 2V13M13 17.5H8.5a2 2 0 0 1-2-2V11" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/></svg><span translate="no">python-multiplatform</span></a>
+    <button class="tool menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="site-nav"><span data-lang="en">Menu</span><span data-lang="ko">메뉴</span></button>
+    <nav class="nav" id="site-nav" aria-label="Primary">
+      <a href="index.html"><span data-lang="en">Home</span><span data-lang="ko">홈</span></a>
+      <a href="getting-started.html"><span data-lang="en">Get started</span><span data-lang="ko">시작하기</span></a>
+      <a href="concepts.html"><span data-lang="en">Concepts</span><span data-lang="ko">개념</span></a>
+      <a href="guides.html" aria-current="page"><span data-lang="en">Guides</span><span data-lang="ko">가이드</span></a>
+      <a href="ecosystem.html"><span data-lang="en">Ecosystem</span><span data-lang="ko">생태계</span></a>
+      <a href="status.html"><span data-lang="en">Status &amp; FAQ</span><span data-lang="ko">상태 · FAQ</span></a>
+    </nav>
+    <div class="tools">
+      <button class="tool" id="lang-toggle" type="button">한국어</button>
+      <button class="tool" id="theme-toggle" type="button" aria-label="Toggle colour theme">☀</button>
+    </div>
+  </div>
+</header>
+<div class="page-head"><div class="wrap">
+  <div class="eyebrow"><span data-lang="en">Guide</span><span data-lang="ko">가이드</span></div>
+  <h1><span data-lang="en">Compile Python with types</span><span data-lang="ko">타입이 있는 파이썬 컴파일</span></h1>
+  <p><span data-lang="en">TypedPython: an executable without Python, calls into C libraries, and requirements that test themselves.</span><span data-lang="ko">TypedPython: 파이썬이 없는 실행 파일, C 라이브러리 호출, 스스로 시험하는 요구사항.</span></p>
+</div></div>
+<main><div class="wrap"><div class="prose">
+  <h2><span class="num">01</span><span data-lang="en">Install it</span><span data-lang="ko">설치</span></h2>
+  <p><span data-lang="en">TypedPython compiles Python functions whose types are written down. The file stays plain Python and runs without it too. It needs CPython 3.14 or newer and a C compiler. The wheel is on the releases page:</span><span data-lang="ko">TypedPython은 타입이 적힌 파이썬 함수를 컴파일한다. 파일은 그대로 평범한 파이썬이라 이것 없이도 돈다. CPython 3.14 이상과 C 컴파일러가 필요하고, 휠은 릴리스 페이지에 있다.</span></p>
+  <pre translate="no"><code class="language-bash">uv pip install &lt;the address of the typedpython wheel on the releases page&gt;</code></pre>
+  <h2><span class="num">02</span><span data-lang="en">A program without Python</span><span data-lang="ko">파이썬이 없는 프로그램</span></h2>
+  <p><span data-lang="en"><code>typedpython aot-build</code> turns a program into one executable with no Python in it. It either compiles the whole program, or says for each line why it cannot: nothing is left out quietly.</span><span data-lang="ko"><code>typedpython aot-build</code>는 프로그램을 파이썬이 들어 있지 않은 실행 파일 하나로 만든다. 전체를 컴파일하거나, 못 하는 줄마다 까닭을 말한다. 말없이 빠지는 것은 없다.</span></p>
+  <h2><span class="num">03</span><span data-lang="en">Call a C library</span><span data-lang="ko">C 라이브러리 부르기</span></h2>
+  <p><span data-lang="en">A C function that can fail returns 0 when it worked, and gives its result through its last parameter. <code>stats.c</code>:</span><span data-lang="ko">실패할 수 있는 C 함수는 성공하면 0을 돌려주고, 결과는 마지막 인자로 준다. <code>stats.c</code>:</span></p>
+  <pre translate="no"><code class="language-c">#include &lt;stdint.h&gt;
+
+static const char *problem;
+
+int32_t stats_mean(const double *values, int64_t count, double *out) {
+    if (count == 0) {
+        problem = &quot;the mean of no values&quot;;
+        return -1;
+    }
+    double sum = 0;
+    for (int64_t i = 0; i &lt; count; i++)
+        sum += values[i];
+    *out = sum / (double)count;
+    return 0;
+}
+
+int32_t stats_last_error(const char **name, const char **message) {
+    *name = &quot;ValueError&quot;;
+    *message = problem;
+    return 0;
+}</code></pre>
+  <p><span data-lang="en">In Python the function is a declaration: its types, and <code>...</code> as its body. <code>report.py</code>:</span><span data-lang="ko">파이썬에서는 선언만 한다. 타입을 적고 본문은 <code>...</code>이다. <code>report.py</code>:</span></p>
+  <pre translate="no"><code class="language-python">import sys
+
+from typedpython import extern
+
+stats = extern.library(&quot;stats&quot;)
+
+
+@stats.function(&quot;stats_mean&quot;, fallible=True, raises=(ValueError,))
+def mean(values: list[float]) -&gt; float: ...
+
+
+def main() -&gt; None:
+    values = [float(sys.argv[i]) for i in range(1, len(sys.argv))]
+    try:
+        print(f&quot;the mean is {mean(values):.2f}&quot;)
+    except ValueError as error:
+        print(f&quot;no result: {error}&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()</code></pre>
+  <p><span data-lang="en">While you write, run it in CPython. It loads the shared library from the folder of the file:</span><span data-lang="ko">작성하는 동안에는 CPython에서 돌린다. 파일이 있는 폴더의 공유 라이브러리를 읽는다.</span></p>
+  <pre translate="no"><code class="language-bash">cc -shared -o libstats.dylib stats.c        # Linux: cc -shared -fPIC -o libstats.so stats.c
+python report.py 2 4 9
+# the mean is 5.00
+python report.py
+# no result: the mean of no values</code></pre>
+  <p><span data-lang="en">Then make the executable from the same file. It holds the library, and prints the same:</span><span data-lang="ko">그다음 같은 파일로 실행 파일을 만든다. 라이브러리까지 그 안에 들어가고, 출력은 같다.</span></p>
+  <pre translate="no"><code class="language-bash">cc -c stats.c
+ar rcs libstats.a stats.o
+typedpython aot-build report.py -o report --link-lib libstats.a
+./report 2 4 9
+# the mean is 5.00</code></pre>
+  <p><span data-lang="en">To type less, put the options into <code>report.link.toml</code> beside the program. Tables such as <code>[macos]</code> or <code>[linux-arm64]</code> hold what only one system needs.</span><span data-lang="ko">옵션을 매번 적지 않으려면 프로그램 옆의 <code>report.link.toml</code>에 둔다. <code>[macos]</code>나 <code>[linux-arm64]</code> 같은 표에는 그 시스템에만 필요한 것을 적는다.</span></p>
+  <pre translate="no"><code class="language-toml">[common]
+link-lib = [&quot;libstats.a&quot;]</code></pre>
+  <h3><span data-lang="en">What can be passed</span><span data-lang="ko">주고받을 수 있는 것</span></h3>
+  <ul>
+    <li><span data-lang="en"><code>int</code> (64 bits), <code>float</code> and <code>bool</code></span><span data-lang="ko"><code>int</code>(64비트), <code>float</code>, <code>bool</code></span></li>
+    <li><span data-lang="en"><code>str</code>, <code>bytes</code>, <code>list[int]</code> and <code>list[float]</code>: a pointer and a length. As a result, the library gives back memory that <code>stats_free</code> frees.</span><span data-lang="ko"><code>str</code>, <code>bytes</code>, <code>list[int]</code>, <code>list[float]</code>: 포인터와 길이. 결과로 줄 때는 라이브러리가 메모리를 주고 <code>stats_free</code>가 해제한다.</span></li>
+    <li><span data-lang="en">An object of the library, as an opened file: a class marked with <code>@stats.handle(release="stats_close")</code>. It is given back when the last reference to it goes, or at the end of <code>with</code>.</span><span data-lang="ko">열린 파일 같은 라이브러리의 객체: <code>@stats.handle(release="stats_close")</code>를 붙인 클래스. 마지막 참조가 사라지거나 <code>with</code>가 끝나면 돌려준다.</span></li>
+    <li><span data-lang="en">A file that ships with the program: <code>extern.data("model.bin")</code> gives the C function its bytes. <code>--beside model.bin</code> puts the file next to the executable, <code>--inside model.bin</code> into it.</span><span data-lang="ko">프로그램과 함께 나가는 파일: <code>extern.data("model.bin")</code>이 C 함수에 그 바이트를 준다. <code>--beside model.bin</code>은 실행 파일 옆에, <code>--inside model.bin</code>은 안에 넣는다.</span></li>
+  </ul>
+  <h2><span class="num">04</span><span data-lang="en">Objects that refer to each other</span><span data-lang="ko">서로를 가리키는 객체</span></h2>
+  <p><span data-lang="en">An executable frees an object at the moment its last reference goes. Two objects that refer to each other would never be freed, so the build refuses them. <code>pets.py</code>:</span><span data-lang="ko">실행 파일은 마지막 참조가 사라지는 순간 객체를 해제한다. 서로를 가리키는 두 객체는 영영 해제되지 않으므로 빌드가 거부한다. <code>pets.py</code>:</span></p>
+  <pre translate="no"><code class="language-python">class Owner:
+    name: str
+    pet: &quot;Pet | None&quot;
+
+    def __init__(self, name: str) -&gt; None:
+        self.name = name
+        self.pet = None
+
+
+class Pet:
+    name: str
+    owner: Owner
+
+    def __init__(self, name: str, owner: Owner) -&gt; None:
+        self.name = name
+        self.owner = owner
+
+
+def main() -&gt; None:
+    ada = Owner(&quot;Ada&quot;)
+    rex = Pet(&quot;Rex&quot;, ada)
+    ada.pet = rex
+    print(rex.name, &quot;belongs to&quot;, rex.owner.name)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()</code></pre>
+  <pre translate="no"><code class="language-bash">typedpython aot-build pets.py -o pets
+# pets.py:22: error aot/cycle-possible: `Pet` can form a reference cycle through `Owner.pet` and `Pet.owner`: ...</code></pre>
+  <p><span data-lang="en">Make the reference that leads back a weak one. It does not keep its object alive, and calling it gives the object, or <code>None</code> once the object is gone:</span><span data-lang="ko">되돌아가는 쪽을 약한 참조로 바꾼다. 약한 참조는 객체를 살려 두지 않고, 부르면 그 객체를, 이미 사라졌으면 <code>None</code>을 준다.</span></p>
+  <pre translate="no"><code class="language-python">import weakref
+
+
+class Owner:
+    name: str
+    pet: &quot;Pet | None&quot;
+
+    def __init__(self, name: str) -&gt; None:
+        self.name = name
+        self.pet = None
+
+
+class Pet:
+    name: str
+    owner: &quot;weakref.ref[Owner]&quot;
+
+    def __init__(self, name: str, owner: Owner) -&gt; None:
+        self.name = name
+        self.owner = weakref.ref(owner)
+
+
+def main() -&gt; None:
+    ada = Owner(&quot;Ada&quot;)
+    rex = Pet(&quot;Rex&quot;, ada)
+    ada.pet = rex
+    owner = rex.owner()
+    if owner is not None:
+        print(rex.name, &quot;belongs to&quot;, owner.name)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()</code></pre>
+  <p><span data-lang="en">Where that is not possible, allow a small cycle collector for the modules you name. The program is then a little larger and looks for cycles while it runs:</span><span data-lang="ko">그렇게 할 수 없다면, 이름을 댄 모듈에 작은 순환 수집기를 허용한다. 프로그램이 조금 커지고, 도는 동안 순환을 찾는다.</span></p>
+  <pre translate="no"><code class="language-bash">typedpython aot-build pets.py -o pets --allow-collector pets</code></pre>
+  <h2><span class="num">05</span><span data-lang="en">Requirements that test themselves</span><span data-lang="ko">스스로 시험하는 요구사항</span></h2>
+  <p><span data-lang="en">A <code>@spec</code> is a sentence about your code and a function that checks it. Its parameters mean "for every value": TypedPython makes up the values. Take this module, <code>runs.py</code>:</span><span data-lang="ko"><code>@spec</code>은 코드에 대한 문장 하나와 그것을 확인하는 함수다. 매개변수는 "모든 값에 대해"라는 뜻이고, 값은 TypedPython이 만든다. 모듈 <code>runs.py</code>가 있다고 하자.</span></p>
+  <pre translate="no"><code class="language-python">def encode(text: str) -&gt; list[tuple[str, int]]:
+    &quot;&quot;&quot;`&quot;aab&quot;` becomes `[(&quot;a&quot;, 2), (&quot;b&quot;, 1)]`.&quot;&quot;&quot;
+    runs: list[tuple[str, int]] = []
+    for letter in text:
+        if runs and runs[-1][0] == letter:
+            runs[-1] = (letter, runs[-1][1] + 1)
+        else:
+            runs.append((letter, 1))
+    return runs
+
+
+def decode(runs: list[tuple[str, int]]) -&gt; str:
+    return &quot;&quot;.join(letter for letter, count in runs)</code></pre>
+  <p><span data-lang="en">Its requirements go into <code>spec_runs.py</code>. A body of <code>...</code> is a requirement that nobody has written yet:</span><span data-lang="ko">요구사항은 <code>spec_runs.py</code>에 적는다. 본문이 <code>...</code>이면 아직 쓰지 않은 요구사항이다.</span></p>
+  <pre translate="no"><code class="language-python">from typedpython.spec import spec
+
+from runs import decode, encode
+
+
+@spec(&quot;decoding gives back the text that was encoded&quot;, id=&quot;RUNS-1&quot;)
+def round_trip(text: str) -&gt; None:
+    assert decode(encode(text)) == text
+
+
+@spec(&quot;no two neighbours in the result have the same letter&quot;, id=&quot;RUNS-2&quot;)
+def shortest(text: str) -&gt; None:
+    ...</code></pre>
+  <pre translate="no"><code class="language-bash">typedpython spec
+#  RUNS-1  VIOLATED         decoding gives back the text that was encoded
+#          text = &#x27;\uffff\uffff&#x27;
+#          error: AssertionError at spec_runs.py:8: assert decode(encode(text)) == text
+#          seed: 3043846001
+#          replay: typedpython spec spec_runs.py RUNS-1 --value 1,6,8191,1,6,8191,0
+#  RUNS-2  not written      no two neighbours in the result have the same letter
+#  2 specs: 1 VIOLATED, 1 not written; seed 3043846001</code></pre>
+  <p><span data-lang="en">The value you get is a small one that still fails: a text with the same letter twice. Here <code>decode</code> forgot the count. With <code>letter * count</code> in the last line it passes:</span><span data-lang="ko">보여 주는 값은 여전히 실패하는 작은 값이다. 여기서는 같은 글자가 두 번 있는 글이다. <code>decode</code>가 개수를 빠뜨렸다. 마지막 줄을 <code>letter * count</code>로 고치면 통과한다.</span></p>
+  <pre translate="no"><code class="language-bash">typedpython spec
+#  RUNS-1  tested only      decoding gives back the text that was encoded
+#          200 values tried; seed 2499772503</code></pre>
+  <p><span data-lang="en">"Tested only" is said on purpose: 200 values are not a proof. To leave out values that make no sense, begin the function with <code>assume(...)</code>, imported from the same module.</span><span data-lang="ko">"tested only"라고 하는 것은 일부러다. 값 200개는 증명이 아니다. 말이 안 되는 값을 빼려면 함수를 <code>assume(...)</code>으로 시작한다. 같은 모듈에서 가져온다.</span></p>
+  <h3><span data-lang="en">When it runs again</span><span data-lang="ko">언제 다시 도는가</span></h3>
+  <p><span data-lang="en">Run the command once more and the line says <code>kept</code>: it passed, and nothing it depends on has changed since. It runs again when one of these changes:</span><span data-lang="ko">명령을 한 번 더 돌리면 <code>kept</code>라고 나온다. 통과했고, 그 뒤로 의존하는 것이 바뀌지 않았다는 뜻이다. 다음 중 하나가 바뀌면 다시 돈다.</span></p>
+  <ul>
+    <li><span data-lang="en">the file of the requirement, or a file of your project that it imports, also through another file</span><span data-lang="ko">요구사항의 파일, 또는 그것이 (다른 파일을 거쳐서라도) import하는 프로젝트의 파일</span></li>
+    <li><span data-lang="en">the version or the kind of Python, the computer's system, or TypedPython's own part that runs the tests</span><span data-lang="ko">파이썬의 버전이나 종류, 컴퓨터의 시스템, 시험을 돌리는 TypedPython 자체</span></li>
+    <li><span data-lang="en">the number of values you ask for, when it is higher than before</span><span data-lang="ko">요청한 값의 개수가 전보다 많을 때</span></li>
+  </ul>
+  <p><span data-lang="en">A requirement that failed always runs. So does one that can change without your files: one that opens files, uses the network or imports an installed package. The output names the reason. <code>--rerun</code> runs all of them.</span><span data-lang="ko">실패한 요구사항은 언제나 다시 돈다. 내 파일이 그대로여도 결과가 달라질 수 있는 것, 곧 파일을 열거나 네트워크를 쓰거나 설치한 패키지를 import하는 것도 그렇고, 까닭이 함께 나온다. <code>--rerun</code>은 모두 다시 돌린다.</span></p>
+  <p><span data-lang="en">If you use pytest, <code>-p typedpython.spec.pytest_plugin</code> shows each requirement as a test.</span><span data-lang="ko">pytest를 쓴다면 <code>-p typedpython.spec.pytest_plugin</code>으로 요구사항 하나하나가 시험으로 보인다.</span></p>
+  <div class="note"><p><span data-lang="en">The names of <code>typedpython.extern</code> and <code>typedpython.spec</code> may still change before the first release that has them.</span><span data-lang="ko"><code>typedpython.extern</code>과 <code>typedpython.spec</code>의 이름은 이것이 든 첫 릴리스 전까지 바뀔 수 있다.</span></p></div>
+  <p class="muted"><span data-lang="en">Specification: N-17, N-18. Tests: <code>test_aot_extern.py</code>, <code>test_spec_*.py</code>.</span><span data-lang="ko">스펙: N-17, N-18. 테스트: <code>test_aot_extern.py</code>, <code>test_spec_*.py</code>.</span></p>
+  <div class="pager"><a href="guide-platforms.html">← <span data-lang="en">Set up each platform</span><span data-lang="ko">플랫폼별 준비</span></a><a href="guides.html"><span data-lang="en">All guides</span><span data-lang="ko">모든 가이드</span> →</a></div>
+</div></div></main>
+<footer class="site-footer">
+  <div class="wrap">
+    <span><span data-lang="en">Apache-2.0 licensed.</span><span data-lang="ko">Apache-2.0 라이선스.</span> <span translate="no">© 2024 thisisthepy</span></span>
+    <span><a href="https://github.com/thisisthepy/python-multiplatform">GitHub</a> · <a href="https://github.com/thisisthepy/python-multiplatform/blob/develop/docs/locale/README_ko.md"><span data-lang="en">Korean README</span><span data-lang="ko">한국어 README</span></a></span>
+  </div>
+</footer>
+</body>
+</html>
