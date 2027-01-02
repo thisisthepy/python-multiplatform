@@ -840,7 +840,13 @@ def lowered(fn: typing.Callable) -> ir.Module:
         entry = Path(work) / "spec_prog.py"
         for file in _project_modules(fn):
             shutil.copyfile(file, Path(work) / file.name)
-        entry.write_text(aot_source(fn, _hints(fn), "codes"), encoding="utf-8")
+        given = {int: "len(sys.argv)", float: "0.0", bool: "False", list[int]: "[len(sys.argv)]"}
+        args = [t for k, t in _hints(fn).items() if k != "return"]
+        if any(t not in given for t in args):
+            raise NotCompiled("a parameter that is not an int, a bool or a list of ints")
+        # (the values do not matter: what is looked at is the function, for any value)
+        entry.write_text(f"import sys\n\n{_program(fn, 'codes')}\n\nif __name__ == \"__main__\":\n"
+                         f"    print({fn.__name__}({', '.join(given[t] for t in args)}))\n", encoding="utf-8")
         try:
             with aot.linking(entry) as linked:
                 found = program.analyze(entry, linked=linked)

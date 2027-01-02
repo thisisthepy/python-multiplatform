@@ -109,7 +109,7 @@ def main(argv: list[str]) -> int:
                                   "as a defect of the compiler (aot, the default: a standalone program; module: the "
                                   "default mode's extension module)")
     spec_parser.add_argument("--prove", action="store_true",
-                             help="also try to prove each spec of ints and bools that holds in CPython and compiled (with "
+                             help="also try to prove each spec of ints, bools and lists of ints that holds in CPython and compiled (with "
                                   "--compiled aot) for every value; one that is not proved stays tested")
     spec_parser.add_argument("--compiler", type=Path, default=None,
                              help="with --compiled: the source directory (holding typedpython/) of another "

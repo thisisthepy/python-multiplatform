@@ -102,6 +102,72 @@ def s(n: int) -> None:
             count += 1
     assert count == 4 * n
 """,
+    "the largest of a list": """
+def largest(xs: list[int]) -> int:
+    best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+def s(xs: list[int]) -> None:
+    assume(len(xs) > 0)
+    assert largest(xs) >= xs[0]
+""",
+    "a list that grows": """
+def evens(xs: list[int]) -> list[int]:
+    out: list[int] = []
+    for i in range(len(xs)):
+        if xs[i] % 2 == 0:
+            out.append(xs[i])
+    return out
+
+def s(xs: list[int]) -> None:
+    n = len(xs)
+    found = evens(xs)
+    assert len(found) <= n and len(xs) == n
+""",
+    "two names of one list": """
+def push(xs: list[int], x: int) -> None:
+    xs.append(x)
+
+def s(xs: list[int], x: int) -> None:
+    ys = xs
+    n = len(xs)
+    push(ys, x)
+    push(xs, x)
+    assert len(ys) == n + 2 and len(xs) == n + 2
+""",
+    "a search by halves": """
+def find(xs: list[int], x: int) -> int:
+    low = 0
+    high = len(xs)
+    while low < high:
+        mid = (low + high) // 2
+        if xs[mid] < x:
+            low = mid + 1
+        else:
+            high = mid
+    return low
+
+def s(xs: list[int], x: int) -> None:
+    assert 0 <= find(xs, x) <= len(xs)
+""",
+    "slices": """
+def s(xs: list[int], n: int) -> None:
+    assume(n >= 0)
+    a = xs[:n]
+    b = xs[n:]
+    assert len(a) + len(b) == len(xs)
+    assert len(a) <= n
+""",
+    "a place read twice": """
+def s(xs: list[int], i: int) -> None:
+    assume(0 <= i < len(xs))
+    assert xs[i] == xs[i]
+    xs[i] = 3
+    assert len(xs) > i
+""",
     "exceptions": """
 def s(a: int, b: int) -> None:
     try:
@@ -132,7 +198,7 @@ def s(x: int, low: int, high: int) -> None:
 @pytest.mark.parametrize("name", PROVED)
 def test_proved(tmp_path, name):
     got = answer(tmp_path, PROVED[name])
-    assert (got.status, got.detail) == ("proved", "") and (got.steps > 0 or name == "bools")
+    assert (got.status, got.detail) == ("proved", "") and (got.steps > 0 or name in ("bools", "two names of one list"))
 
 
 NOT = {
@@ -142,7 +208,14 @@ NOT = {
     "no value meets it": "def s(n: int) -> None:\n    assume(n > 3 and n < 2)\n    assert n == 1000\n",
     "false after a loop": "def s(n: int) -> None:\n    i = 0\n    while i < n:\n        i += 2\n    assert i == n or n <= 0\n",
     "false in the last turn": "def s(n: int) -> None:\n    for i in range(n):\n        assert i < 1000000\n",
-    "a list": "def s(xs: list[int]) -> None:\n    assert len(xs) >= 0\n",
+    "an empty list": "def s(xs: list[int]) -> None:\n    assert xs[0] == xs[0]\n",
+    "a list changed meanwhile": "def s(xs: list[int], i: int) -> None:\n    assume(0 <= i < len(xs))\n    a = xs[i]\n    xs[0] = 5\n"
+                                "    assert xs[i] == a\n",
+    "changed by another name": "def s(xs: list[int]) -> None:\n    ys = xs\n    n = len(xs)\n    ys.append(1)\n    assert len(xs) == n\n",
+    "emptied in a loop": "def s(xs: list[int], n: int) -> None:\n    assume(len(xs) > 0)\n    for i in range(n):\n        if i == 7:\n"
+                         "            xs.clear()\n    assert xs[0] == xs[0]\n",
+    "past the end": "def s(xs: list[int]) -> None:\n    for i in range(len(xs)):\n        assert xs[i + 1] == xs[i + 1]\n",
+    "a list of text": "def s(xs: list[str]) -> None:\n    assert len(xs) >= 0\n",
     "a float": "def s(x: float) -> None:\n    assert x == x\n",
     "a function that calls itself": "def f(n: int) -> int:\n    return 0 if n <= 0 else f(n - 1)\n\ndef s(n: int) -> None:\n    assert f(n) == 0\n",
 }
@@ -233,6 +306,47 @@ def made(rng: random.Random) -> str:
         names = ["a", "b", "x"]
     lines.append(f"assert {test(names)}")
     return "def s(a: int, b: int) -> None:\n" + "".join(f"    {line}\n" for line in lines)
+
+
+def made_with_list(rng: random.Random) -> str:
+    """As `made`, with a list."""
+    lines = []
+    lists = ["xs"]
+    number = lambda: rng.choice(["a", "0", "1", "len(xs)", "len(xs) - 1", "-1", "a + 1", "n"])      # noqa: E731
+    for _ in range(rng.randint(2, 4)):
+        kind, one = rng.randrange(7), rng.choice(lists)
+        if kind == 0 and len(lists) == 1:
+            lines.append(rng.choice(["ys = xs", f"ys = xs[{number()}:]", f"ys = xs[:{number()}]", f"ys = [3] * {number()}", "ys = [1, 2]"]))
+            lists.append("ys")
+        elif kind == 1:
+            lines += [f"if {number()} < len({one}):", f"    {one}.append({number()})"]
+        elif kind == 2:
+            lines += [f"if len({one}) > {rng.randint(0, 2)}:", f"    {rng.choice([f'{one}.pop()', f'del {one}[0]', f'{one}[1] = a'])}"]
+        elif kind == 3:
+            lines += [f"for i in range({number()}):", f"    if i < {rng.randint(0, 3)}:", f"        {one}.append(i)"]
+        elif kind == 4:
+            lines += [f"for v in {one}:", "    if v > n:", "        n += 1"]
+        elif kind == 5:
+            lines += [f"while len({one}) > {rng.randint(0, 2)}:", f"    {one}.pop()"]
+        else:
+            lines += ["try:", f"    n = {one}[{number()}]", "except IndexError:", f"    n = len({one})"]
+    lines.append("assert " + rng.choice([f"len({rng.choice(lists)}) {rng.choice(['<=', '>=', '=='])} {rng.choice(['0', '1', '2', 'size', 'size + 1', f'len({rng.choice(lists)})'])}",
+                                         f"n {rng.choice(['<=', '>='])} {number()}", f"{rng.choice(lists)}[0] == {rng.choice(lists)}[0]"]))
+    return "def s(xs: list[int], a: int) -> None:\n    n = 0\n    size = len(xs)\n" + "".join(f"    {line}\n" for line in lines)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_what_is_proved_of_a_list_is_true(tmp_path, seed):
+    rng = random.Random(seed)
+    for _ in range(8):
+        text = made_with_list(rng)
+        function = load(tmp_path, text).s
+        if spec_compiled.proof(function, 3.0).status != "not-proved":
+            for size, a in itertools.product(range(5), range(-4, 6)):
+                try:
+                    function([(7 * k + a) % 5 - 1 for k in range(size)], a)
+                except Exception as e:      # noqa: BLE001
+                    pytest.fail(f"proved, but not for a list of {size} and {a} ({type(e).__name__}):\n{text}")
 
 
 @pytest.mark.parametrize("seed", range(4))
