@@ -125,15 +125,15 @@ def _float(ch: Choices) -> float:
 
 _HEAD = (string.ascii_lowercase + string.ascii_uppercase + string.digits + " _-.,:;!?'\"()[]{}<>/\\|@#$%^&*+=~`"
          + "\n\t\r\0\x7f\x1b")
-_CHAR_EDGES = [[0, _HEAD.index(c)] for c in "\0 \n"] + [[1, 0xE9 - 0x80], [1, 0xD7FF - 0x80], [2, 0xFFFF - 0xE000],
-                                                        [2, 0], [3, 0x1F600 - 0x10000], [3, 0xFFFFF]]
+_CHAR_EDGES = [[0, _HEAD.index(c)] for c in "\0 \n"] + [[5, 0xE9 - 0x80], [5, 0xD7FF - 0x80], [6, 0xFFFF - 0xE000],
+                                                        [6, 0], [7, 0x1F600 - 0x10000], [7, 0xFFFFF]]
 
 
 def _char(ch: Choices) -> str:
     e = ch.edge_pick(_CHAR_EDGES)
     if e is not None:
         ch.force(e)
-    kind = max(ch.choice(8) - 4, 0)  # most characters are from _HEAD
+    kind = max(ch.choice(8) - 4, 0)  # choices 0..4 are _HEAD, then BMP, upper BMP, non-BMP
     if kind == 0:
         return _HEAD[ch.choice(len(_HEAD))]
     if kind == 1:

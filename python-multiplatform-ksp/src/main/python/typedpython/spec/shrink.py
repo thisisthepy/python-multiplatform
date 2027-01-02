@@ -46,6 +46,11 @@ def shrink(choices: list[int], attempt: Callable[[list[int]], list[int] | None],
                 improved = True
             elif hi:
                 lo = 0
+                for small in range(1, min(hi, 6)):  # a property that is not monotone: try the next small values
+                    if accept(best[:i] + [small] + best[i + 1:]):
+                        improved = True
+                        hi = lo = min(small, best[i]) if i < len(best) else small
+                        break
                 while hi - lo > 1 and i < len(best):
                     mid = (lo + hi) // 2
                     if accept(best[:i] + [mid] + best[i + 1:]):
