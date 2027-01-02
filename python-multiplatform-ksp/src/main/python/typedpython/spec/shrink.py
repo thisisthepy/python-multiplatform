@@ -40,6 +40,11 @@ def shrink(choices: list[int], attempt: Callable[[list[int]], list[int] | None],
             for i in range(len(best) - size + 1):
                 if any(best[i:i + size]) and accept(best[:i] + [0] * size + best[i + size:]):
                     improved = True
+        for value in sorted({v for v in best if v and best.count(v) > 1}, reverse=True):  # equal choices together: two equal elements
+            for low in range(min(value, 6)):
+                if accept([low if v == value else v for v in best]):
+                    improved = True
+                    break
         i = 0
         while i < len(best):  # lower one choice: 0 first, then bisect
             hi = best[i]

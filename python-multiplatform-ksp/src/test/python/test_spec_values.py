@@ -170,6 +170,8 @@ def test_the_spec_package_imports_only_the_standard_library_and_no_other_typedpy
         before = set(sys.modules)
         import typedpython.spec
         import typedpython.spec.cli
+        import typedpython.spec.kept
+        import typedpython.spec.registry
         new = set(sys.modules) - before
         foreign = sorted(m for m in new if m.split(".")[0] not in sys.stdlib_module_names
                          and not (m == "typedpython" or m.startswith("typedpython.spec")))

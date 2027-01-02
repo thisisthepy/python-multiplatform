@@ -16,6 +16,11 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "..", "main", "python")
 ENV = {**os.environ, "PYTHONPATH": SRC}
 
 
+@pytest.fixture(autouse=True)
+def root_here(tmp_path):
+    (tmp_path / ".git").mkdir()     # the command keeps results in the root it finds; not in the repository of this test
+
+
 def write(tmp_path, name, body):
     path = tmp_path / name
     path.write_text("from typedpython.spec import spec, assume\n" + textwrap.dedent(body))
