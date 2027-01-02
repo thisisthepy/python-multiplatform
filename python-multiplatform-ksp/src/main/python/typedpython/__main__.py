@@ -110,15 +110,30 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
     spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
                              "integers (needs one spec id)")
+    spec_parser.add_argument("--rerun", action="store_true",
+                             help="ignore the results kept from earlier passes (and keep the new ones)")
+    spec_parser.add_argument("--update", action="store_true",
+                             help="write specs.toml, the list of requirements, and run nothing")
+    spec_parser.add_argument("--against", metavar="REF", default=None,
+                             help="report every id that specs.toml of this git revision has and the present one has not")
     spec_parser.add_argument("--compiled", nargs="?", const="aot", choices=["aot", "module"], default=None,
                              help="also run each spec that holds in CPython on compiled code and report a difference "
                                   "as a defect of the compiler (aot, the default: a standalone program; module: the "
                                   "default mode's extension module)")
+    spec_parser.add_argument("--prove", action="store_true",
+                             help="also try to prove each spec of ints, bools and lists of ints that holds in CPython and compiled (with "
+                                  "--compiled aot) for every value; one that is not proved stays tested")
     spec_parser.add_argument("--compiler", type=Path, default=None,
                              help="with --compiled: the source directory (holding typedpython/) of another "
                                   "compiler, for replaying a defect of an older commit")
+    if argv[:1] == ["spec"] and "--compiled" in argv:       # the mode may be left out before a file: `--compiled spec_x.py`
+        after = argv.index("--compiled") + 1
+        if after < len(argv) and argv[after] not in ("aot", "module") and not argv[after].startswith("-"):
+            argv = [*argv[:after], "aot", *argv[after:]]
     args = parser.parse_args(argv)
     if args.command == "spec":
+        if args.prove:
+            args.compiled = "aot"
         if args.compiled:
             from typedpython import spec_compiled
             return spec_compiled.cli_run(args)

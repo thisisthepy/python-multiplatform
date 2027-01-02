@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from typedpython.spec.core import Spec
+from typedpython.spec.source import Loader, from_source
 
 PATTERNS = ("spec_*.py", "*_spec.py")
 _SKIP = {"__pycache__", "node_modules", "build", "venv", "site-packages"}
@@ -34,12 +35,13 @@ def _import(path: Path):
     while name in sys.modules and not (getattr(sys.modules[name], "__file__", None)
                                        and Path(sys.modules[name].__file__).resolve() == path):
         name, n = f"{path.stem}__{n}", n + 1
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(name, path, loader=Loader(name, str(path)))
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     sys.path.insert(0, str(path.parent))
     try:
-        spec.loader.exec_module(module)
+        with from_source():
+            spec.loader.exec_module(module)
     except Exception as e:
         sys.modules.pop(name, None)
         raise SpecError(f"{path}: cannot import: {type(e).__name__}: {e}") from e
