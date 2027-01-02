@@ -2064,8 +2064,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     leaves one that has the same size and time. `extern.data("name")` names a file in the same way and is an `extern.Data`, a type that only a
     parameter of a declared function has; the C function gets `const void *, int64_t`, the bytes of the file, which are not copied. They are
     mapped read only at the first use, a library must not write there, and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
-    the link file, puts the file into the executable instead, from an address that is a multiple of 16,384 (8,192 with MSVC), and the same text finds it there
-    first; on Windows all of them together must be below 2 GB. A function that no linked library has is the error `aot/link-symbol` with its name. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    the link file, puts the file into the executable instead, and the same text finds it there
+    first; on Windows all of them together must be below 2 GB. A library may rely on an address that is a multiple of 4,096 on every platform, for a file that is mapped and for one
+    that is inside; on macOS and Linux one that is inside begins at a multiple of 16,384. A function that no linked library has is the error `aot/link-symbol` with its name. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
     after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count; the pointer of an empty one is not null. One C function is declared once. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's

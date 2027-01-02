@@ -1326,7 +1326,9 @@ def test_the_object_that_holds_a_file_for_msvc(tmp_path):
         made = Path(aotlink.inside_objects([tmp_path / "a.bin"], tmp_path, machine)[0]).read_bytes()
         kind, sections, _, symbols, count = struct.unpack_from("<HHIII", made)
         size, at = struct.unpack_from("<II", made, 20 + 16)
-        assert (kind, sections, count, made[at:at + size], symbols) == (number, 1, 1, b"12345", at + size)
+        assert (kind, sections, count, made[at:at + size], symbols) == (number, 1, 1, b"12345\0", at + size)
+        flags = struct.unpack_from("<I", made, 20 + 36)[0]
+        assert 1 << ((flags >> 20 & 15) - 1) == 4096 and flags & 0x40000040 == 0x40000040       # link.exe refuses more: LNK1164
         assert made[symbols:symbols + 8] == b"tpi_0\0\0\0" and struct.unpack_from("<I", made, symbols + 18) == (4,) and len(made) == symbols + 22
 
 
