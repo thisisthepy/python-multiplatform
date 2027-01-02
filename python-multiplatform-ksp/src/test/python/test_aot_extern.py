@@ -1,4 +1,4 @@
-"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 and 2): the same text runs in CPython
+"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 to 3): the same text runs in CPython
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
@@ -78,7 +78,112 @@ API void scaled(const double *p, int64_t n, double by, double **out, int64_t *m)
     *m = n;
     free(b);
 }
+
+/* functions that fail, and the error they leave */
+static const char *failed_class, *failed_message;
+static int32_t fail(const char *c, const char *m) { failed_class = c; failed_message = m; return -1; }
+API int32_t mathlib_last_error(const char **c, const char **m) {
+    *c = failed_class;
+    *m = failed_message;
+    return failed_class == NULL;
+}
+API int32_t checked(int64_t x, int64_t *out) {
+    static const char *const names[] = {"ValueError", "KeyError", "ZeroDivisionError", "OSError", "ValueError", "OSError"};
+    static const char *const texts[] = {"no model at 'x'", "it's \xea\xb0\x80", "", "disk", NULL, NULL};
+    *out = 77;                  /* must not be read after a failure */
+    if (x == 6) return fail(NULL, "nobody");
+    if (x == 7) return fail("ValueError", "\xff");
+    if (x >= 0 && x < 6) return fail(names[x], texts[x]);
+    *out = -x;
+    return 0;
+}
+API int32_t root(double x, double *out) { if (x < 0) return fail("ValueError", "negative"); *out = x / 4; return 0; }
+API int32_t even(int64_t x, uint8_t *out) { if (x < 0) return fail("ValueError", "negative"); *out = x % 2 ? 0 : 8; return 0; }
+API int32_t name_of(int64_t x, char **out, int64_t *m) {
+    if (x < 0) return fail("IndexError", "no name");
+    *out = (char *)give("name", 4);
+    *m = 4;
+    return 0;
+}
+API int32_t upto(int64_t n, int64_t **out, int64_t *m) {
+    if (n < 0) return fail("OSError", "no list");
+    evens(n, out, m);
+    return 0;
+}
 """
+
+ERRORS = r'''"""the errors of a native library"""
+from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.function("checked", fallible=True, raises=(ValueError, KeyError, ZeroDivisionError))
+def checked(x: int) -> int: ...
+
+
+@lib.function("root", fallible=True, raises=(ValueError,))
+def root(x: float) -> float: ...
+
+
+@lib.function("even", fallible=True, raises=(ValueError,))
+def even(x: int) -> bool: ...
+
+
+@lib.function("name_of", fallible=True, raises=(IndexError,))
+def name_of(x: int) -> str: ...
+
+
+@lib.function("upto", fallible=True)
+def upto(n: int) -> list[int]: ...
+
+
+@lib.function("lent")
+def lent() -> int: ...
+
+
+def total(n: int) -> int:
+    t = 0
+    for i in range(n):
+        try:
+            t += checked(-i)
+        except ValueError:
+            t += 1000
+    return t
+
+
+if __name__ == "__main__":
+    print(checked(-5), root(1.0), even(2), even(3), name_of(1), total(4))
+    xs = upto(3)
+    print(xs)
+    for x in range(8):
+        try:
+            print(checked(x))
+        except ValueError as e:
+            print("ValueError", e, repr(e))
+        except LookupError as e:
+            print("LookupError", e, repr(e))
+        except ZeroDivisionError as e:
+            print("ZeroDivisionError", e, repr(e))
+        except RuntimeError as e:
+            print("RuntimeError", e, repr(e))
+    for x in range(-1, 1):
+        try:
+            print(root(float(x)), even(x))
+        except ValueError as e:
+            print("refused:", e)
+        try:
+            print(name_of(x))
+        except IndexError as e:
+            print("refused:", e)
+        try:
+            ys = upto(x)
+            print(len(ys))
+        except RuntimeError as e:
+            print("refused:", e)
+    print(lent())
+    print(name_of(-1))
+'''
 
 MEMORY = r'''"""str, bytes and lists to and from a native library"""
 import sys
@@ -274,6 +379,24 @@ def test_strings_and_lists(tmp_path, built):
     assert (got.returncode, got.stdout.decode().replace("\r\n", "\n")) == (0, want.stdout), got.stderr
 
 
+def test_errors_of_the_library(tmp_path, built):
+    program = write(tmp_path, ERRORS)
+    want = cpython(program, built)
+    lines = want.stdout.splitlines()
+    assert lines[:2] == ["5 0.25 True False name 1006", "[0, 2, 9223372036854775807]"], want.stderr
+    assert lines[2:6] == ["""ValueError no model at 'x' ValueError("no model at 'x'")""", """LookupError "it's \uac00" KeyError("it's \uac00")""",
+                          "ZeroDivisionError  ZeroDivisionError('')", "RuntimeError OSError: disk RuntimeError('OSError: disk')"]
+    assert lines[6:9] == ["ValueError  ValueError('')", "RuntimeError OSError:  RuntimeError('OSError: ')",
+                          "RuntimeError the library of `checked` failed without an error "
+                          "RuntimeError('the library of `checked` failed without an error')"]
+    assert lines[9].startswith("ValueError 'utf-8' codec can't decode byte 0xff")
+    assert lines[-4:] == ["0.0 True", "name", "0", "0"] and want.stderr.splitlines()[-1] == "IndexError: no name"
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    got = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8")
+    assert (got.returncode, got.stdout) == (want.returncode, want.stdout), got.stderr
+    assert got.stderr.splitlines()[-1] == "IndexError: no name"
+
+
 def test_bytes(tmp_path, built):
     program = write(tmp_path, MEMORY[:MEMORY.index("if __name__")].replace(
         "def twice(s: str) -> str", "def twice_bytes(s: bytes) -> bytes") + 'if __name__ == "__main__":\n'
@@ -360,7 +483,11 @@ END = '\n\nif __name__ == "__main__":\n    print(1)\n'
     ('@lib.function("m_free")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("f")\ndef f(a) -> int: ...\n', "aot/extern-type"),
     ('NAME = "f"\n\n\n@lib.function(NAME)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
-    ('@lib.function("f", fallible=True)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
+    ('YES = True\n\n\n@lib.function("f", fallible=YES)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
+    ('@lib.function("f", fallible=True, raises=ValueError)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
+    ('@lib.function("f", raises=(ValueError,))\ndef f(a: int) -> int: ...\n', "aot/extern-raises"),
+    ('@lib.function("f", fallible=True, raises=(OSError,))\ndef f(a: int) -> int: ...\n', "aot/extern-raises"),
+    ('@lib.function("m_last_error")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("a b")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("int")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("tpa_raise")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
@@ -425,6 +552,10 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
         with pytest.raises(TypeError, match="takes plain parameters without defaults"):
             lib.function("add")(declared)
     assert lib._calls is extern.library("mathlib")._calls           # two modules, one library: one lock
+    with pytest.raises(TypeError, match="is not `fallible` but declares `raises`"):
+        lib.function("f", raises=(ValueError,))(lambda a: 0)
+    with pytest.raises(TypeError, match="cannot raise `OSError`"):
+        lib.function("f", fallible=True, raises=(OSError,))(lambda a: 0)
     with pytest.raises(TypeError, match=r"of type `list\[str\]`"):
         add(1, ["2"])
     with pytest.raises(ImportError, match="has no symbol 'nothing'"):

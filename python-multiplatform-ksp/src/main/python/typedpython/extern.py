@@ -16,11 +16,21 @@ C call of a static library (`aotextern.py`). The types and what the C function s
     a result of these five          void, and two more parameters T **out, int64_t *n: memory of the library, which is copied
                                     and given back with `void NAME_free(void *)` of the library NAME (not for NULL)
 
+A function that can fail is declared so, with the classes it may raise:
+
+    @lib.function("open_it", fallible=True, raises=(ValueError,))
+    def open_it(path: str) -> int: ...
+
+It returns int32_t, 0 for success, and gives any result through `T *out` (or the two parameters above). After a failure
+`int32_t NAME_last_error(const char **class_name, const char **message)` tells the error of the calling thread. A class that
+`raises` does not name becomes `RuntimeError("CLASS: MESSAGE")`.
+
 An argument is read only, and for the length of the call. The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
 """
 from __future__ import annotations
 
+import builtins
 import contextlib
 import functools
 import inspect
@@ -56,6 +66,26 @@ def element_message(function: str, parameter: str) -> tuple[str, str]:
 
 def result_message(function: str) -> str:
     return f"the library gave `{function}` a length or a pointer that is none"
+
+
+RAISES = ("ArithmeticError", "AssertionError", "EOFError", "IndexError", "KeyError", "LookupError", "MemoryError",
+          "OverflowError", "RuntimeError", "TypeError", "ValueError", "ZeroDivisionError")
+
+
+def raises_message(function: str, fallible: bool, raises: list[str]) -> str | None:
+    """What is wrong with the classes of a declaration, or None."""
+    if raises and not fallible:
+        return f"`{function}` is not `fallible` but declares `raises`"
+    other = next((r for r in raises if r not in RAISES), None)
+    return None if other is None else f"`{function}` cannot raise `{other}` for its library; `raises` takes {', '.join(RAISES)}"
+
+
+def silent_message(function: str) -> str:
+    return f"the library of `{function}` failed without an error"
+
+
+def last_error_name(library: str) -> str:
+    return f"{library}_last_error"
 
 
 def free_name(library: str) -> str:
@@ -95,27 +125,33 @@ class Library:
                 self._loaded = ctypes.CDLL(str(found))
             return self._loaded
 
-    def function[**P, R](self, symbol: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    def function[**P, R](self, symbol: str, *, fallible: bool = False,
+                         raises: tuple[type[Exception], ...] = ()) -> Callable[[Callable[P, R]], Callable[P, R]]:
         """The decorator of a function without a body: a call runs the C function `symbol`."""
-        return lambda declared: typing.cast("Callable[P, R]", _bind(self, symbol, declared))
+        return lambda declared: typing.cast("Callable[P, R]", _bind(self, symbol, declared, fallible, raises))
 
 
 def library(name: str, *, thread_safe: bool = False) -> Library:
     return Library(name, thread_safe=thread_safe)
 
 
-def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typing.Any]:
+def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raises: tuple[type[Exception], ...]) -> Callable[..., typing.Any]:
     name, code = declared.__name__, declared.__code__
     parameters = code.co_varnames[:code.co_argcount]
     if declared.__defaults__ or code.co_kwonlyargcount or code.co_posonlyargcount \
             or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
         raise TypeError(plain_message(name))
+    classes = {c.__name__: c for c in raises}
+    why = raises_message(name, fallible, [n if getattr(builtins, n, None) is c else c.__qualname__ for n, c in classes.items()])
+    if why is not None:
+        raise TypeError(why)
     native: typing.Any = None
     free: typing.Any = None
+    last_error: typing.Any = None
     kinds: list[typing.Any] = []
 
     def prepare() -> typing.Any:
-        nonlocal native, free
+        nonlocal native, free, last_error
         import ctypes
 
         hints = typing.get_type_hints(declared)
@@ -134,11 +170,16 @@ def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typi
         found = of(symbol)
         c: dict[typing.Any, typing.Any] = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}
         found.argtypes = [a for t in types[:-1] for a in ((c[t],) if t in SCALARS else (ctypes.c_void_p, ctypes.c_int64))]
-        found.restype = c.get(types[-1])
+        found.restype = ctypes.c_int32 if fallible else c.get(types[-1])
         if types[-1] not in SCALARS:
             found.argtypes += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int64)]
             free = of(free_name(lib.name))
             free.argtypes, free.restype = [ctypes.c_void_p], None
+        elif fallible:
+            found.argtypes += [ctypes.POINTER(c[types[-1]])]
+        if fallible:
+            last_error = of(last_error_name(lib.name))
+            last_error.argtypes, last_error.restype = [ctypes.POINTER(ctypes.c_char_p)] * 2, ctypes.c_int32
         kinds[:] = types
         native = found
         return found
@@ -165,12 +206,35 @@ def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typi
             items = (ctypes.c_double * len(value))(*value)
         return ctypes.cast(items, ctypes.c_void_p), len(items)          # (the pointer keeps `items` alive)
 
+    def failed() -> typing.Any:
+        """Raises the library's error of this thread."""
+        import ctypes
+
+        which, message = ctypes.c_char_p(), ctypes.c_char_p()
+        if last_error(ctypes.byref(which), ctypes.byref(message)) != 0 or not which.value:
+            raise RuntimeError(silent_message(name))
+        text = message.value or b""
+        for known, c in classes.items():
+            if known.encode() == which.value:
+                raise c(text.decode())
+        raise RuntimeError((which.value + b": " + text).decode())
+
+    def scalar(run: typing.Any, given: list[typing.Any], kind: typing.Any) -> typing.Any:
+        """The call of a function that returns its number, or may fail and gives it through `out`."""
+        if not fallible:
+            return run(*given)
+        import ctypes
+
+        out = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}[kind]()
+        return out.value if run(*given, ctypes.byref(out)) == 0 else failed()
+
     def memory(run: typing.Any, given: list[typing.Any], kind: typing.Any) -> typing.Any:
         """The call of a function whose result is memory of the library: a copy, and the memory goes back."""
         import ctypes
 
         p, n = ctypes.c_void_p(), ctypes.c_int64()
-        run(*given, ctypes.byref(p), ctypes.byref(n))
+        if run(*given, ctypes.byref(p), ctypes.byref(n)) and fallible:
+            failed()
         try:
             if n.value < 0 or (not p.value and n.value):
                 raise RuntimeError(result_message(name))
@@ -191,7 +255,7 @@ def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typi
         run = native or prepare()
         given = [c for v, k, p in zip(args, kinds, parameters) for c in convert(v, k, p)]
         with lib._calls:
-            result = run(*given) if kinds[-1] in SCALARS else memory(run, given, kinds[-1])
+            result = (scalar if kinds[-1] in SCALARS else memory)(run, given, kinds[-1])
         return bool(result) if kinds[-1] is bool else result
 
     return call

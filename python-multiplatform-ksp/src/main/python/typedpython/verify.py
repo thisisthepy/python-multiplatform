@@ -365,6 +365,7 @@ import dataclasses
 from dataclasses import dataclass
 
 from . import aotexc, ir, loopelse, resume
+from .extern import RAISES
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -3022,6 +3023,8 @@ class _Checker:
             self.error(TYPE, f"ExternCall gives {getattr(e.type, 'value', e.type)}")
         if (e.free is None) is not (e.type in (Type.I64, Type.F64, Type.BOOL)):
             self.error(UNKNOWN, "ExternCall names a `free` exactly when its result is memory of the library")
+        if not set(e.raises) <= set(RAISES) or (e.raises and e.last_error is None):
+            self.error(UNKNOWN, "ExternCall raises a class that a library cannot name, or has no `last_error`")
         self.result(e, e.type)
         return dataclasses.replace(e, args=args)
 

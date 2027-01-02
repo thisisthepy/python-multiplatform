@@ -2059,7 +2059,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
     `void <name>_free(void *)`, also when the copy raises. The same errors in both: `OverflowError` for an int argument or a list element
     outside 64 bits, `UnicodeEncodeError` and `UnicodeDecodeError`, `RuntimeError` for a negative length or a null pointer with a length. An
-    argument is read only, for the length of the call. Not yet: handles, errors of the library, `aot-lib`, a program with threads unless
+    argument is read only, for the length of the call. `fallible=True` declares a C function that returns `int32_t`, 0 for success, and
+    gives any result through `out`, which is not read after a failure. The error is then what the library's `int32_t
+    <name>_last_error(const char **class_name, const char **message)` tells for the calling thread: the class if `raises=(...)` names it,
+    else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. Not yet:
+    handles, `aot-lib`, a program with threads unless
     the library is declared `thread_safe=True`, and a list argument in any program with threads. Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,

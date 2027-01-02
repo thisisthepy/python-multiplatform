@@ -3252,6 +3252,48 @@ static TPA_UNUSED int tpa_extern_bytes(const char *p, int64_t n, int text, const
     return rc;
 }
 
+/* The error `which`: `message` of the library as the exception `kind`, or 0 for a class that was not declared: a RuntimeError
+ * that names it. The library keeps both strings, so they are copied. `silent`: the library named no error. */
+static TPA_UNUSED int tpa_extern_raise(int kind, const char *which, const char *message, const char *silent)
+{
+    size_t a = kind != 0 || which == NULL ? 0 : strlen(which) + 2, n = message == NULL ? 0 : strlen(message);
+    tpa_str *b = NULL, *text = NULL, *shown = NULL;
+    int rc;
+    if (which == NULL || which[0] == 0) {
+        return tpa_raise(TPA_RuntimeError, silent);
+    }
+    if (a + n == 0) {
+        text = &tpa_str__empty;
+    } else {
+        if (tpa_str__alloc((int64_t)(a + n), 1, &b)) {
+            return -1;
+        }
+        if (a != 0) {
+            memcpy(TPA_STR_DATA(b), which, a - 2);
+            memcpy(TPA_STR_DATA(b) + a - 2, ": ", 2);
+        }
+        if (n != 0) {
+            memcpy(TPA_STR_DATA(b) + a, message, n);
+        }
+        rc = tpa_bytes_decode(b, &text);
+        tpa_str_release(b);
+        if (rc) {
+            return -1;
+        }
+    }
+    if (kind == TPA_KeyError) {                 /* its str is the repr of the message */
+        rc = tpa_str_repr(text, &shown);
+        tpa_str_release(text);
+        if (rc) {
+            return -1;
+        }
+        text = shown;
+    }
+    tpa_raise_str(kind != 0 ? kind : TPA_RuntimeError, text);
+    tpa_str_release(text);
+    return -1;
+}
+
 /* The int64 elements of a big-capable list, in a block that is released like any str; `before` and `after` are the
  * message of an element that does not fit, around its index. */
 static TPA_UNUSED int tpa_extern_ints(const tpa_int_list *l, const char *before, const char *after, tpa_str **out)

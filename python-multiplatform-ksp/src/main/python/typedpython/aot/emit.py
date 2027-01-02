@@ -65,7 +65,7 @@ from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
-from typedpython.extern import element_message, overflow_message, result_message
+from typedpython.extern import element_message, overflow_message, result_message, silent_message
 from typedpython.aotthreads import QUEUE_EXC_NAMES
 from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
@@ -268,10 +268,13 @@ def _extern_declaration(f: ir.Function) -> list[str]:
     assert call is not None
     takes = [t for a in call.args for t in ([_EXTERN_SCALAR[a.type]] if a.type in _EXTERN_SCALAR
                                             else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
-    if call.free is None:
-        return [_foreign(_EXTERN_SCALAR[call.type], call.symbol, takes)]
-    return [_foreign("void", call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
-            _foreign("void", call.free, ["void *"])]
+    last = [] if call.last_error is None else [_foreign("int32_t", call.last_error, ["const char **", "const char **"])]
+    status = "int32_t" if last else "void"
+    if call.free is not None:
+        return [_foreign(status, call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
+                _foreign("void", call.free, ["void *"]), *last]
+    c = _EXTERN_SCALAR[call.type]
+    return [_foreign(status, call.symbol, [*takes, f"{c} *"]), *last] if last else [_foreign(c, call.symbol, takes)]
 
 
 def _foreign(result: str, symbol: str, takes: list[str]) -> str:
@@ -4264,10 +4267,31 @@ class _Fn:
             args.append(f"(uint8_t)({v})" if a.type is Type.BOOL else v)
         if e.free is not None:
             return self.extern_memory(e, args, _c_string(result_message(shown))[0])
-        call = f"tpn_{e.symbol}({', '.join(args)})"
         t = self.tmp(CTYPE[e.type])
+        if e.last_error is not None:
+            got = self.tmp(_EXTERN_SCALAR[e.type], "0")
+            self.extern_try(e, [*args, f"&{got}"])
+            self.emit(f"{t} = {got} != 0;" if e.type is Type.BOOL else f"{t} = {got};")
+            return t
+        call = f"tpn_{e.symbol}({', '.join(args)})"
         self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
         return t
+
+    def extern_try(self, e: ir.ExternCall, args: list[str]) -> None:
+        """The call of a function that may fail; its error is raised before anything reads what it gave."""
+        self.g.uses_str = True                      # (the helper is in tp_aot_str.h)
+        silent = _c_string(silent_message(link.shown(e.function, qualified=False)))[0]
+        which, message, known = self.tmp("const char *"), self.tmp("const char *"), self.tmp("int")
+        self.emit(f"if (tpn_{e.symbol}({', '.join(args)}) != 0) {{")
+        self.emit(f"{which} = {message} = NULL;")
+        self.emit(f"if (tpn_{e.last_error}(&{which}, &{message}) != 0) {{ {which} = NULL; }}")
+        self.emit(f"{known} = {which} == NULL ? 0")
+        for name in e.raises:
+            self.emit(f'    : strcmp({which}, "{name}") == 0 ? TPA_{name}')
+        self.emit("    : 0;")
+        self.emit(f"tpa_extern_raise({known}, {which}, {message}, {silent});")
+        self.emit(self.fail())
+        self.emit("}")
 
     def extern_memory(self, e: ir.ExternCall, args: list[str], who: str) -> str:
         """The call of a function whose result is memory of the library: it is copied and given back, then an error of the
@@ -4280,7 +4304,11 @@ class _Fn:
             return self.bad("aot/type", "list", "a list is made where no list name receives it")
         t = self.pslot() if kind is None else self.list_tmp(kind)
         self.emit(f"{n} = 0;")
-        self.emit(f"tpn_{e.symbol}({', '.join([*args, '&' + p, '&' + n])});")
+        args = [*args, "&" + p, "&" + n]
+        if e.last_error is not None:
+            self.extern_try(e, args)
+        else:
+            self.emit(f"tpn_{e.symbol}({', '.join(args)});")
         if kind is None:
             self.emit(f"{bad} = tpa_extern_bytes({p}, {n}, {int(e.type is Type.STR)}, {who}, &{t});")
         else:
