@@ -3590,6 +3590,7 @@ The way to keep a reference back without closing a cycle, which an AOT program n
   `del`, `pop`, `popitem`, `clear`, `update`, `len`, `in` and loops give each value up where CPython does, also when an exception keeps the
   frame. Refused (`aot/del-container-op`): such a dict as a parameter or a result (hand over the object that holds it), `setdefault` and a dict
   made by an expression and used at once, a loop over one in a function with a `try`, and any dict of a class that reaches a `__del__`, as before.
+  So an LRU cache needs no collector: the dict owns the entries, and `prev`, `next`, first and last are weak references (the last test there).
 - **With the collector.** A class that may form a cycle and is referenced weakly, or holds such a class, is `aot/weak-cycle`: when a cycle is
   collected is not CPython's moment.
 - **Threads.** An object referenced weakly is not shared between threads (`aot/thread-share`), for now: reading the reference while

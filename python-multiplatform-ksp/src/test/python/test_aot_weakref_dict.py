@@ -241,3 +241,111 @@ def test_what_is_not_exact_is_refused(tmp_path: Path, name: str):
     with pytest.raises(aot.AotError) as e:
         aot.generate(_source(tmp_path, NODE + program))
     assert [f for f in e.value.findings if f.rule == "aot/del-container-op" and message in f.message], e.value
+
+
+LRU = """
+    import weakref
+
+
+    class Entry:
+        key: int
+        value: str
+        prev: "weakref.ref[Entry] | None"
+        next: "weakref.ref[Entry] | None"
+
+        def __init__(self, key: int, value: str) -> None:
+            self.key = key
+            self.value = value
+            self.prev = None
+            self.next = None
+
+
+    class Lru:
+        \"""The dict owns the entries, the order is a list of weak references: no cycle, so no collector.\"""
+        size: int
+        table: dict[int, Entry]
+        first: "weakref.ref[Entry] | None"
+        last: "weakref.ref[Entry] | None"
+
+        def __init__(self, size: int) -> None:
+            self.size = size
+            self.table = {}
+            self.first = None
+            self.last = None
+
+        def unlink(self, e: Entry) -> None:
+            p = e.prev
+            n = e.next
+            if p is None:
+                self.first = n
+            else:
+                before = p()
+                if before is not None:
+                    before.next = n
+            if n is None:
+                self.last = p
+            else:
+                after = n()
+                if after is not None:
+                    after.prev = p
+            e.prev = None
+            e.next = None
+
+        def append(self, e: Entry) -> None:
+            r = weakref.ref(e)
+            tail = self.last
+            if tail is None:
+                self.first = r
+            else:
+                t = tail()
+                if t is not None:
+                    t.next = r
+                e.prev = tail
+            self.last = r
+
+        def get(self, key: int) -> str:
+            e = self.table.get(key)
+            if e is None:
+                return "-"
+            self.unlink(e)
+            self.append(e)
+            return e.value
+
+        def put(self, key: int, value: str) -> None:
+            old = self.table.get(key)
+            if old is not None:
+                self.unlink(old)
+            e = Entry(key, value)
+            self.table[key] = e
+            self.append(e)
+            if len(self.table) > self.size:
+                r = self.first
+                if r is not None:
+                    oldest = r()
+                    if oldest is not None:
+                        self.unlink(oldest)
+                        del self.table[oldest.key]
+
+        def order(self) -> str:
+            text = ""
+            r = self.first
+            while r is not None:
+                e = r()
+                if e is None:
+                    return text + "lost"
+                text += str(e.key) + e.value + " "
+                r = e.next
+            return text
+
+
+    def main() -> None:
+        c = Lru(3)
+        for i in range(40):
+            c.put(i * 7 % 5, str(i))
+            if i % 3 == 0:
+                print(c.get(i % 5), c.order(), len(c.table))
+"""
+
+
+def test_an_lru_cache_with_a_dict_and_weak_links_needs_no_collector(tmp_path: Path):
+    assert "4" in _same(tmp_path, LRU)
