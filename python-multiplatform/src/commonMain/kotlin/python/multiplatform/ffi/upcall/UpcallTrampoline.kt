@@ -297,7 +297,8 @@ object UpcallTrampoline {
     private fun item(tuple: NativePointer, index: Long): NativePointer =
         PyTuple_GetItem(tuple, index) ?: failFromPython("argument $index is missing")
 
-    private fun toKotlin(tag: TypeTag, value: NativePointer, declaredTypeName: String? = null): Any? {
+    /** Internal so that [PythonCallback] reads what a callable returns with the rules an argument is read with. */
+    internal fun toKotlin(tag: TypeTag, value: NativePointer, declaredTypeName: String? = null): Any? {
         // `None` is how Python spells a null argument, whatever the tag says it should have been.
         if (value.toRawValue() == noneAddress) return null
         return when (tag) {
