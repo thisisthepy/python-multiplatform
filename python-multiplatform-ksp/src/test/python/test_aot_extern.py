@@ -993,8 +993,9 @@ if __name__ == "__main__":
     print(sums(7), after(5))
 """)
     start = ["aot-build", str(program), "-o", str(tmp_path / "prog")]
-    assert main([*start, "--link-lib", str(tmp_path / "sums.o")]) == 2
-    assert "adler32" in capsys.readouterr().err
+    assert main([*start, "--link-lib", str(tmp_path / "sums.o")]) == 1
+    said = capsys.readouterr().err
+    assert "aot/link-symbol: a linked library needs " in said and "`adler32`" in said and "--framework" in said
     assert main([*start, "--link-lib", str(tmp_path / "sums.o"), "--system-lib", "z", "--framework", "CoreFoundation"]) == 0
     assert subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True).stdout == "524296 5\n"
     link_file(program, "[common]\nlink-lib = ['sums.o']\n[macos]\nsystem-lib = ['z']\nframework = ['CoreFoundation']\n")
