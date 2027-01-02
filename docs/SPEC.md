@@ -2065,7 +2065,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     parameter of a declared function has; the C function gets `const void *, int64_t`, the bytes of the file, which are not copied. They are
     mapped read only at the first use and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
     the link file, puts the file into the executable instead, from an address that is a multiple of 16,384 (8,192 with MSVC), and the same text finds it there
-    first; on Windows all of them together must be below 2 GB. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    first; on Windows all of them together must be below 2 GB. A function that no linked library has is the error `aot/link-symbol` with its name. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
     after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's

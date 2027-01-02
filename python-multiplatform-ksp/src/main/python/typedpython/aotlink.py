@@ -193,6 +193,29 @@ def inside_objects(files: list[Path], folder: Path, machine: str | None = None) 
     return made
 
 
+_MISSING = re.compile(r'''^\s*"_?([^"]+)", referenced from|undefined reference to [`'](.+?)'|undefined symbol: (\S+)|unresolved external symbol (?:"__declspec\(dllimport\) )?(\S+)''', re.M)
+
+
+def missing(c_text: str, output: str) -> LinkError | None:
+    """What the linker did not find, from what it wrote, or None where that is not why it failed."""
+    names = sorted({next(filter(None, found)) for found in _MISSING.findall(output)})
+    if not names:
+        return None
+    calls = [n for n in names if re.search(rf"\b{re.escape(n)}\b", c_text)]
+    others = [n for n in names if n not in calls]
+    parts = []
+    if calls:
+        parts.append(f"no library that is linked has {', '.join(f'`{n}`' for n in calls)}, which the program calls")
+        if any(n.endswith("_last_error") for n in calls):
+            parts.append("a library with a `fallible` function has a NAME_last_error")
+        if any(n.endswith("_free") for n in calls):
+            parts.append("a library that gives a str, bytes or a list has a NAME_free")
+    if others:
+        parts.append(f"a linked library needs {', '.join(f'`{n}`' for n in others[:5])}{' and more' if len(others) > 5 else ''}: "
+                     "give the library that has it with `--link-lib`, `--system-lib` or, on macOS, `--framework`")
+    return LinkError("aot/link-symbol: " + "; ".join(parts))
+
+
 def put_beside(files: list[Path], exe: Path) -> None:
     """Copies the files into the folder of `exe`. One that is there already, with the same size and time, is left: weights are large."""
     for one in files:

@@ -347,8 +347,14 @@ def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: boo
     with tempfile.TemporaryDirectory(prefix="typedpython-aot-inside-") as work:
         if within and cbuild._is_msvc():
             inputs += aotlink.inside_objects(within, Path(work))
-        exe = cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs),
-                                    system=tuple(system))
+        try:
+            exe = cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs),
+                                        system=tuple(system))
+        except cbuild.CBuildError as e:
+            missing = aotlink.missing(c_text, str(e)) if libraries else None
+            if missing is None:
+                raise
+            raise missing from e
     aotlink.put_beside(files, exe)
     return exe
 

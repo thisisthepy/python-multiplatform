@@ -1184,3 +1184,39 @@ def test_the_files_that_are_put_beside(tmp_path, capsys):
     for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files of the program")):
         assert main([*start, "--beside", str(wrong)]) == 1
         assert why in capsys.readouterr().err
+
+
+def test_a_function_that_no_library_has(tmp_path):
+    (tmp_path / "m.c").write_text("#include <stdint.h>\nvoid other_one(void);\nint64_t f(int64_t a) { other_one(); return a; }\n")
+    if cbuild._is_msvc():
+        env = cbuild.msvc_env()
+        subprocess.run([cbuild._msvc_cl(env), "/nologo", "/c", "m.c", "/Fom.o"], cwd=tmp_path, check=True, env=env, capture_output=True)
+    else:
+        subprocess.run(["cc", "-c", "m.c", "-o", "m.o"], cwd=tmp_path, check=True, capture_output=True)
+    program = write(tmp_path, """from typedpython import extern
+lib = extern.library("mm")
+
+
+@lib.function("f", fallible=True, raises=(ValueError,))
+def f(a: int) -> int: ...
+
+
+@lib.function("gone")
+def g(a: int) -> int: ...
+
+
+if __name__ == "__main__":
+    print(f(2), g(1))
+""")
+    with pytest.raises(aotlink.LinkError) as e:
+        aot.build(program, tmp_path / "prog", link_libs=[str(tmp_path / "m.o")])
+    said = str(e.value)
+    assert said.startswith("aot/link-symbol: no library that is linked has `gone`, `mm_last_error`, which the program calls")
+    assert "needs `other_one`" in said
+
+
+def test_what_the_linkers_say():
+    for text in ('Undefined symbols for architecture arm64:\n  "_gone", referenced from:\n', "p.c:(.text+0x1): undefined reference to `gone'\n",
+                 "ld.lld: error: undefined symbol: gone\n", "p.obj : error LNK2019: unresolved external symbol gone referenced in function main\n"):
+        assert "has `gone`, which" in str(aotlink.missing("x = gone(1);", text)), text
+    assert aotlink.missing("x", "clang: error: no input files") is None
