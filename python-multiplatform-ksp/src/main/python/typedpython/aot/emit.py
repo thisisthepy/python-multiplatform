@@ -4341,7 +4341,7 @@ class _Fn:
                                       else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
                     args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
                 else:
-                    args += [f"({v})->d", f"({v})->len"]
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)tpa_extern_place(({v})->d)", f"({v})->len"]
                 continue
             if a.type is Type.I64 and self.rep(a) == TAGGED:
                 n = self.tmp("int64_t")

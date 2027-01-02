@@ -111,6 +111,10 @@ def made_message(handle: str) -> str:
     return f"a `{handle}` comes only from a function of its library"
 
 
+def copy_message(handle: str) -> str:
+    return f"a `{handle}` is not copied: its library would get it back twice"
+
+
 def result_message(function: str) -> str:
     return f"the library gave `{function}` a length or a pointer that is none"
 
@@ -155,6 +159,7 @@ class Library:
     def __init__(self, name: str, *, thread_safe: bool = False) -> None:
         self.name, self.thread_safe = name, thread_safe
         self._loaded: typing.Any = None
+        self._pointer: typing.Any = None        # `ctypes.c_void_p`: a handle may go when nothing can be imported any more
         self._loading = threading.Lock()
         self._calls: typing.Any = contextlib.nullcontext() if thread_safe else _locks.setdefault(name, threading.RLock())
 
@@ -169,7 +174,7 @@ class Library:
                 if found is None:
                     raise ImportError(f"extern library '{self.name}' not found; searched: "
                                       + ", ".join(str(f / file_name(self.name)) for f in folders))
-                self._loaded = ctypes.CDLL(str(found))
+                self._loaded, self._pointer = ctypes.CDLL(str(found)), ctypes.c_void_p
             return self._loaded
 
     def function[**P, R](self, symbol: str, *, fallible: bool = False,
@@ -185,24 +190,25 @@ class Library:
 
 def _handle[C](lib: Library, release: str, declared: type[C]) -> type[C]:
     kind: typing.Any = declared
-    if kind.__bases__ != (object,) or any(not (n.startswith("__") and n.endswith("__")) or n == "__init__" for n in vars(kind)):
+    if kind.__bases__ != (object,) or any(not (n.startswith("__") and n.endswith("__")) or n in ("__init__", "__slots__") for n in vars(kind)):
         raise TypeError(handle_message(kind.__name__))
-    beside = inspect.getsourcefile(kind) or ""
+
+    def one(self: typing.Any, protocol: typing.Any) -> typing.NoReturn:
+        raise TypeError(copy_message(kind.__name__))
 
     def made(self: typing.Any, *args: typing.Any, **named: typing.Any) -> None:
         raise TypeError(made_message(kind.__name__))
 
     def back(self: typing.Any, *args: typing.Any) -> None:
-        import ctypes
-
         pointer = self.__dict__.pop("pointer", None)
-        if pointer is not None:
-            function = lib._load(beside)[release]
-            function.argtypes, function.restype = [ctypes.c_void_p], None
+        if pointer is not None:                         # (so the library is loaded: it made the pointer)
+            function = lib._loaded[release]
+            function.argtypes, function.restype = [lib._pointer], None
             with lib._calls:
                 function(pointer)
 
     kind.__init__, kind.__del__, kind.__exit__, kind.__enter__ = made, back, back, lambda self: self
+    kind.__reduce_ex__ = one                            # (`copy` and `pickle`)
     kind.__typedpython_library__ = lib.name
     return declared
 

@@ -2063,11 +2063,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     links; whether the file is there is not looked at. `aot-build --beside FILE`, or `beside` in the link file, copies a file there, and
     leaves one that has the same size and time. `extern.data("name")` names a file in the same way and is an `extern.Data`, a type that only a
     parameter of a declared function has; the C function gets `const void *, int64_t`, the bytes of the file, which are not copied. They are
-    mapped read only at the first use and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
+    mapped read only at the first use, a library must not write there, and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
     the link file, puts the file into the executable instead, from an address that is a multiple of 16,384 (8,192 with MSVC), and the same text finds it there
     first; on Windows all of them together must be below 2 GB. A function that no linked library has is the error `aot/link-symbol` with its name. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
-    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
+    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count; the pointer of an empty one is not null. One C function is declared once. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
     `void <name>_free(void *)`, also when the copy raises. The same errors in both: `OverflowError` for an int argument or a list element
     outside 64 bits, `UnicodeEncodeError` and `UnicodeDecodeError`, `RuntimeError` for a negative length or a null pointer with a length. An
@@ -2077,7 +2077,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. A
     class with `...` as its body under `@lib.handle(release="symbol")` stands for an object of the library, `void *` in C: functions of that
     library take and give it, and `void symbol(void *)` gets the pointer once, when the last reference goes or at the end of a `with`. A use
-    after that is a `ValueError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
+    after that is a `ValueError`, `copy` and `pickle` of one a `TypeError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
     (`void` in C). In a program with threads
     one thread at a time calls a library, its `free`, `release` and `last_error` included, unless it is declared with
     `thread_safe=True`; and a list argument is copied under the lock of the list. Not yet: `aot-lib`. Test: `test_aot_extern.py`.

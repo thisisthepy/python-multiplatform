@@ -2,7 +2,9 @@
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
+import copy
 import os
+import pickle
 import struct
 import subprocess
 import sys
@@ -53,6 +55,7 @@ API void twice(const char *s, int64_t n, char **out, int64_t *m) {
     free(b);
 }
 API int64_t length(const char *s, int64_t n) { return s == NULL ? -1 : n; }
+API int64_t places(const int64_t *p, int64_t n, const double *q, int64_t m) { return p == NULL || q == NULL ? -1 : n + m; }
 API void wrong(int64_t what, char **out, int64_t *m) {
     if (what == 0) { *out = (char *)give("a\xff" "b", 3); *m = 3; }
     if (what == 1) { *out = NULL; *m = 5; }
@@ -539,6 +542,61 @@ def test_strings_and_lists(tmp_path, built):
     assert (got.returncode, got.stdout.decode().replace("\r\n", "\n")) == (0, want.stdout), got.stderr
 
 
+EMPTY = '''from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.function("places")
+def places(xs: list[int], ys: list[float]) -> int: ...
+
+
+@lib.function("evens")
+def evens(n: int) -> list[int]: ...
+
+
+@lib.function("scaled")
+def scaled(xs: list[float], by: float) -> list[float]: ...
+
+
+def main() -> None:
+    xs = [1, 2]
+    ys = [1.5]
+    print(places(xs, ys))
+    xs.clear()
+    del ys[0]
+    print(places(xs, ys))
+    big = [2 ** 70]
+    big.clear()
+    some = [1.5, 2.5]
+    part = some[1:1]
+    print(places(big, part))
+    made = evens(0)
+    scale = scaled(ys, 2.0)
+    print(places(made, scale))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def test_an_empty_list_has_a_place(tmp_path, built):
+    """A library that takes a null pointer for an error sees none, in both."""
+    program = write(tmp_path, EMPTY)
+    want = cpython(program, built)
+    assert (want.returncode, want.stdout.split()) == (0, ["3", "0", "0", "0"]), want.stderr
+    got = subprocess.run([str(aot.build(program, tmp_path / "prog", link_libs=given(built)))], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
+
+
+def test_a_handle_that_outlives_the_program(tmp_path, built):
+    """In CPython a variable of the module may hold one until nothing can be imported any more."""
+    text = HANDLES[:HANDLES.index("def one() -> None:")] + "KEPT = counter(3)\nprint(now())\n"
+    got = cpython(write(tmp_path, text), built)
+    assert (got.returncode, got.stdout, got.stderr) == (0, "1000\n", "")
+
+
 def test_errors_of_the_library(tmp_path, built):
     program = write(tmp_path, ERRORS)
     want = cpython(program, built)
@@ -852,6 +910,17 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
         following(3)
     with pytest.raises(TypeError, match="must be a class without bases"):
         lib.handle(release="counter_free")(type("C", (), {"x": 1}))
+    with pytest.raises(TypeError, match="must be a class without bases"):
+        lib.handle(release="counter_free")(type("C", (), {"__slots__": ()}))
+
+    @lib.function("counter_open", fallible=True, raises=(ValueError,))
+    def opened(step: int) -> Counter: ...
+
+    opened.__wrapped__.__annotations__["return"] = Counter
+    one = opened(2)
+    for copied in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError, match="a `Counter` is not copied"):
+            copied(one)
     for declared in (lambda a, b=1: 0, lambda *, a: 0, lambda *a: 0, lambda **a: 0, lambda a, /: 0):
         with pytest.raises(TypeError, match="takes plain parameters without defaults"):
             lib.function("add")(declared)
