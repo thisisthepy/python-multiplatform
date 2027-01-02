@@ -138,6 +138,37 @@ class RefHolderCycleCollectionTest {
     }
 
     /**
+     * CPython runs the finalisers of a cycle before it looks whether the cycle survives, so keeping the object alive is not
+     * enough: an object in use must not be closed either (docs/design/object-lifetime.md, why weak handles are refused).
+     */
+    @Test
+    fun whatKotlinStillHoldsIsNotFinalised() {
+        settledBaseline()
+        Python3.exec(
+            """
+            import gc, weakref
+            from fixture.library import RefHolder
+            class _File:
+                def __del__(self): _ran.append("__del__")
+            _ran = []
+            _rh = RefHolder(None, None)
+            _rh.primary = _file = _File()
+            _file.owner = _rh
+            weakref.finalize(_file, _ran.append, "weakref.finalize")
+            _listeners = weakref.WeakSet([_file])
+            """.trimIndent(),
+        )
+        val handle = Python3.eval("_rh._pm_handle").toString().toLong()
+        val held = HandleTable.resolveRaw(handle) as RefHolder
+
+        Python3.exec("_rh = _file = None\nfor _ in range(3): gc.collect()")
+
+        assertEquals("[]", Python3.eval("_ran").toString(), "a finaliser ran on an object that Kotlin still holds")
+        assertEquals("1", Python3.eval("len(_listeners)").toString(), "its weak references were cleared")
+        held.primary = null
+    }
+
+    /**
      * The same with a callback: its closure names the proxy, as a handler does that changes the widget it sits on.
      * Only a field declared as `PyObject` is concerned. A Kotlin function type is not a field `tp_traverse` knows.
      */

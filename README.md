@@ -173,8 +173,8 @@ button.click()           # every click, from any thread
 button.onClick = None    # Kotlin lets go of the function
 ```
 
-If the callback refers to the button itself, set the property to `None` when you are done: neither language's collector
-frees such a cycle by itself yet (#737).
+A callback that refers back to its own button, as `lambda: button.hide()` does, makes a cycle through both languages, and
+neither collector frees it (#737). Set `button.onClick = None` when its window closes.
 
 ### TypedPython: compile a Python function
 

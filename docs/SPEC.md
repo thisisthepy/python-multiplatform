@@ -368,7 +368,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `Status: implemented`, `PM/commonTest/.../ref/KotlinFieldCyclesTest.kt`,
   `python-multiplatform-ksp/fixtures/app/.../RefHolderCycleCollectionTest.kt`; the slots themselves:
   `PM/desktopTest/.../ref/CycleCollectionTest.kt`, its native and Android copies, and
-  `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`. Freeing these cycles again without clearing what Kotlin holds: #737.
+  `PM/wasmJsTest/.../WasmCycleCollectionTest.kt`. Nor does Python's GC
+  run the finalisers (`__del__`, `weakref.finalize`) of an object that Kotlin holds. Freeing these cycles without breaking
+  either rule is open (#737); why weak handles are refused: `docs/design/object-lifetime.md`.
 - **M-4** Handles given to Python never alias a reused slot; owned results release when Python drops
   them. `Status: implemented`, `PM/commonTest/.../reflection/HandleTableTest.kt`,
   `ProxyHandleLifetimeTest.kt`, `OwnedResultLifetimeTest.kt`.
@@ -1170,7 +1172,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   Not provided: a `@Composable` function type (B-5a's scope stays) and a `suspend` property. A cycle through the callback
   (`button.onClick = lambda: button.hide()`) is not freed until the property is emptied (M-3).
   In 3.15.0-1 no Python callable could cross into a function type of a class bound by KSP (a cast error), and in a walked
-  library's property it ran once. `Status: draft` (until its CI run) on desktop,
+  library's property it ran once. `Status: implemented` on desktop,
   `KSP/fixtures/app/.../CallbackPropertyTest.kt`, `PM/desktopTest/.../pythonx/CallbackPropertyAdapterTest.kt`.
 - **B-6** `@Composable` functions are callable from Python inside a composition; a Python click reaches
   a Kotlin callback and the redraw shows it. `Status: implemented` on desktop,

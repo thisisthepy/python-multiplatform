@@ -147,6 +147,117 @@ No reflection, which is the whole reason the table exists. A reflection-based bi
 find this expensive; that is why mature ones (JPype and similar) document "do not create
 cycles" instead of solving it. We are not in that position.
 
+### Freeing them again: weak handles (#737, refused)
+
+> **Not to be built** (agent finding 2027-01-02). It stays here so that nobody designs it a second time. The cycle stays a
+> leak, and the README's advice stands: set the property to `None`.
+>
+> **Why.** CPython calls *all* finalisers of a set it finds unreachable before it looks at the set again. So in the first
+> round, while Kotlin may well hold `K`, it has already run the `__del__` of `P` and the callbacks of `weakref.finalize(P, ...)`.
+> A file is closed under an object in use, and nothing reports it. On 3.13 `P`'s plain weak references are cleared too (not on 3.15),
+> so a `WeakSet` of listeners forgets one that is in use. Keeping `P` alive afterwards does not take that back. Checked in plain
+> Python on 3.13.0 and 3.15.0rc1, with an island that survives through a finaliser.
+>
+> **The hole of step 4 has a second door.** While the entry is weak, Python may hold a plain weak reference to `P` and
+> reach `PK` through it, without reading `W.pointer`.
+>
+> **What follows for any later attempt.** CPython's collector must not be told that the island is unreachable as long as
+> Kotlin may hold `K`: it has no way to ask without acting. An idea, not worked out: search the objects that lead from `P` back
+> to `PK` ourselves after a collection, compare each one's reference count with the references found among them, and
+> leave alone whatever has a `__del__`, a weak reference or a count that is not explained. Free-threaded CPython does not
+> count every reference to a function, so a plain `def` or `lambda` as the callback could not be decided there.
+
+The missing fact is whether Kotlin holds `K` as well. Kotlin's own collector knows it, CPython's does not. So CPython
+only says "Python has no way to `PK` except through `K`", and Kotlin's collector decides the rest.
+
+An entry of the handle table that belongs to a class with a generated traverse function is in one of three states:
+
+| state | the table holds `K` | `tp_traverse` visits `K`'s fields | how it gets there |
+|---|---|---|---|
+| strong | strongly | yes | at the start; again after any use, see the guard |
+| suspect | strongly | not in the collection that found it, yes in the next | CPython found `PK` unreachable once |
+| weak | weakly | no | CPython found it unreachable a second time, and nothing used the island meanwhile |
+
+1. **The finaliser.** CPython calls finalisers of an unreachable set first, then looks again, and clears only what is
+   still unreachable. The finaliser moves the entry to *suspect* or *weak*, and `tp_traverse` stops visiting. `P` then has
+   a reference CPython cannot explain, so `P` and `PK` survive and nothing is cleared. `tp_clear` never decides anything.
+2. **It must be able to run again.** CPython finalises an object once in its life. So the finaliser does not sit on `PK`
+   but on a small Python object that only `PK` refers to. Each time the entry becomes strong or suspect, `PK` gets a new one.
+   Only classes with a traverse function pay for it.
+3. **The end.** If Kotlin does not hold `K`, its collector frees `K` and the wrapper `W` in `K`'s field. `W`'s cleaner gives
+   back the reference to `P`; `P` and `PK` die by reference counting, and `tp_dealloc` releases the entry. If Kotlin does
+   hold `K`, nothing happens at all. (Wrong: see the note above.)
+4. **The guard.** A weak entry must never leave Python with a proxy whose object is gone. Python can reach `PK` again only
+   through something Kotlin reads out of a field of `K`, that is through `W`. So an entry that becomes suspect writes itself
+   into each `W` its traverse function names, and `W.pointer` looks at that one field: when it is set, the entry becomes
+   strong first. `W` holds `K` through it, so code that has `W` but has dropped `K` is safe too (a cycle inside Kotlin, which
+   Kotlin's collector frees). A call through `PK` makes the entry strong in the same way.
+5. **Why two rounds.** On the free-threaded build finalisers run while other threads go on. A thread may have read
+   `W.pointer` just before the guard was set and hand `P` to Python just after. Then Python holds `P` by the next
+   collection, `PK` is not found unreachable again, and the entry goes back to strong. This needs the pointer to be read and used
+   within one attached section (`withGIL`), as a collection cannot begin inside one.
+
+**What it does not free.** Only cycles through fields that a traverse function names: public, of type `PyObject`. Not:
+
+- Private fields, and a `PyObject` inside a Kotlin collection or a second Kotlin object.
+- **Kotlin/Wasm**, until it is shown that its objects can be held weakly there. It stays as it is now: not freed, never emptied.
+
+**Callbacks: `button.onClick = clicked`.** A field of a Kotlin function type is the case users meet, so it is part of this
+design. Who holds the callable today depends on how it crossed:
+
+| how the callable reached the field | who holds it | a cycle through it |
+|---|---|---|
+| inside a composition or `PythonCallables.withScope` | the scope, strongly | ends when the scope closes; nothing to repair |
+| `() -> Unit` or `Runnable`, no scope open | a one-shot (SPEC B-5c) | ends at the first run; never run, it stays for the life of the process. **A second click is refused.** |
+| another function type, no scope open | nobody | refused at once |
+| the app's own lambda around a `PyObject`: `onClick = { callback() }` | the lambda | not freed, and no generated code can see into it |
+
+So outside a composition the lifetime is only half of the trouble: a callback in a field works once. Both end with one more
+kind of holder, **owned by the field**:
+
+1. The binding layer makes the function as an object of its own class, which also implements an internal interface naming
+   its `PyObject`. Nothing else holds it, no scope and no table entry. When Kotlin drops it, its cleaner gives the callable
+   back. It may run any number of times.
+2. It is used where the callable goes into a *property* of a function type. A parameter keeps today's rules, since a
+   dispatcher that is handed thousands of `Runnable`s should give each back at its run and not at Kotlin's next collection.
+3. The generated traverse function asks each public field of a function type whether it holds such an object, and if so
+   visits its `PyObject`. From there on states, finaliser and guard are those above.
+
+The app's own lambda stays out of reach. The guide should then say: take a function type, not a `PyObject`, for a callback.
+
+**What the guard costs**, measured 2027-01-02 on an Apple silicon Mac mini, CPython 3.15t: a class with a `pointer` like
+`PyObject`'s against the same class with the null check, each built twice. Nanoseconds, best of 40 loops of 2,000,000;
+on the JVM each class in a process of its own, on Kotlin/Native an optimised binary.
+
+| | read of `pointer` | read and `PyObject_IsTrue`, the cheapest downcall |
+|---|---|---|
+| JVM, no guard | 2.67, 2.67 | 4.46, 4.46 |
+| JVM, guard | 2.78, 2.79 | 4.78, 4.78 |
+| macosArm64, no guard | 7.20, 7.24 | 12.01, 12.03 |
+| macosArm64, guard | 8.30, 8.31 | 12.11, 12.12 |
+
+So the guard is visible above the noise of two equal classes everywhere: about 0.3 ns (7 %) on the cheapest call on the
+JVM and 0.1 ns (1 %) on Kotlin/Native. Every other call does more, and the 0.3 ns stays what it is.
+
+**To settle before the code**
+
+- The cost of the guard: one field and one null check in every read of `PyObject.pointer`, which every downcall makes. It is
+  measured first (`docs/investigations/cost-table.md`); if it shows, the proposal falls.
+- How `tp_traverse` learns that a new collection has begun, for *suspect*: `gc.callbacks` reports start and stop.
+- **A finaliser that brings `PK` back.** `__del__` of `P` may store `PK` somewhere. In the round that makes the entry suspect
+  this is harmless: the entry is still strong, and the next collection finds `PK` reachable. CPython runs `__del__` once per
+  object, so in the second round only an object that the first round's `__del__` put into the island can do it again, after
+  the entry became weak. Kotlin may then collect `K` under a living proxy. Calls on it raise, they do not crash, but the
+  rule in 4 is broken. Possible answer: become weak only in the round after one that added nothing to the island. Open.
+- Uses of `W.pointer` outside an attached section are to be found and moved inside.
+
+**Tests, written first**, each on desktop, Native and Android: the cycle is freed after both collectors ran; the same cycle
+with `K` held by Kotlin keeps its list, over several collections; `K` dropped after `P` went back to Python leaves a proxy that
+still answers, before and after either collector; the same object freed, used and freed again (the finaliser's second
+run); two proxies of one object; a thread that takes `P` out while another collects; `__del__` of `P` storing `PK` while the
+entry is suspect, and a `__del__` added by it storing `PK` while the entry is weak; a callback in a function-type property
+that runs twice, is freed with its button, and is kept while Kotlin holds the button.
+
 ### What is still hard
 
 **`tp_traverse` runs during collection**, and CPython requires it not to allocate or run arbitrary
