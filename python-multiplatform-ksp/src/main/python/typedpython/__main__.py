@@ -94,6 +94,12 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
     spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
                              "integers (needs one spec id)")
+    spec_parser.add_argument("--rerun", action="store_true",
+                             help="ignore the results kept from earlier passes (and keep the new ones)")
+    spec_parser.add_argument("--update", action="store_true",
+                             help="write specs.toml, the list of requirements, and run nothing")
+    spec_parser.add_argument("--against", metavar="REF", default=None,
+                             help="report every id that specs.toml of this git revision has and the present one has not")
     spec_parser.add_argument("--compiled", nargs="?", const="aot", choices=["aot", "module"], default=None,
                              help="also run each spec that holds in CPython on compiled code and report a difference "
                                   "as a defect of the compiler (aot, the default: a standalone program; module: the "

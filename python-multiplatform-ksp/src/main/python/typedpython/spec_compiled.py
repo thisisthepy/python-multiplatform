@@ -807,59 +807,72 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
 _LABELS = {STATUS_DIFFERS: "COMPILER DIFFERS", STATUS_NOT_COMPILED: "not compiled"}
 
 
+def _cc_version() -> str:
+    """What the C compiler says about itself (the output of `--version`; MSVC prints its banner with no option)."""
+    from typedpython import cbuild
+    try:
+        out = subprocess.run(cbuild.compiler() + ["--version"], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (out.stdout + out.stderr).strip()
+
+
+def _cc_flags() -> str:
+    from typedpython import cbuild
+    from typedpython.aot import cc
+    return " ".join([*cbuild.compiler(), *cc.FLAGS, f"TP_SANITIZE={os.environ.get('TP_SANITIZE', '')}"])
+
+
+def _compiled_one(session: typing.Any, s: typing.Any, args: typing.Any, plan: typing.Any):
+    """The compiled pass of a spec: kept when the mode, the compiler and the package are the same, else run."""
+    if session.replay is not None or s.unwritten:
+        return run_compiled(s, args.compiled, seed=session.seed, count=args.count, timeout=args.timeout,
+                            replay=session.replay, compiler=args.compiler), None
+    version = _cc_version()
+    cplan = session.store.plan(
+        s, f"compiled {args.compiled}", inherit=plan,
+        extra={"mode": args.compiled, "c compiler version": version, "c flags": _cc_flags()},
+        always="another compiler tree is used" if args.compiler else None if version else "the C compiler's version is unknown")
+    hit = session.store.answer(cplan, args.count, args.seed is not None)
+    if hit is not None:
+        return hit, cplan
+    r = run_compiled(s, args.compiled, seed=session.seed, count=args.count, timeout=args.timeout, compiler=args.compiler)
+    session.store.record(cplan, r, args.count)
+    return r, cplan
+
+
 def cli_run(args: typing.Any) -> int:
     """`typedpython spec ... --compiled [aot|module] [--compiler DIR]`: each spec runs in CPython first, as without the
     option; one that holds there (or only ends in `sys.exit`) then runs compiled. Exit 1 when a spec is violated or a compiler differs."""
-    import random
+    from typedpython.spec import cli
 
-    from typedpython.spec import SpecError, cli, run_spec
-
-    paths = [t for t in args.targets if Path(t).exists()]
-    ids = [t for t in args.targets if not Path(t).exists()]
-    try:
-        found = collect(paths or ["."])
-    except SpecError as e:
-        print(f"typedpython: {e}", file=sys.stderr)
-        return cli.USAGE
-    unknown = [i for i in ids if i not in {s.id for s in found}]
-    if unknown:
-        print(f"typedpython: no spec with id {', '.join(unknown)} (and no such file)", file=sys.stderr)
-        return cli.USAGE
-    if ids:
-        found = [s for s in found if s.id in ids]
-    replay = None
-    if args.value is not None:
-        try:
-            replay = [int(x) for x in args.value.split(",") if x.strip()]
-        except ValueError:
-            print("typedpython: --value takes a comma separated list of integers", file=sys.stderr)
-            return cli.USAGE
-        if len(found) != 1:
-            print("typedpython: --value needs exactly one spec id", file=sys.stderr)
-            return cli.USAGE
-    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    session = cli.prepare(args)
+    if isinstance(session, int):
+        return session
     counts: dict[str, int] = {}
-    width = max((len(s.id) for s in found), default=0)
-    for s in found:
-        r = run_spec(s, seed=seed, count=args.count, timeout=args.timeout, replay=replay) if replay is None else None
+    width = max((len(s.id) for s in session.specs), default=0)
+    for s in session.specs:
+        r, plan = cli.run_one(session, s, args) if session.replay is None else (None, None)
         exits = r is not None and r.status == "violated" and (r.error or "").startswith("SystemExit")   # not a failure here
-        if r is None or r.status == "tested" or exits:
-            r = run_compiled(s, args.compiled, seed=seed, count=args.count, timeout=args.timeout, replay=replay,
-                             compiler=args.compiler)
-            head = f"  {s.id:<{width}}  {_LABELS.get(r.status, cli._LABELS.get(r.status, r.status)):<16} {s.sentence}"
-            pad = " " * (width + 4)
-            lines = [head]
-            if r.status == STATUS_DIFFERS:
-                lines += [f"{pad}{n} = {v}" for n, v in r.arguments.items()]
-                lines += [f"{pad}{r.error}", f"{pad}{r.detail}", f"{pad}seed: {r.seed}",
-                          f"{pad}replay: {replay_command(s, args.compiled, r.choices, args.compiler)}"]
+        if r is None or r.status in ("tested", "kept") or exits:
+            r, plan = _compiled_one(session, s, args, plan)
+            if r.status in ("tested", "kept", STATUS_DIFFERS, STATUS_NOT_COMPILED):
+                head = f"  {s.id:<{width}}  {_LABELS.get(r.status, cli._LABELS.get(r.status, r.status)):<16} {s.sentence}"
+                pad = " " * (width + 4)
+                lines = [head]
+                if r.status == STATUS_DIFFERS:
+                    lines += [f"{pad}{n} = {v}" for n, v in r.arguments.items()]
+                    lines += [f"{pad}{r.error}", f"{pad}{r.detail}", f"{pad}seed: {r.seed}",
+                              f"{pad}replay: {replay_command(s, args.compiled, r.choices, args.compiler)}"]
+                elif r.status == "kept":
+                    lines += cli.format_result(s, r, width)[1:]
+                else:
+                    lines.append(f"{pad}{r.detail}" + (f"; seed {r.seed}" if r.status == "tested" else ""))
+                print("\n".join(lines + [f"{pad}{n}" for n in cli.notes(session, plan, r)]), flush=True)
             else:
-                lines.append(f"{pad}{r.detail}" + (f"; seed {r.seed}" if r.status == "tested" else ""))
-            print("\n".join(lines), flush=True)
+                print("\n".join(cli.format_result(s, r, width, cli.notes(session, plan, r))), flush=True)
         else:
-            print("\n".join(cli.format_result(s, r, width)), flush=True)
+            print("\n".join(cli.format_result(s, r, width, cli.notes(session, plan, r))), flush=True)
         counts[r.status] = counts.get(r.status, 0) + 1
-    labels = {**cli._LABELS, **_LABELS}
-    print(f"  {len(found)} spec{'' if len(found) == 1 else 's'}: "
-          + ", ".join(f"{n} {labels.get(k, k)}" for k, n in counts.items()) + f"; seed {seed}")
-    return 1 if any(counts.get(k) for k in ("violated", "timeout", "error", STATUS_DIFFERS)) else 0
+    return cli.finish(session, counts, {**cli._LABELS, **_LABELS}, ("violated", "timeout", "error", STATUS_DIFFERS))
