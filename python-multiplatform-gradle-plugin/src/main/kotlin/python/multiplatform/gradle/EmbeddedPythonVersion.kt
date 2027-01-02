@@ -29,7 +29,9 @@ class EmbeddedPythonVersion(val pythonVersion: String, val freeThreaded: Boolean
     fun renderProperties(): String = "pythonVersion=$pythonVersion\nfreeThreaded=$freeThreaded\n"
 
     /**
-     * Adds the attributes to every consumable `*Elements` configuration, including ones created later.
+     * Adds the attributes to every consumable `*Elements` configuration, including ones created later, and to
+     * the `*Elements-published` ones that the Kotlin plugin writes the published module metadata from. Those are
+     * copies, and the copies of the Android target did not take the attributes over: 3.15.0-1 says nothing for it.
      *
      * [ATTRIBUTE_VERSION] is [pythonVersion] everywhere. [ATTRIBUTE_FREE_THREADED] is
      * `freeThreadedFor(configurationName)`: by default [freeThreaded] for every variant; a
@@ -38,7 +40,7 @@ class EmbeddedPythonVersion(val pythonVersion: String, val freeThreaded: Boolean
      */
     fun publishAttributes(project: Project, freeThreadedFor: (configurationName: String) -> Boolean? = { freeThreaded }) {
         project.configurations
-            .matching { it.isCanBeConsumed && it.name.endsWith("Elements") }
+            .matching { (it.isCanBeConsumed && it.name.endsWith("Elements")) || it.name.endsWith("Elements-published") }
             .configureEach {
                 attributes.attribute(org.gradle.api.attributes.Attribute.of(ATTRIBUTE_VERSION, String::class.java), pythonVersion)
                 val ft = freeThreadedFor(name) ?: return@configureEach
