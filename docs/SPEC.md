@@ -2062,8 +2062,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     argument is read only, for the length of the call. `fallible=True` declares a C function that returns `int32_t`, 0 for success, and
     gives any result through `out`, which is not read after a failure. The error is then what the library's `int32_t
     <name>_last_error(const char **class_name, const char **message)` tells for the calling thread: the class if `raises=(...)` names it,
-    else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. Not yet:
-    handles, `aot-lib`, a program with threads unless
+    else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. A
+    class with `...` as its body under `@lib.handle(release="symbol")` stands for an object of the library, `void *` in C: functions of that
+    library take and give it, and `void symbol(void *)` gets the pointer once, when the last reference goes or at the end of a `with`. A use
+    after that is a `ValueError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
+    (`void` in C). Not yet: `aot-lib`, a program with threads unless
     the library is declared `thread_safe=True`, and a list argument in any program with threads. Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,

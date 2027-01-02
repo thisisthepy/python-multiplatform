@@ -1,10 +1,13 @@
-"""Functions of a native library in the AOT mode (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 to 3; agent
+"""Functions of a native library in the AOT mode (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 to 4; agent
 proposal, not owner-confirmed). `typedpython/extern.py` is what the same text does in CPython.
 
 `take(source, tree)` reads the declarations and gives back the source with the import, the `extern.library(...)` line and the
-decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", "its free", "its last_error", "the classes", its parameters)`, which the front
+decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", "its free", "its last_error", "the classes", "the kinds", its parameters)`, which the front
 end lowers to `ir.ExternCall`. Every line keeps its number. So an extern function is a compiled function like any other,
 and only its one statement is foreign: a call of it, its arguments and its result are what they are for every function.
+
+A handle is a compiled class with one int, the pointer, whose `__del__` gives it back. `lower(tree)` (the program check and the front end call it) writes that class, and for a
+function that takes or gives a handle, or gives None, the function of ints beside it (`_tp_ext_NAME`) that makes the C call.
 
 The result is not trusted beyond its C type: an int is any int64. A str, bytes or list is a copy of what the library made.
 """
@@ -17,9 +20,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython.extern import free_name, last_error_name, plain_message, raises_message, type_message
+from typedpython.extern import (closed_message, free_name, handle_message, last_error_name, made_message, plain_message, raises_message,
+                                type_message)
 
 CALL = "__tp_extern"
+HANDLE = "__tp_handle"
+INNER = "_tp_ext_"          # the function of ints beside a function with handles
 SCALARS = ("int", "float", "bool")
 LISTS = ("list[int]", "list[float]")
 TYPES = (*SCALARS, "str", "bytes", *LISTS)
@@ -43,6 +49,7 @@ class Externs:
     libraries: dict[str, int] = field(default_factory=dict)         # name -> the line that declares it
     serialised: dict[str, int] = field(default_factory=dict)        # those without `thread_safe=True`
     lists: list[Extern] = field(default_factory=list)               # those that take a list
+    handles: dict[str, str] = field(default_factory=dict)           # the class of a handle -> its library
 
 
 def _import(s: ast.stmt) -> bool:
@@ -60,8 +67,8 @@ def _literal(call: ast.Call) -> str | None:
 def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], None]) -> tuple[str, Externs]:
     found = Externs()
     for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and n.id == CALL:
-            error(n.lineno, "aot/reserved", CALL, f"`{CALL}` is a name of the compiler")
+        if isinstance(n, ast.Name) and (n.id in (CALL, HANDLE) or n.id.startswith(INNER)):
+            error(n.lineno, "aot/reserved", n.id, f"`{n.id}` is a name of the compiler")
             return source, found
     if not any(_import(s) for s in tree.body):
         return source, found
@@ -93,6 +100,24 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
             names[s.targets[0].id] = name or ""
             blank(s)
     for s in tree.body:
+        if isinstance(s, ast.ClassDef):
+            for d in s.decorator_list:
+                if (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "handle"
+                        and isinstance(d.func.value, ast.Name) and d.func.value.id in names):
+                    release = next((k.value.value for k in d.keywords if k.arg == "release" and isinstance(k.value, ast.Constant)), None)
+                    if d.args or len(d.keywords) != 1 or type(release) is not str:
+                        error(d.lineno, "aot/extern-dynamic", s.name, "the C function `release` of a handle must be a string literal")
+                    elif not _c_name(release):
+                        error(d.lineno, "aot/extern-symbol", s.name, f"`{release}` cannot be the symbol of an extern function")
+                    elif len(s.decorator_list) != 1 or s.bases or s.keywords or not _empty(s.body):
+                        error(s.lineno, "aot/extern-handle", s.name, handle_message(s.name))
+                    else:
+                        _stub(s, f"{HANDLE}({release!r})", lines)
+                    found.handles[s.name] = names[d.func.value.id]
+                    for one in s.decorator_list:
+                        blank(one)
+                    break
+    for s in tree.body:
         if isinstance(s, ast.FunctionDef):
             for d in s.decorator_list:
                 if (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "function"
@@ -100,6 +125,27 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
                     _function(s, d, names[d.func.value.id], lines, blank, found, error)
                     break
     return "\n".join(lines), found
+
+
+def _c_name(symbol: str) -> bool:
+    return bool(_SYMBOL.fullmatch(symbol)) and not symbol.startswith(_OWN) and symbol != "main" and symbol not in _C_WORDS
+
+
+def _empty(body: list[ast.stmt]) -> bool:
+    """Is a body `...`, perhaps after a docstring?"""
+    stub = body[-1]
+    docstring = len(body) == 2 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+        and type(body[0].value.value) is str
+    return isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis \
+        and (len(body) == 1 or docstring)
+
+
+def _stub(s: ast.FunctionDef | ast.ClassDef, text: str, lines: list[str]) -> None:
+    """Puts `text` where the `...` of `s` is."""
+    stub = s.body[-1]
+    if isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis:
+        row = lines[stub.lineno - 1].encode()                       # (the columns of `ast` count bytes)
+        lines[stub.lineno - 1] = (row[:stub.col_offset] + text.encode() + row[stub.end_col_offset:]).decode()
 
 
 def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], blank: Callable[[ast.AST], None],
@@ -113,12 +159,12 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
         else:
             literal = False
     symbol = _literal(d) if literal else None
-    args, stub = s.args, s.body[-1]
+    args = s.args
     plain = not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults)
     if symbol is None:
         error(d.lineno, "aot/extern-dynamic", s.name, "the library name and the symbol of an extern declaration must be string "
               "literals, `fallible` True or False, and `raises` a tuple of exception classes")
-    elif not _SYMBOL.fullmatch(symbol) or symbol.startswith(_OWN) or symbol == "main" or symbol in _C_WORDS:
+    elif not _c_name(symbol):
         error(d.lineno, "aot/extern-symbol", s.name, f"`{symbol}` cannot be the symbol of an extern function")
         symbol = None
     why = raises_message(s.name, fallible, raises)
@@ -128,13 +174,16 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
     if len(s.decorator_list) != 1 or not plain:
         error(s.lineno, "aot/extern-stub", s.name, plain_message(s.name) + " and no other decorator")
         symbol = None
+    kinds = ""
     for t in (*(a.annotation for a in args.args), s.returns):
         kind = ast.unparse(t).strip("'\"") if t is not None else "no annotation"
-        if kind not in TYPES:
+        handle = kind in found.handles and found.handles[kind] == library
+        kinds += "h" if handle else "v" if kind == "None" and len(kinds) == len(args.args) else "-"
+        if kind not in TYPES and kinds[-1] == "-":
             error(s.lineno, "aot/extern-type", s.name, type_message(s.name, kind))
             symbol = None
     result = ast.unparse(s.returns).strip("'\"") if s.returns is not None else ""
-    free = free_name(library) if result not in SCALARS else ""
+    free = free_name(library) if result in TYPES and result not in SCALARS else ""
     if symbol is not None and free and not _SYMBOL.fullmatch(free):
         error(s.lineno, "aot/extern-symbol", s.name, f"the library `{library}` must give back the memory of `{s.name}` with a C "
               f"function `{free}`, which is not a C name")
@@ -148,10 +197,7 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
         error(s.lineno, "aot/extern-symbol", s.name, f"`{symbol}` is a function that every library `{library}` has for its memory or "
               "its errors, and is not declared")
         symbol = None
-    docstring = len(s.body) == 2 and isinstance(s.body[0], ast.Expr) and isinstance(s.body[0].value, ast.Constant) \
-        and type(s.body[0].value.value) is str
-    if not (isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis
-            and (len(s.body) == 1 or docstring)):
+    if not _empty(s.body):
         error(s.lineno, "aot/extern-stub", s.name, f"the body of the extern function `{s.name}` must be `...`")
         symbol = None
     for other in found.functions:
@@ -161,14 +207,113 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
             break
     for one in s.decorator_list:
         blank(one)
-    call = f"return {CALL}({', '.join([repr(symbol or s.name), repr(free), repr(last), repr(' '.join(raises)), *(a.arg for a in args.args)])})"
-    if isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis:
-        row = lines[stub.lineno - 1].encode()                       # (the columns of `ast` count bytes)
-        lines[stub.lineno - 1] = (row[:stub.col_offset] + call.encode() + row[stub.end_col_offset:]).decode()
+    call = f"return {CALL}({', '.join([repr(symbol or s.name), repr(free), repr(last), repr(' '.join(raises)), repr(kinds if kinds.strip('-') else ''), *(a.arg for a in args.args)])})"
+    _stub(s, call, lines)
     if symbol is not None:
         found.functions.append(Extern(s.name, symbol, library, s.lineno))
         if any(a.annotation is not None and ast.unparse(a.annotation).strip("'\"") in LISTS for a in args.args):
             found.lists.append(found.functions[-1])
+
+
+_HANDLE = '''
+class {name}:
+    __slots__ = ("pointer",)
+    pointer: int
+
+    def __init__(self, pointer: int) -> None:
+        self.pointer = pointer
+
+    def _tp_use(self) -> int:
+        if self.pointer == 0:
+            raise ValueError({closed!r})
+        return self.pointer
+
+    def __del__(self) -> None:
+        pointer: int = self.pointer
+        if pointer != 0:
+            self.pointer = 0
+            {inner}{name}(pointer)
+
+    def __enter__(self) -> "{name}":
+        return self
+
+    def __exit__(self, *args) -> None:
+        pointer: int = self.pointer
+        if pointer != 0:
+            self.pointer = 0
+            {inner}{name}(pointer)
+
+
+def {inner}{name}(pointer: int) -> int:
+    return {call}({release!r}, "", "", "", "hv", pointer)
+'''
+
+
+def _call(s: ast.stmt) -> ast.Call | None:
+    """The one statement of an extern function, when it has a handle or gives None."""
+    last = s.body[-1] if isinstance(s, ast.FunctionDef) else None
+    c = last.value if isinstance(last, ast.Return) else None
+    if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == CALL and len(c.args) > 4):
+        return None
+    kinds = c.args[4]
+    return c if isinstance(kinds, ast.Constant) and kinds.value else None
+
+
+def _release(s: ast.stmt) -> str | None:
+    """The C function that takes back the handle whose class `s` is, as `take` left it."""
+    last = s.body[-1] if isinstance(s, ast.ClassDef) else None
+    c = last.value if isinstance(last, ast.Expr) else None
+    return c.args[0].value if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == HANDLE else None    # type: ignore[attr-defined]
+
+
+def lower(tree: ast.Module) -> list[tuple[int, str, str, str]]:
+    """Writes the classes of the handles, and the functions that take or give one, into `tree`; gives what is refused."""
+    from typedpython.aot import link
+
+    wrong: list[tuple[int, str, str, str]] = []
+    handles = {s.name: r for s in tree.body if isinstance(s, ast.ClassDef) and (r := _release(s)) is not None}
+    if not handles and not any(map(_call, tree.body)):
+        return wrong
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in handles:
+            wrong.append((n.lineno, "aot/extern-handle", n.func.id, made_message(n.func.id)))
+        elif isinstance(n, ast.ClassDef) and any(isinstance(b, ast.Name) and b.id in handles for b in n.bases):
+            wrong.append((n.lineno, "aot/extern-handle", n.name, "a handle has no subclasses"))
+    body: list[ast.stmt] = []
+    for s in tree.body:
+        call = _call(s)
+        if isinstance(s, ast.ClassDef) and s.name in handles:
+            text = _HANDLE.format(name=s.name, closed=closed_message(link.shown(s.name, qualified=False)), inner=INNER, call=CALL,
+                                  release=handles[s.name])
+            body += _at(ast.parse(text).body, s.lineno)
+        elif call is not None and isinstance(s, ast.FunctionDef):
+            kinds = call.args[4].value                              # type: ignore[attr-defined]
+            parameters = s.args.args
+            given = ", ".join(f"{a.arg}._tp_use()" if k == "h" else a.arg for a, k in zip(parameters, kinds))
+            run = f"{INNER}{s.name}({given})"
+            assert s.returns is not None
+            result = ast.unparse(s.returns).strip("'\"")
+            run = f"return {result}({run})" if kinds[-1] == "h" else run if kinds[-1] == "v" else f"return {run}"
+            own = ast.FunctionDef(s.name, s.args, ast.parse(run).body, [], s.returns)
+            taken = [ast.arg(a.arg, ast.Name("int", ast.Load()) if k == "h" else a.annotation) for a, k in zip(parameters, kinds)]
+            inner = ast.FunctionDef(INNER + s.name, ast.arguments([], taken, None, [], [], None, []), [s.body[-1]], [],
+                                    s.returns if kinds[-1] == "-" else ast.Name("int", ast.Load()))
+            own.type_params = inner.type_params = []
+            body += _at([inner, own], s.lineno)
+        else:
+            body.append(s)
+    tree.body = body
+    return wrong
+
+
+def _at(made: list[ast.stmt], line: int) -> list[ast.stmt]:
+    """`made` as statements of the line `line`."""
+    for s in made:
+        for n in ast.walk(s):
+            if isinstance(n, (ast.stmt, ast.expr, ast.arg)):
+                n.lineno = n.end_lineno = line
+                n.col_offset = n.end_col_offset = 0
+    return made
 
 
 # --- the link inputs of `aot-build` -------------------------------------------------------------------------------------

@@ -13,7 +13,9 @@ C call of a static library (`aotextern.py`). The types and what the C function s
     int, float, bool                int64_t, double, uint8_t; as a result too
     str, bytes                      const char *p, int64_t n: n bytes (UTF-8 of a str), with no NUL after them
     list[int], list[float]          const int64_t *p, int64_t n / const double *p, int64_t n
-    a result of these five          void, and two more parameters T **out, int64_t *n: memory of the library, which is copied
+    a handle (see below)            void *; as a result too
+    None, as a result only          void
+    a result of str, bytes or list  void, and two more parameters T **out, int64_t *n: memory of the library, which is copied
                                     and given back with `void NAME_free(void *)` of the library NAME (not for NULL)
 
 A function that can fail is declared so, with the classes it may raise:
@@ -24,6 +26,14 @@ A function that can fail is declared so, with the classes it may raise:
 It returns int32_t, 0 for success, and gives any result through `T *out` (or the two parameters above). After a failure
 `int32_t NAME_last_error(const char **class_name, const char **message)` tells the error of the calling thread. A class that
 `raises` does not name becomes `RuntimeError("CLASS: MESSAGE")`.
+
+An object of the library is a handle, a class without a body of its own:
+
+    @lib.handle(release="thing_free")
+    class Thing: ...
+
+`void thing_free(void *)` gets the pointer once: when the last reference to the object goes, or at the end of `with`. After
+that a use of the object is a `ValueError`.
 
 An argument is read only, and for the length of the call. The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
@@ -48,7 +58,7 @@ VARIABLE = "TYPEDPYTHON_EXTERN_PATH"
 
 def type_message(function: str, kind: str) -> str:
     return (f"`{function}` has a parameter or result of type `{kind}`; an extern function takes and returns int, float, bool, "
-            "str, bytes, list[int] and list[float]")
+            "str, bytes, list[int], list[float] and a handle of its library, and may return None")
 
 
 def plain_message(function: str) -> str:
@@ -62,6 +72,18 @@ def overflow_message(function: str, parameter: str) -> str:
 def element_message(function: str, parameter: str) -> tuple[str, str]:
     """The message around the index of the element."""
     return "element ", f" of the list argument `{parameter}` of `{function}` does not fit in 64 bits"
+
+
+def closed_message(handle: str) -> str:
+    return f"the `{handle}` was given back to its library"
+
+
+def handle_message(handle: str) -> str:
+    return f"the handle `{handle}` must be a class without bases and with `...` as its body"
+
+
+def made_message(handle: str) -> str:
+    return f"a `{handle}` comes only from a function of its library"
 
 
 def result_message(function: str) -> str:
@@ -131,6 +153,35 @@ class Library:
         return lambda declared: typing.cast("Callable[P, R]", _bind(self, symbol, declared, fallible, raises))
 
 
+    def handle[C](self, *, release: str) -> Callable[[type[C]], type[C]]:
+        """The decorator of a class that stands for an object of the library; the C function `release` takes it back."""
+        return lambda declared: _handle(self, release, declared)
+
+
+def _handle[C](lib: Library, release: str, declared: type[C]) -> type[C]:
+    kind: typing.Any = declared
+    if kind.__bases__ != (object,) or any(not (n.startswith("__") and n.endswith("__")) or n == "__init__" for n in vars(kind)):
+        raise TypeError(handle_message(kind.__name__))
+    beside = inspect.getsourcefile(kind) or ""
+
+    def made(self: typing.Any, *args: typing.Any, **named: typing.Any) -> None:
+        raise TypeError(made_message(kind.__name__))
+
+    def back(self: typing.Any, *args: typing.Any) -> None:
+        import ctypes
+
+        pointer = self.__dict__.pop("pointer", None)
+        if pointer is not None:
+            function = lib._load(beside)[release]
+            function.argtypes, function.restype = [ctypes.c_void_p], None
+            with lib._calls:
+                function(pointer)
+
+    kind.__init__, kind.__del__, kind.__exit__, kind.__enter__ = made, back, back, lambda self: self
+    kind.__typedpython_library__ = lib.name
+    return declared
+
+
 def library(name: str, *, thread_safe: bool = False) -> Library:
     return Library(name, thread_safe=thread_safe)
 
@@ -150,14 +201,17 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
     last_error: typing.Any = None
     kinds: list[typing.Any] = []
 
+    def of_library(t: typing.Any) -> bool:
+        return isinstance(t, type) and t.__dict__.get("__typedpython_library__") == lib.name
+
     def prepare() -> typing.Any:
         nonlocal native, free, last_error
         import ctypes
 
         hints = typing.get_type_hints(declared)
         types = [hints.get(p) for p in (*parameters, "return")]
-        for t in types:
-            if t not in TYPES:
+        for i, t in enumerate(types):
+            if t not in TYPES and not of_library(t) and not (t is type(None) and i == len(parameters)):
                 raise TypeError(type_message(name, t.__name__ if type(t) is type else str(t)))
 
         def of(wanted: str) -> typing.Any:
@@ -169,13 +223,14 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
         loaded = lib._load(code.co_filename)
         found = of(symbol)
         c: dict[typing.Any, typing.Any] = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}
-        found.argtypes = [a for t in types[:-1] for a in ((c[t],) if t in SCALARS else (ctypes.c_void_p, ctypes.c_int64))]
+        c |= {t: ctypes.c_void_p for t in types if of_library(t)}
+        found.argtypes = [a for t in types[:-1] for a in ((c[t],) if t in c else (ctypes.c_void_p, ctypes.c_int64))]
         found.restype = ctypes.c_int32 if fallible else c.get(types[-1])
-        if types[-1] not in SCALARS:
+        if types[-1] in TYPES and types[-1] not in SCALARS:
             found.argtypes += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int64)]
             free = of(free_name(lib.name))
             free.argtypes, free.restype = [ctypes.c_void_p], None
-        elif fallible:
+        elif fallible and types[-1] in c:
             found.argtypes += [ctypes.POINTER(c[types[-1]])]
         if fallible:
             last_error = of(last_error_name(lib.name))
@@ -193,6 +248,9 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
         if kind in SCALARS:
             return (value,)
         import ctypes
+
+        if kind not in TYPES:
+            return (ctypes.c_void_p(value.pointer),)
 
         if kind is str or kind is bytes:
             data = value.encode() if kind is str else value
@@ -220,12 +278,14 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
         raise RuntimeError((which.value + b": " + text).decode())
 
     def scalar(run: typing.Any, given: list[typing.Any], kind: typing.Any) -> typing.Any:
-        """The call of a function that returns its number, or may fail and gives it through `out`."""
+        """The call of a function that returns its result, or may fail and gives it through `out`."""
         if not fallible:
             return run(*given)
         import ctypes
 
-        out = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}[kind]()
+        if kind is type(None):
+            return None if run(*given) == 0 else failed()
+        out = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}.get(kind, ctypes.c_void_p)()
         return out.value if run(*given, ctypes.byref(out)) == 0 else failed()
 
     def memory(run: typing.Any, given: list[typing.Any], kind: typing.Any) -> typing.Any:
@@ -253,10 +313,23 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
             declared(*args, **named)            # a wrong call is the `TypeError` of any Python function
             args = (*args, *(named[p] for p in parameters[len(args):]))
         run = native or prepare()
+        for v, k in zip(args, kinds):
+            if k not in TYPES:
+                if not isinstance(v, k):
+                    raise TypeError(f"`{name}` takes a `{k.__name__}`, not {type(v).__name__}")
+                if "pointer" not in v.__dict__:
+                    raise ValueError(closed_message(k.__name__))
         given = [c for v, k, p in zip(args, kinds, parameters) for c in convert(v, k, p)]
+        kind = kinds[-1]
         with lib._calls:
-            result = (scalar if kinds[-1] in SCALARS else memory)(run, given, kinds[-1])
-        return bool(result) if kinds[-1] is bool else result
+            result = (memory if kind in TYPES and kind not in SCALARS else scalar)(run, given, kind)
+        if kind in TYPES or kind is type(None):
+            return bool(result) if kind is bool else result
+        if not result:
+            raise RuntimeError(result_message(name))
+        made = object.__new__(kind)
+        made.pointer = result
+        return made
 
     return call
 

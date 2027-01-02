@@ -1567,6 +1567,8 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)
+    for line, rule, name, message in aotextern.lower(tree):    # handles of a native library
+        rep.error(line, rule, name, message)
     optionals.rebound_parameters(tree)          # #443: `if n is None: n = 10` of an `int | None` parameter
     for line, rule, name, message in aotwith.desugar(tree):     # tier S3e: `with` on a context manager class of the program
         rep.error(line, rule, name, message)

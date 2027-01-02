@@ -3025,6 +3025,9 @@ class _Checker:
             self.error(UNKNOWN, "ExternCall names a `free` exactly when its result is memory of the library")
         if not set(e.raises) <= set(RAISES) or (e.raises and e.last_error is None):
             self.error(UNKNOWN, "ExternCall raises a class that a library cannot name, or has no `last_error`")
+        if e.kinds and (len(e.kinds) != len(args) + 1 or any(k not in "-h" + "v" * (i == len(args)) or (k != "-" and t is not Type.I64)
+                        for i, (k, t) in enumerate(zip(e.kinds, (*(a.type for a in args), e.type))))):
+            self.error(UNKNOWN, "ExternCall has kinds that do not fit its arguments and its result")
         self.result(e, e.type)
         return dataclasses.replace(e, args=args)
 

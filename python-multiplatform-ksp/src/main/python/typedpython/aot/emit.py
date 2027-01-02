@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import aotweak, ir, optionals, resume
+from typedpython import aotextern, aotweak, ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -266,14 +266,18 @@ _EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t
 def _extern_declaration(f: ir.Function) -> list[str]:
     call = _extern_call(f)
     assert call is not None
-    takes = [t for a in call.args for t in ([_EXTERN_SCALAR[a.type]] if a.type in _EXTERN_SCALAR
-                                            else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
+    kinds = call.kinds or "-" * (len(call.args) + 1)
+    takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
+                                                           if a.type in _EXTERN_SCALAR
+                                                           else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
     last = [] if call.last_error is None else [_foreign("int32_t", call.last_error, ["const char **", "const char **"])]
     status = "int32_t" if last else "void"
     if call.free is not None:
         return [_foreign(status, call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
                 _foreign("void", call.free, ["void *"]), *last]
-    c = _EXTERN_SCALAR[call.type]
+    if kinds[-1] == "v":
+        return [_foreign(status, call.symbol, takes), *last]
+    c = "void *" if kinds[-1] == "h" else _EXTERN_SCALAR[call.type]
     return [_foreign(status, call.symbol, [*takes, f"{c} *"]), *last] if last else [_foreign(c, call.symbol, takes)]
 
 
@@ -4245,8 +4249,9 @@ class _Fn:
     def ev_ExternCall(self, e: ir.ExternCall) -> str:
         """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
         args: list[str] = []
-        shown = link.shown(e.function, qualified=False)
-        for a in e.args:
+        shown = link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)
+        gives = e.kinds[-1:]
+        for i, a in enumerate(e.args):
             v = self.ev(a)
             if a.type not in _EXTERN_SCALAR:
                 if a.type in (Type.STR, Type.BYTES):
@@ -4264,10 +4269,26 @@ class _Fn:
                 message = _c_string(overflow_message(shown, a.name))[0]   # type: ignore[attr-defined]
                 self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
                 v = n
-            args.append(f"(uint8_t)({v})" if a.type is Type.BOOL else v)
+            args.append(f"(void *)(intptr_t)({v})" if e.kinds[i:i + 1] == "h" else f"(uint8_t)({v})" if a.type is Type.BOOL else v)
         if e.free is not None:
             return self.extern_memory(e, args, _c_string(result_message(shown))[0])
         t = self.tmp(CTYPE[e.type])
+        if gives == "v":
+            if e.last_error is not None:
+                self.extern_try(e, args)
+            else:
+                self.emit(f"tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"{t} = 0;")
+            return t
+        if gives == "h":
+            p = self.tmp("void *", "NULL")
+            if e.last_error is not None:
+                self.extern_try(e, [*args, f"&{p}"])
+            else:
+                self.emit(f"{p} = tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"if ({p} == NULL) {{ tpa_raise(TPA_RuntimeError, {_c_string(result_message(shown))[0]}); {self.fail()} }}")
+            self.emit(f"{t} = (int64_t)(intptr_t){p};")
+            return t
         if e.last_error is not None:
             got = self.tmp(_EXTERN_SCALAR[e.type], "0")
             self.extern_try(e, [*args, f"&{got}"])
@@ -4280,7 +4301,7 @@ class _Fn:
     def extern_try(self, e: ir.ExternCall, args: list[str]) -> None:
         """The call of a function that may fail; its error is raised before anything reads what it gave."""
         self.g.uses_str = True                      # (the helper is in tp_aot_str.h)
-        silent = _c_string(silent_message(link.shown(e.function, qualified=False)))[0]
+        silent = _c_string(silent_message(link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)))[0]
         which, message, known = self.tmp("const char *"), self.tmp("const char *"), self.tmp("int")
         self.emit(f"if (tpn_{e.symbol}({', '.join(args)}) != 0) {{")
         self.emit(f"{which} = {message} = NULL;")

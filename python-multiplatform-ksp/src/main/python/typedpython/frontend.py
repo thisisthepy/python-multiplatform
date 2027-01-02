@@ -504,6 +504,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
         optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
+        aotextern.lower(tree)                   # handles of a native library (the program check reports refusals)
         optionals.rebound_parameters(tree)      # #443: `if n is None: n = 10` of an `int | None` parameter
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
@@ -2952,13 +2953,13 @@ class _Lowerer:
         return self.take() + [ir.Assign(name, e)]
 
     def extern_call(self, node: ast.Call) -> ir.Expr:
-        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", its parameters)`, as
-        aotextern.take writes it."""
-        symbol, free, last, raises = (str(a.value) for a in node.args[:4] if isinstance(a, ast.Constant))
-        given = node.args[4:]
+        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", "the kinds", its
+        parameters)`, as aotextern.take writes it."""
+        symbol, free, last, raises, kinds = (str(a.value) for a in node.args[:5] if isinstance(a, ast.Constant))
+        given = node.args[5:]
         args = tuple(ir.Local(self.arrays[a.id], a.id) if isinstance(a, ast.Name) and a.id in self.arrays else self.value(a)
                      for a in given)
-        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()))
+        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()), kinds)
 
     def array_expr(self, node: ast.expr, want: Type, what: str) -> ir.Expr:
         """The IR of the list `node` of type `want` (AOT mode): `Local` of a list name, `NewArray`,

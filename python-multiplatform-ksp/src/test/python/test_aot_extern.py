@@ -1,4 +1,4 @@
-"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 to 3): the same text runs in CPython
+"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 to 4): the same text runs in CPython
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
@@ -110,7 +110,153 @@ API int32_t upto(int64_t n, int64_t **out, int64_t *m) {
     evens(n, out, m);
     return 0;
 }
+
+/* an object of the library: a counter, and how many of them there are */
+typedef struct { int64_t at, step; } counter;
+static int64_t counters, given_back;
+API int32_t counter_open(int64_t step, void **out) {
+    if (step < 0) return fail("ValueError", "a negative step");
+    if (step == 99) { *out = NULL; return 0; }
+    counter *c = (counter *)malloc(sizeof *c);
+    c->at = 0;
+    c->step = step;
+    counters += 1;
+    *out = c;
+    return 0;
+}
+API void *counter_copy(const void *p) {
+    void *c;
+    counter_open(((const counter *)p)->step, &c);
+    ((counter *)c)->at = ((const counter *)p)->at;
+    return c;
+}
+API int64_t counter_next(void *p) { counter *c = (counter *)p; c->at += c->step; return c->at; }
+API int64_t counter_sum(void *p, const int64_t *xs, int64_t n, void *q) {
+    int64_t t = 0;
+    for (int64_t i = 0; i < n; i++) t += xs[i] * ((counter *)p)->step;
+    return t + ((counter *)q)->at;
+}
+API int32_t counter_set(void *p, int64_t at) { if (at < 0) return fail("ValueError", "negative"); ((counter *)p)->at = at; return 0; }
+API void counter_reset(void *p) { ((counter *)p)->at = 0; }
+API void counter_free(void *p) { counters -= 1; given_back += 1; memset(p, 0x55, sizeof(counter)); free(p); }
+API int64_t counters_now(void) { return counters * 1000 + given_back; }
 """
+
+HANDLES = r'''"""objects of a native library"""
+from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.handle(release="counter_free")
+class Counter:
+    """counts"""
+    ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(step: int) -> Counter: ...
+
+
+@lib.function("counter_copy")
+def copy(c: Counter) -> "Counter": ...
+
+
+@lib.function("counter_next")
+def following(c: Counter) -> int: ...
+
+
+@lib.function("counter_sum")
+def weighted(c: Counter, xs: list[int], other: Counter) -> int: ...
+
+
+@lib.function("counter_set", fallible=True, raises=(ValueError,))
+def put(c: Counter, at: int) -> None: ...
+
+
+@lib.function("counter_reset")
+def reset(c: Counter) -> None: ...
+
+
+@lib.function("counters_now")
+def now() -> int: ...
+
+
+class Holder:
+    __slots__ = ("c",)
+    c: Counter
+
+    def __init__(self, c: Counter) -> None:
+        self.c = c
+
+
+def one() -> None:
+    c = counter(3)
+    print(following(c), following(c), now())
+    d = copy(c)
+    reset(c)
+    xs = [1, 2, 3]
+    print(following(c), following(d), weighted(c, xs, d), now())
+    put(d, 50)
+    print(following(d))
+    try:
+        put(d, -1)
+    except ValueError as e:
+        print("refused:", e, following(d))
+    try:
+        put(d, 2 ** 70)
+    except OverflowError as e:
+        print("refused:", e)
+
+
+def several() -> None:
+    held: list[Counter] = []
+    for i in range(4):
+        held.append(counter(i))
+    for c in held:
+        print(following(c))
+    h = Holder(counter(7))
+    print(following(h.c), now())
+
+
+def closed() -> None:
+    with counter(5) as c:
+        print(following(c), now())
+    print(now())
+    try:
+        print(following(c))
+    except ValueError as e:
+        print("refused:", e)
+    try:
+        with counter(6) as c:
+            print(following(c))
+            raise KeyError("inside")
+    except KeyError:
+        print("out", now())
+
+
+def refused() -> None:
+    steps = [-1, 99]
+    for step in steps:
+        try:
+            c = counter(step)
+            print(following(c))
+        except ValueError as e:
+            print("refused:", e)
+        except RuntimeError as e:
+            print("refused:", e)
+
+
+if __name__ == "__main__":
+    one()
+    print(now())
+    several()
+    print(now())
+    closed()
+    print(now())
+    refused()
+    print(now())
+'''
 
 ERRORS = r'''"""the errors of a native library"""
 from typedpython import extern
@@ -397,6 +543,34 @@ def test_errors_of_the_library(tmp_path, built):
     assert got.stderr.splitlines()[-1] == "IndexError: no name"
 
 
+def test_handles(tmp_path, built):
+    program = write(tmp_path, HANDLES)
+    want = cpython(program, built)
+    assert want.returncode == 0, want.stderr
+    lines = want.stdout.splitlines()
+    assert lines[:2] == ["3 6 1000", "3 9 27 2000"] and "refused: the `Counter` was given back to its library" in lines
+    assert "refused: the library gave `counter` a length or a pointer that is none" in lines and lines[-1] == "9"
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    got = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
+
+
+def test_handles_of_another_module(tmp_path, built):
+    write(tmp_path, HANDLES.split('if __name__')[0], "native.py")
+    text = ('from native import Counter, counter, following, now\n\n\ndef use(c: Counter) -> int:\n    return following(c)\n\n\n'
+            'def main() -> None:\n    with counter(2) as c:\n        print(use(c), use(c))\n    print(now())\n'
+            '    try:\n        print(use(c))\n    except ValueError as e:\n        print(e)\n\n\nif __name__ == "__main__":\n    main()\n')
+    program = write(tmp_path, text)
+    want = cpython(program, built)
+    assert want.stdout.splitlines() == ["2 4", "1", "the `Counter` was given back to its library"], want.stderr
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout == want.stdout
+    write(tmp_path, text.replace("use(c), use(c)", "use(Counter(5))"), "bad.py")
+    with pytest.raises(aot.AotError) as e:
+        aot.generate(tmp_path / "bad.py")
+    assert "aot/extern-handle" in {f.rule for f in e.value.findings}, e.value.findings
+
+
 def test_bytes(tmp_path, built):
     program = write(tmp_path, MEMORY[:MEMORY.index("if __name__")].replace(
         "def twice(s: str) -> str", "def twice_bytes(s: bytes) -> bytes") + 'if __name__ == "__main__":\n'
@@ -493,6 +667,13 @@ END = '\n\nif __name__ == "__main__":\n    print(1)\n'
     ('@lib.function("tpa_raise")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("f")\ndef f(a: int) -> int: ...\n\n\n@lib.function("f")\ndef g(a: float) -> int: ...\n', "aot/extern-symbol"),
     ('def f(a: int) -> int:\n    return __tp_extern("f", a)\n', "aot/reserved"),
+    ('@lib.handle(release="c d")\nclass C: ...\n', "aot/extern-symbol"),
+    ('@lib.handle("free_it")\nclass C: ...\n', "aot/extern-dynamic"),
+    ('@lib.handle(release="free_it")\nclass C:\n    x: int\n', "aot/extern-handle"),
+    ('@lib.handle(release="free_it")\nclass C(Exception): ...\n', "aot/extern-handle"),
+    ('@lib.handle(release="free_it")\nclass C: ...\n\n\ndef f() -> None:\n    c = C()\n', "aot/extern-handle"),
+    ('@lib.handle(release="free_it")\nclass C: ...\n\n\n@lib.function("f")\ndef f(c: C | None) -> int: ...\n', "aot/extern-type"),
+    ('class C:\n    pass\n\n\n@lib.function("f")\ndef f(c: C) -> int: ...\n', "aot/extern-type"),
 ])
 def test_what_is_refused(tmp_path, text, rule):
     with pytest.raises(aot.AotError) as e:
@@ -548,6 +729,19 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
     @lib.function("add")
     def right(a: int, b: int) -> int: ...
 
+    @lib.handle(release="counter_free")
+    class Counter: ...
+
+    @lib.function("counter_next")
+    def following(c: Counter) -> int: ...
+
+    following.__wrapped__.__annotations__["c"] = Counter            # (a local class has no name a string could find)
+    with pytest.raises(TypeError, match="a `Counter` comes only from a function of its library"):
+        Counter()
+    with pytest.raises(TypeError, match="`following` takes a `Counter`, not int"):
+        following(3)
+    with pytest.raises(TypeError, match="must be a class without bases"):
+        lib.handle(release="counter_free")(type("C", (), {"x": 1}))
     for declared in (lambda a, b=1: 0, lambda *, a: 0, lambda *a: 0, lambda **a: 0, lambda a, /: 0):
         with pytest.raises(TypeError, match="takes plain parameters without defaults"):
             lib.function("add")(declared)
