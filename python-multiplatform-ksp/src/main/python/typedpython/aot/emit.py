@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import ir, optionals, resume
+from typedpython import aotweak, ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -77,7 +77,7 @@ _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wai
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event", "queue", "cond")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+_NAT = ("lock", "thread", "event", "queue", "cond", aotweak.NATIVE)      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
 #                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
@@ -351,6 +351,14 @@ class _Gen:
             if m in ("acquire", "try_acquire", "release", "locked", "_tp_acquire_t"):
                 n = "_tp_Lock." + m
                 lock = f"tpa_lock *l = {cond}->lk;"
+        if (made := aotweak.maker(n)) is not None:       # #735: the one weak reference of the object, made at the first call
+            w, x = f"tpa_cls_{mangle(aotweak.PREFIX + made)}", f"tpa_cls_{mangle(made)}"
+            return [sig, "{", "    int rc = 0;", f"    if (v_x->wk != NULL) {{ {w}_retain(v_x->wk); }}",
+                    f"    else if ((rc = {w}_new(&v_x->wk)) == 0) {{ v_x->wk->nat = v_x; }}",
+                    "    if (rc == 0) { *out = v_x->wk; }", f"    {x}_release(v_x);", "    return rc;", "}"]
+        if (of := aotweak.target(n.partition(".")[0])) is not None and n.endswith("._tp_get"):
+            x = f"tpa_cls_{mangle(of)}"
+            return [sig, "{", f"    *out = ({x} *)v_self->nat;", f"    {x}_retain(*out);", "    return 0;", "}"]
         if n == "_tp_Lock.__init__":
             body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
                     'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
@@ -475,6 +483,10 @@ class _Gen:
                                        f"an instance of the cyclic-capable class `{site.cls}` is shared between threads "
                                        f"({why}): the cycle collector belongs to one thread, so such an object cannot be "
                                        "handed to another (pass a plain acyclic value, or an id)", None))
+                elif site.cls in self.cls_analysis.weak_targets or aotweak.target(site.cls) is not None:
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.cls,
+                                       f"`{site.cls}` is used through weak references and shared between threads ({why}): an AOT "
+                                       "program reads a weak reference on one thread only", None))
                 elif f"{site.cls}.__del__" in self.fns:
                     out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.cls,
                                        f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
@@ -749,6 +761,8 @@ class _Gen:
                 out.append("    void (*xdtor)(void *);")
             if decl.native in _NAT:                  # tier T1a: the runtime's lock or thread control block
                 out.append("    void *nat;")
+            if decl.name in self.cls_analysis.weak_targets:      # #735: its weak reference, not counted
+                out.append(f"    tpa_cls_{mangle(aotweak.PREFIX + decl.name)} *wk;")
             for fd in decl.field_decls:
                 ft = self.field_ctype(decl.name, fd)
                 sep = "" if ft.endswith("*") else " "
@@ -791,6 +805,8 @@ class _Gen:
                     out.append("    tpa_cond_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
+                elif decl.native == aotweak.NATIVE:
+                    out.append(f"    if (p->nat != NULL) {{ ((tpa_cls_{mangle(aotweak.target(decl.name))} *)p->nat)->wk = NULL; }}")
                 for fd in decl.field_decls:
                     self._emit_field_release(out, "    ", decl.name, fd)
                 out.append("    free(p);")
@@ -1084,6 +1100,8 @@ class _Gen:
         mc = mangle(decl.name)
         order = self.cls_analysis.del_fields.get(decl.name, ())
         cases: list[list[str]] = []
+        if decl.name in self.cls_analysis.weak_targets:     # #735: after `__del__`, before the fields, as CPython clears them
+            cases.append(["if (p->wk != NULL) { p->wk->nat = NULL; p->wk = NULL; }", "return NULL;"])
         for fname in order:
             fd = self.cls_analysis.field_map[(decl.name, fname)]
             mf = mangle(fd.name)
@@ -1279,7 +1297,7 @@ _COL_READS = frozenset({"Len", "Index", "StrListLen", "StrListIndex", "ObjListLe
 # a second container lock
 _REGION_FORBIDDEN = re.compile(r"\btpf_\w+|\btpa_print\w*|\bfwrite\(|\bputs\(|\btpa_lock_acquire\(|\btpa_event_wait\(|"
                                r"\btpa_thread_join\(|\btpa_lock_obj2?\(|\btpa_hold_io2?\(|\btpa_s_\w+\(")
-_LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
+_LOOPS = classes_mod.LOOPS
 
 # tier S3c: what a `try ... finally` was asked to do after its `finally` block, held in the statement's `pend` local
 PEND_EXC, PEND_RET, PEND_BREAK, PEND_CONTINUE = 1, 2, 3, 4
@@ -1944,13 +1962,22 @@ class _Fn:
         return t
 
     def dlist_operand(self, value: ir.Expr, what: str) -> bool:
-        """PR-D1c: the operand of `len`, an index or a loop is a list name: a temporary list would be released where CPython
-        pops it, which only a list name (held by its slot) lets the emitter ignore."""
-        if self.dlist(value) is None or isinstance(value, ir.Local):
+        """PR-D1c: the operand of `len`, an index or a loop is a list name, or (#735) a list read from a field, which `pop_list`
+        releases where CPython pops it."""
+        cls = self.dlist(value)
+        if cls is None or isinstance(value, ir.Local):
+            return True
+        if isinstance(value, ir.FieldGet) and (what != "a loop" or cls not in self.g.cls_analysis.final_set
+                                               and not any(isinstance(n, ir.Try) for s in self.f.body for n in rep_mod.walk(s))):
             return True
         self.bad("aot/del-container-op", what, f"a temporary list of a class with a finalizer is the operand of {what}: "
                  "bind it to a name first")
         return False
+
+    def pop_list(self, value: ir.Expr, slot: str) -> None:
+        """Release the temporary list `slot` that `value` of a class in DelSet was read into, after its one use."""
+        if self.dlist(value) is not None and any(x[1] == slot for x in self.dslots):
+            self.emit(f"tpa_obj_list_release({self.take(slot)});")
 
     def ev_ObjListLen(self, e: ir.ObjListLen) -> str:
         if not self.dlist_operand(e.value, "len()"):
@@ -1959,6 +1986,7 @@ class _Fn:
         t = self.tmp("int64_t")
         with self.guard(self.lk_objlist(e.value, v)):     # tier T1c
             self.emit(f"{t} = ({v})->len;")                 # read in evaluation order (the list can change length)
+        self.pop_list(e.value, v)
         return t
 
     def ev_ObjListIndex(self, e: ir.ObjListIndex) -> str:
@@ -1977,6 +2005,7 @@ class _Fn:
             self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
         self.emit(f"    tpa_cls_{mangle(e.cls)}_release({t}); {t} = ({self.g.cls_ptr(e.cls).strip()})tpa_v_;")
         self.emit("}")
+        self.pop_list(e.value, lst)
         return t
 
     def st_ObjListStore(self, s: ir.ObjListStore) -> None:
@@ -2011,12 +2040,17 @@ class _Fn:
         if self.dlist(s.value) is not None:
             # PR-D1c: the name holds the list for the whole loop (the body may not rebind it), so the iterator borrows it:
             # a count it kept would release the list after the locals instead of with its name
-            if not self.dlist_operand(s.value, "a loop") or self.loop_rebinds(s.value.name, s.body):      # type: ignore[attr-defined]
+            if not self.dlist_operand(s.value, "a loop") or isinstance(s.value, ir.Local) \
+                    and self.loop_rebinds(s.value.name, s.body):
                 if not self.found:
                     self.bad("aot/del-container-op", "loop", "the body of a loop over a list of a class with a finalizer "
                              "rebinds that list")
                 return
-            if self.hidden_list(s.value.name):                    # type: ignore[attr-defined]
+            if not isinstance(s.value, ir.Local):
+                self.objlist_slots.append(held)                   # (#735: a field's list, held by the loop alone)
+                self.emit(f"{held} = {self.take(self.ev(s.value))};")
+                hidden_held = True
+            elif self.hidden_list(s.value.name):
                 self.objlist_slots.append(held)                   # (a hidden name is released inside the body: the loop holds it)
                 self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
                 hidden_held = True
@@ -2065,7 +2099,9 @@ class _Fn:
                     return True
                 if isinstance(n, ir.Unpack) and name in n.targets:
                     return True
-                if isinstance(n, (ir.ForRange, ir.ForObjList, ir.ForStr, ir.ForObj)) and getattr(n, "var", None) == name:
+                if isinstance(n, (ir.ForRange, ir.ForObjList, ir.ForDictList, ir.ForStr, ir.ForObj)) and getattr(n, "var", None) == name:
+                    return True
+                if isinstance(n, (ir.ForDict, ir.DictPopItem)) and any(v == name for v, _ in ir.dict_bound(n)):
                     return True
         return False
 
@@ -6544,7 +6580,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
-    if g.native:
+    if set(g.native.values()) - {aotweak.NATIVE}:
         out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()

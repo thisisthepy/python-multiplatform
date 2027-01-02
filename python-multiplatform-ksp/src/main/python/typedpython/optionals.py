@@ -25,6 +25,8 @@ import copy
 import re
 from dataclasses import dataclass
 
+from typedpython import aotweak
+
 PREFIX = "_tpo_"
 KINDS = ("int", "float", "bool")
 
@@ -171,9 +173,10 @@ def rewrite(source: str) -> tuple[str, list[tuple[int, str]]]:
 def hoist(tree: ast.Module) -> None:
     """The helpers `rewrite` put at the end of the file, moved before the program's first statement that is no import (the
     `if __name__ == "__main__":` block stays last)."""
-    made = [s for s in tree.body if is_helper(s)]
+    aotweak.mark(tree)                  # (#735: the hidden classes of weak references are put in the same place)
+    made = [s for s in tree.body if is_helper(s) or aotweak.is_helper(s)]
     if made:
-        rest = [s for s in tree.body if not is_helper(s)]
+        rest = [s for s in tree.body if not (is_helper(s) or aotweak.is_helper(s))]
         at = next((k for k, s in enumerate(rest) if not isinstance(s, (ast.Import, ast.ImportFrom))
                    and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))), len(rest))
         tree.body = rest[:at] + made + rest[at:]

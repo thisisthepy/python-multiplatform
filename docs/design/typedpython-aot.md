@@ -119,7 +119,8 @@ start early. Tier names are for this note only.
   hooks), any `__init__` whose body is in the subset, instance methods. Fields are typed and stored
   unboxed (section 6).
 - `C | None` fields and locals, `is None`, `is` between instances of classes.
-- Not accepted: `id()`, the default identity `hash()`, `weakref`, `__dict__`, `getattr` / `setattr`
+- `weakref.ref` of an instance of a class of the program (6.3.5, #735).
+- Not accepted: `id()`, the default identity `hash()`, the rest of `weakref`, `__dict__`, `getattr` / `setattr`
   with a non-constant name, class attributes assigned after the class body, `is` between ints, floats
   or strings (its result depends on CPython's caching).
 - **Inheritance** (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent proposal, not
@@ -2934,8 +2935,8 @@ zero divisor raises ZeroDivisionError as before.
 In CPython a program can observe an object's layout or lifetime only through: `id()`, the identity
 `hash()`, `is` on values CPython caches, `sys.getsizeof`, `__dict__` / `__slots__` reflection, `gc`,
 `weakref`, `__del__`, and running out of memory. Section 4 excludes all of them except `__del__` on
-acyclic classes and memory exhaustion. So in an accepted program **nothing can observe where an object
-lives, how large it is, or when it is freed**, with those two exceptions, and the compiler is free to
+acyclic classes, `weakref.ref` (6.3.5) and memory exhaustion. So in an accepted program **nothing can observe where an object
+lives, how large it is, or when it is freed**, with those three exceptions, and the compiler is free to
 choose.
 
 ### 6.2 Layout
@@ -3023,8 +3024,8 @@ review 2026-11-20, not owner-confirmed).
   only if it is proved acyclic by at least one of:
   1. *Type-graph acyclicity*: in the directed graph where `C -> D` if `C` has a field of type `D` or
      `D | None`, `C`'s strongly connected component has no cycle.
-  2. *Immutable-after-init*: `C` (and every class reachable in its SCC) is proved immutable-after-init by
-     the shared analysis above (so every reference points strictly to an already-constructed object,
+  2. *Immutable-after-init*: every field that leads from a class of `C`'s SCC to a class of it is proved
+     immutable-after-init by the shared analysis above (so every reference points strictly to an already-constructed object,
      forming a causal DAG, as in `binary_trees.py`'s `Node`).
   Any class that fails both conditions was a compile error (`aot/cycle-possible`, naming the class and
   the mutating field store outside `__init__`) until PR-O2c added the small cycle collector (6.3.2 item
@@ -3202,7 +3203,9 @@ matches CPython.
      `__del__` on a cyclic-capable class is a compile error (`aot/cycle-del`).
    - *Step 3 as implemented (PR-O2c; agent proposal, not owner-confirmed)*: the cyclic-capable classes
      are every class of a strongly connected component of the type graph (edges `C -> D` for a field of
-     type `D` or `D | None`) that has a cycle and at least one member not immutable-after-init: the
+     type `D` or `D | None`, for a list of `D` and for a dict with values `D`) that has a cycle and at least one such
+     field between two of its classes that is not immutable-after-init (a container never is). Other fields do not
+     count (#735): a new object refers to older ones only, so a cycle needs one of these fields to change. It is the
      whole component, not only its mutable members, because trial deletion subtracts only the references
      between tracked objects, and an untracked class on a cycle would hold a reference that is never
      subtracted (a root), so the cycle would never be found. An untracked class cannot be on a cycle (its
@@ -3565,7 +3568,83 @@ above, and `__del__` runs inside the downcall, on the calling thread. An error i
 (Android) gets nothing, the same as `print` today (open decision 9 asks whether to add a hook). `sys.exit` stays refused.
 An exported signature that mentions a class in `DelSet` is `aot/library-type` for now.
 
-**What this design does not cover.** `weakref`, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
+#### 6.3.5 Weak references (#735)
+
+The way to keep a reference back without closing a cycle, which an AOT program needs once it has no cycle collector by default
+(the owner's decision, #735). The form is Python's own; what follows is an agent proposal, agreed by the leader 2027-01-02.
+
+- **Accepted:** `import weakref` or `from weakref import ref`; `weakref.ref[C]` in annotations, also with `| None`, in lists, parameters and
+  returns; `weakref.ref(x)`; `r()`, which is `C | None`; `is` between references.
+- **Refused** (`aot/weakref`): a callback, `proxy`, `finalize` and the weak containers; `==` between references; an `x` whose class the source
+  does not say; a library (`aot-lib`), for now.
+- **Form.** `typedpython/aotweak.py` rewrites the source before any other pass: `weakref.ref[C]` is the hidden class `_tpw_C`, whose two
+  bodies the emitter writes. An object of `C` has one more word, the pointer to its weak reference, and that one points back; neither is
+  counted, and whichever goes first empties the other's. So there is one reference object for an object, as in CPython. A class nobody
+  refers to weakly has no such word, and a program without `weakref` generates the C it did.
+- **When it dies.** `r()` shows the moment an object dies. So the classes referenced weakly, and those that hold one, are in DelSet
+  (6.3.4): never virtual, never in a region, counted exactly. The order of a class's fields at its release matters only where a `__del__` can be reached,
+  so the rule about `__init__` holds only there. The reference is emptied after `__del__` and before the fields are
+  released, as CPython does: a part's `__del__` finds its dying owner gone.
+- **Resurrection.** A `__del__` that can read a weak reference to its own class is `aot/del-resurrect`.
+- **With the collector.** A class that may form a cycle and is referenced weakly, or holds such a class, is `aot/weak-cycle`: when a cycle is
+  collected is not CPython's moment.
+- **Threads.** An object referenced weakly is not shared between threads (`aot/thread-share`), for now: reading the reference while
+  another thread drops the last count needs a step of its own.
+
+Tests: `test_aot_weakref.py`.
+
+#### 6.3.6 Stores that cannot close a cycle (#735)
+
+6.3.1 shows a class acyclic when its fields that lead back to it never change after `__init__`. That leaves out most programs: a list that grows, a
+tree with an `add`. Once the collector is off by default (the owner's decision, #735) such a program would be an error, so the analysis has to
+see more. `aot/acyclic.py` does; the method is an agent proposal, agreed by the leader 2027-01-02.
+
+**Why it is right.** A cycle comes into being at one moment, when `a.f = b` is stored (or `b` is put into a container `a`) and `b` already leads to
+`a`. Take the first cycle of a run and the store that closed it: at that store `b` led to `a`. So if at every store that could close a cycle of a
+group of classes `b` is shown not to lead to `a`, the group never has one. Each step may use that there is no cycle yet.
+
+**What is known at a point of a function**, for the names that may hold such objects:
+
+| | meaning | 
+|---|---|
+| `S`, a partition | objects in different parts are not connected by references in any direction |
+| `W`, a coarser one | the same, when a weak reference connects too: `r()` may give any object of its part |
+| `nr`, pairs (t, x) | inside a part: `t` does not lead to `x` (an object leads to itself) |
+
+**Rules.** Each has a test, and a test that tries to make a cycle through it (by another name, through a call, through a weak reference, out of an exception
+handler).
+
+1. *A new object* is a part of its own. Python runs `__init__` with it, and that is read like any call.
+2. *What lies below.* `x.f`, or an item of `x`, does not lead to `x`, nor to anything `x` does not lead to: the other way round there would be a cycle
+   already. So `x.next = x.next.next` and `t.left = insert(t.left, v)` are shown.
+3. *A store* `a.f = b` is shown when `a` and `b` are in different parts, or `(b, a)` is known. It joins the parts. `(t, x)` stays known
+   unless `t` may lead to `a` and `b` may lead to `x`.
+4. *A weak reference* joins `W` only. `r()` may give any object of its part of `W`, so those become one part of `S` and nothing is known inside.
+5. *Where paths meet* (a branch, a loop, an exception that may leave from any point of a `try`) what holds on all of them stays.
+6. *A call.* A function is read with what all its calls in the program have in common. What it does to its parameters and how its result is connected
+   goes back to the callers. It cannot connect what nothing it was given leads to. Both start at the best case and only get worse until
+   nothing changes, so recursive functions are read correctly.
+
+Rule 6 is what makes the usual `def add(self, child)` pass: no call of it in the program gives it a child that is connected to `self`. The error for a
+program in which one does names that store.
+
+7. *Threads.* What is handed to a thread, a lock or a queue, and what comes out of one, is one part of which nothing is known. What a thread made and did not
+   hand over is its own, and rules 1 to 6 hold for it.
+
+**Where it gives up**, and the class counts as cyclic-capable as before: a `__del__` that stores references (it runs at any release), and an operation the
+module does not know. A library reads its exports with nothing known about the parameters. A function nothing calls is not read.
+
+**How much it refuses** (2027-01-02): of our tests 30 programs still count as cyclic-capable, and in 26 CPython does find a cycle. Two are refused for
+another reason as well, one connects two members of a pair after building it, and one only defines the function that would make the cycle. Of the 11
+benchmarks `lru_cache.py` does, and its `prev` and `next` are a cycle.
+
+**Correct programs it does not show:** a rotation in a tree and the reversal of a list in place (they need that an object has only one owner), and a graph
+built from a list of its nodes.
+
+**How it was checked:** besides the tests, random programs (branches, loops, exceptions, lists, weak references, calls that recurse), where every store is
+watched in CPython: whenever a program makes a cycle the analysis must not say it has none.
+
+**What this design does not cover.** `weakref` with threads and in libraries, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
 inheritance; objects shared between threads (T1); cyclic classes with `__del__` (PEP 442 finalization order); a `with`
 statement (refused by S3).
 

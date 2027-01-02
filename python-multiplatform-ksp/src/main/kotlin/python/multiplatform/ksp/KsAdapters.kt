@@ -169,6 +169,29 @@ private fun suspendSamShapeOrNull(
     )
 }
 
+/**
+ * The shape of a **property or a parameter** (SPEC B-5d, #737). A function type, other than a `suspend` or a `@Composable`
+ * one, takes a Kotlin handle and a Python callable: the callable becomes a Kotlin lambda of the declared type around a
+ * `PythonCallback`, which owns it. Any other type is answered as [toShape] answers it.
+ */
+internal fun KSType.toWritableShape(
+    allowTopLevelSuspendFunction: Boolean = false,
+    typeParameters: Map<String, KSType?> = emptyMap(),
+): TypeShape {
+    val shape = toShape(allowTopLevelSuspendFunction, typeParameters)
+    val expanded = expandTypeAlias(this)
+    if (!expanded.isFunctionType) return shape
+    // A `@Composable` lambda needs a composer, which only the binding layer has.
+    if (expanded.annotations.any { it.shortName.asString() == "Composable" }) return shape
+    val types = expanded.arguments.map { (it.type?.resolve() ?: return shape).toShape(typeParameters = typeParameters) }
+    return callbackShape(
+        shape.copy(nullable = shape.nullable || expanded.isMarkedNullable),
+        expanded.toShape(typeParameters = typeParameters).rendered,
+        types.dropLast(1),
+        types.last(),
+    )
+}
+
 private const val MAX_SUSPEND_FUNCTION_ARITY = 5
 
 private tailrec fun expandTypeAlias(type: KSType): KSType {

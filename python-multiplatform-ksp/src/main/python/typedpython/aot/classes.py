@@ -5,7 +5,8 @@ Single source of truth for PR-O1 (docs/design/typedpython-aot.md 6.3.1):
      anywhere in the program assigns to `field` on an instance of `C`, and `C.__init__` does not
      store `self` into any field or let `self` escape into any call.
   2. Proves cycle-freedom for every compiled class `C` by either type-graph acyclicity (Tarjan SCC)
-     or `immutable_after_init` for every class in `C`'s SCC. A class proved by neither is *cyclic-capable*
+     or `immutable_after_init` for every field that leads from a class of `C`'s SCC to another class of it
+     (#735: a name or a count may change, it closes no cycle). A class proved by neither is *cyclic-capable*
      (`cyclic_classes`, with the reason in `cycle_reasons`): until PR-O2c that was the finding
      `aot/cycle-possible`; since PR-O2c (6.3.2 item 3, "Step 3 as implemented") such a class is compiled and
      tracked by the cycle collector of `runtime/tp_aot_gc.h`. Every class of the strongly connected component
@@ -19,23 +20,31 @@ Single source of truth for PR-O1 (docs/design/typedpython-aot.md 6.3.1):
 """
 from __future__ import annotations
 
+import dataclasses
+import re
 from dataclasses import dataclass, field
 
-from typedpython import ir
+from typedpython import aotweak, ir
+from typedpython.aot import acyclic
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
 
+def _child_fields(base: type, seq: bool) -> tuple[str, ...]:
+    """The names of the fields of every `base` node of the IR that hold an expression (`seq`: a tuple of them)."""
+    nodes = [c for c in vars(ir).values() if isinstance(c, type)]
+    names = {c.__name__ for c in nodes if issubclass(c, ir.Expr)}
+    return tuple(sorted({f.name for c in nodes if issubclass(c, base) for f in dataclasses.fields(c)
+                         if names & set(re.findall(r"\w+", str(f.type))) and ("tuple[" in str(f.type)) is seq}))
+
+
 # The child expressions of every `ir.Expr` node, by attribute name: a single child (`EXPR_CHILD_ATTRS`,
-# an `Expr` or None) and a tuple of children (`EXPR_CHILD_SEQS`). Every expression walker of the AOT
-# analyses (`_expr_uses_any`, `_check_init_escape` here, `aot/alloc.py`) reads these two tuples, so a node
-# is never visible to one walker and invisible to another (review of #501: `NewArray.length` / `.fill` and
-# `CallObject.callee` were missing from four hand-written copies). When a node with a new child attribute
-# is added to `typedpython.ir`, add the attribute here.
-EXPR_CHILD_ATTRS = ("left", "right", "operand", "value", "obj", "index", "cond", "then", "orelse",
-                    "length", "fill", "callee", "np",
-                    "count", "start", "stop", "step")       # (tier S2a: ListRepeat.count, ListSlice bounds)
-EXPR_CHILD_SEQS = ("args", "elements", "parts")
+# an `Expr` or None) and a tuple of children (`EXPR_CHILD_SEQS`); the same for the statements. Read from the IR itself, so a
+# node is never invisible to a walker (review of #501; the nodes of a dict and a set were missing from a list kept by hand).
+EXPR_CHILD_ATTRS, EXPR_CHILD_SEQS = _child_fields(ir.Expr, False), _child_fields(ir.Expr, True)
+STMT_CHILD_ATTRS, STMT_CHILD_SEQS = _child_fields(ir.Stmt, False), _child_fields(ir.Stmt, True)
+# The statements that hold a loop body.
+LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
 
 
 def _expr_uses_any(expr: ir.Expr, names: set[str]) -> bool:
@@ -68,7 +77,7 @@ def _walk_stmts(stmts: tuple[ir.Stmt, ...]):
             for h in s.handlers:
                 yield from _walk_stmts(h.body)
             yield from _walk_stmts(s.final)
-        elif isinstance(s, (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList)):
+        elif isinstance(s, LOOPS):
             yield from _walk_stmts(s.body)
 
 
@@ -99,8 +108,8 @@ def _check_init_escape(fn: ir.Function) -> str | None:
                 if sub is not None:
                     return sub
             return None
-        if isinstance(e, ir.ListDisplay):
-            for a in e.elements:
+        if isinstance(e, (ir.ListDisplay, ir.ObjListDisplay, ir.DictDisplay)):
+            for a in e.values if isinstance(e, ir.DictDisplay) else e.elements:
                 if _expr_uses_any(a, aliases):
                     return f"`self` escapes into a list in `{fn.name}`"
                 sub = _expr_escapes(a)
@@ -140,6 +149,13 @@ def _check_init_escape(fn: ir.Function) -> str | None:
             val = getattr(s, "value", None)
             if isinstance(val, ir.Expr):
                 res = _expr_escapes(val)
+                if res is not None:
+                    return res
+        else:                                           # an item of a container, a condition, the source of a loop
+            for e in _stmt_exprs(s):
+                if isinstance(e, ir.Local) and e.name in aliases:
+                    return f"`self` is stored into a container in `{fn.name}`"
+                res = _expr_escapes(e)
                 if res is not None:
                     return res
     return None
@@ -199,6 +215,8 @@ class ClassAnalysis:
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
     del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
     del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
+    final_set: frozenset[str] = frozenset()                               # classes from which a `__del__` is reached
+    weak_targets: frozenset[str] = frozenset()                            # #735: referenced by a `weakref.ref`
     findings: list[Finding] = field(default_factory=list)
 
     def field_immutable(self, cls: str, fname: str) -> bool:
@@ -231,6 +249,11 @@ class ClassAnalysis:
                     if fd.type == Type.OBJ and fd.cls is not None and fd.cls in self.classes:
                         stack.append(fd.cls)
         return True
+
+
+def _held_class(fd: ir.FieldDecl) -> str | None:
+    """The class of the instances the field `fd` leads to: its own, or that of a list's items or a dict's values."""
+    return ir.dict_vcls(fd.kinds) if fd.type is Type.DICT else fd.cls
 
 
 def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | None = None,
@@ -316,31 +339,41 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
     findings: list[Finding] = []
     cyclic_classes: set[str] = set()
     cycle_reasons: dict[str, str] = {}
+    shown: acyclic.Result | None = None             # #735: the stores of the whole program, read at the first group that needs it
+    groups = [set(comp) for comp in sccs if len(comp) > 1 or comp[0] in edges[comp[0]]]
     for comp in sccs:
         has_cycle = len(comp) > 1 or (len(comp) == 1 and comp[0] in edges[comp[0]])
         if not has_cycle:
             continue
-        mutable_in_scc = [c for c in comp if c not in immutable_ref_classes]
-        if not mutable_in_scc:
+        # Only a field that leads to a class of the component can close a cycle: a new object refers to older ones, so a
+        # cycle needs such a field to change after `__init__` (#735). Another field may change (a name, a count).
+        members = set(comp)
+        closing = {c: [fd for fd in classes[c].field_decls
+                       if fd.type in (Type.OBJ, Type.OBJ_LIST, Type.DICT) and _held_class(fd) in members
+                       and (c, fd.name) not in immutable_fields]
+                   for c in comp}
+        culprits = [c for c in comp if closing[c]]
+        if not culprits:
+            continue
+        if shown is None:
+            shown = acyclic.analyze(module, groups, edges)
+        if frozenset(members) in shown.shown:
             continue
         for cname in comp:
-            culprit = cname if cname in mutable_in_scc else mutable_in_scc[0]
+            culprit = cname if closing[cname] else culprits[0]
             if culprit in self_escapes:
                 reason = self_escapes[culprit]
             else:
-                mut_fields = [
-                    (f"{culprit}.{fd.name}", mutating_stores[(culprit, fd.name)])
-                    for fd in classes[culprit].field_decls
-                    if _is_ref_field(culprit, fd) and (culprit, fd.name) in mutating_stores
-                ]
-                if mut_fields:
-                    fname, (where_fn, where_line) = mut_fields[0]
+                mut = [fd for fd in closing[culprit] if (culprit, fd.name) in mutating_stores]
+                if mut:
+                    fname = f"{culprit}.{mut[0].name}"
+                    where_fn, where_line = mutating_stores[(culprit, mut[0].name)]
                     if where_fn == f"{culprit}.__init__":
                         reason = f"field `{fname}` is mutated on another instance in `{where_fn}` (line {where_line})"
                     else:
                         reason = f"field `{fname}` is mutated outside `__init__` in `{where_fn}` (line {where_line})"
                 else:
-                    reason = f"class `{culprit}` is not immutable after `__init__`"
+                    reason = f"field `{culprit}.{closing[culprit][0].name}` is a container, which can change after `__init__`"
             # PR-O2c: the class is compiled, tracked by the cycle collector (it was `aot/cycle-possible`)
             cyclic_classes.add(cname)
             cycle_reasons[cname] = reason
@@ -363,10 +396,12 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
         tail_field[cname] = last_self
 
     del_set, del_fields = _del_analysis(module, rel, lines, classes, field_map, edges, cyclic_classes,
-                                        funcs_by_name, findings)
+                                        funcs_by_name, findings, cycle_reasons)
 
     return ClassAnalysis(
         del_set=frozenset(del_set),
+        final_set=frozenset(c for c in del_set if any(classes[h].has_del for h in _leads_to(c, edges))),
+        weak_targets=frozenset(t for c in classes if (t := aotweak.target(c)) is not None),
         del_fields=del_fields,
         classes=classes,
         field_map=field_map,
@@ -436,14 +471,9 @@ def _escapes_param(fns: dict[str, ir.Function], fn: ir.Function, index: int, mem
             continue
         if isinstance(st, ir.Assign) and st.target == name:
             continue
-        for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "array"):
-            v = getattr(st, attr, None)
-            if isinstance(v, ir.Expr) and esc(v):
-                memo[key] = True
-                return True
-            if isinstance(v, tuple) and any(isinstance(x, ir.Expr) and esc(x) for x in v):
-                memo[key] = True
-                return True
+        if any(esc(v) for v in _stmt_exprs(st)):
+            memo[key] = True
+            return True
     return False
 
 
@@ -478,33 +508,50 @@ def _all_exprs(e: ir.Expr):
 
 
 def _stmt_exprs(st: ir.Stmt):
-    for attr in ("value", "cond", "args", "left", "right", "start", "stop", "step", "code", "index", "obj", "values"):
+    """The expressions a statement itself evaluates (not those of the statements nested in it)."""
+    for attr in STMT_CHILD_ATTRS + STMT_CHILD_SEQS:
         v = getattr(st, attr, None)
-        if isinstance(v, ir.Expr):
-            yield v
-        elif isinstance(v, tuple):
-            for x in v:
-                if isinstance(x, ir.Expr):
-                    yield x
+        for x in v if isinstance(v, tuple) else (v,):
+            if isinstance(x, ir.Expr):
+                yield x
+
+
+def _leads_to(c: str, edges: dict[str, set[str]]) -> set[str]:
+    """`c` and every class its fields lead to."""
+    seen, todo = {c}, [c]
+    while todo:
+        for d in edges[todo.pop()]:
+            if d not in seen:
+                seen.add(d)
+                todo.append(d)
+    return seen
 
 
 def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],
                   field_map: dict[tuple[str, str], ir.FieldDecl], edges: dict[str, set[str]],
-                  cyclic: set[str], funcs_by_name: dict[str, ir.Function], findings: list[Finding]
-                  ) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+                  cyclic: set[str], funcs_by_name: dict[str, ir.Function], findings: list[Finding],
+                  reasons: dict[str, str]) -> tuple[set[str], dict[str, tuple[str, ...]]]:
     """DelSet: a class with `__del__` and every class that reaches one through a field (6.3.4). Every refusal of the
     design's subset that is about a class or a finalizer's body is reported here (the rest are the emitter's)."""
     roots = {c for c, d in classes.items() if d.has_del}
-    if not roots:
+    # #735: a weak reference shows when its object dies, as `__del__` does: the same exact counts
+    weak = {t for c in classes if (t := aotweak.target(c)) is not None}
+    if not roots and not weak:
         return set(), {}
-    del_set = set(roots)
-    changed = True
-    while changed:
-        changed = False
-        for c, outs in edges.items():
-            if c not in del_set and outs & del_set:
-                del_set.add(c)
-                changed = True
+
+    def holding(of: set[str]) -> set[str]:
+        out = set(of)
+        changed = True
+        while changed:
+            changed = False
+            for c, outs in edges.items():
+                if c not in out and outs & out:
+                    out.add(c)
+                    changed = True
+        return out
+
+    final = holding(roots)
+    del_set = holding(roots | weak)
 
     def report(line: int, rule: str, name: str, message: str) -> None:
         findings.append(Finding(rel, line, "error", None, rule, name, message, None))
@@ -529,7 +576,14 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
 
     for c in sorted(cyclic):
         hit = sorted((reachable(c) & del_set) - {c})
-        if hit or (c in del_set and not classes[c].has_del):
+        if c in del_set and not (final & (reachable(c) | {c})):
+            tgt = c if c in weak else next(h for h in hit if h in weak)
+            report(lines.get(c, 1), "aot/weak-cycle", c,
+                   f"class `{c}` may form a reference cycle ({reasons[c]}) and "
+                   + (f"is referenced weakly" if tgt == c else f"holds `{tgt}`, which is referenced weakly")
+                   + ": when the cycle collector runs is not CPython's moment, and the weak reference would show it. Make the "
+                   "field that leads back the weak one")
+        elif hit or (c in del_set and not classes[c].has_del):
             tgt = hit[0] if hit else c
             report(lines.get(c, 1), "aot/del-cycle-reach", c,
                    f"class `{c}` may form a reference cycle and holds `{tgt}`, which has a finalizer; the cycle collector "
@@ -548,11 +602,13 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
                            "measured order (D1c)")
         # field order: __init__ stores every field once, in straight line (trivial init), the order is the release order
         init_fn = funcs_by_name.get(f"{c}.__init__")
-        if init_fn is None:
+        if c not in final:
+            order: tuple[str, ...] = ()
+        elif init_fn is None:
             if decl.field_decls:
                 report(lines.get(c, 1), "aot/del-field-order", c,
                        f"class `{c}` has fields but no `__init__`: the order its fields are stored in is not defined")
-            order: tuple[str, ...] = ()
+            order = ()
         else:
             order_l = [st.field for st in init_fn.body if isinstance(st, ir.FieldSet)]
             if not decl.trivial_init or len(order_l) != len(decl.field_decls) or len(set(order_l)) != len(order_l) \
@@ -561,6 +617,8 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
                        f"`{c}.__init__` must store every field exactly once, unconditionally, in straight-line "
                        "statements (a store of a parameter): the release order of the fields is that order")
             order = tuple(order_l)
+        if c not in final:              # no `__del__` is reached from here: nothing sees in which order the fields go
+            order = tuple(fd.name for fd in decl.field_decls)
         _DEL_FIELDS[c] = order
     for r in sorted(roots):
         fn = funcs_by_name.get(f"{r}.__del__")
@@ -583,6 +641,10 @@ def _check_finalizer(module: ir.Module, rel: str, cls: str, fn: ir.Function, fns
                f"`{cls}.__del__` lets `self` outlive the call (stored, returned, captured or passed to a function that "
                "keeps it): a resurrected object is outside the subset")
     for f in _reachable_calls(fns, fn):
+        if f.name == f"{aotweak.PREFIX}{cls}._tp_get":      # #735: it would give `self` itself, which could then be kept
+            report(fn.source_line, "aot/del-resurrect", f"{cls}.__del__",
+                   f"`{cls}.__del__` reads a weak reference to a `{cls}`, which may be to the object being finalised: an object that "
+                   "comes back is outside the subset")
         for st in _walk_stmts(f.body):
             if isinstance(st, ir.SysExit) or (isinstance(st, ir.Raise) and st.kind == "SystemExit"):
                 report(f.source_line, "aot/del-exit", f"{cls}.__del__",

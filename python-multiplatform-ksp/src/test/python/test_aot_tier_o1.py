@@ -299,11 +299,10 @@ def test_init_self_escape_class_is_tracked_by_the_collector(tmp_path: Path):
     """, "EscNode", "True True\n")
 
 
-def test_init_self_alias_store_class_is_tracked_by_the_collector(tmp_path: Path):
-    """Was `test_cycle_possible_init_self_alias_store_conservatively_rejected` until PR-O2c. Assigning through
-    `alias = self; alias.nxt = ...` inside `__init__` is still conservatively a mutating store (only direct
-    `self.<field> = ...` is exempted), so the class is cyclic-capable and tracked."""
-    _tracked(tmp_path, """
+def test_a_store_through_an_alias_of_self_needs_no_collector(tmp_path: Path):
+    """`alias = self; alias.nxt = ...` in `__init__` stores an older object in the one being made, which closes no cycle
+    (#735, design 6.3.6)."""
+    src = """
     class AliasNode:
         __slots__ = ("nxt",)
         nxt: "AliasNode | None"
@@ -320,7 +319,10 @@ def test_init_self_alias_store_class_is_tracked_by_the_collector(tmp_path: Path)
 
     if __name__ == "__main__":
         main()
-    """, "AliasNode", "True\n")
+    """
+    assert "tp_aot_gc.h" not in aot.generate(_write(tmp_path, src))
+    cp, got = _run_both(tmp_path, src)
+    assert (got.returncode, got.stdout, got.stderr) == (0, cp.stdout, "") and cp.stdout == "True\n"
 
 
 def test_library_mutable_class_rejected(tmp_path: Path):

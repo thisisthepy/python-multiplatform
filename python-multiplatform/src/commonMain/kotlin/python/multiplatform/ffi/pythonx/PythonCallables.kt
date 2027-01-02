@@ -324,6 +324,25 @@ object PythonCallables {
     }
 
     /**
+     * [body] as a Kotlin `FunctionN` of [jvmArity] for a **property** (SPEC B-5d, #737). The function owns [body]: it
+     * runs any number of times, with no scope open too, and [body]'s cleaner gives the reference back once Kotlin has
+     * dropped the function. The handle answered is only for the assignment; the caller releases it after that.
+     *
+     * Reference convention: takes ownership of [body]'s reference, and closes it itself when it refuses.
+     */
+    internal fun newPropertyFunction(body: PyObject, jvmArity: Int, argTags: String): Long {
+        val tags = if (argTags.isEmpty()) emptyList() else argTags.split(',')
+        val erased = try {
+            require(tags.size == jvmArity) { "a function type of arity $jvmArity was given the marshalling tags '$argTags'" }
+            PythonFunction(current, body, composable = false, tags, ownsBody = true).erasedAs(jvmArity)
+        } catch (t: Throwable) {
+            body.close()
+            throw t
+        }
+        return HandleTable.register(erased).raw
+    }
+
+    /**
      * Wraps a Python callable [body] as a Kotlin `suspend` function (`SuspendFunctionN`) of
      * [arity] (0..5) inside the open [PythonCallableScope] (SPEC U-5a; issue #164, item 7).
      *
@@ -452,6 +471,16 @@ object PythonCallables {
                         args[4] as String,
                     )
                 },
+            ),
+            ExposedCallable(
+                name = NEW_PROPERTY_FUNCTION,
+                arity = 3,
+                paramTypes = listOf(TypeTag.OBJECT, TypeTag.INT, TypeTag.STRING),
+                returnType = TypeTag.INT,
+                paramNames = listOf("body", "jvmArity", "argTags"),
+                paramTypeNames = listOf("python.multiplatform.ffi.PyObject", "kotlin.Int", "kotlin.String"),
+                paramHasDefault = listOf(false, false, false),
+                callable = { args -> newPropertyFunction(args[0] as PyObject, (args[1] as Long).toInt(), args[2] as String) },
             ),
             ExposedCallable(
                 name = FIND_FUNCTION,
@@ -610,6 +639,10 @@ object PythonCallables {
 
     /** The name the binding layer resolves. Shared so the Python source and the entry cannot drift. */
     internal const val NEW_FUNCTION: String = "python.multiplatform.ffi.pythonx.PythonCallables.newFunction"
+
+    /** @see newPropertyFunction */
+    internal const val NEW_PROPERTY_FUNCTION: String =
+        "python.multiplatform.ffi.pythonx.PythonCallables.newPropertyFunction"
 
     /** @see findFunction */
     internal const val FIND_FUNCTION: String = "python.multiplatform.ffi.pythonx.PythonCallables.findFunction"
@@ -810,11 +843,16 @@ class PythonCallableScope internal constructor() {
  * part is a lambda with nothing in it but a call.
  */
 internal class PythonFunction(
-    private val scope: PythonCallableScope,
+    private val scope: PythonCallableScope?,
     internal val body: PyObject,
     private val composable: Boolean,
     /** One [TypeTag] name per forwarded argument, in order. See [marshalArgument]. */
     private val argTags: List<String>,
+    /**
+     * Whether this function holds [body] itself (SPEC B-5d) and not [scope]. [scope] is then only the one that was open
+     * at the assignment: a run has it open again as long as it is not closed, and goes on without it afterwards.
+     */
+    private val ownsBody: Boolean = false,
 ) {
 
     /**
@@ -849,9 +887,10 @@ internal class PythonFunction(
         // GIL's attach in the other order. The extra reference (a wrapper of this frame's own, taken
         // under the scope lock together with the closed check) keeps the body alive across the call
         // even if close() runs now; it is closed in the finally below.
-        val held = withGIL { scope.acquire(body) }
+        // A body of its own is alive as long as this function, which is running: no scope can release it.
+        val held = withGIL { if (ownsBody) PyObject(body.pointer, borrowed = true) else scope!!.acquire(body) }
         try {
-          PythonCallables.withScope(scope) {
+          inScope {
             // The composer Compose established for *this* invocation, which is not necessarily the
             // one that was ambient when the lambda crossed. `$changed` -- the last argument -- is
             // the caller's claim about argument staticness and is not Python's to read. Everything
@@ -884,6 +923,10 @@ internal class PythonFunction(
             // Closes the wrapper made by acquire: the extra reference is released exactly once.
             held.close()
         }
+    }
+
+    private inline fun inScope(block: () -> Unit) {
+        if (scope == null || ownsBody && scope.isClosed) block() else PythonCallables.withScope(scope, block)
     }
 
     /**

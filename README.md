@@ -50,8 +50,43 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
 
 ## 🚀 Quick start
 
-> **Not published yet.** No release is on Maven Central or JitPack today. Build from source (below);
-> coordinates will be announced when a release exists.
+The libraries and the Gradle plugins are on Maven Central since 1 January 2027. `mavenCentral()` is the only repository
+they need, for the plugins too; an Android target also needs `google()`:
+
+| Coordinates | What |
+|---|---|
+| `org.thisisthepy:python-multiplatform:3.15.0-1` | the runtime and the object model, for every target |
+| `org.thisisthepy:python-multiplatform-compose:3.15.0-1` | Compose from Python (Android, desktop, Kotlin/Native desktop) |
+| plugin `org.thisisthepy.python.multiplatform.bindings`, `3.15.0-1` | generates the bindings Python sees |
+| plugin `org.thisisthepy.python.multiplatform`, `1.0.1` | packs your Python code and its packages into the app ([toolchain](https://github.com/thisisthepy/toolchain)) |
+
+```kotlin
+// settings.gradle.kts
+pluginManagement { repositories { mavenCentral(); google() } }                  // google(): Android only
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
+
+// build.gradle.kts
+plugins {
+    kotlin("multiplatform") version "2.4.20"
+    id("org.thisisthepy.python.multiplatform.bindings") version "3.15.0-1"
+}
+kotlin {
+    jvm("desktop")
+    sourceSets.commonMain.dependencies { implementation("org.thisisthepy:python-multiplatform:3.15.0-1") }
+}
+```
+
+Checked in an empty project with Kotlin 2.4.20 (the version the libraries are built with), Gradle 9.5.0, AGP 9.2.0 and JDK 21.
+
+- When Python calls Kotlin in a Kotlin Multiplatform **app**, add `pythonBindings { role.set("app") }`. The module counts as
+  a library otherwise, and `FunctionTable` is not generated. The guide's
+  [Get started](https://thisisthepy.github.io/python-multiplatform/getting-started.html) has the whole example.
+- **Android** needs `compileSdk` 37.1 in the app and in the shared module:
+  `compileSdk { version = release(37) { minorApiLevel = 1 } }`. With 37 the build stops at `checkDebugAarMetadata`.
+- The plugin `org.thisisthepy.python.multiplatform` needs [`uv`](https://docs.astral.sh/uv/) on the `PATH`, and it
+  type-checks your own Python before it packs it: a function without annotations stops the build.
+
+To run the sample app, build from source:
 
 ```bash
 git clone https://github.com/thisisthepy/python-multiplatform
@@ -120,6 +155,26 @@ async def main():
 
 Both snippets come from the [`sample/`](sample/) app. The Kotlin package name is the Python module
 name, unchanged.
+
+A Kotlin property or parameter of a function type takes a Python function, which Kotlin then calls as often as it likes:
+
+```kotlin
+class Button {
+    var onClick: (() -> Unit)? = null
+    fun click() { onClick?.invoke() }
+}
+```
+
+```python
+button = Button()
+button.onClick = lambda: print('clicked')
+button.click()
+button.click()           # every click, from any thread
+button.onClick = None    # Kotlin lets go of the function
+```
+
+A callback that refers back to its own button, as `lambda: button.hide()` does, makes a cycle through both languages, and
+neither collector frees it (#737). Set `button.onClick = None` when its window closes.
 
 ### TypedPython: compile a Python function
 
@@ -245,6 +300,7 @@ Honest summary, see the [roadmap](docs/roadmap/ROADMAP.md) for what is left to d
 | Binding prebuilt jars, Compose from Python | ✅ desktop · ⏳ Android / iOS / wasm |
 | Binding Kotlin/Native klibs | 🟡 scanner only |
 | `.pyi` stub generation | 🟡 partial |
+| Python callbacks in function types of your own classes | ✅ desktop from the release after 3.15.0-1 · ❌ 3.15.0-1: `button.onClick = f` raises a cast error |
 | Free-threaded CPython 3.15t (the only build on desktop since #158, on Android / iOS since #328 and on wasm since #175) | 🟡 desktop · 🟡 Android / iOS (compiled, not yet run on emulator or simulator) · ⏳ wasm |
 
 ## 🧱 The ecosystem
