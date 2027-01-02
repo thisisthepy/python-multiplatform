@@ -86,7 +86,9 @@ def command(c_file: Path, out: Path, obj_dir: Path | None = None,
         obj = (obj_dir or c_file.parent) / (c_file.stem + ".obj")
         flags = list(FLAGS) + (["-DTP_CHECK_PROVEN"] if sanitizing() else []) + extra   # (cl.exe has no -fsanitize here)
         cmd = ([cbuild._msvc_cl(env), "/nologo"] + cbuild._msvc_flags(flags)
-               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}"])
+               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}",
+                  # (a linked object may export functions, and the import library of those would lie beside the program)
+                  "/link", f"/IMPLIB:{obj.with_suffix('.lib')}"])
         return cmd, env
     cc = cbuild.compiler()
     if sanitizing():
