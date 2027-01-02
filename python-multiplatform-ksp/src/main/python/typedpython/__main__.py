@@ -1,4 +1,5 @@
-"""`python -m typedpython check [--mode checked|compiled] [--format text|json] PATHS...`
+"""`python -m typedpython spec [PATHS] [ID ...] [--seed N] [--count N] [--timeout S] [--value CHOICES]` (SPEC N-18, #736)
+`python -m typedpython check [--mode checked|compiled] [--format text|json] PATHS...`
 `python -m typedpython emit-c PATHS... --root DIR [--cache DIR] --manifest FILE`
 `python -m typedpython aot-build ENTRY.py -o EXECUTABLE [--emit-c FILE.c] [--strict-int]` (SPEC N-17, #448: exit 1 on a finding)
 `python -m typedpython aot-lib MODULE.py --export f,g --prefix P -o DIR [--emit-c FILE.c] [--strict-int]` (#455: a C-ABI library)
@@ -73,6 +74,20 @@ def main(argv: list[str]) -> int:
     aot_build.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_build.add_argument("--strict-int", action="store_true",
                            help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    aot_build.add_argument("--link-lib", action="append", default=[], metavar="FILE_OR_NAME",
+                           help="a static library or object file with the functions of `typedpython.extern`, or a library's name, "
+                                "looked for in the folders of -L (repeatable)")
+    aot_build.add_argument("-L", dest="link_folders", action="append", default=[], type=Path, metavar="FOLDER",
+                           help="a folder to look for the names of --link-lib in (repeatable)")
+    aot_build.add_argument("--system-lib", action="append", default=[], metavar="NAME",
+                           help="a library of the system that a --link-lib needs, such as pthread (repeatable)")
+    aot_build.add_argument("--framework", action="append", default=[], metavar="NAME",
+                           help="a framework of macOS that a --link-lib needs (repeatable)")
+    aot_build.add_argument("--beside", action="append", default=[], type=Path, metavar="FILE",
+                           help="a file to copy beside the executable, for `extern.beside` (repeatable)")
+    aot_build.add_argument("--inside", action="append", default=[], type=Path, metavar="FILE",
+                           help="a file to put into the executable, for `extern.data` (repeatable). All six can also stand in the file "
+                                "<entry>.link.toml beside the program")
     aot_lib = commands.add_parser(
         "aot-lib", help="compile a single-module program to a C-ABI shared library with a header and a JSON "
                         "description, with no CPython (SPEC N-17, #455)")
@@ -86,7 +101,41 @@ def main(argv: list[str]) -> int:
     aot_lib.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_lib.add_argument("--strict-int", action="store_true",
                          help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    for p in (aot, aot_build, aot_lib):
+        p.add_argument("--allow-collector", action="append", default=[], metavar="MODULE",
+                       help="a module of the program whose classes may form reference cycles: the program then has the small cycle "
+                            "collector (#735; can be given more than once). Without it such a class is an error")
+    spec_parser = commands.add_parser("spec", help="run the @spec requirements (SPEC N-18, #736)")
+    spec_parser.add_argument("targets", nargs="*", help="files or directories, and spec ids (default: the current directory)")
+    spec_parser.add_argument("--seed", type=int, default=None, help="the random seed (default: a new one, always printed)")
+    spec_parser.add_argument("--count", type=int, default=200, help="values to try for each spec (default 200)")
+    spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
+    spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
+                             "integers (needs one spec id)")
+    spec_parser.add_argument("--rerun", action="store_true",
+                             help="ignore the results kept from earlier passes (and keep the new ones)")
+    spec_parser.add_argument("--update", action="store_true",
+                             help="write specs.toml, the list of requirements, and run nothing")
+    spec_parser.add_argument("--against", metavar="REF", default=None,
+                             help="report every id that specs.toml of this git revision has and the present one has not")
+    spec_parser.add_argument("--compiled", nargs="?", const="aot", choices=["aot", "module"], default=None,
+                             help="also run each spec that holds in CPython on compiled code and report a difference "
+                                  "as a defect of the compiler (aot, the default: a standalone program; module: the "
+                                  "default mode's extension module)")
+    spec_parser.add_argument("--compiler", type=Path, default=None,
+                             help="with --compiled: the source directory (holding typedpython/) of another "
+                                  "compiler, for replaying a defect of an older commit")
+    if argv[:1] == ["spec"] and "--compiled" in argv:       # the mode may be left out before a file: `--compiled spec_x.py`
+        after = argv.index("--compiled") + 1
+        if after < len(argv) and argv[after] not in ("aot", "module") and not argv[after].startswith("-"):
+            argv = [*argv[:after], "aot", *argv[after:]]
     args = parser.parse_args(argv)
+    if args.command == "spec":
+        if args.compiled:
+            from typedpython import spec_compiled
+            return spec_compiled.cli_run(args)
+        from typedpython.spec import cli
+        return cli.run(args)
 
     if args.command in ("aot-lib", "aot-build") and args.output is None and not args.explain_lists \
             and not getattr(args, "explain_alloc", False) and not getattr(args, "report", False):
@@ -102,11 +151,14 @@ def main(argv: list[str]) -> int:
         return _aot_explain_alloc(args.entry, args.strict_int)
     if args.command == "aot-lib":
         return _aot_lib(args.module, [n.strip() for n in args.export.split(",") if n.strip()], args.prefix,
-                        args.output, args.emit_c, args.strict_int)
+                        args.output, args.emit_c, args.strict_int,
+                        tuple(args.allow_collector))
     if args.command == "aot-build":
-        return _aot_build(args.entry, args.output, args.emit_c, args.strict_int)
+        return _aot_build(args.entry, args.output, args.emit_c, args.strict_int,
+                        tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework, args.beside,
+                        args.inside)
     if args.command == "aot-check":
-        return _aot_check(args.entry, args.strict_int, args.json)
+        return _aot_check(args.entry, args.strict_int, args.json, tuple(args.allow_collector))
     if args.command == "emit-c":
         return _emit_c(args.paths, args.root, args.cache, args.manifest)
     if args.command == "build":
@@ -129,14 +181,14 @@ def main(argv: list[str]) -> int:
     return EXIT_ERRORS if any(d.severity == "error" for d in found) else EXIT_CLEAN
 
 
-def _aot_check(entry: Path, strict_int: bool, as_json: bool) -> int:
+def _aot_check(entry: Path, strict_int: bool, as_json: bool, allow: tuple[str, ...] = ()) -> int:
     """SPEC N-17 / #446: exit 0 when no finding is an error or pending, 1 otherwise, 2 if it could not run."""
     from typedpython import aotcheck
 
     if not entry.is_file():
         print(f"typedpython: {entry} is not a file", file=sys.stderr)
         return EXIT_FAILURE
-    report = aotcheck.check(entry, strict_int=strict_int)
+    report = aotcheck.check(entry, strict_int=strict_int, allow_collector=allow)
     if as_json:
         print(json.dumps(report.to_json(), indent=2))
     else:
@@ -204,17 +256,28 @@ def _aot_explain_alloc(entry: Path, strict_int: bool) -> int:
     return EXIT_CLEAN
 
 
-def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False) -> int:
+def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False,
+               allow: tuple[str, ...] = (), link_libs: list[str] | None = None,
+               link_folders: list[Path] | None = None, system_libs: list[str] | None = None,
+               frameworks: list[str] | None = None, beside: list[Path] | None = None,
+               inside: list[Path] | None = None) -> int:
     """SPEC N-17 / #448: exit 0 when the executable was built; 1 with one line per finding on standard error
     (`path:line: error rule: message`) when the program is outside what the mode compiles exactly; 2 when
     the build itself could not run (no such file, no C compiler, the compiler failed)."""
     from typedpython import aot, cbuild
+    from typedpython.aotlink import LinkError
 
     if not entry.is_file():
         print(f"typedpython: {entry} is not a file", file=sys.stderr)
         return EXIT_FAILURE
+    collector: list[str] = []
     try:
-        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int)
+        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int, allow_collector=allow, collector=collector,
+                        link_libs=link_libs, link_folders=link_folders, system_libs=system_libs, frameworks=frameworks, beside=beside,
+                        inside=inside)
+    except LinkError as e:
+        print(f"typedpython: error {e}", file=sys.stderr)
+        return EXIT_ERRORS
     except aot.AotError as e:
         for f in e.findings:
             print(aot.format_finding(f), file=sys.stderr)
@@ -222,12 +285,19 @@ def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool 
     except (cbuild.CBuildError, PyreflyError) as e:
         print(f"typedpython: {e}", file=sys.stderr)
         return EXIT_FAILURE
+    _say_collector(collector)
     print(exe)
     return EXIT_CLEAN
 
 
+def _say_collector(modules: list[str]) -> None:
+    """#735: a build says which modules brought the cycle collector in."""
+    if modules:
+        print(f"typedpython: the program has the cycle collector, for {', '.join(modules)}", file=sys.stderr)
+
+
 def _aot_lib(module: Path, exports: list[str], prefix: str, out_dir: Path, emit_c: Path | None,
-             strict_int: bool = False) -> int:
+             strict_int: bool = False, allow: tuple[str, ...] = ()) -> int:
     """SPEC N-17 / #455: exit 0 when the library, its header and its description were written (their paths are
     printed, one per line); 1 with one line per finding on standard error, as `aot-build`; 2 when the build
     itself could not run."""
@@ -236,9 +306,10 @@ def _aot_lib(module: Path, exports: list[str], prefix: str, out_dir: Path, emit_
     if not module.is_file():
         print(f"typedpython: {module} is not a file", file=sys.stderr)
         return EXIT_FAILURE
+    collector: list[str] = []
     try:
         files = aot.build_library(module, out_dir, exports=exports, prefix=prefix, emit_c=emit_c,
-                                  strict_int=strict_int)
+                                  strict_int=strict_int, allow_collector=allow, collector=collector)
     except aot.AotError as e:
         for f in e.findings:
             print(aot.format_finding(f), file=sys.stderr)
@@ -246,6 +317,7 @@ def _aot_lib(module: Path, exports: list[str], prefix: str, out_dir: Path, emit_
     except (cbuild.CBuildError, PyreflyError) as e:
         print(f"typedpython: {e}", file=sys.stderr)
         return EXIT_FAILURE
+    _say_collector(collector)
     for path in (files.library, files.header, files.description):
         print(path)
     return EXIT_CLEAN

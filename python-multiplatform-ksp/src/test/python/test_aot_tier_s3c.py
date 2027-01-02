@@ -676,6 +676,7 @@ if __name__ == "__main__":
 """, [[str(i)] for i in range(7)])
 
 
+@pytest.mark.collector
 def test_exit_hook_runs_after_the_unwind(tmp_path: Path):
     """The exit hook (the cycle collector's final pass) runs after every `finally` block and cleanup point, and the output
     reaches stdout before the process ends."""

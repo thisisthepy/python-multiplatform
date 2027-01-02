@@ -156,13 +156,13 @@ iOS 3.15t since #328, wasm 3.15t since #175), so each published artefact states 
 
 *   **Extension** `pythonMultiplatform` (`python.multiplatform.gradle.EmbeddedPythonVersion`):
     `pythonVersion` (`3.15.0`), `majorMinor` (`3.15`), `freeThreaded`. One value per project: the
-    free-threaded one every non-wasm platform embeds (`true`; agent proposal, not confirmed). For any other platform, read its variant's
+    free-threaded one every platform embeds (`true`; agent proposal, not confirmed). For any other platform, read its variant's
     attribute or its resource.
 *   **Gradle attributes** on every consumable `*Elements` configuration (so they land in the published
     module metadata): `org.thisisthepy.python.version` and `org.thisisthepy.python.free-threaded`
     (both `String`; the latter is `"true"`/`"false"`). The free-threaded one is per variant: `"true"` on
-    `desktop*`, `macosArm64*`, `linuxX64*`, `android*` (the AAR and androidNative) and `ios*` variants,
-    `"false"` on the wasm variants, and absent on shared metadata variants, which carry no CPython of their own (the
+    `desktop*`, `macosArm64*`, `linuxX64*`, `android*` (the AAR and androidNative), `ios*` and
+    `wasmJs*` variants, and absent on shared metadata variants, which carry no CPython of their own (the
     metadata rule is an agent proposal, not confirmed).
 *   **Resource** `META-INF/python-multiplatform/python.properties` (`pythonVersion=`, `freeThreaded=`),
     inside the desktop jar (`freeThreaded=true`, from `generateDesktopPythonProperties`) and the Android

@@ -800,12 +800,14 @@ if __name__ == "__main__":
 """
 
 
+@pytest.mark.collector
 def test_list_fields_and_cycles_through_lists(tmp_path: Path):
     """A class with a list[C] field (`children: list["Node"]`): `self.children = []`, methods called on the field
     (the list held for the call), loops and len over it; a cycle through the list (`loop.add(loop)`)."""
     _compare(tmp_path, TREE, [["0"], ["3"], ["8"]])
 
 
+@pytest.mark.collector
 def test_cycles_through_lists_are_collected(tmp_path: Path):
     """The S2 review, B4: a list of a cyclic-capable class is a tracked object, so the cycles `loop -> list -> loop`
     and `loop -> list -> other -> list -> loop` are freed by the collector; under TPA_GC_STRESS (a collection at every

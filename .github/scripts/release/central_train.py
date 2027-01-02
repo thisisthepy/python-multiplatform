@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Runs the Maven Central uploads, one repository after the other (see CENTRAL_TRAIN.md).
 
-The January train is packpack, toolchain and pmp. The Compose forks, core and plugin, are the February
-train: `run --execute` and `watch --execute` take them only with --february, and not before 2027-02-01.
+The first train is packpack, toolchain and pmp. The Compose forks, core and plugin, are the Compose train:
+`run --execute` and `watch --execute` take them only with --compose, and `run` makes no tag while COMPOSE_DAY is
+None. The owner uploads them once everything else is finished (2027-01-02); the day is set then, in a pull request.
 
   central_train.py status             what every step's branch, tag and Maven Central hold now
   central_train.py run <step>         prints what the step would do; changes nothing
@@ -14,7 +15,7 @@ train: `run --execute` and `watch --execute` take them only with --february, and
 Needs `gh`, logged in with write access. Exit codes: 0 done, 1 a check failed or a run failed,
 2 usage, 3 stopped because a person has to act (approval in GitHub, or Central's monthly limit).
 
-Two rules it never breaks: it makes no tag before its train's day (NOT_BEFORE, FEBRUARY), and it never restarts a job that ran.
+Two rules it never breaks: it makes no tag before its train's day (NOT_BEFORE, COMPOSE_DAY), and it never restarts a job that ran.
 An upload job that ran has left a deployment in the Central Portal, and a second run would make
 another one.
 """
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 REPO1 = "https://repo1.maven.org/maven2"
 NOT_BEFORE = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)
-FEBRUARY = datetime.datetime(2027, 2, 1, tzinfo=datetime.timezone.utc)
+COMPOSE_DAY = None  # a datetime in UTC, once the owner has named the day
 NO_RUNNER = "not acquired by Runner"
 MAX_RESTARTS = 8
 POLL = 120
@@ -59,7 +60,7 @@ STEPS = {
     "core": dict(
         repo="thisisthepy/compose-multiplatform-core-extended", branch="extended", workflow="extended-publish.yml",
         tag="v{}", version=lambda p: p["jetbrains.publication.version.COMPOSE"], needs=[], merge_commit=True,
-        dispatch=True, cancel_pushed=True, not_before=FEBRUARY,
+        dispatch=True, cancel_pushed=True, compose=True,
         roots=[f"{C}.runtime:runtime", f"{C}.ui:ui", f"{C}.foundation:foundation", f"{C}.material:material",
                f"{C}.material:material-icons-core", f"{C}.material3:material3", f"{C}.desktop:desktop",
                f"{C}.skiko:skiko", f"{C}.skiko:skiko-awt", f"{C}.window:common", f"{C}.window:scene",
@@ -68,7 +69,7 @@ STEPS = {
     "plugin": dict(
         repo="thisisthepy/compose-multiplatform-extended", branch="extended", workflow="extended-publish.yml",
         tag="v{}", version=lambda p: p["deploy.version"], properties="gradle-plugins/gradle.properties",
-        needs=["core"], merge_commit=True, dispatch=True, not_before=FEBRUARY,
+        needs=["core"], merge_commit=True, dispatch=True, compose=True,
         roots=[f"{C}:compose-gradle-plugin", f"{C}:{C}.gradle.plugin"]),
 }
 
@@ -243,8 +244,10 @@ def run_step(name, execute):
     found = problems(name, version, parents)
     if tag_commit(step, tag) is not None:
         found.append(f"the tag {tag} exists already; a tag is not moved. Use `watch {name}` for its run")
-    not_before = step.get("not_before", NOT_BEFORE)
-    if now() < not_before:
+    not_before = COMPOSE_DAY if "compose" in step else NOT_BEFORE
+    if not_before is None:
+        found.append("the owner has not named the day for the Compose forks (COMPOSE_DAY)")
+    elif now() < not_before:
         found.append(f"it is before {not_before:%Y-%m-%d %H:%M} UTC, when the monthly limit is expected to reset")
     for problem in found:
         print(f"  BLOCKED: {problem}")
@@ -358,12 +361,12 @@ def main(argv):
     parser.add_argument("command", choices=("status", "run", "watch", "verify"))
     parser.add_argument("step", nargs="?", choices=tuple(STEPS))
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--february", action="store_true", help="the step belongs to the Compose train")
+    parser.add_argument("--compose", action="store_true", help="the step belongs to the Compose train")
     args = parser.parse_args(argv)
     if (args.command == "status") != (args.step is None):
         parser.error("status takes no step; run, watch and verify take one")
-    if args.execute and args.step and args.february != ("not_before" in STEPS[args.step]):
-        parser.error("core and plugin are the February train and need --february; the other steps do not take it")
+    if args.execute and args.step and args.compose != ("compose" in STEPS[args.step]):
+        parser.error("core and plugin are the Compose train and need --compose; the other steps do not take it")
     try:
         if args.command == "status":
             return status()

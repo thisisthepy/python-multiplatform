@@ -80,6 +80,22 @@ class EmbeddedPythonVersionTest {
         }
     }
 
+    /**
+     * The module metadata is written from `<name>Elements-published`, which nobody consumes. Red before: for
+     * Android it had neither attribute, as the published 3.15.0-1 shows.
+     */
+    @Test
+    fun theConfigurationsOfThePublishedMetadataCarryTheAttributes() {
+        val project = ProjectBuilder.builder().build()
+        val early = project.configurations.create("androidApiElements-published") { isCanBeConsumed = false }
+        EmbeddedPythonVersion("3.15.0", true).register(project) { name -> if (name.startsWith("metadata")) null else true }
+        val late = project.configurations.create("androidRuntimeElements-published") { isCanBeConsumed = false }
+        for (c in listOf(early, late)) {
+            assertEquals("3.15.0", c.attributes.getAttribute(attr(EmbeddedPythonVersion.ATTRIBUTE_VERSION)))
+            assertEquals("true", c.attributes.getAttribute(attr(EmbeddedPythonVersion.ATTRIBUTE_FREE_THREADED)))
+        }
+    }
+
     @Test
     fun nonConsumableConfigurationsAreLeftAlone() {
         val project = ProjectBuilder.builder().build()

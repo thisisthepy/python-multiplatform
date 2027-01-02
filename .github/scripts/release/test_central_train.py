@@ -91,7 +91,8 @@ class Run(unittest.TestCase):
         self.assertEqual([("watch", "push")], self.calls[1:])
 
     def test_the_run_a_core_tag_starts_is_cancelled_and_an_automatic_one_started(self):
-        self.start("core", moment=train.FEBRUARY)
+        with mock.patch.object(train, "COMPOSE_DAY", train.NOT_BEFORE):
+            self.start("core")
         self.assertEqual(("run", "cancel", "push"), self.calls[1][:3])
         self.assertIn("publishing_type=AUTOMATIC", self.calls[2])
         self.assertEqual(("watch", "workflow_dispatch"), self.calls[3])
@@ -116,18 +117,19 @@ class Run(unittest.TestCase):
 
 
 class Trains(unittest.TestCase):
-    def test_compose_waits_for_february(self):
-        self.assertEqual(["core", "plugin"], [name for name, step in train.STEPS.items() if "not_before" in step])
-        with mock.patch.object(train, "now", lambda: train.FEBRUARY - datetime.timedelta(seconds=1)), \
+    def test_compose_waits_for_the_owner(self):
+        self.assertEqual(["core", "plugin"], [name for name, step in train.STEPS.items() if "compose" in step])
+        self.assertIsNone(train.COMPOSE_DAY)
+        with mock.patch.object(train, "now", lambda: train.NOT_BEFORE + datetime.timedelta(days=3650)), \
                 mock.patch.object(train, "on_central", lambda step, version: []):
             with mock.patch.object(train, "head", lambda step: ("c" * 40, "1.0.1", 2)), \
                     mock.patch.object(train, "tag_commit", lambda step, tag: None), \
                     mock.patch.object(train, "gh", self.fail), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertRaises(train.Stop, train.run_step, "core", True)
-        self.assertIn("before 2027-02-01", out.getvalue())
+        self.assertIn("the owner has not named the day", out.getvalue())
 
     def test_execute_names_the_train(self):
-        for args in (["run", "core", "--execute"], ["watch", "plugin", "--execute"], ["run", "pmp", "--execute", "--february"]):
+        for args in (["run", "core", "--execute"], ["watch", "plugin", "--execute"], ["run", "pmp", "--execute", "--compose"]):
             with self.subTest(args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 train.main(args)
 

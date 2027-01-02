@@ -1399,6 +1399,7 @@ static inline int tpa_repr_f64(double x, char *buf)
 #define TPA_MATH_MSG_NONNEG "expected a nonnegative input, got "
 #define TPA_MATH_MSG_FINITE "expected a finite input, got "
 #define TPA_MATH_MSG_POSITIVE "expected a positive input, got "
+#define TPA_MATH_MSG_POSITIVE_INT "expected a positive input"       /* the argument is an int */
 
 /* 3.14 and later: the domain error of a one-argument function names the argument as repr(x) */
 static inline void tpa__math_domain_error(double x, const char *prefix)

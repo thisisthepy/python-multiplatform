@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import aotweak, ir, optionals, resume
+from typedpython import aotextern, aotweak, ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -65,6 +65,7 @@ from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
+from typedpython.extern import element_message, overflow_message, result_message, silent_message
 from typedpython.aotthreads import QUEUE_EXC_NAMES
 from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
@@ -252,6 +253,51 @@ def needs_int_runtime(text: str) -> bool:
     return _INT_USE.search(text) is not None
 
 
+def _extern_call(f: ir.Function) -> ir.ExternCall | None:
+    """The call of a native library that is all `f` does (aotextern.py), or None."""
+    only = f.body[0] if len(f.body) == 1 else None
+    return only.value if isinstance(only, ir.Return) and isinstance(only.value, ir.ExternCall) else None
+
+
+_EXTERN_SCALAR = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
+_EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t", Type.F64_ARRAY: "double"}
+
+
+def _extern_declaration(f: ir.Function) -> list[str]:
+    call = _extern_call(f)
+    assert call is not None
+    if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
+        return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
+    if call.symbol.startswith("tpa_data_"):             # (`extern.data`)
+        return ['#include "tp_aot_data.h"', *(f"#define tpn_tpa_data_{f} tpa_data_{f}" for f in ("at", "size"))]
+    kinds = call.kinds or "-" * (len(call.args) + 1)
+    takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
+                                                           if a.type in _EXTERN_SCALAR
+                                                           else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
+    last = [] if call.last_error is None else [_foreign("int32_t", call.last_error, ["const char **", "const char **"])]
+    status = "int32_t" if last else "void"
+    if call.free is not None:
+        return [_foreign(status, call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
+                _foreign("void", call.free, ["void *"]), *last]
+    if kinds[-1] == "v":
+        return [_foreign(status, call.symbol, takes), *last]
+    c = "void *" if kinds[-1] == "h" else _EXTERN_SCALAR[call.type]
+    return [_foreign(status, call.symbol, [*takes, f"{c} *"]), *last] if last else [_foreign(c, call.symbol, takes)]
+
+
+def _foreign(result: str, symbol: str, takes: list[str]) -> str:
+    """The declaration of the C function `symbol` as `tpn_<symbol>`: its own name may be one of the generated code (`rc`) or
+    one that a C header declares with other types (`abs`). MSVC cannot rename a symbol: a function of ours calls it there, and
+    a name of a header stays an error of the compiler."""
+    types = ", ".join(takes) or "void"
+    given = [f"a{i}" for i in range(len(takes))]
+    own = ", ".join(f"{t} {a}" for t, a in zip(takes, given)) or "void"
+    back = "" if result == "void" else "return "
+    return (f"#if defined(_MSC_VER) && !defined(__clang__)\nextern {result} {symbol}({types});\n"
+            f"static {result} tpn_{symbol}({own}) {{ {back}{symbol}({', '.join(given)}); }}\n"
+            f"#else\nextern {result} tpn_{symbol}({types}) __asm__(TPA_LABEL({symbol}));\n#endif")
+
+
 class _Gen:
     def __init__(self, module: ir.Module, program: Program, strict: bool = False,
                  alloc_plan: AllocPlan | None = None) -> None:
@@ -300,6 +346,7 @@ class _Gen:
         self.shared_classes = escape_mod.shared_classes(self.escape)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)
+        self.extern_locks: dict[str, str] = {}  # a native library that one thread at a time may call -> the name of its lock
         self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
@@ -311,6 +358,11 @@ class _Gen:
         # tier S3e: an `__exit__` may read the SystemExit, so its record keeps CPython's `str` of the code, not the status
         self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
+
+    def del_dict(self, kinds: ir.DictKinds | None) -> str | None:
+        """#735: the class of the values of a dict whose releases have to be exact, None for any other dict."""
+        c = ir.dict_vcls(kinds) if kinds is not None else None
+        return c if c in self.del_set else None
 
     def del_class(self, cls: str | None) -> bool:
         return cls is not None and cls in self.del_set
@@ -1337,6 +1389,12 @@ class _Fin:
         return f"tp_fdone{self.n}"
 
 
+# What a temporary or a name of exact release may hold besides an instance: a list (`[]` + class) or a dict (`{}` + class) of them
+_WHOLE_DICT = (ir.DictHasValue, ir.DictHasItem, ir.DictView, ir.DictViewStr, ir.DictItems, ir.DictCompare, ir.DictStr, ir.DictCopy,
+               ir.DictSetDefault)
+_HELD = {"[]": ("tpa_obj_list *", "tpa_obj_list_release"), "{}": ("tpa_dict *", "tpa_dict_release")}
+
+
 class _Fn:
     def __init__(self, g: _Gen, f: ir.Function) -> None:
         self.g = g
@@ -1387,6 +1445,8 @@ class _Fn:
         self.dictiter_slots: list[str] = []      # ... and `tpa_dict_iter` loop iterators, ended there
         self.dtup_slots: list[str] = []          # ... and `tpa_dtup *` tuple keys, released there
         self.dslots: list[tuple[str, str]] = []  # PR-D1a: (cls, slot) of the DelSet temporaries the current statement holds
+        self.stored_once = self.hidden_stores()
+        self.carried: list[str] = []             # #735: the slots of `stored_once` names of the current source statement
         self.hidden_pending: list[str] = []      # PR-D1c: hidden list names bound in the current source statement
         # PR-D1b: the handlers (and `finally` blocks passing an exception) being emitted, innermost last: (the keep record
         # variable, the saved handled-exception variable); the depth of that stack at each enclosing catch label / scope
@@ -1749,7 +1809,10 @@ class _Fn:
     @staticmethod
     def drel(key: str) -> str:
         """The release function of what a `dslots` entry holds: an instance of the class `key`, or a list (`[]` + class)."""
-        return "tpa_obj_list_release" if key.startswith("[]") else f"tpa_cls_{mangle(key)}_release"
+        return _HELD[key[:2]][1] if key[:2] in _HELD else f"tpa_cls_{mangle(key)}_release"
+
+    def dslot_type(self, key: str) -> str:
+        return _HELD[key[:2]][0] if key[:2] in _HELD else self.g.cls_ptr(key)
 
     def list_cls(self, e: ir.Expr) -> str | None:
         """The element class of the list `e` (an OBJ_LIST expression), when the front end says."""
@@ -1832,6 +1895,16 @@ class _Fn:
         retained into a fresh slot, a field read, a constructor and a call already left their reference in a slot."""
         if isinstance(e, ir.Const) and e.value is None:
             return "NULL"
+        if e.type is Type.DICT:                     # #735: a dict of such instances
+            found = self.dict_of(e, "the dict bound") if not isinstance(e, ir.DictDisplay) else (self.ev(e), e.kinds)
+            if found is None:
+                return "NULL"
+            if isinstance(e, ir.Local):
+                t = self.dslot()
+                self.emit(f"tpa_dict_set(&{t}, {found[0]});")
+                self.dslots.append(("{}" + (self.g.del_dict(found[1]) or ""), t))
+                return t
+            return found[0]
         lc = self.dlist(e)
         if lc is not None:                          # PR-D1c: a list of instances of a class in DelSet
             if isinstance(e, ir.Local):
@@ -1856,7 +1929,7 @@ class _Fn:
             t = self.oslot(cls)
             self.emit(f"{t} = {self.ev(e)}; tpa_cls_{mangle(cls)}_retain({t});")
             return t
-        if isinstance(e, (ir.FieldGet, ir.New, ir.Call, ir.ObjListIndex, ir.ListPop)):
+        if isinstance(e, (ir.FieldGet, ir.New, ir.Call, ir.ObjListIndex, ir.ListPop, ir.DictGet, ir.DictPop)):
             v = self.ev(e)
             if not any(x[1] == v for x in self.dslots):
                 self.bad("aot/del-shape", "instance", "a field read of a class with a finalizer is not held by a counted slot")
@@ -1872,7 +1945,7 @@ class _Fn:
             return "NULL"
         key = next(c for c, n in self.dslots if n == slot)
         self.dslots = [x for x in self.dslots if x[1] != slot]
-        t = self.tmp("tpa_obj_list *" if key.startswith("[]") else self.g.cls_ptr(key), "NULL")
+        t = self.tmp(self.dslot_type(key), "NULL")
         self.emit(f"{t} = {slot}; {slot} = NULL;")
         return t
 
@@ -2152,7 +2225,16 @@ class _Fn:
             self.bad("aot/type", what, f"{what} is not a dict of known key and value types")
             return None
         self.g.uses_str = self.g.uses_dict = True
+        if self.g.del_dict(kinds) is not None and not isinstance(e, (ir.Local, ir.FieldGet)):
+            self.bad("aot/del-container-op", "dict", f"{what} is a dict of a class whose instances are referenced weakly, made by an "
+                     "expression: only a name, a field or a display `{{...}}` bound to one is supported")
+            return None
         return self.ev(e), kinds
+
+    def pop_dict(self, e: ir.Expr, slot: str) -> None:
+        """#735: a field's dict that was read for one use is given up after it, as CPython pops it."""
+        if any(x[1] == slot for x in self.dslots):
+            self.emit(f"tpa_dict_release({self.take(slot)});")
 
     def word(self, c: str) -> str:
         """`c` read now into a word temporary (a later operand may change what it reads)."""
@@ -2211,7 +2293,9 @@ class _Fn:
         """`dict_out` under the lock of the dict `e` (C `d`) when another thread may reach it (tier T1c)."""
         lk = self.lk_dict(e, d)
         if lk is None:
-            return self.dict_out(t, call, fallible, cls)
+            out = self.dict_out(t, call, fallible, cls)
+            self.pop_dict(e, d)
+            return out
         with self.guard(lk):
             return self.dict_out(t, call, fallible, cls)
 
@@ -2255,7 +2339,7 @@ class _Fn:
         first (DICT_UPDATE). So a later loop that changes the dict sees CPython's layout."""
         kk = "TPA_DK_TUP" if isinstance(kinds[0], tuple) else DICT_KK[kinds[0]]
         vcls = ir.dict_vcls(kinds)
-        if vcls is not None and vcls in self.g.del_set:
+        if vcls is not None and vcls in self.g.cls_analysis.final_set:
             self.bad("aot/del-container-op", "dict", f"a dict of `{vcls}`, a class with a finalizer (or one that holds "
                      "one): only a list of instances releases in a measured order (D1c)")
             return
@@ -2410,6 +2494,8 @@ class _Fn:
             words.append((kw, kb, self.value_word(v, vt)))
         t = self.dslot()
         self.dict_new(e.kinds, words, t)
+        if (c := self.g.del_dict(e.kinds)) is not None:
+            self.dslots.append(("{}" + c, t))
         return t
 
     def ev_DictGet(self, e: ir.DictGet) -> str:
@@ -2435,6 +2521,7 @@ class _Fn:
         t = self.tmp("int")
         with self.guard(self.lk_dict(e.dict, d)):            # tier T1c
             self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_contains({d}, {kw});")
+        self.pop_dict(e.dict, d)
         return t
 
     def ev_DictLen(self, e: ir.DictLen) -> str:
@@ -2444,6 +2531,7 @@ class _Fn:
         t = self.tmp("int64_t")
         with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c: under the lock (a plain read would race)
             self.emit(f"{t} = tpa_dict_len({found[0]});")   # read in evaluation order (the dict can change)
+        self.pop_dict(e.dict, found[0])
         return t
 
     def ev_DictPop(self, e: ir.DictPop) -> str:
@@ -2617,6 +2705,12 @@ class _Fn:
         self.emit(f"tpa_dict_iter_end(&{it});")
         with self.guard(self.lk_dict(s.value, d)):      # tier T1c: the size it starts from is read under the lock
             self.emit(f"tpa_dict_iter_start(&{it}, {d});")
+        exact = self.g.del_dict((kt, vt)) is not None
+        if exact:
+            self.pop_dict(s.value, d)
+            if any(isinstance(n, ir.Try) for st in self.f.body for n in rep_mod.walk(st)):
+                self.bad("aot/del-container-op", "loop", "a loop over a dict of a class whose instances are referenced weakly, in a "
+                         "function with a `try`: move the loop to a function of its own")
         kw, kb, vw, st = self.tmp("tpa_dw"), self.tmp("int"), self.tmp("tpa_dw"), self.tmp("int")
         outs = (f"&{kw}" if s.key_var is not None else "NULL", f"&{kb}",
                 f"&{vw}" if s.value_var is not None else "NULL")
@@ -2646,6 +2740,8 @@ class _Fn:
         self.stmts(s.body)
         self.depth -= 1
         self.emit("}")
+        if exact:
+            self.emit(f"tpa_dict_iter_end(&{it});")         # (a `break` leaves it open)
 
     # -- tier S2b: lists of dicts, a tpa_obj_list whose items are `tpa_dict *` (tpa_dict__vret / __vrel)
 
@@ -3266,8 +3362,14 @@ class _Fn:
         m = getattr(self, "ev_" + type(e).__name__, None)
         if m is None:
             return self.node_error(e)
+        if self.g.del_set and isinstance(e, _WHOLE_DICT) and any(
+                x is not None and self.g.del_dict(self.dict_kinds(x)) is not None
+                for x in (getattr(e, n, None) for n in ("dict", "value", "left", "right"))
+                if isinstance(x, ir.Expr) and x.type is Type.DICT):
+            return self.bad("aot/del-container-op", "dict", f"`{type(e).__name__}` of a dict of a class whose instances are referenced "
+                            "weakly is not supported: loop over it instead")
         if self.g.del_set and e.type is Type.OBJ and not isinstance(
-                e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop)):
+                e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop, ir.DictGet, ir.DictPop)):
             return self.bad("aot/del-shape", type(e).__name__, "an instance expression of this shape is outside what the exact "
                             "release rules of a class with a finalizer cover")
         if self.tgroups:
@@ -3427,6 +3529,8 @@ class _Fn:
         if fd.type is Type.DICT:
             t = self.dslot()                               # tier S2b: held as a list field is, for the same reason
             self.emit(f"{lk}tpa_dict_set(&{t}, {obj}->f_{mf});{ul}")
+            if (c := self.g.del_dict(fd.kinds)) is not None:
+                self.dslots.append(("{}" + c, t))
             return t
         if fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
@@ -3800,7 +3904,22 @@ class _Fn:
                                  " (the divisor may be -1, and INT64_MIN // -1 is 2**63)")
         return self.bad("aot/operator", sym, f"the int operator `{sym}` is outside the first AOT step")
 
+    def log_of_int(self, func: str, n: ir.Expr) -> str:
+        """`math.log(n)` of an int: CPython answers it also where the int is too large for a float, and has another message."""
+        v = self.ev(n)
+        if n.type is Type.I64 and self.rep(n) == TAGGED:
+            x, e2 = self.tmp("double"), self.tmp("int64_t")
+            self.emit(f"if (tpa_int_log_arg({v}, &{x}, &{e2})) {self.fail()}")
+            t = self.fallible("double", f"tpa_math_{func}({x}, @)")
+            self.emit(f"if ({e2} != 0) {{ double l_ = 0; (void)tpa_math_{func}(2.0, &l_); {t} = fma(l_, (double){e2}, {t}); }}")
+            return t
+        self.emit(f"if (({v}) <= 0) {{ tpa_raise(TPA_ValueError, TPA_MATH_MSG_POSITIVE_INT); {self.fail()} }}")
+        return self.fallible("double", f"tpa_math_{func}((double)({v}), @)")
+
     def ev_MathCall(self, e: ir.MathCall) -> str:
+        if e.func in (ir.MathFunc.LOG, ir.MathFunc.LOG2, ir.MathFunc.LOG10) and isinstance(e.args[0], ir.ToFloat) \
+                and not e.args[0].explicit and e.args[0].operand.type in (Type.I64, Type.BOOL):
+            return self.log_of_int(e.func.value, e.args[0].operand)
         args = self.float_args(e.args)
         if any(a.type is not Type.F64 for a in e.args):
             return self.bad("aot/type", e.func.value, "a math function takes floats")
@@ -4204,6 +4323,128 @@ class _Fn:
         lit, n = _c_string(e.text)
         return self.fallible_int(f"tpa_int_parse_literal({lit}, {n}U, @)")
 
+    def ev_ExternCall(self, e: ir.ExternCall) -> str:
+        """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
+        args: list[str] = []
+        shown = link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)
+        for i, a in enumerate(e.args):
+            v = self.ev(a)
+            if a.type not in _EXTERN_SCALAR:
+                if a.type in (Type.STR, Type.BYTES):
+                    b = self.pstr(f"tpa_str_encode({v}, @)") if a.type is Type.STR else v
+                    args += [f"(const char *)TPA_STR_DATA({b})", f"({b})->len"]
+                elif self.kind(a.name) == "int" or self.g.threaded:                         # type: ignore[attr-defined]
+                    # a copy; with threads of any list, for another one could move the elements while the library reads
+                    before, after = (_c_string(m)[0] for m in element_message(shown, a.name))   # type: ignore[attr-defined]
+                    with self.lguard(a.name):                                               # type: ignore[attr-defined]
+                        b = self.pstr(f"tpa_extern_ints({v}, {before}, {after}, @)" if self.kind(a.name) == "int"   # type: ignore[attr-defined]
+                                      else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
+                else:
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)tpa_extern_place(({v})->d)", f"({v})->len"]
+                continue
+            if a.type is Type.I64 and self.rep(a) == TAGGED:
+                n = self.tmp("int64_t")
+                message = _c_string(overflow_message(shown, a.name))[0]   # type: ignore[attr-defined]
+                self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
+                v = n
+            args.append(f"(void *)(intptr_t)({v})" if e.kinds[i:i + 1] == "h" else f"(uint8_t)({v})" if a.type is Type.BOOL else v)
+        with self.extern_turn(e.lock):
+            return self.extern_run(e, args, shown)
+
+    @contextlib.contextmanager
+    def extern_turn(self, library: str):
+        """The block runs while no other thread calls `library`. The lock is an RLock: an exception that the error of the
+        library replaces may hold the last reference to a handle, whose release is a call too."""
+        if not library or not self.g.threaded:
+            yield
+            return
+        lock = self.g.extern_locks.setdefault(library, f"tpnl_{len(self.g.extern_locks)}")
+        self.emit(f"tpa_lock_acquire({lock}, 1);")
+        self.held.append(f"tpa_lock_release({lock});")
+        try:
+            yield
+        finally:
+            self.held.pop()
+            self.emit(f"tpa_lock_release({lock});")
+
+    def extern_run(self, e: ir.ExternCall, args: list[str], shown: str) -> str:
+        """The call with its C arguments; the value is a name that holds the result."""
+        gives = e.kinds[-1:]
+        if e.free is not None:
+            return self.extern_memory(e, args, _c_string(result_message(shown))[0])
+        t = self.tmp(CTYPE[e.type])
+        if gives == "v":
+            if e.last_error is not None:
+                self.extern_try(e, args)
+            else:
+                self.emit(f"tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"{t} = 0;")
+            return t
+        if gives == "h":
+            p = self.tmp("void *", "NULL")
+            if e.last_error is not None:
+                self.extern_try(e, [*args, f"&{p}"])
+            else:
+                self.emit(f"{p} = tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"if ({p} == NULL) {{ tpa_raise(TPA_RuntimeError, {_c_string(result_message(shown))[0]}); {self.fail()} }}")
+            self.emit(f"{t} = (int64_t)(intptr_t){p};")
+            return t
+        if e.last_error is not None:
+            got = self.tmp(_EXTERN_SCALAR[e.type], "0")
+            self.extern_try(e, [*args, f"&{got}"])
+            self.emit(f"{t} = {got} != 0;" if e.type is Type.BOOL else f"{t} = {got};")
+            return t
+        call = f"tpn_{e.symbol}({', '.join(args)})"
+        self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
+        return t
+
+    def extern_try(self, e: ir.ExternCall, args: list[str]) -> None:
+        """The call of a function that may fail; its error is raised before anything reads what it gave."""
+        self.g.uses_str = True                      # (the helper is in tp_aot_str.h)
+        silent = _c_string(silent_message(link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)))[0]
+        which, message, known = self.tmp("const char *"), self.tmp("const char *"), self.tmp("int")
+        self.emit(f"if (tpn_{e.symbol}({', '.join(args)}) != 0) {{")
+        self.emit(f"{which} = {message} = NULL;")
+        self.emit(f"if (tpn_{e.last_error}(&{which}, &{message}) != 0) {{ {which} = NULL; }}")
+        self.emit(f"{known} = {which} == NULL ? 0")
+        for name in e.raises:
+            self.emit(f'    : strcmp({which}, "{name}") == 0 ? TPA_{name}')
+        self.emit("    : 0;")
+        self.emit(f"tpa_extern_raise({known}, {which}, {message}, {silent});")
+        self.emit(self.fail())
+        self.emit("}")
+
+    def extern_memory(self, e: ir.ExternCall, args: list[str], who: str) -> str:
+        """The call of a function whose result is memory of the library: it is copied and given back, then an error of the
+        copy is raised."""
+        self.g.uses_str = True                      # (the helpers are in tp_aot_str.h)
+        c = _EXTERN_MEMORY[e.type]
+        p, n, bad = self.tmp(f"{c} *", "NULL"), self.tmp("int64_t"), self.tmp("int")
+        kind = None if e.type in (Type.STR, Type.BYTES) else self.bind_kind
+        if kind is None and e.type in LIST:
+            return self.bad("aot/type", "list", "a list is made where no list name receives it")
+        t = self.pslot() if kind is None else self.list_tmp(kind)
+        self.emit(f"{n} = 0;")
+        args = [*args, "&" + p, "&" + n]
+        if e.last_error is not None:
+            self.extern_try(e, args)
+        else:
+            self.emit(f"tpn_{e.symbol}({', '.join(args)});")
+        if kind is None:
+            self.emit(f"{bad} = tpa_extern_bytes({p}, {n}, {int(e.type is Type.STR)}, {who}, &{t});")
+        else:
+            self.emit(f"{bad} = tpa_extern_check({p}, {n}, {who}) || {lfn(kind, 'alloc')}({n}, &{t});")
+            i = self.tmp("int64_t")
+            if kind == "int":
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {bad} = tpa_int_from_i64({p}[{i}], &{t}->d[{i}]); }}")
+                self.emit(f"if ({bad}) {{ tpa_int_list_release({t}); {t} = NULL; }}")
+            else:
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {t}->d[{i}] = {p}[{i}]; }}")
+        self.emit(f"if ({p} != NULL) {{ tpn_{e.free}({p}); }}")
+        self.emit(f"if ({bad}) {self.fail()}")
+        return t
+
     def ev_TimeCall(self, e: ir.TimeCall) -> str:
         return f"tpa_time_{e.func.value}()"
 
@@ -4456,9 +4697,10 @@ class _Fn:
         names = [(p.name, ("[]" + p.cls) if p.type is Type.OBJ_LIST else p.cls) for p in f.params
                  if self.g.del_owned_param(f, p)]
         names += [(n, f.local_classes[n][0]) for n in f.locals if n in f.local_classes
-                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n)]
+                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n) and n not in self.stored_once]
         names += [(n, "[]" + f.list_classes[n]) for n in f.locals if f.locals[n] is Type.OBJ_LIST
                   and f.list_classes.get(n) in self.g.del_set and not self.hidden_list(n)]
+        names += [(n, "{}" + c) for n in f.locals if (c := self.g.del_dict(f.dict_kinds.get(n))) is not None]
         return names
 
     def st_ExcBind(self, s: ir.ExcBind) -> None:
@@ -4553,6 +4795,27 @@ class _Fn:
                 for n in self.hidden_pending:      # PR-D1c: the source statement is over: a list the front end held in a hidden
                     self.emit(f"tpa_obj_list_release(v_{mangle(n)}); v_{mangle(n)} = NULL;")      # name goes where CPython pops it
                 self.hidden_pending = []
+            if self.carried and (i + 1 >= len(ss) or ss[i + 1].stmt != s.stmt):
+                for t in self.carried:
+                    if any(x[1] == t for x in self.dslots):
+                        self.emit(f"{self.drel(next(c for c, n in self.dslots if n == t))}({t}); {t} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] not in self.carried]
+                self.carried = []
+
+    def hidden_stores(self) -> set[str]:
+        """#735: the hidden names whose one use is the value of `d[k] = C(...)`: CPython has the instance on its stack from before
+        the dict and the key are evaluated to the store, so it is held by a temporary for those statements, and by no name."""
+        if not self.g.del_set:
+            return set()
+        uses: dict[str, int] = {}
+        stores: dict[str, int] = {}
+        for st in self.f.body:
+            for n in rep_mod.walk(st):
+                if isinstance(n, ir.Local) and n.name.startswith("_tp"):
+                    uses[n.name] = uses.get(n.name, 0) + 1
+                elif isinstance(n, ir.DictStore) and isinstance(n.value, ir.Local):
+                    stores[n.value.name] = stores.get(n.value.name, 0) + 1
+        return {n for n, k in stores.items() if uses.get(n) == k and self.f.local_classes.get(n, (None,))[0] in self.g.del_set}
 
     def hidden_list(self, name: str) -> bool:
         """PR-D1c: a list of a class in DelSet that the front end holds in a hidden name (`_tpN`, a field read it needs twice):
@@ -4606,7 +4869,10 @@ class _Fn:
                          "condition or loop header")
                 del self.dslots[mark:]
             else:
+                kept = [x for x in self.dslots[mark:] if x[1] in self.carried]
+                self.dslots[mark:] = [x for x in self.dslots[mark:] if x[1] not in self.carried]
                 self.flush_dslots(mark)                  # PR-D1a: an unused result is released right after its statement
+                self.dslots += kept
 
     def scalar_statement(self, s: ir.Stmt) -> bool:
         """`s` is one simple statement whose value is a number, a bool or nothing: an assignment to such a name, or an
@@ -4729,6 +4995,9 @@ class _Fn:
                 return
             self.emit(f"tpa_obj_list_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
             return
+        if want is Type.DICT and s.value.type in (Type.DICT, Type.NONE, Type.OBJ) and self.g.del_dict(self.f.dict_kinds.get(s.target)) is not None:
+            self.assign_moved(s, "tpa_dict *", "tpa_dict_release")
+            return
         if want is Type.DICT:                           # tier S2b: a dict, shared by the name
             if s.value.type is not Type.DICT:
                 self.bad("aot/type", s.target, f"`{s.target}` is a dict but is assigned a {s.value.type.value}")
@@ -4849,17 +5118,20 @@ class _Fn:
     def assign_del_list(self, s: ir.Assign) -> None:
         """PR-D1c: `l = value` (or `del l`) for a list of instances of a class in DelSet: as `assign_del`, the new list is
         held first, then it moves into the name and the old list is released, its items from the highest index down."""
+        self.assign_moved(s, "tpa_obj_list *", "tpa_obj_list_release")
+        if not self.found and self.hidden_list(s.target) and s.target not in self.hidden_pending:
+            self.hidden_pending.append(s.target)
+
+    def assign_moved(self, s: ir.Assign, ptr: str, release: str) -> None:
         slot = self.own_obj(s.value)
         if self.found:
             return
-        old = self.tmp("tpa_obj_list *", "NULL")
+        old = self.tmp(ptr, "NULL")
         self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
         if slot != "NULL":
             self.emit(f"{slot} = NULL;")
             self.dslots = [x for x in self.dslots if x[1] != slot]
-        self.emit(f"tpa_obj_list_release({old});")
-        if self.hidden_list(s.target) and s.target not in self.hidden_pending:
-            self.hidden_pending.append(s.target)
+        self.emit(f"{release}({old});")
 
     def assign_del(self, s: ir.Assign) -> None:
         """`x = value` for a name of a DelSet class: the new value is held first, then it moves into the name and the old
@@ -4868,6 +5140,11 @@ class _Fn:
         mc = mangle(cls)
         slot = self.own_obj(s.value)
         if self.found:
+            return
+        if s.target in self.stored_once:
+            self.emit(f"v_{mangle(s.target)} = {slot};")           # (borrowed: the slot gives it up after the store)
+            if slot != "NULL":
+                self.carried.append(slot)
             return
         old = self.tmp(self.g.cls_ptr(cls), "NULL")
         self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
@@ -5020,18 +5297,20 @@ class _Fn:
                 self.dslots = [x for x in self.dslots if x[1] != slot]
             self.emit(f"tpa_cls_{mangle(fd.cls)}_release({old});")
             return
-        if fd.type is Type.OBJ_LIST and fd.cls in self.g.del_set:
+        exact = self.g.del_dict(fd.kinds) is not None if fd.type is Type.DICT else fd.cls in self.g.del_set
+        if exact and fd.type in (Type.OBJ_LIST, Type.DICT):
             # PR-D1c: the list moves into the field, the old list is released after the store (its items highest first)
+            ptr, rel = _HELD["{}" if fd.type is Type.DICT else "[]"]
             slot = self.own_obj(s.value)
             obj = self.ev(s.obj)
             if self.found:
                 return
-            old = self.tmp("tpa_obj_list *", "NULL")
+            old = self.tmp(ptr, "NULL")
             self.emit(f"{old} = {obj}->f_{mangle(s.field)}; {obj}->f_{mangle(s.field)} = {slot};")
             if slot != "NULL":
                 self.emit(f"{slot} = NULL;")
                 self.dslots = [x for x in self.dslots if x[1] != slot]
-            self.emit(f"tpa_obj_list_release({old});")
+            self.emit(f"{rel}({old});")
             return
         if isinstance(s.obj, ir.Local) and self.is_virtual(s.obj.name):
             lval = self.vfield(s.obj.name, s.field)
@@ -5717,6 +5996,8 @@ class _Fn:
             self.emit("tpa_print_end();")
         else:
             self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if s.flush:
+            self.emit("fflush(stdout);")
         if self.g.threaded:
             self.emit("tpa_out_unlock();")
 
@@ -6211,6 +6492,10 @@ class _Fn:
                     self.bad("aot/with-del", c, f"the `as` value of class `{c}` (which has or holds an object with "
                              "`__del__`) held for a target that is not a name would be released at the end of the function, "
                              "not at its store as in CPython")
+            for kinds in [f.return_kinds, *(p.kinds for p in f.params if isinstance(p, ir.Param) and p.type is Type.DICT)]:
+                if (c := self.g.del_dict(kinds)) is not None:
+                    self.bad("aot/del-container-op", "dict", f"a dict of `{c}`, whose instances are referenced weakly, as a parameter or a "
+                             "result: hand over the object that holds it")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
@@ -6283,7 +6568,8 @@ class _Fn:
                 continue
             if t is Type.DICT:
                 decls.append(f"    tpa_dict *v_{mangle(name)} TPA_UNUSED = NULL;")
-                releases.append(f"    tpa_dict_release(v_{mangle(name)});")
+                if self.g.del_dict(f.dict_kinds.get(name)) is None:                 # (#735: else it goes in slot order)
+                    releases.append(f"    tpa_dict_release(v_{mangle(name)});")
                 continue
             if t in (Type.DICT_LIST, *ir.LIST_LISTS):
                 decls.append(f"    tpa_obj_list *v_{mangle(name)} TPA_UNUSED = NULL;")
@@ -6460,7 +6746,7 @@ class _Fn:
         else:
             failing.append("        tpa_fgroup *tp_fg = tpa_fgroup_new();")
         for n, c in names:
-            rv = "tpa_obj_list_release_v" if c.startswith("[]") else f"tpa_cls_{mangle(c)}_release_v"
+            rv = self.drel(c) + "_v"
             failing.append(f"        if (v_{mangle(n)} != NULL) {{ tpa_fgroup_add(tp_fg, v_{mangle(n)}, {rv}); "
                            f"v_{mangle(n)} = NULL; }}")
         failing.append("        tpa_keep_frame(tp_fg);")
@@ -6580,11 +6866,17 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
-    if set(g.native.values()) - {aotweak.NATIVE}:
+    if set(g.native.values()) - {aotweak.NATIVE} or g.extern_locks:
         out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
+    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
+    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
+    if foreign:
+        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+    out += [f"static tpa_lock *{lock};" for lock in g.extern_locks.values()]
     out += prototypes
     out.append("")
     out += class_ctors
@@ -6631,6 +6923,8 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         # exception is reported first, as CPython does before `threading._shutdown`; daemons are not waited for, and when
         # one ever started the exit does not collect cycles (it may hold objects)
         out.append("    int status = 0;")
+        for lock in g.extern_locks.values():
+            out += [f"    if (({lock} = tpa_lock_new(1)) == NULL) {{", "        abort();", "    }"]
         if gc:
             out.append("    tpa_thread_exit_hook = tpa_gc_exit;            /* a worker collects the cycles it made */")
         out += [f"    rc = tpf_{mangle(MAIN)}();",

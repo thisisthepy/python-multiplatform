@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import argvlist, aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -502,8 +502,10 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         loopelse.desugar(tree)                  # #443: `else` on a loop
         dunders.normalise(tree)                 # #443: `__eq__(self, other: object)`
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
+        argvlist.desugar(tree)                      # #775: `sys.argv[1:]`
         optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
+        aotextern.lower(tree)                   # handles of a native library (the program check reports refusals)
         optionals.rebound_parameters(tree)      # #443: `if n is None: n = 10` of an `int | None` parameter
         aotwith.desugar(tree)                   # tier S3e: `with` on a context manager class (the program check reports refusals)
         aotthreads.desugar(tree)                # tier T1a: threading.Thread and Lock (the program check reports refusals)
@@ -2688,6 +2690,19 @@ class _Lowerer:
         return isinstance(node, ast.Name) and self.is_list_name(node.id) and self.list_type(node.id) is Type.OBJ_LIST
 
     def print_stmt(self, call: ast.Call) -> list[ir.Stmt]:
+        """`print` with `flush=True` or `flush=False` (#775), the rest as `print_parts` does it."""
+        flush = next((k for k in call.keywords if k.arg == "flush"), None)
+        if flush is None:
+            return self.print_parts(call)
+        if not (isinstance(flush.value, ast.Constant) and type(flush.value.value) is bool):
+            raise Skip(flush.value.lineno, "print's `flush` is `True` or `False`, written there, in an AOT program")
+        rest = ast.copy_location(ast.Call(call.func, call.args, [k for k in call.keywords if k is not flush]), call)
+        out = self.print_parts(rest)
+        last = out[-1]
+        assert isinstance(last, ir.Print)
+        return [*out[:-1], dataclasses.replace(last, flush=True)] if flush.value.value else out
+
+    def print_parts(self, call: ast.Call) -> list[ir.Stmt]:
         """AOT mode: `print(a, b, ..., sep=..., end=...)` as `ir.Print`. The arguments are lowered in order, then
         `sep` and `end` in source order; each argument is an int, float, bool or str value (tier S1), `sep` and `end`
         a str or None. Not an effect: nothing here changes how the function's ints are typed."""
@@ -2724,7 +2739,7 @@ class _Lowerer:
         for k in call.keywords:
             if k.arg not in ("sep", "end"):
                 raise Skip(k.value.lineno, f"print(..., {k.arg or '**'}=...) is not supported in an AOT "
-                                           "program (positional arguments, `sep` and `end`)")
+                                           "program (positional arguments, `sep`, `end` and `flush`)")
             if k.arg in extra:
                 raise Skip(k.value.lineno, f"print() is given `{k.arg}` twice")
             if isinstance(k.value, ast.Constant) and k.value.value is None:
@@ -2951,6 +2966,15 @@ class _Lowerer:
         e = self.array_expr(value_node, t, f"local `{name}: {TYPE_NAME[t]}`")
         return self.take() + [ir.Assign(name, e)]
 
+    def extern_call(self, node: ast.Call) -> ir.Expr:
+        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", "the kinds", "the library, when
+        one thread at a time may call it", its parameters)`, as aotextern.take writes it."""
+        symbol, free, last, raises, kinds, lock = (str(a.value) for a in node.args[:6] if isinstance(a, ast.Constant))
+        given = node.args[6:]
+        args = tuple(ir.Local(self.arrays[a.id], a.id) if isinstance(a, ast.Name) and a.id in self.arrays else self.value(a)
+                     for a in given)
+        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()), kinds, lock)
+
     def array_expr(self, node: ast.expr, want: Type, what: str) -> ir.Expr:
         """The IR of the list `node` of type `want` (AOT mode): `Local` of a list name, `NewArray`,
         `CopyArray`, `ListDisplay` or a `Call` of a program function; else Skip."""
@@ -2980,6 +3004,9 @@ class _Lowerer:
                 raise Skip(line, f"`list()` of a range is a list of int, but {what} is {TYPE_NAME[want]}")
             start, n, step = (self.value(a) for a in node.args)
             return ir.NewArray(want, n, None, True, start, step)
+        if self.info.aot and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == aotextern.CALL:
+            self.impure = True              # what a native library does is not known
+            return self.extern_call(node)
         kind = _creation_kind(node)
         if kind == "iota":
             if not (self.builtin("list") and self.builtin("range")):
@@ -3181,8 +3208,8 @@ class _Lowerer:
         line = node.lineno
         if self.is_sys_argv(node.value):
             if isinstance(node.slice, ast.Slice):
-                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (a list of "
-                                 "str arrives with tier S1b)")
+                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (only "
+                                 "`sys.argv[n:]` with a whole number from 0 written there)")
             return ir.ArgvStr(Type.STR, self.str_int(self.value(node.slice), node.slice, "the index"))
         value = self.sub(node.value)
         if value.type is Type.DICT and getattr(node, "tp_indexed", False):     # tier S2c: of zip(), reversed()
@@ -6626,7 +6653,7 @@ class _Lowerer:
                     # #220: float(np.float64) / float(np.int64) is a plain float
                     return ir.ToFloat(Type.F64, arg, explicit=True)
                 if arg.type == Type.I64:
-                    return ir.ToFloat(Type.F64, arg)
+                    return ir.ToFloat(Type.F64, arg, explicit=True)     # (converted here, not where the operation around it runs)
                 if arg.type == Type.F64:
                     return arg  # float(x) of an exact float is x itself
                 if self.info.aot and arg.type is Type.STR:
@@ -6911,6 +6938,9 @@ class _Lowerer:
         found = self.aot_str_builtin(name, node)
         if found is not None:
             return found
+        if name == aotextern.CALL and isinstance(args[0], ast.Constant):
+            self.impure = True              # what a native library does is not known
+            return self.extern_call(node)
         if name == "int" and self.builtin("int"):
             if len(args) == 1 and isinstance(args[0], ast.Subscript) and self.is_sys_argv(args[0].value) \
                     and not isinstance(args[0].slice, ast.Slice):
