@@ -183,11 +183,12 @@ def inside_objects(files: list[Path], folder: Path, machine: str | None = None) 
     for i, one in enumerate(files):
         size, to = one.stat().st_size, folder / f"tpi_{i}.obj"
         number = 0xAA64 if _ARCH.get((machine or platform.machine()).lower()) == "arm64" else 0x8664
-        end = 60 + size
+        end = 60 + size + 1
         with open(one, "rb") as file, open(to, "wb") as f:
             f.write(struct.pack("<HHIIIHH", number, 1, 0, end, 1, 0, 0))                # the header: one section, one symbol
-            f.write(struct.pack("<8sIIIIIIHHI", b".tpi", 0, 0, size, 60, 0, 0, 0, 0, 0x40E00040))   # initialised, read, from 8,192
-            shutil.copyfileobj(file, f, 1 << 20)
+            f.write(struct.pack("<8sIIIIIIHHI", b".tpi", 0, 0, size + 1, 60, 0, 0, 0, 0, 0x40D00040))   # initialised, read, from 4,096: the
+            shutil.copyfileobj(file, f, 1 << 20)                                                   # most that link.exe takes without /ALIGN
+            f.write(b"\0")                                      # (an empty file has a place too)
             f.write(struct.pack("<8sIhHBB", f"tpi_{i}".encode(), 0, 1, 0, 2, 0) + struct.pack("<I", 4))     # no long names
         made.append(str(to))
     return made
