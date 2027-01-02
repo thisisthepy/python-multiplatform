@@ -247,7 +247,8 @@ def test_float_of_int_is_to_float(tmp_path):
         def f(a: int) -> float:
             return float(a)
     """)
-    assert function(m, "f").body == (Return(ToFloat(F64, Local(I64, "a"))),)
+    # written in the source, so converted here and not where an operation around it runs
+    assert function(m, "f").body == (Return(ToFloat(F64, Local(I64, "a"), explicit=True)),)
 
 
 # --- chained comparison --------------------------------------------------------------------------
