@@ -28,12 +28,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import typing
 import weakref
 from pathlib import Path
 
 from typedpython.spec import collect
+
+if typing.TYPE_CHECKING:
+    from typedpython import ir, spec_prove
 
 SKIP = "_SpecSkip"
 
@@ -827,7 +831,54 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
 
 # ---- `typedpython spec --compiled` ---------------------------------------------------------------------------------
 
-_LABELS = {STATUS_DIFFERS: "COMPILER DIFFERS", STATUS_NOT_COMPILED: "not compiled"}
+def lowered(fn: typing.Callable) -> ir.Module:
+    """The IR of the program of `fn` in which the spec returns 0, 1 or 2 (`_Codes`), for `spec_prove`; raises NotCompiled."""
+    from typedpython import aot, frontend
+    from typedpython.aot import program
+
+    with tempfile.TemporaryDirectory(prefix="typedpython-prove-") as work:
+        entry = Path(work) / "spec_prog.py"
+        for file in _project_modules(fn):
+            shutil.copyfile(file, Path(work) / file.name)
+        entry.write_text(aot_source(fn, _hints(fn), "codes"), encoding="utf-8")
+        try:
+            with aot.linking(entry) as linked:
+                found = program.analyze(entry, linked=linked)
+                if found.findings:
+                    raise aot.AotError(found.findings)
+                entry.write_text(found.source, encoding="utf-8")
+                return frontend.lower(entry, aot=True)
+        except aot.AotError as e:
+            raise NotCompiled(e.findings[0].message) from e
+
+
+def proof(fn: typing.Callable, limit: float | None = None) -> spec_prove.Answer:
+    from typedpython import spec_prove
+
+    begun = time.monotonic()
+    limit = spec_prove.LIMIT if limit is None else limit
+    try:
+        module = lowered(fn)
+    except NotCompiled as e:
+        return spec_prove.Answer("not-proved", str(e))
+    except Exception as e:      # noqa: BLE001 - a fault of the tool is no proof
+        return spec_prove.Answer("not-proved", f"the tool failed: {type(e).__name__}: {e}")
+    return spec_prove.Prover(module, limit - (time.monotonic() - begun)).prove(fn.__name__)
+
+
+def _proved(s: typing.Any, r: typing.Any) -> typing.Any:
+    """`r`, a spec that was tested in CPython and compiled, with what the proof adds."""
+    answer = proof(s.function)
+    if answer.status == "not-proved":
+        return dataclasses.replace(r, detail=f"{r.detail}; not proved: {answer.detail}")
+    said = "for every value" + (f", if {answer.detail}" if answer.detail else "")
+    return dataclasses.replace(r, status=STATUS_PROVED if answer.status == "proved" else STATUS_CONDITIONAL,
+                               detail=f"{said}; {answer.steps} checked steps; trusted: the step from Python to the IR and the meaning "
+                                      f"of its nodes; {r.detail}")
+
+
+STATUS_PROVED, STATUS_CONDITIONAL = "proved", "conditional"
+_LABELS = {STATUS_PROVED: "PROVED", STATUS_CONDITIONAL: "PROVED, IF", STATUS_DIFFERS: "COMPILER DIFFERS", STATUS_NOT_COMPILED: "not compiled"}
 
 
 def _cc_version() -> str:
@@ -880,7 +931,9 @@ def cli_run(args: typing.Any) -> int:
         exits = r is not None and r.status == "violated" and (r.error or "").startswith("SystemExit")   # not a failure here
         if r is None or r.status in ("tested", "kept") or exits:
             r, plan = _compiled_one(session, s, args, plan)
-            if r.status in ("tested", "kept", STATUS_DIFFERS, STATUS_NOT_COMPILED):
+            if getattr(args, "prove", False) and session.replay is None and r.status in ("tested", "kept"):
+                r = _proved(s, r)
+            if r.status in ("tested", "kept", STATUS_DIFFERS, STATUS_NOT_COMPILED, STATUS_PROVED, STATUS_CONDITIONAL):
                 head = f"  {s.id:<{width}}  {_LABELS.get(r.status, cli._LABELS.get(r.status, r.status)):<16} {s.sentence}"
                 pad = " " * (width + 4)
                 lines = [head]
