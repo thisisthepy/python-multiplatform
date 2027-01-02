@@ -78,7 +78,7 @@ def mean(values: list[float]) -&gt; float: ...
 
 
 def main() -&gt; None:
-    values = [float(sys.argv[i]) for i in range(1, len(sys.argv))]
+    values = [float(text) for text in sys.argv[1:]]
     try:
         print(f&quot;the mean is {mean(values):.2f}&quot;)
     except ValueError as error:
@@ -206,10 +206,10 @@ def shortest(text: str) -&gt; None:
     ...</code></pre>
   <pre translate="no"><code class="language-bash">typedpython spec
 #  RUNS-1  VIOLATED         decoding gives back the text that was encoded
-#          text = &#x27;\uffff\uffff&#x27;
+#          text = &#x27;aa&#x27;
 #          error: AssertionError at spec_runs.py:8: assert decode(encode(text)) == text
 #          seed: 3043846001
-#          replay: typedpython spec spec_runs.py RUNS-1 --value 1,6,8191,1,6,8191,0
+#          replay: typedpython spec spec_runs.py RUNS-1 --value 1,0,0,1,0,0,0
 #  RUNS-2  not written      no two neighbours in the result have the same letter
 #  2 specs: 1 VIOLATED, 1 not written; seed 3043846001</code></pre>
   <p><span data-lang="en">The value you get is a small one that still fails: a text with the same letter twice. Here <code>decode</code> forgot the count. With <code>letter * count</code> in the last line it passes:</span><span data-lang="ko">보여 주는 값은 여전히 실패하는 작은 값이다. 여기서는 같은 글자가 두 번 있는 글이다. <code>decode</code>가 개수를 빠뜨렸다. 마지막 줄을 <code>letter * count</code>로 고치면 통과한다.</span></p>
