@@ -20,7 +20,10 @@ are in different parts or `(b, a)` is known; it joins their parts, and `(t, x)` 
 effect on its parameters and its result goes back to the callers. Both start from the best case and only get worse until nothing changes, so a
 recursive function is right when the reading ends. What a function cannot get at (nothing it is given leads there) it cannot connect.
 
-**Where it gives up** (`Unknown`: nothing is shown): threads, a `__del__` that stores references (it runs at any release), and whatever this module does
+**Threads.** What is handed to a thread, a lock or a queue, and what comes out of one, is in one part of which nothing is known (`SHARED`). An
+object that was not handed over is the thread's own, so the rules hold for it.
+
+**Where it gives up** (`Unknown`: nothing is shown): a `__del__` that stores references (it runs at any release), and whatever this module does
 not know how to read.
 """
 from __future__ import annotations
@@ -35,6 +38,7 @@ _CONTAINERS = (Type.OBJ_LIST, Type.DICT, Type.DICT_LIST)
 _ITEMS_OF = (ir.ObjListIndex, ir.DictListIndex)
 
 
+SHARED = "$E"                                     # what other threads can reach (only in a program with threads)
 MAIN = "__tp_main"                                # `program.MAIN`, which imports this package
 
 
@@ -59,8 +63,11 @@ class State:
         return s
 
     def apart(self, t: int, x: int) -> bool:
-        """`t` does not lead to `x`."""
-        return self.S[t] != self.S[x] or (t, x) in self.nr
+        """`t` does not lead to `x`. Of what another thread can reach nothing is known, whatever was."""
+        if self.S[t] != self.S[x]:
+            return True
+        e = self.env.get(SHARED)
+        return (t, x) in self.nr and (e is None or self.S[e] != self.S[t])
 
     def make(self, like: int | None = None, weak: bool = False) -> int:
         """A new object, in a part of its own or in the parts of `like`."""
@@ -152,7 +159,7 @@ class _Fn:
     entry: State | None = None                      # what every call has in common; names `$0`, `$1`, ... and the parameters
     exit: State | None = None                       # the parameters and the results (`$r0`, ...) at a return
     broken: State | None = None                     # the parameters wherever an exception may leave the function
-    caught: set[int] = field(default_factory=set)   # parameters something may newly lead to after the call
+    caught: set[str] = field(default_factory=set)   # parameters something may newly lead to after the call
     stores: bool = False
     gets: bool = False                              # calls a weak reference
     callers: set[str] = field(default_factory=set)
@@ -199,8 +206,8 @@ class _Analysis:
         self.why: dict[frozenset[str], tuple[str, str, int]] = {}
         self.todo: list[str] = []
         self.has_try = any(isinstance(n, ir.Try) for f in module.functions for s in f.body for n in walk(s))
-        if any(c.native and c.native != aotweak.NATIVE for c in module.classes):
-            raise Unknown("the program uses threads")
+        self.native = {c.name for c in module.classes if c.native and c.native != aotweak.NATIVE}
+        self.threads = bool(self.native)
 
     # -- the whole program
 
@@ -210,7 +217,10 @@ class _Analysis:
             if c.has_del and self.fns[f"{c.name}.__del__"].stores:
                 raise Unknown(f"`{c.name}.__del__` stores references")
         for name, f in self.fns.items():
-            if MAIN not in self.fns or name == MAIN or name.rpartition(".")[2].startswith("__") and not name.endswith(".__init__"):
+            if name.partition(".")[0] in self.native:
+                continue                            # (its body is the runtime's)
+            if MAIN not in self.fns or name == MAIN or name.rpartition(".")[2].startswith("__") and not name.endswith(".__init__") \
+                    or self.threads and (not f.callers or name.endswith(".run")):
                 self._enter_worst(f)                # the start of a program, an export, or a method Python calls by itself
         self._settle()
         self.why = {}
@@ -240,7 +250,8 @@ class _Analysis:
         calls: dict[str, set[str]] = {n: set() for n in self.fns}
         for name, f in self.fns.items():
             made = aotweak.maker(name)
-            if made is not None or (aotweak.target(name.partition(".")[0]) is not None):
+            if made is not None or (aotweak.target(name.partition(".")[0]) is not None) or name.partition(".")[0] in self.native:
+                f.stores = name.partition(".")[0] in self.native           # (it hands over: `handed`)
                 continue
             for s in f.fn.body:
                 for n in walk(s):
@@ -296,7 +307,9 @@ class _Analysis:
         for i, p in enumerate(f.fn.params):
             if self.interesting(p.type, getattr(p, "cls", None), getattr(p, "kinds", None)):
                 st.env[f"${i}"] = st.env[p.name] = st.make(weak=self.is_weak(p.type, getattr(p, "cls", None)))
-        every = list(st.S)
+        if self.threads:
+            st.env[SHARED] = st.make()
+        every = list(st.S) if f.fn.params else []
         for o in every[1:]:
             st.join_w(every[0], o)
         if every:
@@ -332,13 +345,13 @@ class _Reader:
         self.a, self.f, self.fn, self.final = a, f, f.fn, final
         self.exit: State | None = None
         self.broken: State | None = None
-        self.caught: set[int] = set()
+        self.caught: set[str] = set()
         self.st: State | None = f.entry.copy() if f.entry is not None else None
         self.breaks: list[list[State]] = []
         self.continues: list[list[State]] = []
         self.returns: list[State] = []
         self.tries: list[State | None] = []
-        self.params = [f"${i}" for i in range(len(f.fn.params))]
+        self.params = [f"${i}" for i in range(len(f.fn.params))] + [SHARED]
 
     def run(self) -> None:
         self.note()
@@ -378,10 +391,10 @@ class _Reader:
             raise Unknown("a store into a weak reference")
         if not st.apart(b, a) and self.final:
             self.a.not_shown(groups, what, self.fn)
-        for i, p in enumerate(self.params):
+        for p in self.params:
             o = st.env.get(p)
             if o is not None and not st.apart(b, o):
-                self.caught.add(i)
+                self.caught.add(p)
         st.join_s(a, b)
         st.nr = {(t, x) for t, x in st.nr if st.S[t] != st.S[a] or (t, a) in st.nr or (b, x) in st.nr}
         self.note()
@@ -424,17 +437,21 @@ class _Reader:
         st = self.st
         assert st is not None
         f = self.a.fns[name]
-        given = {i: o for i, o in enumerate(args) if o is not None}
-        for i, o in given.items():
+        given: dict[object, int] = {i: o for i, o in enumerate(args) if o is not None}
+        for i, o in list(given.items()):
             if not self.a.interesting(params[i].type, getattr(params[i], "cls", None), getattr(params[i], "kinds", None)):
                 raise Unknown(f"an argument of `{name}` is not of its parameter's type")
         if f.gets and f.stores:
             for o in given.values():
                 st.collapse(o)
+        if SHARED in st.env:
+            given["E"] = st.env[SHARED]
         entry = State()
         entry.S, entry.W, entry.nr, entry.weak = dict(st.S), dict(st.W), set(st.nr), set(st.weak)
         for i, o in given.items():
-            entry.env[f"${i}"] = entry.env[params[i].name] = o
+            entry.env[f"${i}"] = o
+            if i != "E":
+                entry.env[params[i].name] = o       # type: ignore[index]
         self.a.enter(f, entry)
         if f.broken is not None and (self.tries or self.a.has_try):
             keep = self.st
@@ -447,7 +464,7 @@ class _Reader:
             return []
         return self._effect(f, f.exit, given)
 
-    def _effect(self, f: _Fn, out: State, given: dict[int, int]) -> list[int | None]:
+    def _effect(self, f: _Fn, out: State, given: dict[object, int]) -> list[int | None]:
         st = self.st
         assert st is not None
         old = st.copy()
@@ -467,7 +484,7 @@ class _Reader:
             for o in os[1:]:
                 st.join_s(os[0], o)
         arg_of = {o: i for i, o in strong.items()}
-        safe = {o for o in arg_of if not any(i in f.caught for i, x in strong.items() if x == o)}     # nothing new leads to it
+        safe = {o for o in arg_of if not any(f"${i}" in f.caught for i, x in strong.items() if x == o)}     # nothing new leads to it
         if f.stores:
             def stays(t: int, x: int) -> bool:
                 if t in arg_of and x in arg_of and arg_of[t] != arg_of[x]:
@@ -479,10 +496,10 @@ class _Reader:
                 return x in safe
 
             st.nr = {(t, x) for t, x in st.nr if stays(t, x)}
-            for i, p in enumerate(self.params):
+            for p in self.params:
                 x = old.env.get(p)
                 if x is not None and x not in safe and not all(old.apart(o, x) for o in strong.values()):
-                    self.caught.add(i)
+                    self.caught.add(p)
         results: list[int | None] = []
         count = 1 + max((int(n[2:]) for n in out.env if n.startswith("$r")), default=-1)
         made: dict[int, int] = {}                   # an object of the callee -> here
@@ -547,6 +564,8 @@ class _Reader:
             args = self.evs(*e.args)
             if self.st is None:
                 return None
+            if e.cls in self.a.native:
+                return self.handed(args, e.cls in self.a.of_interest)
             o = self.st.make(weak=aotweak.target(e.cls) is not None) if e.cls in self.a.of_interest else None
             init = f"{e.cls}.__init__"
             if init in self.a.fns:
@@ -601,6 +620,22 @@ class _Reader:
                 return got[0]
             raise Unknown(f"`{type(e).__name__}` in `{self.fn.name}`")
         return None
+
+    def handed(self, args: list[int | None], gives: bool) -> int | None:
+        """`args` go to the runtime's threads, locks and queues: another thread may have them from now on."""
+        st = self.st
+        assert st is not None
+        e = st.env[SHARED]
+        for o in args:
+            if o is not None:
+                st.join_w(e, o)
+                if o not in st.weak:
+                    st.join_s(e, o)
+        for p in self.params[:-1]:
+            if (o := st.env.get(p)) is not None and st.S[o] == st.S[e]:
+                self.caught.add(p)
+        self.note()
+        return st.make(e) if gives else None
 
     def evs(self, *exprs: ir.Expr | None) -> list[int | None]:
         """Several expressions in order, each value kept while the next ones run (`meet` numbers the objects anew)."""
@@ -657,6 +692,10 @@ class _Reader:
             st.join_w(got[0], o)
             st.collapse(o)
             return [o]
+        if owner in self.a.native:
+            f = self.a.fns.get(e.function)
+            t = f.fn.returns if f is not None else Type.OBJ
+            return [self.handed(got, t in (Type.OBJ, *_CONTAINERS))]
         if e.function not in self.a.fns:
             if any(x is not None for x in got):
                 raise Unknown(f"a call of `{e.function}`")
