@@ -3586,12 +3586,16 @@ The way to keep a reference back without closing a cycle, which an AOT program n
   so the rule about `__init__` holds only there. The reference is emptied after `__del__` and before the fields are
   released, as CPython does: a part's `__del__` finds its dying owner gone.
 - **Resurrection.** A `__del__` that can read a weak reference to its own class is `aot/del-resurrect`.
+- **In a dict.** `dict[K, C]` of a class that is referenced weakly (or holds such a class) may be a field or a local name: reading, storing,
+  `del`, `pop`, `popitem`, `clear`, `update`, `len`, `in` and loops give each value up where CPython does, also when an exception keeps the
+  frame. Refused (`aot/del-container-op`): such a dict as a parameter or a result (hand over the object that holds it), `setdefault` and a dict
+  made by an expression and used at once, a loop over one in a function with a `try`, and any dict of a class that reaches a `__del__`, as before.
 - **With the collector.** A class that may form a cycle and is referenced weakly, or holds such a class, is `aot/weak-cycle`: when a cycle is
   collected is not CPython's moment.
 - **Threads.** An object referenced weakly is not shared between threads (`aot/thread-share`), for now: reading the reference while
   another thread drops the last count needs a step of its own.
 
-Tests: `test_aot_weakref.py`.
+Tests: `test_aot_weakref.py`, `test_aot_weakref_dict.py`.
 
 #### 6.3.6 Stores that cannot close a cycle (#735)
 
