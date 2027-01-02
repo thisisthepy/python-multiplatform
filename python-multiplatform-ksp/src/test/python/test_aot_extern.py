@@ -3,6 +3,7 @@ through `ctypes` and as an AOT executable, and both print the same. SPEC N-17.""
 from __future__ import annotations
 
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +59,9 @@ API void wrong(int64_t what, char **out, int64_t *m) {
     if (what == 2) { *out = (char *)give("x", 1); *m = -1; }
     if (what == 3) { *out = NULL; *m = 0; }
 }
+static const unsigned char *kept;
+API int64_t keep(const void *p, int64_t n, int64_t by) { kept = (const unsigned char *)p; return n * by + ((intptr_t)p % 4096 == 0); }
+API int64_t at(int64_t i) { return kept[i]; }
 API int64_t total(const int64_t *p, int64_t n) {
     uint64_t t = 0;
     for (int64_t i = 0; i < n; i++) t += (uint64_t)p[i];
@@ -1049,6 +1053,107 @@ def test_beside_in_two_modules_and_without_a_library(tmp_path):
     assert subprocess.run([str(exe)], capture_output=True, encoding="utf-8").stdout.strip() == f"{folder / 'a'} True {folder / 'b'}"
 
 
+DATA = """from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.handle(release="counter_free")
+class Counter: ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(start: int) -> Counter: ...
+
+
+@lib.function("keep")
+def keep(d: extern.Data, by: int) -> int: ...
+
+
+@lib.function("at")
+def at(i: int) -> int: ...
+
+
+class Model:
+    weights: extern.Data
+
+    def __init__(self, weights: extern.Data) -> None:
+        self.weights = weights
+
+    def size(self) -> int:
+        return keep(self.weights, 2)
+
+
+def weights() -> extern.Data:
+    return extern.data("weights é.bin")
+
+
+if __name__ == "__main__":
+    model = Model(weights())
+    print(model.size(), at(0), at(4095), at(4096), at(4999))
+    print(keep(by=10, d=extern.data("empty.bin")), extern.beside("x")[-1])
+    try:
+        d = extern.data("none.bin")
+        print(keep(d, 1))
+    except ValueError as e:
+        print(e)
+"""
+
+
+def test_the_bytes_of_a_file_of_the_program(tmp_path, built, capfd):
+    """Beside the program or inside the executable: the same text and the same bytes, and the library may keep the pointer."""
+    (tmp_path / "src").mkdir()
+    data = bytes(range(250)) * 20
+    (tmp_path / "src" / "weights é.bin").write_bytes(data)
+    (tmp_path / "src" / "empty.bin").write_bytes(b"")
+    program = write(tmp_path / "src", DATA)
+    files = [tmp_path / "src" / "weights é.bin", tmp_path / "src" / "empty.bin"]
+    lines = [f"10001 0 {data[4095]} {data[4096]} 249", "1 x", "there is no file `none.bin` beside the program"]
+    env = {**os.environ, extern.VARIABLE: str(built), "PYTHONPATH": str(MAIN_PY), "PYTHONUTF8": "1"}
+    run = subprocess.run([sys.executable, str(program)], capture_output=True, encoding="utf-8", env=env)
+    got = run.stdout.splitlines()
+    assert [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], run.stderr         # (an empty file lies anywhere)
+    for name, options in (("beside", {"beside": files}), ("inside", {"inside": files}), ("both", {"beside": files[:1], "inside": files[1:]})):
+        exe = aot.build(program, tmp_path / name / "prog", link_libs=given(built), **options)
+        assert len(list(exe.parent.iterdir())) == 1 + len(options.get("beside", []))
+        run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
+        got = run.stdout.splitlines()
+        assert run.returncode == 0 and [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], (name, run.stdout, run.stderr)
+    exe.parent.joinpath("weights é.bin").unlink()
+    run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
+    assert run.returncode == 1 and run.stderr.splitlines()[-1] == "ValueError: there is no file `weights é.bin` beside the program"
+
+
+def test_what_data_refuses(tmp_path, built, capsys):
+    start = "from typedpython import extern\n\nlib = extern.library('mathlib')\n\n\n@lib.function('keep')\n"
+    for text, rule in ((start + "def f() -> extern.Data: ...\n\n\nif __name__ == '__main__':\n    f()\n", "aot/extern-type"),
+                       (start + "def f(d: extern.Data) -> int: ...\n\n\nif __name__ == '__main__':\n    f(extern.Data())\n", "aot/extern-handle"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a')\n", "aot/extern-dynamic"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a/b')\n", "aot/extern-beside"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a' + 'b')\n", "aot/extern-dynamic")):
+        with pytest.raises(aot.AotError) as e:
+            aot.build(write(tmp_path, text), tmp_path / "prog")
+        assert [f.rule for f in e.value.findings][:1] == [rule], e.value.findings
+    with pytest.raises(TypeError, match="comes only from `extern.data`"):
+        extern.Data()
+    with pytest.raises(ValueError, match="there is no file `none` beside the program"):
+        extern.data("none")
+    program = write(tmp_path, "if __name__ == '__main__':\n    print(1)\n")
+    (tmp_path / "a.bin").write_bytes(b"1")
+    assert main(["aot-build", str(program), "-o", str(tmp_path / "prog"), "--inside", str(tmp_path / "a.bin")]) == 1
+    assert "which alone reads a file of `--inside`" in capsys.readouterr().err
+
+
+def test_the_object_that_holds_a_file_for_msvc(tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"12345")
+    for machine, number in (("AMD64", 0x8664), ("ARM64", 0xAA64)):
+        made = Path(aotlink.inside_objects([tmp_path / "a.bin"], tmp_path, machine)[0]).read_bytes()
+        kind, sections, _, symbols, count = struct.unpack_from("<HHIII", made)
+        size, at = struct.unpack_from("<II", made, 20 + 16)
+        assert (kind, sections, count, made[at:at + size], symbols) == (number, 1, 1, b"12345", at + size)
+        assert made[symbols:symbols + 8] == b"tpi_0\0\0\0" and struct.unpack_from("<I", made, symbols + 18) == (4,) and len(made) == symbols + 22
+
+
 @pytest.mark.parametrize(("name", "rule"), [("'a/b'", "aot/extern-beside"), ("'..'", "aot/extern-beside"), ("''", "aot/extern-beside"),
                                             ("'c:x'", "aot/extern-beside"), ("'a' + 'b'", "aot/extern-dynamic")])
 def test_what_beside_refuses(tmp_path, name, rule):
@@ -1076,6 +1181,6 @@ def test_the_files_that_are_put_beside(tmp_path, capsys):
     assert main(start) == 0 and there.read_bytes() == b"newer" and len(list(there.parent.iterdir())) == 2
     (tmp_path / "a.bin").write_bytes(b"x")
     capsys.readouterr()
-    for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files beside the program")):
+    for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files of the program")):
         assert main([*start, "--beside", str(wrong)]) == 1
         assert why in capsys.readouterr().err

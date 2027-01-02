@@ -18,12 +18,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from typedpython.extern import (beside_message, closed_message, free_name, handle_message, is_beside, last_error_name, made_message, plain_message, raises_message,
+from typedpython.extern import (DATA_MADE, beside_message, closed_message, free_name, handle_message, is_beside, last_error_name, made_message, no_data_message, plain_message, raises_message,
                                 type_message)
 
 CALL = "__tp_extern"
 HANDLE = "__tp_handle"
 BESIDE = "_tp_ext_beside"    # `extern.beside`
+DATA = "_tp_ext_Data"       # `extern.Data`, and `extern.data` is its constructor
 INNER = "_tp_ext_"          # the function of ints beside a function with handles
 SCALARS = ("int", "float", "bool")
 LISTS = ("list[int]", "list[float]")
@@ -47,6 +48,7 @@ class Externs:
     functions: list[Extern] = field(default_factory=list)
     libraries: dict[str, int] = field(default_factory=dict)         # name -> the line that declares it
     beside: dict[str, int] = field(default_factory=dict)            # the files of `extern.beside` -> the line
+    data: dict[str, int] = field(default_factory=dict)              # the files of `extern.data` -> the line
     serialised: dict[str, int] = field(default_factory=dict)        # those without `thread_safe=True`
     handles: dict[str, str] = field(default_factory=dict)           # the class of a handle -> its library
 
@@ -73,20 +75,24 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
         return source, found
     lines = source.split("\n")
     names: dict[str, str] = {}              # the variable -> the library
-    first = 0                               # the line of the import
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "beside"
-             and isinstance(n.func.value, ast.Name) and n.func.value.id == "extern"]
-    for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset), reverse=True):       # (from the right: a column stays good)
-        name = None if c.keywords else _literal(c)
-        if name is None:
-            error(c.lineno, "aot/extern-dynamic", "extern.beside", "the name of the file must be a string literal")
-        elif not is_beside(name):
-            error(c.lineno, "aot/extern-beside", "extern.beside", beside_message(name))
-        else:
-            found.beside.setdefault(name, c.lineno)
-        row, f = lines[c.lineno - 1].encode(), c.func
-        if f.end_lineno == c.lineno:
-            lines[c.lineno - 1] = (row[:f.col_offset] + BESIDE.encode() + row[f.end_col_offset:]).decode()
+    first = declared = 0                    # the lines of the import and of the first library, which are free then
+    edits: list[tuple[int, int, int, str]] = []     # what `extern.<name>` becomes: the line, its columns, the text
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and ast.unparse(n.func) in ("extern.beside", "extern.data"):
+            what = ast.unparse(n.func)
+            name = None if n.keywords else _literal(n)
+            if name is None:
+                error(n.lineno, "aot/extern-dynamic", what, "the name of the file must be a string literal")
+            elif not is_beside(name):
+                error(n.lineno, "aot/extern-beside", what, beside_message(name))
+            else:
+                (found.beside if what == "extern.beside" else found.data).setdefault(name, n.lineno)
+            edits.append((n.func.lineno, n.func.col_offset, n.func.end_col_offset or 0, BESIDE if what == "extern.beside" else DATA))
+        elif isinstance(n, ast.Call) and ast.unparse(n.func) == "extern.Data":
+            error(n.lineno, "aot/extern-handle", "extern.Data", DATA_MADE)
+            edits.append((n.func.lineno, n.func.col_offset, n.end_col_offset or 0, f"{DATA}('')"))        # (one finding is enough)
+        elif isinstance(n, ast.Attribute) and ast.unparse(n) == "extern.Data":
+            edits.append((n.lineno, n.col_offset, n.end_col_offset or 0, DATA))
 
     def blank(s: ast.AST) -> None:
         for i in range(s.lineno - 1, s.end_lineno):        # type: ignore[attr-defined]
@@ -113,6 +119,7 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
                     found.serialised.setdefault(name, s.lineno)
             names[s.targets[0].id] = name or ""
             blank(s)
+            declared = declared or s.lineno
     for s in tree.body:
         if isinstance(s, ast.ClassDef):
             for d in s.decorator_list:
@@ -139,7 +146,16 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
                         and isinstance(d.func.value, ast.Name) and d.func.value.id in names):
                     _function(s, d, names[d.func.value.id], lines, blank, found, error)
                     break
-    if calls:
+    for row, start, end, text in sorted(dict.fromkeys(edits), key=lambda e: (e[0], -e[1], -e[2])):       # (last, and from the right: the columns are those of `tree`)
+        line = lines[row - 1].encode()
+        if line[start:end].startswith(b"extern."):
+            lines[row - 1] = (line[:start] + text.encode() + line[end:]).decode()
+    at = next((e[0] for e in sorted(edits) if e[3].startswith(DATA)), None)
+    if at is not None and not declared:
+        error(at, "aot/extern-dynamic", "extern.data", "`extern.data` is for a function of a native library, and the program declares none")
+    if at is not None:
+        lines[(declared or first) - 1] = f"class {DATA}: {HANDLE}('', '')"
+    if any(e[3] == BESIDE for e in edits):
         lines[first - 1] = f'def {BESIDE}(name: str) -> str: return {CALL}("tpa_beside", "tpa_beside_free", "", "", "", "", name)'
     return "\n".join(lines), found
 
@@ -195,7 +211,8 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
     for t in (*(a.annotation for a in args.args), s.returns):
         kind = ast.unparse(t).strip("'\"") if t is not None else "no annotation"
         handle = kind in found.handles and found.handles[kind] == library
-        kinds += "h" if handle else "v" if kind == "None" and len(kinds) == len(args.args) else "-"
+        data = kind == "extern.Data" and len(kinds) < len(args.args)
+        kinds += "h" if handle else "d" if data else "v" if kind == "None" and len(kinds) == len(args.args) else "-"
         if kind not in TYPES and kinds[-1] == "-":
             error(s.lineno, "aot/extern-type", s.name, type_message(s.name, kind))
             symbol = None
@@ -265,6 +282,29 @@ def {inner}{name}(pointer: int) -> int:
 '''
 
 
+_DATA = '''
+class {name}:
+    __slots__ = ("at", "size")
+    at: int
+    size: int
+
+    def __init__(self, name: str) -> None:
+        at: int = {inner}data_at(name)
+        if at == 0:
+            raise ValueError({before!r} + name + {after!r})
+        self.at = at
+        self.size = {inner}data_size(name)
+
+
+def {inner}data_at(name: str) -> int:
+    return {call}("tpa_data_at", "", "", "", "", {lock!r}, name)
+
+
+def {inner}data_size(name: str) -> int:
+    return {call}("tpa_data_size", "", "", "", "", {lock!r}, name)
+'''
+
+
 def _call(s: ast.stmt) -> ast.Call | None:
     """The one statement of an extern function, when it has a handle or gives None."""
     last = s.body[-1] if isinstance(s, ast.FunctionDef) else None
@@ -291,27 +331,34 @@ def lower(tree: ast.Module) -> list[tuple[int, str, str, str]]:
     if not handles and not any(map(_call, tree.body)):
         return wrong
     for n in ast.walk(tree):
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in handles:
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in handles and n.func.id != DATA:
             wrong.append((n.lineno, "aot/extern-handle", n.func.id, made_message(n.func.id)))
         elif isinstance(n, ast.ClassDef) and any(isinstance(b, ast.Name) and b.id in handles for b in n.bases):
             wrong.append((n.lineno, "aot/extern-handle", n.name, "a handle has no subclasses"))
     body: list[ast.stmt] = []
     for s in tree.body:
         call = _call(s)
-        if isinstance(s, ast.ClassDef) and s.name in handles:
+        if isinstance(s, ast.ClassDef) and s.name == DATA:
+            before, after = no_data_message("\0").split("\0")
+            body += _at(ast.parse(_DATA.format(name=DATA, inner=INNER, call=CALL, before=before, after=after, lock="extern.data")).body, s.lineno)
+        elif isinstance(s, ast.ClassDef) and s.name in handles:
             text = _HANDLE.format(name=s.name, closed=closed_message(link.shown(s.name, qualified=False)), inner=INNER, call=CALL,
                                   release=handles[s.name][0], lock=handles[s.name][1])
             body += _at(ast.parse(text).body, s.lineno)
         elif call is not None and isinstance(s, ast.FunctionDef):
             kinds = call.args[4].value                              # type: ignore[attr-defined]
             parameters = s.args.args
-            given = ", ".join(f"{a.arg}._tp_use()" if k == "h" else a.arg for a, k in zip(parameters, kinds))
+            given = ", ".join(f"{a.arg}._tp_use()" if k == "h" else f"{a.arg}.at, {a.arg}.size" if k == "d" else a.arg
+                              for a, k in zip(parameters, kinds))
             run = f"{INNER}{s.name}({given})"
             assert s.returns is not None
             result = ast.unparse(s.returns).strip("'\"")
             run = f"return {result}({run})" if kinds[-1] == "h" else run if kinds[-1] == "v" else f"return {run}"
             own = ast.FunctionDef(s.name, s.args, ast.parse(run).body, [], s.returns)
-            taken = [ast.arg(a.arg, ast.Name("int", ast.Load()) if k == "h" else a.annotation) for a, k in zip(parameters, kinds)]
+            taken = [ast.arg(n, ast.Name("int", ast.Load()) if k in "hd" else a.annotation) for a, k in zip(parameters, kinds)
+                     for n in ((a.arg, f"{INNER}{a.arg}") if k == "d" else (a.arg,))]
+            if "d" in kinds:                                        # its pointer, as that of a handle, and its size
+                call.args[4:] = [ast.Constant(kinds.replace("d", "h-")), call.args[5], *(ast.Name(a.arg, ast.Load()) for a in taken)]
             inner = ast.FunctionDef(INNER + s.name, ast.arguments([], taken, None, [], [], None, []), [s.body[-1]], [],
                                     s.returns if kinds[-1] == "-" else ast.Name("int", ast.Load()))
             own.type_params = inner.type_params = []

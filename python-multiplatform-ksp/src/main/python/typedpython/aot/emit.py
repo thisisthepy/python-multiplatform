@@ -268,6 +268,8 @@ def _extern_declaration(f: ir.Function) -> list[str]:
     assert call is not None
     if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
         return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
+    if call.symbol.startswith("tpa_data_"):             # (`extern.data`)
+        return ['#include "tp_aot_data.h"', *(f"#define tpn_tpa_data_{f} tpa_data_{f}" for f in ("at", "size"))]
     kinds = call.kinds or "-" * (len(call.args) + 1)
     takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
                                                            if a.type in _EXTERN_SCALAR

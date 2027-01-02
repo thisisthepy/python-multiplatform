@@ -2055,13 +2055,17 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with plain parameters without
     defaults. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and never a shared one; the executable calls it
     directly. What that library needs of the system is `--system-lib NAME` and, on macOS, `--framework NAME`. The file `<entry>.link.toml`
-    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib`, `framework` and `beside`, in the table
+    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib`, `framework`, `beside` and `inside`, in the table
     `[common]` and in tables of targets (`[macos]`, `[linux]`, `[windows]`, also with `-arm64` or `-x86_64`); the command line adds to it,
     and a path in it starts at its folder. An unknown table or key, and a file with tables of targets but none for this computer, are
     errors (`aot/link-file`, `aot/link-target`). `extern.beside("name")`, with a string literal that names a file without a folder,
     is the path of that file in the folder of the executable, and in CPython in the folder of the file that calls it. The path is without
     links; whether the file is there is not looked at. `aot-build --beside FILE`, or `beside` in the link file, copies a file there, and
-    leaves one that has the same size and time. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    leaves one that has the same size and time. `extern.data("name")` names a file in the same way and is an `extern.Data`, a type that only a
+    parameter of a declared function has; the C function gets `const void *, int64_t`, the bytes of the file, which are not copied. They are
+    mapped read only at the first use and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
+    the link file, puts the file into the executable instead, from an address that is a multiple of 16,384 (8,192 with MSVC), and the same text finds it there
+    first; on Windows all of them together must be below 2 GB. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
     after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
