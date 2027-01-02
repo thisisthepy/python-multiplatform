@@ -2119,8 +2119,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - **Tier O PR-O2c (step 3, the cycle collector at a safepoint)** (agent proposal, not owner-confirmed;
     design 6.3.2 item 3, leader decision D2 for a small collector): a class that PR-O1 refused with
     `aot/cycle-possible` now compiles. The shared analysis of `aot/classes.py` marks as *cyclic-capable*
-    every class of a strongly connected component of the type graph that has a cycle and a member that is
-    not immutable-after-init (the whole component, so that every class on a possible cycle is tracked).
+    every class of a strongly connected component of the type graph that has a cycle and a field between two of its
+    classes that is not immutable-after-init (the whole component, so that every class on a possible cycle is
+    tracked). Another field, such as a name, may change: it closes no cycle (#735, `test_aot_cycle_fields.py`).
     A program with no cyclic-capable class generates the C it generated before (no `runtime/tp_aot_gc.h`,
     no header word, the same `main`). A cyclic-capable class's heap struct starts with the collector's
     header (`gc_prev`, `gc_next`, `gc_refs`, the class's traverse and clear functions) before `rc`; its

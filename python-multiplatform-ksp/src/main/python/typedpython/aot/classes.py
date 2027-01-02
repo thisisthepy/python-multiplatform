@@ -5,7 +5,8 @@ Single source of truth for PR-O1 (docs/design/typedpython-aot.md 6.3.1):
      anywhere in the program assigns to `field` on an instance of `C`, and `C.__init__` does not
      store `self` into any field or let `self` escape into any call.
   2. Proves cycle-freedom for every compiled class `C` by either type-graph acyclicity (Tarjan SCC)
-     or `immutable_after_init` for every class in `C`'s SCC. A class proved by neither is *cyclic-capable*
+     or `immutable_after_init` for every field that leads from a class of `C`'s SCC to another class of it
+     (#735: a name or a count may change, it closes no cycle). A class proved by neither is *cyclic-capable*
      (`cyclic_classes`, with the reason in `cycle_reasons`): until PR-O2c that was the finding
      `aot/cycle-possible`; since PR-O2c (6.3.2 item 3, "Step 3 as implemented") such a class is compiled and
      tracked by the cycle collector of `runtime/tp_aot_gc.h`. Every class of the strongly connected component
@@ -233,6 +234,11 @@ class ClassAnalysis:
         return True
 
 
+def _held_class(fd: ir.FieldDecl) -> str | None:
+    """The class of the instances the field `fd` leads to: its own, or that of a list's items or a dict's values."""
+    return ir.dict_vcls(fd.kinds) if fd.type is Type.DICT else fd.cls
+
+
 def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | None = None,
                     tagged_fields: set[tuple[str, str]] | None = None) -> ClassAnalysis:
     """Run the single whole-program immutability and cycle-freedom analysis on `module`."""
@@ -320,27 +326,31 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
         has_cycle = len(comp) > 1 or (len(comp) == 1 and comp[0] in edges[comp[0]])
         if not has_cycle:
             continue
-        mutable_in_scc = [c for c in comp if c not in immutable_ref_classes]
-        if not mutable_in_scc:
+        # Only a field that leads to a class of the component can close a cycle: a new object refers to older ones, so a
+        # cycle needs such a field to change after `__init__` (#735). Another field may change (a name, a count).
+        members = set(comp)
+        closing = {c: [fd for fd in classes[c].field_decls
+                       if fd.type in (Type.OBJ, Type.OBJ_LIST, Type.DICT) and _held_class(fd) in members
+                       and (c, fd.name) not in immutable_fields]
+                   for c in comp}
+        culprits = [c for c in comp if closing[c]]
+        if not culprits:
             continue
         for cname in comp:
-            culprit = cname if cname in mutable_in_scc else mutable_in_scc[0]
+            culprit = cname if closing[cname] else culprits[0]
             if culprit in self_escapes:
                 reason = self_escapes[culprit]
             else:
-                mut_fields = [
-                    (f"{culprit}.{fd.name}", mutating_stores[(culprit, fd.name)])
-                    for fd in classes[culprit].field_decls
-                    if _is_ref_field(culprit, fd) and (culprit, fd.name) in mutating_stores
-                ]
-                if mut_fields:
-                    fname, (where_fn, where_line) = mut_fields[0]
+                mut = [fd for fd in closing[culprit] if (culprit, fd.name) in mutating_stores]
+                if mut:
+                    fname = f"{culprit}.{mut[0].name}"
+                    where_fn, where_line = mutating_stores[(culprit, mut[0].name)]
                     if where_fn == f"{culprit}.__init__":
                         reason = f"field `{fname}` is mutated on another instance in `{where_fn}` (line {where_line})"
                     else:
                         reason = f"field `{fname}` is mutated outside `__init__` in `{where_fn}` (line {where_line})"
                 else:
-                    reason = f"class `{culprit}` is not immutable after `__init__`"
+                    reason = f"field `{culprit}.{closing[culprit][0].name}` is a container, which can change after `__init__`"
             # PR-O2c: the class is compiled, tracked by the cycle collector (it was `aot/cycle-possible`)
             cyclic_classes.add(cname)
             cycle_reasons[cname] = reason

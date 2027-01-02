@@ -3023,8 +3023,8 @@ review 2026-11-20, not owner-confirmed).
   only if it is proved acyclic by at least one of:
   1. *Type-graph acyclicity*: in the directed graph where `C -> D` if `C` has a field of type `D` or
      `D | None`, `C`'s strongly connected component has no cycle.
-  2. *Immutable-after-init*: `C` (and every class reachable in its SCC) is proved immutable-after-init by
-     the shared analysis above (so every reference points strictly to an already-constructed object,
+  2. *Immutable-after-init*: every field that leads from a class of `C`'s SCC to a class of it is proved
+     immutable-after-init by the shared analysis above (so every reference points strictly to an already-constructed object,
      forming a causal DAG, as in `binary_trees.py`'s `Node`).
   Any class that fails both conditions was a compile error (`aot/cycle-possible`, naming the class and
   the mutating field store outside `__init__`) until PR-O2c added the small cycle collector (6.3.2 item
@@ -3202,7 +3202,9 @@ matches CPython.
      `__del__` on a cyclic-capable class is a compile error (`aot/cycle-del`).
    - *Step 3 as implemented (PR-O2c; agent proposal, not owner-confirmed)*: the cyclic-capable classes
      are every class of a strongly connected component of the type graph (edges `C -> D` for a field of
-     type `D` or `D | None`) that has a cycle and at least one member not immutable-after-init: the
+     type `D` or `D | None`, for a list of `D` and for a dict with values `D`) that has a cycle and at least one such
+     field between two of its classes that is not immutable-after-init (a container never is). Other fields do not
+     count (#735): a new object refers to older ones only, so a cycle needs one of these fields to change. It is the
      whole component, not only its mutable members, because trial deletion subtracts only the references
      between tracked objects, and an untracked class on a cycle would hold a reference that is never
      subtracted (a root), so the cycle would never be found. An untracked class cannot be on a cycle (its
