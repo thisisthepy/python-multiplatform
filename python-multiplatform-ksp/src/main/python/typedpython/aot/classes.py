@@ -215,6 +215,7 @@ class ClassAnalysis:
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
     del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
     del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
+    final_set: frozenset[str] = frozenset()                               # classes from which a `__del__` is reached
     weak_targets: frozenset[str] = frozenset()                            # #735: referenced by a `weakref.ref`
     findings: list[Finding] = field(default_factory=list)
 
@@ -399,6 +400,7 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
 
     return ClassAnalysis(
         del_set=frozenset(del_set),
+        final_set=frozenset(c for c in del_set if any(classes[h].has_del for h in _leads_to(c, edges))),
         weak_targets=frozenset(t for c in classes if (t := aotweak.target(c)) is not None),
         del_fields=del_fields,
         classes=classes,
@@ -512,6 +514,17 @@ def _stmt_exprs(st: ir.Stmt):
         for x in v if isinstance(v, tuple) else (v,):
             if isinstance(x, ir.Expr):
                 yield x
+
+
+def _leads_to(c: str, edges: dict[str, set[str]]) -> set[str]:
+    """`c` and every class its fields lead to."""
+    seen, todo = {c}, [c]
+    while todo:
+        for d in edges[todo.pop()]:
+            if d not in seen:
+                seen.add(d)
+                todo.append(d)
+    return seen
 
 
 def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],

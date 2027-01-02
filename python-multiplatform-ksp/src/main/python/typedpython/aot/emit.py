@@ -1962,13 +1962,22 @@ class _Fn:
         return t
 
     def dlist_operand(self, value: ir.Expr, what: str) -> bool:
-        """PR-D1c: the operand of `len`, an index or a loop is a list name: a temporary list would be released where CPython
-        pops it, which only a list name (held by its slot) lets the emitter ignore."""
-        if self.dlist(value) is None or isinstance(value, ir.Local):
+        """PR-D1c: the operand of `len`, an index or a loop is a list name, or (#735) a list read from a field, which `pop_list`
+        releases where CPython pops it."""
+        cls = self.dlist(value)
+        if cls is None or isinstance(value, ir.Local):
+            return True
+        if isinstance(value, ir.FieldGet) and (what != "a loop" or cls not in self.g.cls_analysis.final_set
+                                               and not any(isinstance(n, ir.Try) for s in self.f.body for n in rep_mod.walk(s))):
             return True
         self.bad("aot/del-container-op", what, f"a temporary list of a class with a finalizer is the operand of {what}: "
                  "bind it to a name first")
         return False
+
+    def pop_list(self, value: ir.Expr, slot: str) -> None:
+        """Release the temporary list `slot` that `value` of a class in DelSet was read into, after its one use."""
+        if self.dlist(value) is not None and any(x[1] == slot for x in self.dslots):
+            self.emit(f"tpa_obj_list_release({self.take(slot)});")
 
     def ev_ObjListLen(self, e: ir.ObjListLen) -> str:
         if not self.dlist_operand(e.value, "len()"):
@@ -1977,6 +1986,7 @@ class _Fn:
         t = self.tmp("int64_t")
         with self.guard(self.lk_objlist(e.value, v)):     # tier T1c
             self.emit(f"{t} = ({v})->len;")                 # read in evaluation order (the list can change length)
+        self.pop_list(e.value, v)
         return t
 
     def ev_ObjListIndex(self, e: ir.ObjListIndex) -> str:
@@ -1995,6 +2005,7 @@ class _Fn:
             self.emit(f"    if (tpa_obj_list_get({lst}, {idx}, &tpa_v_)) {self.fail()}")
         self.emit(f"    tpa_cls_{mangle(e.cls)}_release({t}); {t} = ({self.g.cls_ptr(e.cls).strip()})tpa_v_;")
         self.emit("}")
+        self.pop_list(e.value, lst)
         return t
 
     def st_ObjListStore(self, s: ir.ObjListStore) -> None:
@@ -2029,12 +2040,17 @@ class _Fn:
         if self.dlist(s.value) is not None:
             # PR-D1c: the name holds the list for the whole loop (the body may not rebind it), so the iterator borrows it:
             # a count it kept would release the list after the locals instead of with its name
-            if not self.dlist_operand(s.value, "a loop") or self.loop_rebinds(s.value.name, s.body):      # type: ignore[attr-defined]
+            if not self.dlist_operand(s.value, "a loop") or isinstance(s.value, ir.Local) \
+                    and self.loop_rebinds(s.value.name, s.body):
                 if not self.found:
                     self.bad("aot/del-container-op", "loop", "the body of a loop over a list of a class with a finalizer "
                              "rebinds that list")
                 return
-            if self.hidden_list(s.value.name):                    # type: ignore[attr-defined]
+            if not isinstance(s.value, ir.Local):
+                self.objlist_slots.append(held)                   # (#735: a field's list, held by the loop alone)
+                self.emit(f"{held} = {self.take(self.ev(s.value))};")
+                hidden_held = True
+            elif self.hidden_list(s.value.name):
                 self.objlist_slots.append(held)                   # (a hidden name is released inside the body: the loop holds it)
                 self.emit(f"tpa_obj_list_set(&{held}, {self.ev(s.value)});")
                 hidden_held = True
