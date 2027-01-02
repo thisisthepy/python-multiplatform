@@ -856,8 +856,38 @@ def test_refused_cyclic_class_crossing(tmp_path: Path):
 
 
         def main() -> None:
+            n = Node(1)
+            link(n, Node(2))
+            t = threading.Thread(target=f, args=(n,))
+            t.start()
+    """)
+
+
+def test_a_class_whose_cycle_is_never_closed_crosses(tmp_path: Path):
+    """The same class with no call of `link`: the only stores the program makes are of None (#735), so no cycle can exist."""
+    threaded_diff(tmp_path, """
+        class Node:
+            val: int
+            peer: "Node | None"
+
+            def __init__(self, val: int) -> None:
+                self.val = val
+                self.peer = None
+
+
+        def f(n: Node) -> None:
+            print(n.val, n.peer is None)
+
+
+        def link(a: Node, b: Node) -> None:
+            a.peer = b
+            b.peer = a
+
+
+        def main() -> None:
             t = threading.Thread(target=f, args=(Node(1),))
             t.start()
+            t.join()
     """)
 
 

@@ -674,6 +674,10 @@ if __name__ == "__main__":
     assert aot_res.returncode == cp.returncode == 0
     assert aot_res.stdout == cp.stdout
 
+
+@pytest.mark.collector
+def test_an_acyclic_class_beside_a_cyclic_one_is_not_tracked(tmp_path: Path):
+    """`MutNode` closes a real cycle here (`link` both ways), so the program needs the collector; `Payload` has no part in it."""
     mixed = MUT + """
 
 class Payload:
