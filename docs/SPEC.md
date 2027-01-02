@@ -2228,6 +2228,44 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     resolve. Tests: `test_aot_tier_s1b.py`, `test_rebinding.py`. Moved to S2 (in 1.0): `str | None` (needs the
     front end's `is not None` narrowing) and the Windows console output (WriteConsoleW).
 
+- **N-18** TypedPython `@spec`: a requirement that is also a test, stage 1, plain CPython half (#736; design
+  `docs/design/spec-framework.md` on branch `feat/736-spec-design`, 12 row 1). `Status: implemented` for the plain-CPython
+  half; the comparison with the compiled code (row 1's other half) is not done yet.
+  - **Owner decisions (2027-01-02):** `@spec` is part of TypedPython, not a separate package and not on PyPI; the command is
+    `typedpython spec`; the package `typedpython/spec/` imports nothing else of typedpython and nothing outside the standard
+    library; no Hypothesis, as a dependency or optional, and no code taken from it or another project (values and shrinking are
+    written here).
+  - **Implemented** (agent proposal, not confirmed, unless stated above):
+    - `from typedpython.spec import spec, assume`. `@spec("sentence", id="SORT-1", why="")` returns the function itself with
+      `__typedpython_spec__ = Spec(sentence, id, why, function, module, line, unwritten, path)`. `assume(c)` raises `Rejected`
+      (a BaseException). A body of only `...`, a docstring or `pass` is `unwritten`.
+    - Values (`values.py`): a value comes from a list of integer choices, 0 always the simplest (0, "", [], False, None, 0.0),
+      a list is "one more?" choices so deleting a span removes elements. Types: `int`, `float`, `bool`, `str`, `bytes`,
+      `list`, `dict`, `tuple` (fixed and `T, ...`), unions with `None`, dataclasses (nested). A missing or unsupported type
+      is an error naming the parameter. Edge values come first (ends of i32/i64 and one beyond, 2**64, nan, inf, -0.0,
+      "", "\0", non-BMP, no lone surrogate, empty/one/repeated elements); several parameters walk their edge lists together,
+      not as a product, then edge and random values are mixed.
+    - Shrinking (`shrink.py`): works on the choices, never on the value: delete spans, zero spans, lower a choice (0, small
+      values, bisection); accepted when it fails with the same exception type at the same line in the spec or below it;
+      at most 1500 reruns.
+    - `run_spec(spec, seed=, count=200, timeout=10.0, replay=)` gives a `Result(id, status, tries, seed, arguments, error,
+      choices, detail)`; status is `tested`, `violated`, `unwritten`, `no-value` (assume never held, with the number tried;
+      at most 10 tries per wanted value), `timeout` or `error`. The spec runs in a child process that the parent kills when
+      a value gives no answer for `timeout` seconds; the value is known to the parent. The child runs without `-O` whatever the
+      parent does, so `assert` always works; `sys.exit` in the body is a violation; values are drawn afresh for each run, so
+      a spec that mutates its argument reports the original; the child's `PYTHONHASHSEED` is 0 unless set.
+    - `collect(paths)`: files named `spec_*.py` or `*_spec.py` in directories and any file named explicitly; an error for
+      two equal ids or none.
+    - `typedpython spec [paths] [ID ...] [--seed N] [--count N] [--timeout S] [--value CHOICES]`: exit 0 when nothing is
+      violated, 1 for a violation, timeout or error, 2 for usage; a violation prints the values, the error, the seed and
+      the command that replays exactly that example.
+    - pytest: `-p typedpython.spec.pytest_plugin`; one spec is one item (also in `test_*.py`); a violation, timeout, error
+      and `no-value` fail (the last differs from the command line, which exits 0 for it); unwritten ones are a separate
+      category in the summary.
+  - **Not done:** the comparison of compiled code with CPython, numbers, fingerprints and stored results (stages 2 to 5).
+  - Tests: `test_spec_values.py`, `test_spec_run.py` (17 shrink cases, design bugs 1 to 3 for 20 seeds, traps 1 and 2),
+    `test_spec_pytest.py`.
+
 ---
 
 ## Outside intent, needs a decision
