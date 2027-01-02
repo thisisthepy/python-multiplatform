@@ -74,15 +74,6 @@ def main(argv: list[str]) -> int:
     aot_build.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_build.add_argument("--strict-int", action="store_true",
                            help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
-    aot_build.add_argument("--link-lib", action="append", default=[], metavar="FILE_OR_NAME",
-                           help="a static library or object file with the functions of `typedpython.extern`, or a library's name, "
-                                "looked for in the folders of -L (repeatable)")
-    aot_build.add_argument("-L", dest="link_folders", action="append", default=[], type=Path, metavar="FOLDER",
-                           help="a folder to look for the names of --link-lib in (repeatable)")
-    aot_build.add_argument("--system-lib", action="append", default=[], metavar="NAME",
-                           help="a library of the system that a --link-lib needs, such as pthread (repeatable)")
-    aot_build.add_argument("--framework", action="append", default=[], metavar="NAME",
-                           help="a framework of macOS that a --link-lib needs (repeatable)")
     aot_build.add_argument("--beside", action="append", default=[], type=Path, metavar="FILE",
                            help="a file to copy beside the executable, for `extern.beside` (repeatable)")
     aot_build.add_argument("--inside", action="append", default=[], type=Path, metavar="FILE",
@@ -101,6 +92,16 @@ def main(argv: list[str]) -> int:
     aot_lib.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_lib.add_argument("--strict-int", action="store_true",
                          help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    for p in (aot_build, aot_lib):
+        p.add_argument("--link-lib", action="append", default=[], metavar="FILE_OR_NAME",
+                               help="a static library or object file with the functions of `typedpython.extern`, or a library's name, "
+                                    "looked for in the folders of -L (repeatable)")
+        p.add_argument("-L", dest="link_folders", action="append", default=[], type=Path, metavar="FOLDER",
+                               help="a folder to look for the names of --link-lib in (repeatable)")
+        p.add_argument("--system-lib", action="append", default=[], metavar="NAME",
+                               help="a library of the system that a --link-lib needs, such as pthread (repeatable)")
+        p.add_argument("--framework", action="append", default=[], metavar="NAME",
+                               help="a framework of macOS that a --link-lib needs (repeatable)")
     for p in (aot, aot_build, aot_lib):
         p.add_argument("--allow-collector", action="append", default=[], metavar="MODULE",
                        help="a module of the program whose classes may form reference cycles: the program then has the small cycle "
@@ -152,7 +153,7 @@ def main(argv: list[str]) -> int:
     if args.command == "aot-lib":
         return _aot_lib(args.module, [n.strip() for n in args.export.split(",") if n.strip()], args.prefix,
                         args.output, args.emit_c, args.strict_int,
-                        tuple(args.allow_collector))
+                        tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework)
     if args.command == "aot-build":
         return _aot_build(args.entry, args.output, args.emit_c, args.strict_int,
                         tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework, args.beside,
@@ -297,11 +298,13 @@ def _say_collector(modules: list[str]) -> None:
 
 
 def _aot_lib(module: Path, exports: list[str], prefix: str, out_dir: Path, emit_c: Path | None,
-             strict_int: bool = False, allow: tuple[str, ...] = ()) -> int:
+             strict_int: bool = False, allow: tuple[str, ...] = (), link_libs: list[str] | None = None,
+             link_folders: list[Path] | None = None, system_libs: list[str] | None = None, frameworks: list[str] | None = None) -> int:
     """SPEC N-17 / #455: exit 0 when the library, its header and its description were written (their paths are
     printed, one per line); 1 with one line per finding on standard error, as `aot-build`; 2 when the build
     itself could not run."""
     from typedpython import aot, cbuild
+    from typedpython.aotlink import LinkError
 
     if not module.is_file():
         print(f"typedpython: {module} is not a file", file=sys.stderr)
@@ -309,7 +312,11 @@ def _aot_lib(module: Path, exports: list[str], prefix: str, out_dir: Path, emit_
     collector: list[str] = []
     try:
         files = aot.build_library(module, out_dir, exports=exports, prefix=prefix, emit_c=emit_c,
-                                  strict_int=strict_int, allow_collector=allow, collector=collector)
+                                  strict_int=strict_int, allow_collector=allow, collector=collector, link_libs=link_libs,
+                                  link_folders=link_folders, system_libs=system_libs, frameworks=frameworks)
+    except LinkError as e:
+        print(f"typedpython: error {e}", file=sys.stderr)
+        return EXIT_ERRORS
     except aot.AotError as e:
         for f in e.findings:
             print(aot.format_finding(f), file=sys.stderr)

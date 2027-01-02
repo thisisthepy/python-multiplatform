@@ -2,7 +2,9 @@
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
+import concurrent.futures
 import copy
+import ctypes
 import os
 import pickle
 import struct
@@ -878,10 +880,102 @@ def test_threads(tmp_path, built):
     assert "tpnl_" not in c
 
 
-def test_a_library_cannot_call_one_yet(tmp_path):
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n'), exports=["f"], prefix="p")
-    assert "aot/extern-library" in {f.rule for f in e.value.findings}
+INSIDE = """from typedpython import extern
+
+lib = extern.library("mathlib", thread_safe=True)
+
+
+@lib.handle(release="counter_free")
+class Counter: ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(step: int) -> Counter: ...
+
+
+@lib.function("counter_next")
+def following(c: Counter) -> int: ...
+
+
+@lib.function("add")
+def add(a: int, b: int) -> int: ...
+
+
+@lib.function("total")
+def total(xs: list[int]) -> int: ...
+
+
+@lib.function("twice")
+def twice(s: str) -> str: ...
+
+
+@lib.function("counters_now")
+def alive() -> int: ...
+
+
+def steps(step: int, n: int) -> int:
+    with counter(step) as c:
+        last = 0
+        for _ in range(n):
+            last = following(c)
+    return add(last, len(twice("ab")))
+
+
+def squares(n: int) -> int:
+    xs = [0] * n
+    for i in range(n):
+        xs[i] = i * i
+    return total(xs)
+
+
+def unused(n: int) -> int:
+    return n
+"""
+
+
+def test_a_library_that_calls_one(tmp_path, built, capsys):
+    """The functions of a native library inside a library of `aot-lib`, which many threads call at a time."""
+    program = write(tmp_path, INSIDE, "inside.py")
+    assert main(["aot-lib", str(program), "--export", "steps,squares,alive", "--prefix", "ins", "-o", str(tmp_path / "out"), "--link-lib", *given(built)]) == 0
+    made = ctypes.CDLL(capsys.readouterr().out.split("\n")[0])
+    functions = {name: getattr(made, f"ins_{name}") for name in ("steps", "squares", "alive")}
+
+    def call(name, *args):
+        out = ctypes.c_int64(-1)
+        status = functions[name](*map(ctypes.c_int64, args), ctypes.byref(out))
+        return out.value if status == 0 else status
+
+    def work(k):
+        return [(call("steps", k, n), call("squares", n)) for n in range(50)]
+
+    before = call("alive")
+    assert call("steps", 2, 3) == 10 and call("alive") == before + 1        # the counter was given back
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for k, got in enumerate(pool.map(work, range(8))):
+            assert got == [(k * n + 4, sum(i * i for i in range(n))) for n in range(50)]
+    assert call("steps", -1, 1) != 0
+    which, message = ctypes.c_char_p(), ctypes.c_char_p()
+    assert made.ins_last_error(ctypes.byref(which), ctypes.byref(message)) == 0
+    assert (which.value, message.value) == (b"ValueError", b"a negative step")
+    for inner in ("add", "mathlib_free", "counter_open"):       # those stay inside
+        assert not hasattr(made, inner)
+
+
+def test_what_a_library_refuses_of_one(tmp_path, built, capsys):
+    def said(text, *more):
+        assert main(["aot-lib", str(write(tmp_path, text, "inside.py")), "--export", "squares", "--prefix", "ins", "-o",
+                     str(tmp_path / "out"), *more]) == 1
+        return capsys.readouterr().err
+
+    err = said(INSIDE.replace(", thread_safe=True", ""), "--link-lib", *given(built))
+    assert "aot/extern-library" in err and "thread_safe=True" in err
+    err = said(INSIDE.replace("[0] * n", '[len(extern.beside("w.bin"))] * n'), "--link-lib", *given(built))
+    assert "aot/extern-library" in err and "has none" in err
+    assert "has no link input" in said(INSIDE)
+    assert "`gone`, which the program calls" in said(INSIDE.replace('"total"', '"gone"'), "--link-lib", *given(built))
+    (tmp_path / "w.bin").write_bytes(b"x")
+    (tmp_path / "inside.link.toml").write_text('[common]\nbeside = ["w.bin"]\n')
+    assert "which only a program has" in said(INSIDE, "--link-lib", *given(built))
 
 
 def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):

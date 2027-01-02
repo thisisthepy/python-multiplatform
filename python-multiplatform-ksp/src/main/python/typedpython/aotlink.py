@@ -12,6 +12,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from typedpython import cbuild
+
 
 class LinkError(Exception):
     """The link inputs do not fit the program; the message says why."""
@@ -131,6 +133,16 @@ def link_inputs(libraries: list[str], given: list[str], folders: list[Path]) -> 
             raise LinkError(f"aot/extern-library: the library `{name}` has no link input (`--link-lib {static_name(name)}`, or "
                             f"`--link-lib {name} -L FOLDER`, or `link-lib` in the link file beside the program)")
     return [str(f) for f in files]
+
+
+def gather(entry: Path, libraries: list[str], libs: list[str] | None, folders: list[Path] | None, system: list[str] | None,
+           frameworks: list[str] | None) -> tuple[list[str], list[str], Inputs]:
+    """What the command line and the link file beside `entry` give together: the files to link, the flags of the system's
+    libraries, and the link file itself."""
+    settings = link_file(entry)
+    file = read(settings) if settings.is_file() else Inputs()
+    return (link_inputs(libraries, [*(libs or []), *file.libs], [*(folders or []), *file.folders]),
+            system_flags([*(system or []), *file.system], [*(frameworks or []), *file.frameworks], cbuild._is_msvc()), file)
 
 
 def check_files(beside: list[Path], inside: list[Path], read: set[str], exe: Path) -> None:

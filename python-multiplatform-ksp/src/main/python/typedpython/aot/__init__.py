@@ -330,13 +330,10 @@ def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: boo
     data: list[str] = []
     c_text = generate(entry, strict_int=strict_int, target=target, allow_collector=allow_collector, collector=collector,
                       libraries=libraries, data=data)
-    settings = aotlink.link_file(entry)
-    file = aotlink.read(settings) if settings.is_file() else aotlink.Inputs()
+    inputs, system, file = aotlink.gather(Path(entry), libraries, link_libs, link_folders, system_libs, frameworks)
     files = list(dict.fromkeys(p.resolve() for p in (*(beside or []), *file.beside)))
     within = list(dict.fromkeys(p.resolve() for p in (*(inside or []), *file.inside)))
     aotlink.check_files(files, within, set(data), Path(out))
-    inputs = aotlink.link_inputs(libraries, [*(link_libs or []), *file.libs], [*(link_folders or []), *file.folders])
-    system = aotlink.system_flags([*(system_libs or []), *file.system], [*(frameworks or []), *file.frameworks], cbuild._is_msvc())
     if within:
         c_text += aotlink.inside_table(within, cbuild._is_msvc())
         defines = (*defines, "TPA_INSIDE")
@@ -383,11 +380,13 @@ def generate_library(module: Path, *, exports: list[str], prefix: str,
 
 def build_library(module: Path, out_dir: Path, *, exports: list[str], prefix: str,
                   emit_c: Path | None = None, strict_int: bool = False, allow_collector: tuple[str, ...] = (),
-                  collector: list[str] | None = None) -> LibraryFiles:
+                  collector: list[str] | None = None, link_libs: list[str] | None = None, link_folders: list[Path] | None = None,
+                  system_libs: list[str] | None = None, frameworks: list[str] | None = None) -> LibraryFiles:
     """Compile `module` to the shared library `lib<prefix>.so` (`.dylib` on macOS, `<prefix>.dll` on Windows)
     and write `<prefix>.h` and `<prefix>.json` beside it in `out_dir`. `emit_c` also keeps the generated C
-    there. See `typedpython.aot.library`."""
+    there. The last four: as of `build`. See `typedpython.aot.library`."""
     from typedpython.aot import library
 
     return library.build_library(Path(module), Path(out_dir), exports=exports, prefix=prefix, emit_c=emit_c,
-                                 strict_int=strict_int, allow_collector=allow_collector, collector=collector)
+                                 strict_int=strict_int, allow_collector=allow_collector, collector=collector, link_libs=link_libs,
+                                 link_folders=link_folders, system_libs=system_libs, frameworks=frameworks)

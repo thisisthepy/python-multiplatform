@@ -6797,6 +6797,14 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 
 
+def extern_declarations(g: _Gen) -> list[str]:
+    """The functions of native libraries that the functions of `g` call."""
+    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
+    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
+    return foreign and ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                        "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+
+
 def once(g: _Gen, f: ir.Function, text: list[str]) -> list[str]:
     """#443: the function that makes a module-level list (modlists.py) runs its body at the first call; later ones give the
     same list. With threads two first calls may both make one, and the one that stores it second drops its own."""
@@ -6871,11 +6879,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
-    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
-    if foreign:
-        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
-                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+    out += extern_declarations(g)
     out += [f"static tpa_lock *{lock};" for lock in g.extern_locks.values()]
     out += prototypes
     out.append("")

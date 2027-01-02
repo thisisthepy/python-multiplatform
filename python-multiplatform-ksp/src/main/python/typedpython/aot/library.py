@@ -1372,6 +1372,7 @@ def _c_text(g, bodies: list[list[str]], exports: list[_Export], p: str) -> str:
     out += [f"typedef tpa_str_list {p}_{k};" for k in _str_lists_used(exports)]     # ABI version 5 (6: str_opt_list)
     out += g.emit_str_lits()            # tier S1: the immortal literals of the functions' str values
     out += g.emit_class_decls() + g.emit_region_decls() + g.obj_list_wrappers()   # tier S3d: the program's exception classes
+    out += emit_mod.extern_declarations(g)
     out += [g.prototype(f) for f in g.fns.values()]
     out.append("")
     out += g.emit_class_ctors()
@@ -1988,14 +1989,16 @@ def explain_library(module: Path, *, exports: list[str], prefix: str, strict_int
 
 def generate_library(module: Path, *, exports: list[str], prefix: str,
                      strict_int: bool = False, allow_collector: tuple[str, ...] = (),
-                     collector: list[str] | None = None) -> tuple[str, str, dict]:
+                     collector: list[str] | None = None, libraries: list[str] | None = None) -> tuple[str, str, dict]:
     """See the module docstring. Raises `AotError` with every finding. `strict_int`: an int operation that is not
-    proved inside 64 bits is the finding `aot/int-unproven`, as before #462."""
+    proved inside 64 bits is the finding `aot/int-unproven`, as before #462. `libraries`: as of `aot.generate`."""
     with linking(module) as linked:
         program, plan = _prepare(module, exports, prefix, strict_int, linked)
         c_text, found = _lower(program, plan, strict_int, allow_collector=allow_collector, linked=linked, collector=collector)
         if found or c_text is None or plan.result is None:
             raise AotError(found)
+        if libraries is not None:
+            libraries += sorted({f.library for f in program.foreign.functions if re.search(rf"\btpn_{f.symbol}\(", c_text)})
         if linked is not None:
             for f in plan.result[2]["functions"]:
                 f["line"] = linked.locate(f["line"])[1]         # (an export is a function of the entry module)
@@ -2004,20 +2007,38 @@ def generate_library(module: Path, *, exports: list[str], prefix: str,
 
 def build_library(module: Path, out_dir: Path, *, exports: list[str], prefix: str,
                   emit_c: Path | None = None, strict_int: bool = False, allow_collector: tuple[str, ...] = (),
-                  collector: list[str] | None = None) -> LibraryFiles:
+                  collector: list[str] | None = None, link_libs: list[str] | None = None, link_folders: list[Path] | None = None,
+                  system_libs: list[str] | None = None, frameworks: list[str] | None = None) -> LibraryFiles:
     """See the module docstring. Writes `lib<prefix>.so` (platform name, `library_file_name`), `<prefix>.h` and
-    `<prefix>.json` into `out_dir` and returns their paths; `emit_c` keeps the generated C there too."""
+    `<prefix>.json` into `out_dir` and returns their paths; `emit_c` keeps the generated C there too. The last four: as of `aot.build`,
+    also from the link file beside `module`; the functions of those libraries are in the library and not visible from outside."""
+    from typedpython import aotlink, cbuild
     from typedpython.aot import cc
 
+    libraries: list[str] = []
     c_text, header, description = generate_library(module, exports=exports, prefix=prefix, strict_int=strict_int,
-                                                   allow_collector=allow_collector, collector=collector)
+                                                   allow_collector=allow_collector, collector=collector, libraries=libraries)
+    inputs, system, files = aotlink.gather(Path(module), libraries, link_libs, link_folders, system_libs, frameworks)
+    if files.beside or files.inside:
+        raise aotlink.LinkError(f"aot/link-file: `{aotlink.link_file(Path(module)).name}` has files for `beside` or `inside`, which only "
+                                "a program has")
+    if inputs and sys.platform == "darwin":
+        system.append(f"-Wl,-exported_symbol,_{prefix}_*")
+    elif inputs and not cbuild._is_msvc():
+        system.append("-Wl,--exclude-libs,ALL")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
         emit_c.write_text(c_text, encoding="utf-8")
-    lib = cc.compile_library(c_text, out_dir, library_file_name(prefix), keep=emit_c)
+    try:
+        lib = cc.compile_library(c_text, out_dir, library_file_name(prefix), keep=emit_c, inputs=tuple(inputs), system=tuple(system))
+    except cbuild.CBuildError as e:
+        missing = aotlink.missing(c_text, str(e)) if libraries else None
+        if missing is None:
+            raise
+        raise missing from e
     header_path = out_dir / f"{prefix}.h"
     json_path = out_dir / f"{prefix}.json"
     header_path.write_text(header, encoding="utf-8")

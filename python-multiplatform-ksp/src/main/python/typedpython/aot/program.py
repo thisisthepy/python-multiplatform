@@ -1544,10 +1544,14 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         before, (source, foreign) = source, aotextern.take(source, tree, rep.error)     # functions of a native library
         if source != before:
             tree = ast.parse(source, filename=str(entry))
-        if library and (foreign.functions or foreign.beside or foreign.data):
-            line, name = ((foreign.functions[0].line, foreign.functions[0].function) if foreign.functions
-                          else (next(iter((foreign.beside or foreign.data).values())), "extern.beside" if foreign.beside else "extern.data"))
-            rep.error(line, "aot/extern-library", name, "a library (`aot-lib`) cannot call an extern function yet")
+        if library:
+            for name, line in foreign.serialised.items():       # (exported functions run on several threads, and a library has no lock)
+                rep.error(line, "aot/extern-library", name, f"several threads may call a library made with `aot-lib`, so declare "
+                          f"`{name}` with `thread_safe=True` if it allows that")
+            for what, files in (("extern.beside", foreign.beside), ("extern.data", foreign.data)):
+                for name, line in files.items():
+                    rep.error(line, "aot/extern-library", what, f"`{what}(\"{name}\")` names a file of a program, and a library made "
+                              "with `aot-lib` has none")
         if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
             before = source
             source, weak = aotweak.rewrite(source)          # #735: `weakref.ref`
