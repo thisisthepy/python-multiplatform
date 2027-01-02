@@ -89,7 +89,9 @@ The program calls the library, so the library is the callee. Rules reuse section
 | `list[int]`, `list[float]` | `const int64_t *p, int64_t n` / `const double *p, int64_t n`, read only | `T **out, int64_t *n`, a copy, freed as above |
 | handle | `void *` | `void **out`, released by `release` |
 
-- A `list` argument is a borrowed, read-only view for the length of the call; the library must not keep the pointer. A raw
+- A `list` argument is a borrowed, read-only view for the length of the call; the library must not keep the pointer. In a
+  program that uses `threading` the list is copied for the call, under the list's own lock: another thread could append to it
+  and move the elements while the library reads them. CPython copies always (a ctypes array), so both see the same numbers. A raw
   `int` list has a 16-byte header before its elements (`typedpython-aot.md:3885`), so the element address is passed, not the
   list. A big-capable `int` list (`#465`) is copied to a temporary array first; an element outside 64 bits raises
   `OverflowError` ("element i of the list argument of `f` does not fit in 64 bits", same wording rule as `:3862`). The library
@@ -127,7 +129,8 @@ Callbacks stay refused (section 7).
 Default: two Python threads may call the same library function at once only if the declaration says so. Without
 `thread_safe=True` the declaration is serialised by one lock per `extern.library(...)`, in CPython (`threading.Lock`
 around the ctypes call, which releases the GIL) and in AOT (a lock that exists only when the program uses
-`threading`, design 4.4). With `thread_safe=True` no lock is taken: the library author says any thread may call it. The
+`threading`, design 4.4). The lock may be taken again by the thread that has it: the last reference to a handle can go while
+an argument of another call is made, and its `release` is a call too. With `thread_safe=True` no lock is taken: the library author says any thread may call it. The
 library author also states which handles may be shared; the compiler assumes that one handle is used by one thread at a
 time (the escape analysis, `aot/escape.py:202-279`, does not mark handles shared unless they reach a `Thread`). Reason: the same
 text means the same thing in both modes, and the safe default costs nothing in a single-threaded program such as torchnative's
