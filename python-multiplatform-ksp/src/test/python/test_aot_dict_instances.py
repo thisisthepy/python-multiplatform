@@ -46,10 +46,10 @@ def _run_aot(exe: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run([str(exe), *args], capture_output=True, text=True, env=env)
 
 
-def _same(tmp_path: Path, src: str, args: list[str] | None = None, name: str = "prog.py") -> str:
+def _same(tmp_path: Path, src: str, args: list[str] | None = None, name: str = "prog.py", allow: tuple[str, ...] = ()) -> str:
     """The program built without CPython prints what CPython prints; returns that text."""
     p = _write(tmp_path, src, name)
-    exe = aot.build(p, tmp_path / (p.stem + "_bin"))
+    exe = aot.build(p, tmp_path / (p.stem + "_bin"), allow_collector=allow)
     cp = subprocess.run([sys.executable, str(p), *(args or [])], capture_output=True, text=True)
     r = _run_aot(exe, args or [])
     assert cp.returncode == 0, cp.stderr
@@ -101,10 +101,9 @@ def test_every_operation_prints_what_cpython_prints(tmp_path: Path):
     assert "KeyError 'missing'" in out and "RuntimeError dictionary changed size during iteration" in out
 
 
-@pytest.mark.collector
 def test_the_lru_cache_benchmark_builds_and_prints_what_cpython_prints(tmp_path: Path):
     """The second object-heavy benchmark of decision D9: a dict[int, Node] and a doubly linked list of Node."""
-    assert _same(tmp_path, LRU.read_text(encoding="utf-8"), ["20000"], name="lru_cache.py").count(" ") == 4
+    assert _same(tmp_path, LRU.read_text(encoding="utf-8"), ["20000"], name="lru_cache.py", allow=("lru_cache",)).count(" ") == 4
 
 
 @pytest.mark.collector

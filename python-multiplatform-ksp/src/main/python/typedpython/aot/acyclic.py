@@ -366,7 +366,8 @@ def refusals(analysis, program, allowed: set[str], entry: str, declared: dict[tu
         found.append(Finding(program.rel, line, "error", None, "aot/cycle-possible", cls,
                              f"`{cls}` can form a reference cycle through {_list(fields)}{others}: {where}. An AOT program has no cycle "
                              f"collector, so such objects would never be freed. Make the reference that leads back a weak one (for example "
-                             f"`{cls}.{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older",
+                             f"`{cls}.{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older. "
+                             f"Or allow the small cycle collector: `--allow-collector {mods[cls]}`",
                              "__main__" if fn == MAIN else fn or None))
     return found, used
 

@@ -1,5 +1,5 @@
 """SPEC N-17, PR-O2c (#735): an AOT program has no cycle collector. A class that can form a reference cycle is the error
-`aot/cycle-possible`, unless it is in a module named with `--allow-collector`, for code the user cannot change."""
+`aot/cycle-possible`, unless it is in a module named with `--allow-collector`."""
 import subprocess
 import sys
 from pathlib import Path
@@ -84,7 +84,7 @@ def _errors(entry: Path, **options) -> list[aotcheck.Finding]:
 def test_a_class_that_can_form_a_cycle_is_an_error(tmp_path: Path):
     (f,) = _errors(_files(tmp_path, app=OWN))
     assert (f.rule, f.name, f.line, f.function) == ("aot/cycle-possible", "Node", 14, "tie")
-    for part in ("`Node.next` and `Node.prev`", "line 14", "weakref.ref[Node]"):
+    for part in ("`Node.next` and `Node.prev`", "line 14", "weakref.ref[Node]", "`--allow-collector app`"):
         assert part in f.message
 
 
@@ -118,14 +118,16 @@ def test_an_allowed_module_that_makes_no_cycle_brings_nothing(tmp_path: Path):
     assert used == []
 
 
-def test_the_programs_own_module_cannot_be_named(tmp_path: Path, capsys):
+def test_the_programs_own_module_can_be_named(tmp_path: Path, capfd):
     entry = _files(tmp_path, app=OWN)
-    for command in (["aot-build", str(entry), "-o", str(tmp_path / "x")], ["aot-check", str(entry)],
-                    ["aot-lib", str(entry), "--export", "tie", "--prefix", "p", "-o", str(tmp_path)]):
-        with pytest.raises(SystemExit) as stopped:
-            cli([*command, "--allow-collector", "app"])
-        assert stopped.value.code == 2
-        assert "weakref.ref" in capsys.readouterr().err
+    exe = tmp_path / "prog"
+    assert cli(["aot-check", str(entry), "--allow-collector", "app"]) == 0
+    capfd.readouterr()
+    assert cli(["aot-build", str(entry), "-o", str(exe), "--allow-collector", "app"]) == 0
+    assert "the program has the cycle collector, for app" in capfd.readouterr().err
+    got = subprocess.run([str(exe)], capture_output=True, text=True)
+    want = subprocess.run([sys.executable, str(entry)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout, got.stderr) == (0, want.stdout, "")
 
 
 def test_a_name_that_is_no_module_of_the_program_is_an_error(tmp_path: Path):

@@ -88,14 +88,9 @@ def main(argv: list[str]) -> int:
                          help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
     for p in (aot, aot_build, aot_lib):
         p.add_argument("--allow-collector", action="append", default=[], metavar="MODULE",
-                       help="a module you cannot change whose classes may form reference cycles: the program then has the small cycle "
+                       help="a module of the program whose classes may form reference cycles: the program then has the small cycle "
                             "collector (#735; can be given more than once). Without it such a class is an error")
     args = parser.parse_args(argv)
-    if args.command in ("aot-check", "aot-build", "aot-lib"):
-        own = (args.module if args.command == "aot-lib" else args.entry).stem
-        if own in args.allow_collector:
-            parser.error(f"--allow-collector is for modules you cannot change; `{own}` is the program's own module: break the cycle "
-                         "there with a weakref.ref")
 
     if args.command in ("aot-lib", "aot-build") and args.output is None and not args.explain_lists \
             and not getattr(args, "explain_alloc", False) and not getattr(args, "report", False):
