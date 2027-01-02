@@ -7,7 +7,8 @@ from collections.abc import Callable
 _SPANS = (16, 8, 6, 5, 4, 3, 2, 1)
 
 
-def shrink(choices: list[int], attempt: Callable[[list[int]], list[int] | None], budget: int = 1500) -> tuple[list[int], int]:
+def shrink(choices: list[int], attempt: Callable[[list[int]], list[int] | None],
+           budget: int = 1500) -> tuple[list[int], int]:
     """`attempt(cs)` replays `cs` and returns the choices it used when the run fails in the same way, else None.
     Returns (the simplest failing list found, the number of reruns; at most `budget`)."""
     best = list(choices)

@@ -81,5 +81,6 @@ def run(args) -> int:
         result = run_spec(s, seed=seed, count=args.count, timeout=args.timeout, replay=replay)
         counts[result.status] = counts.get(result.status, 0) + 1
         print("\n".join(format_result(s, result, width)), flush=True)
-    print(f"  {len(specs)} spec{'' if len(specs) == 1 else 's'}: " + ", ".join(f"{n} {_LABELS[k]}" for k, n in counts.items()) + f"; seed {seed}")
+    summary = ", ".join(f"{n} {_LABELS[k]}" for k, n in counts.items())
+    print(f"  {len(specs)} spec{'' if len(specs) == 1 else 's'}: {summary}; seed {seed}")
     return FAILED if any(counts.get(k) for k in ("violated", "timeout", "error")) else OK
