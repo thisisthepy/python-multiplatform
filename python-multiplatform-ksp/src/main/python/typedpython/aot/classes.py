@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 
 from typedpython import aotweak, ir
+from typedpython.aot import acyclic
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
@@ -214,6 +215,7 @@ class ClassAnalysis:
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
     del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
     del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
+    final_set: frozenset[str] = frozenset()                               # classes from which a `__del__` is reached
     weak_targets: frozenset[str] = frozenset()                            # #735: referenced by a `weakref.ref`
     findings: list[Finding] = field(default_factory=list)
 
@@ -337,6 +339,8 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
     findings: list[Finding] = []
     cyclic_classes: set[str] = set()
     cycle_reasons: dict[str, str] = {}
+    shown: acyclic.Result | None = None             # #735: the stores of the whole program, read at the first group that needs it
+    groups = [set(comp) for comp in sccs if len(comp) > 1 or comp[0] in edges[comp[0]]]
     for comp in sccs:
         has_cycle = len(comp) > 1 or (len(comp) == 1 and comp[0] in edges[comp[0]])
         if not has_cycle:
@@ -350,6 +354,10 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
                    for c in comp}
         culprits = [c for c in comp if closing[c]]
         if not culprits:
+            continue
+        if shown is None:
+            shown = acyclic.analyze(module, groups, edges)
+        if frozenset(members) in shown.shown:
             continue
         for cname in comp:
             culprit = cname if closing[cname] else culprits[0]
@@ -392,6 +400,7 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
 
     return ClassAnalysis(
         del_set=frozenset(del_set),
+        final_set=frozenset(c for c in del_set if any(classes[h].has_del for h in _leads_to(c, edges))),
         weak_targets=frozenset(t for c in classes if (t := aotweak.target(c)) is not None),
         del_fields=del_fields,
         classes=classes,
@@ -505,6 +514,17 @@ def _stmt_exprs(st: ir.Stmt):
         for x in v if isinstance(v, tuple) else (v,):
             if isinstance(x, ir.Expr):
                 yield x
+
+
+def _leads_to(c: str, edges: dict[str, set[str]]) -> set[str]:
+    """`c` and every class its fields lead to."""
+    seen, todo = {c}, [c]
+    while todo:
+        for d in edges[todo.pop()]:
+            if d not in seen:
+                seen.add(d)
+                todo.append(d)
+    return seen
 
 
 def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],

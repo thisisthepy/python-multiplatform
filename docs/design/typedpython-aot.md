@@ -3593,6 +3593,57 @@ The way to keep a reference back without closing a cycle, which an AOT program n
 
 Tests: `test_aot_weakref.py`.
 
+#### 6.3.6 Stores that cannot close a cycle (#735)
+
+6.3.1 shows a class acyclic when its fields that lead back to it never change after `__init__`. That leaves out most programs: a list that grows, a
+tree with an `add`. Once the collector is off by default (the owner's decision, #735) such a program would be an error, so the analysis has to
+see more. `aot/acyclic.py` does; the method is an agent proposal, agreed by the leader 2027-01-02.
+
+**Why it is right.** A cycle comes into being at one moment, when `a.f = b` is stored (or `b` is put into a container `a`) and `b` already leads to
+`a`. Take the first cycle of a run and the store that closed it: at that store `b` led to `a`. So if at every store that could close a cycle of a
+group of classes `b` is shown not to lead to `a`, the group never has one. Each step may use that there is no cycle yet.
+
+**What is known at a point of a function**, for the names that may hold such objects:
+
+| | meaning | 
+|---|---|
+| `S`, a partition | objects in different parts are not connected by references in any direction |
+| `W`, a coarser one | the same, when a weak reference connects too: `r()` may give any object of its part |
+| `nr`, pairs (t, x) | inside a part: `t` does not lead to `x` (an object leads to itself) |
+
+**Rules.** Each has a test, and a test that tries to make a cycle through it (by another name, through a call, through a weak reference, out of an exception
+handler).
+
+1. *A new object* is a part of its own. Python runs `__init__` with it, and that is read like any call.
+2. *What lies below.* `x.f`, or an item of `x`, does not lead to `x`, nor to anything `x` does not lead to: the other way round there would be a cycle
+   already. So `x.next = x.next.next` and `t.left = insert(t.left, v)` are shown.
+3. *A store* `a.f = b` is shown when `a` and `b` are in different parts, or `(b, a)` is known. It joins the parts. `(t, x)` stays known
+   unless `t` may lead to `a` and `b` may lead to `x`.
+4. *A weak reference* joins `W` only. `r()` may give any object of its part of `W`, so those become one part of `S` and nothing is known inside.
+5. *Where paths meet* (a branch, a loop, an exception that may leave from any point of a `try`) what holds on all of them stays.
+6. *A call.* A function is read with what all its calls in the program have in common. What it does to its parameters and how its result is connected
+   goes back to the callers. It cannot connect what nothing it was given leads to. Both start at the best case and only get worse until
+   nothing changes, so recursive functions are read correctly.
+
+Rule 6 is what makes the usual `def add(self, child)` pass: no call of it in the program gives it a child that is connected to `self`. The error for a
+program in which one does names that store.
+
+7. *Threads.* What is handed to a thread, a lock or a queue, and what comes out of one, is one part of which nothing is known. What a thread made and did not
+   hand over is its own, and rules 1 to 6 hold for it.
+
+**Where it gives up**, and the class counts as cyclic-capable as before: a `__del__` that stores references (it runs at any release), and an operation the
+module does not know. A library reads its exports with nothing known about the parameters. A function nothing calls is not read.
+
+**How much it refuses** (2027-01-02): of our tests 30 programs still count as cyclic-capable, and in 26 CPython does find a cycle. Two are refused for
+another reason as well, one connects two members of a pair after building it, and one only defines the function that would make the cycle. Of the 11
+benchmarks `lru_cache.py` does, and its `prev` and `next` are a cycle.
+
+**Correct programs it does not show:** a rotation in a tree and the reversal of a list in place (they need that an object has only one owner), and a graph
+built from a list of its nodes.
+
+**How it was checked:** besides the tests, random programs (branches, loops, exceptions, lists, weak references, calls that recurse), where every store is
+watched in CPython: whenever a program makes a cycle the analysis must not say it has none.
+
 **What this design does not cover.** `weakref` with threads and in libraries, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
 inheritance; objects shared between threads (T1); cyclic classes with `__del__` (PEP 442 finalization order); a `with`
 statement (refused by S3).

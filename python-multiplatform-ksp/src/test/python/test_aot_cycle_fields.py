@@ -112,7 +112,7 @@ def test_two_classes_are_tracked_when_one_field_between_them_changes(tmp_path: P
     ('"list[Node]"', "[]", "a.to.append(b)"),
     ('"dict[int, Node]"', "{}", "a.to[1] = b"),
 ])
-def test_a_container_of_the_own_class_can_always_close_a_cycle(tmp_path: Path, monkeypatch, kind: str, empty: str, put: str):
+def test_a_container_of_the_own_class_can_close_a_cycle(tmp_path: Path, monkeypatch, kind: str, empty: str, put: str):
     found = _cyclic(_source(tmp_path, f"""
         class Node:
             n: int
@@ -131,6 +131,7 @@ def test_a_container_of_the_own_class_can_always_close_a_cycle(tmp_path: Path, m
             a = Node(1)
             b = Node(2)
             link(a, b)
+            link(b, a)
             print(a.n, len(a.to))
     """), monkeypatch)
     assert found == {"Node": "field `Node.to` is a container, which can change after `__init__`"}
