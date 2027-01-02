@@ -134,6 +134,18 @@ def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path, monkeypatch):
     assert r.status == spec_compiled.STATUS_NOT_COMPILED
 
 
+def test_line_ends_of_windows_are_taken_off_and_a_return_of_the_program_stays():
+    def read(out: bytes, text_mode: bool) -> tuple:
+        return spec_compiled._parse_aot(subprocess.CompletedProcess([], 0, out, b""), text_mode=text_mode)
+
+    printed = [(b"ok\n", ("ok",)), (b"skip\n", ("skip",)), (b"assert\na\r\nb\r\n", ("assert", "a\r\nb\r")),
+               (b"exc ValueError\none\ntwo\n", ("exc", "ValueError", "one\ntwo"))]
+    for out, want in printed:
+        assert read(out, False) == want
+        assert read(out.replace(b"\n", b"\r\n"), True) == want      # as Windows writes it
+    assert read(b"ok\r\r\n", True)[:2] == ("exc", "crash")          # the program itself printed "ok\r"
+
+
 def test_the_report_says_why_the_default_mode_did_not_compile(tmp_path):
     found = specs(tmp_path, """
         from typedpython.spec import spec

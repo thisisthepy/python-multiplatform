@@ -533,12 +533,19 @@ def python_outcome(fn: typing.Callable, args: list, timeout: float) -> Outcome:
             signal.signal(signal.SIGALRM, old)
 
 
-def _parse_aot(run: subprocess.CompletedProcess, codes: bool = False) -> Outcome:
+def _written(raw: bytes, text_mode: bool) -> bytes:
+    """What the program printed. Windows' C library writes each "\\n" of a text stream as "\\r\\n"; taking that one "\\r"
+    away gives back exactly what was printed, a "\\r" of the program's own included."""
+    return raw.replace(b"\r\n", b"\n") if text_mode else raw
+
+
+def _parse_aot(run: subprocess.CompletedProcess, codes: bool = False, text_mode: bool = sys.platform == "win32") -> Outcome:
+    stdout = _written(run.stdout, text_mode)
     err = run.stderr.decode("utf-8", "replace")
     if "@@exit-arg " in err:
         return ("exit", int(err.rsplit("@@exit-arg ", 1)[1].split()[0]))
     if codes:
-        out = run.stdout.decode("utf-8", "replace").strip()
+        out = stdout.decode("utf-8", "replace").strip()
         if out in ("0", "1", "2"):
             return [("ok",), ("skip",), ("assert", None)][int(out)]
         last = (err.strip().splitlines() or [""])[-1]
@@ -546,7 +553,7 @@ def _parse_aot(run: subprocess.CompletedProcess, codes: bool = False) -> Outcome
         if run.returncode != 0 and name.isidentifier() and name.endswith(("Error", "Exception")):
             return ("exc", name, msg)
         return ("exc", "crash", f"the program ended with status {run.returncode}")
-    lines = run.stdout.decode("utf-8", "replace").split("\n")
+    lines = stdout.decode("utf-8", "replace").split("\n")
     head, msg = lines[0], "\n".join(lines[1:-1]) if len(lines) > 2 else (lines[1] if len(lines) > 1 else "")
     if run.returncode != 0 and head == "":
         return ("exc", "crash", f"the program ended with status {run.returncode}" + (f": {err.strip()[-200:]}" if err.strip() else ""))
