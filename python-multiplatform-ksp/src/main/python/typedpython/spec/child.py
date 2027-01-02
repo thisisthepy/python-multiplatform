@@ -86,6 +86,7 @@ def main(job: dict) -> None:
         proto.flush()
 
     from typedpython.spec.engine import explore
+    from typedpython.spec.source import install
     from typedpython.spec.values import SpecTypeError
 
     status = {"k": "done", "status": "error", "tries": 0, "choices": [], "arguments": {}, "error": None, "detail": ""}
@@ -93,6 +94,7 @@ def main(job: dict) -> None:
     try:
         if sys.flags.optimize:
             raise RuntimeError("the child runs with optimisation; asserts would be removed")
+        install()                       # (before the hook: it asks where the standard library is)
         _watch(seen["audit"])
         function = _load(job)
         out = explore(function, seed=job["seed"], count=job["count"], replay=job["replay"], emit=send)

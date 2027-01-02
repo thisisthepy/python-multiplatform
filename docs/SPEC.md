@@ -2300,6 +2300,12 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     `getattr`/`setattr` with a name that is no literal; or when the child's audit hook (installed before the spec's file is
     imported) sees a file opened that is not a Python source or bytecode file, a socket, a subprocess or a dlopen. Every
     third-party package therefore runs always. In doubt, run.
+  - **No old bytecode.** The spec's file and the project's modules are compiled from their source in every run (`spec/source.py`),
+    and no `__pycache__` is written for them: CPython takes the bytecode of a file that was edited within the same second to
+    a text of the same length, and a pass of the old code would be kept for the new text. The standard library and installed
+    packages keep theirs.
+  - **Python 3.13.** `typedpython spec` and `--compiled` with a program of its own (AOT) run on it; the mode that compiles an
+    extension module needs CPython 3.14, as the package itself asks, and says so (`not compiled`).
   - **When a kept pass answers.** Only when its asked count is at least the count asked now and no seed was given (`--seed` and
     `--value` run); the line says `kept` with the seed and count, the summary says how many were kept; `--rerun` ignores kept
     results and writes new ones. The results are in `.typedpython-spec/results.json` in the root, beside a `.gitignore` of

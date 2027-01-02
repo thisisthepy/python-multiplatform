@@ -7,6 +7,7 @@ import argparse
 import itertools
 import json
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -299,6 +300,29 @@ def test_an_item_of_the_fingerprint_that_changes_runs_the_spec_again(tmp_path, c
     assert name in line, line
 
 
+def test_an_edit_within_the_second_and_of_the_same_length_is_seen_by_the_run(tmp_path, capsys):
+    """CPython would take the old bytecode of the helper and of the spec's file, and the pass of it be kept for the new text."""
+    helper, path = tmp_path / "same_second_helper.py", spec_file(tmp_path, """import same_second_helper as h
+
+@spec("h", id="H-1")
+def s(x: int):
+    assert h.value() == 1
+""")
+    helper.write_text("def value():\n    return 1\n", encoding="utf-8")
+    for f in (helper, path):
+        py_compile.compile(str(f))
+    stat = helper.stat()
+    helper.write_text("def value():\n    return 2\n", encoding="utf-8")
+    os.utime(helper, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    code, out = go(capsys, path, count=5, seed=None)
+    assert code == 1 and "VIOLATED" in out, out
+    stat = path.stat()
+    path.write_text(path.read_text(encoding="utf-8").replace("== 1", "== 2"), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    code, out = go(capsys, path, count=5, seed=None)
+    assert code == 0 and "tested only" in out, out
+
+
 def test_a_file_the_spec_does_not_reach_does_not_run_it_again(tmp_path, capsys, fake):
     helper, deep, path = reached_chain(tmp_path)
     (tmp_path / "unrelated.py").write_text("X = 1\n", encoding="utf-8")
@@ -444,15 +468,15 @@ def test_a_real_run_is_kept_and_does_not_start_a_child(tmp_path, capsys, monkeyp
 
 
 def test_a_project_file_only_the_run_shows_makes_the_spec_always_run(tmp_path, capsys, monkeypatch):
-    # `copy` is on the list and imports `weakref` by itself; the project has a file of that name, which the child finds
+    # `fractions` is on the list and imports `numbers` by itself; the project has a file of that name, which the child finds
     # first on its path. The imports of the spec do not show it, the modules of the child do.
-    (tmp_path / "weakref.py").write_text("class ref:\n    pass\n", encoding="utf-8")
-    path = spec_file(tmp_path, 'import copy\n\n@spec("copies", id="C-1")\ndef c(xs: list[int]):\n    assert copy.copy(xs) == xs\n')
+    (tmp_path / "numbers.py").write_text("class Number:\n    register = staticmethod(lambda cls: cls)\n\n\nclass Rational(Number):\n    pass\n", encoding="utf-8")
+    path = spec_file(tmp_path, 'import fractions\n\n@spec("copies", id="C-1")\ndef c(xs: list[int]):\n    assert fractions.Fraction(1, 2).numerator == 1\n')
     calls = counting(monkeypatch)
     code, out = go(capsys, path, count=5)
-    assert code == 0 and "always runs: the run reached weakref.py" in out
+    assert code == 0 and "always runs: the run reached numbers.py" in out
     code, out = go(capsys, path, count=5)
-    assert len(calls) == 2 and "kept" not in out and "always runs: the run reached weakref.py" in out
+    assert len(calls) == 2 and "kept" not in out and "always runs: the run reached numbers.py" in out
 
 
 def test_a_module_of_the_compiler_that_only_the_run_shows_makes_the_spec_always_run(tmp_path):

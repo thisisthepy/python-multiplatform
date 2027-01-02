@@ -421,6 +421,9 @@ def build_aot(src, out, hook):
     cc.compile_executable(c, Path(out), defines=("exit=tpspec_exit",) if hook else ())
     return out
 def build_module(src, out_dir):
+    import sys
+    if sys.version_info < (3, 14):
+        raise RuntimeError(f"an extension module needs CPython 3.14 or newer, and this is {sys.version.split()[0]}")
     from typedpython import pipeline
     r = pipeline.compile_module(Path(src), Path(out_dir))
     return {"extension": str(r.extension) if r.extension else None, "skipped": dict(r.skipped)}
