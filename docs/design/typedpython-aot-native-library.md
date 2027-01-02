@@ -171,7 +171,7 @@ Each point is stated in the declaration and is the library's promise; TypedPytho
   proof leans on the library; a later index with it is checked or unproved as for a value read from `sys.argv`.
 - A result `str`, `bytes` or `list` is a fresh copy that aliases nothing. A handle is a fresh object with no fields. It cannot
   close a cycle, so the acyclic proof (`aot/acyclic.py`) treats the class as acyclic without a walk.
-- Arguments. Not written, not kept, not freed: borrowed. `aot/escape.py:277-279` already treats an unknown call as evaluating its
+- Arguments. Not written, not kept, not freed: borrowed. `aot/escape.py:275-277` already treats an unknown call as evaluating its
   arguments and returning no site; an extern call is the same, and its list arguments are marked "read" only. A library that
   writes a list argument breaks that promise and may corrupt the program, as unsafe Rust does.
 - Raises. Only the classes of `raises=(...)`, plus `RuntimeError` and the `OverflowError` and `UnicodeError` of section 2. A
