@@ -204,6 +204,11 @@ def _is_spec_import(n: ast.stmt) -> bool:
     return False
 
 
+def _imports_dataclasses(n: ast.stmt) -> bool:
+    return isinstance(n, ast.ImportFrom) and n.module == "dataclasses" or \
+        isinstance(n, ast.Import) and [a.name for a in n.names] == ["dataclasses"]
+
+
 def _bound(n: ast.stmt) -> list[str]:
     if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)):
         return [n.name]
@@ -238,6 +243,15 @@ def _lower_dataclass(cls: ast.ClassDef, slots: bool) -> ast.ClassDef:
             else:
                 raise NotCompiled(f"dataclass {cls.name}: the option {k.arg} is not lowered")
     fields = [s for s in cls.body if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)]
+    others = [s for s in cls.body if s not in fields]
+    own = {s.name for s in others if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    if cls.bases or cls.keywords:
+        raise NotCompiled(f"dataclass {cls.name}: a dataclass with a base class is not lowered")
+    for n in ("__init__", "__post_init__"):
+        if n in own:
+            raise NotCompiled(f"dataclass {cls.name}: one with its own {n} is not lowered")
+    if any("ClassVar" in ast.unparse(s.annotation) or "InitVar" in ast.unparse(s.annotation) for s in fields):
+        raise NotCompiled(f"dataclass {cls.name}: ClassVar and InitVar are not lowered")
     for s in fields:
         if s.value is not None and not isinstance(s.value, ast.Constant):
             raise NotCompiled(f"dataclass {cls.name}: the default of {s.target.id} is not a constant")
@@ -246,14 +260,14 @@ def _lower_dataclass(cls: ast.ClassDef, slots: bool) -> ast.ClassDef:
                      for s in fields)
     init = "".join(f"\n    self.{n} = {n}" for n in names) or "\n    pass"
     src = f"def __init__(self{params}) -> None:{init}\n"
-    if eq:
+    if eq and "__eq__" not in own:
         cond = " and ".join(f"self.{n} == other.{n}" for n in names) or "True"
         src += (f"def __eq__(self, other: '{cls.name}') -> bool:\n    return {cond}\n" if not slots else
                 f"def __eq__(self, other: object) -> bool:\n    return isinstance(other, {cls.name}) and {cond}\n")
     body = [ast.AnnAssign(s.target, s.annotation, None, 1) for s in fields]
     if slots:
         body.insert(0, ast.parse(f"__slots__ = {tuple(names)!r}").body[0])
-    cls.body = body + ast.parse(src).body
+    cls.body = body + ast.parse(src).body + others
     cls.decorator_list = [d for d, u in zip(cls.decorator_list, use) if not u]
     return cls
 
@@ -295,7 +309,6 @@ def program_text(fn: typing.Callable, style: str = "raise") -> str:
     except (OSError, TypeError) as e:
         raise NotCompiled(f"the source of {fn.__name__} is not available ({e})") from e
     tree = ast.parse(text)
-    tree.body = [_lower_dataclass(n, slots=not rewrite) if isinstance(n, ast.ClassDef) else n for n in tree.body]
     owner: dict[str, ast.stmt] = {}
     for n in tree.body:
         if rewrite and _is_spec_import(n):
@@ -318,7 +331,9 @@ def program_text(fn: typing.Callable, style: str = "raise") -> str:
             elif isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value.isidentifier():
                 names.append(x.value)                       # a quoted annotation
             todo += [owner[k] for k in names if k in owner and id(owner[k]) not in keep]
-    body = [n for n in tree.body if id(n) in keep]
+    body = [_lower_dataclass(n, slots=not rewrite) if isinstance(n, ast.ClassDef) else n for n in tree.body if id(n) in keep]
+    used = {x.id for n in body for x in ast.walk(n) if isinstance(x, ast.Name)}
+    body = [n for n in body if not (_imports_dataclasses(n) and used.isdisjoint(_bound(n)))]
     for n in body:
         if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
             n.decorator_list = [d for d in n.decorator_list if not _is_spec_decorator(d)]

@@ -30,12 +30,9 @@ def _files(paths) -> list[Path]:
 
 
 def _import(path: Path):
-    name = path.stem
-    taken = sys.modules.get(name)
-    if taken is not None and getattr(taken, "__file__", None) and Path(taken.__file__).resolve() == path:
-        return taken
-    n = 1
-    while name in sys.modules:
+    name, n = path.stem, 1
+    while name in sys.modules and not (getattr(sys.modules[name], "__file__", None)
+                                       and Path(sys.modules[name].__file__).resolve() == path):
         name, n = f"{path.stem}__{n}", n + 1
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)

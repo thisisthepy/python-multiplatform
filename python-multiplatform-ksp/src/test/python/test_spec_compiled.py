@@ -128,6 +128,39 @@ def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path):
     assert r.status == spec_compiled.STATUS_NOT_COMPILED
 
 
+def test_a_dataclass_keeps_its_own_methods_or_is_not_compiled(tmp_path):
+    found = specs(tmp_path, """
+        from dataclasses import dataclass
+        from typedpython.spec import spec
+
+        @dataclass
+        class Span:
+            start: int
+            size: int
+
+            def end(self) -> int:
+                return self.start + self.size
+
+        @dataclass
+        class Checked:
+            n: int
+
+            def __post_init__(self) -> None:
+                self.n = 0
+
+        @spec("a span ends behind its start", id="D-1")
+        def ends(s: Span) -> None:
+            assert s.end() - s.size == s.start
+
+        @spec("the value is reset", id="D-2")
+        def reset(c: Checked) -> None:
+            assert c.n == 0
+    """)
+    assert spec_compiled.run_compiled(found["ends"], "aot", seed=1, count=20).status == "tested"
+    r = spec_compiled.run_compiled(found["reset"], "aot", seed=1, count=5)
+    assert r.status == spec_compiled.STATUS_NOT_COMPILED and "__post_init__" in r.detail, r
+
+
 def old_compiler(tmp_path: Path, commit: str) -> Path:
     """The compiler as it was just before `commit`, unpacked under tmp_path (skips when the history is not here)."""
     if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", commit], capture_output=True).returncode != 0:
