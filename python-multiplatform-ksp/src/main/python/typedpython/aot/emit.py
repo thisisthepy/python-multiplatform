@@ -6743,7 +6743,8 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    foreign = [_extern_declaration(f) for f in g.fns.values() if _extern_call(f) is not None]
+    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
+    foreign = list(dict.fromkeys(_extern_declaration(f) for f in g.fns.values() if _extern_call(f) is not None))
     if foreign:
         out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
                 "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]

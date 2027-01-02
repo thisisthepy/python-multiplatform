@@ -139,6 +139,8 @@ def test_a_call_is_not_removed_or_moved(tmp_path, built):
     """`next_number` has an effect that the compiler cannot see; an unused result is a call all the same."""
     c = aot.generate(write(tmp_path, PROGRAM))
     assert "extern int64_t tpn_next_number(int64_t) __asm__" in c and "ctypes" not in c
+    made = [line for line in c.splitlines() if line.startswith("static ") and " tpn_" in line]
+    assert len(made) == len(set(made)) == 5         # (`plus` is compiled in two forms: MSVC takes one definition)
 
 
 def test_a_name_of_the_generated_code(tmp_path, built):
