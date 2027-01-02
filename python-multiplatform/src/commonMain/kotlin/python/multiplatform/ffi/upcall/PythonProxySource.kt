@@ -3,6 +3,7 @@ package python.multiplatform.ffi.upcall
 import python.multiplatform.ffi.ProxyTypeFactory
 import python.multiplatform.ffi.PyObject
 import python.multiplatform.ffi.Python3
+import python.multiplatform.ffi.types.basic.PyString
 import python.multiplatform.reflection.CallableKind
 import python.multiplatform.reflection.ClassLookup
 import python.multiplatform.reflection.ExposedCallable
@@ -265,6 +266,9 @@ object PythonProxySource {
 
     /** The name [AsyncUpcall] resolves out of `__main__` to arm a `Future`'s cancellation notice. */
     internal const val WATCH_FUNCTION = "_pm_watch"
+
+    /** The name [owned] resolves out of `__main__` to put a Kotlin object's handle into its proxy. */
+    internal const val OWN_FUNCTION = "_pm_own"
 
     /** The name [AsyncUpcall] resolves out of `__main__` to create a `Future` on a non-running configured delivery loop. */
     internal const val CREATE_REMOTE_FUTURE_FUNCTION = "_pm_create_remote_future"
@@ -737,6 +741,23 @@ object PythonProxySource {
         main.getAttrOrNull(WATCH_FUNCTION)?.let { return it }
         Python3.exec(support)
         return main.getAttrOrNull(WATCH_FUNCTION)
+    }
+
+    /**
+     * The proxy of a Kotlin object whose handle is the Python int [handle], declared as [type]: what a call's result
+     * is given. The proxy releases the handle. [handle]'s wrapper stays the caller's to close where no proxies are
+     * installed: then it is answered as it is.
+     */
+    internal fun owned(handle: PyObject, type: String): PyObject {
+        val own = Python3.import("__main__").getAttrOrNull(OWN_FUNCTION) ?: return handle
+        return PyString.from(type).let { name ->
+            try {
+                own(handle, name)
+            } finally {
+                name.close()
+                handle.close()
+            }
+        }
     }
 
     /** Makes sure `_pm_create_remote_future` exists in `__main__` and hands it back. */

@@ -1153,6 +1153,25 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   (`aCallablePostedWithNoScopeOpenRunsOnceAndReleasesEverything`,
   `aCallableThatRaisesOnTheWorkerLeavesTheDispatcherWorking`),
   `.../WalkedArtifactCallbackTest.kt` (`aUnitCallableWithNoScopeOpenRunsOnceAndRootsNothingAfter`).
+- **B-5d** (#737, a callback that Kotlin keeps; agreed with the team leader 2027-01-02, agent proposal, not
+  owner-confirmed) A Python callable becomes a Kotlin function that **owns** it, in a **property** of a function type
+  (`button.onClick = clicked`) of any bound class, and in a **parameter** of one (`button.listen(clicked)`, constructors
+  included) of a declaration bound by KSP. It runs any number of times, from any thread, with or without an open scope,
+  and outlives a scope that was open when it crossed. No scope and no `HandleTable` entry holds it. The callable's
+  reference is given back exactly once, when Kotlin collects the function after nothing holds it any more. Overwriting the
+  property or setting it to `None` is therefore not yet the release: Kotlin code may have copied the function
+  (`val f = button.onClick`), and the copy keeps working.
+  Arguments and results are converted as in an upcall, in the other direction: an argument arrives as a function's result
+  does (U-11), a Python scalar or the proxy of a Kotlin object, and a result is read as an argument is. What the callable
+  raises reaches the Kotlin caller as a `PyException`. A value that is neither callable, `None` nor a Kotlin function is
+  refused, and a property keeps what it had. Too few parameters raise at the run, as in Python.
+  For a walked library the property's function type has to return `Unit`, the callable may take fewer arguments than the
+  type has, and one that cannot take them is refused at the assignment, as in B-5; parameters there keep B-5a and B-5c.
+  Not provided: a `@Composable` function type (B-5a's scope stays) and a `suspend` property. A cycle through the callback
+  (`button.onClick = lambda: button.hide()`) is not freed until the property is emptied (M-3).
+  In 3.15.0-1 no Python callable could cross into a function type of a class bound by KSP (a cast error), and in a walked
+  library's property it ran once. `Status: draft` (until its CI run) on desktop,
+  `KSP/fixtures/app/.../CallbackPropertyTest.kt`, `PM/desktopTest/.../pythonx/CallbackPropertyAdapterTest.kt`.
 - **B-6** `@Composable` functions are callable from Python inside a composition; a Python click reaches
   a Kotlin callback and the redraw shows it. `Status: implemented` on desktop,
   `python-multiplatform-compose/fixtures/compose/src/desktopTest/` (`ComposableRenderTest.kt`, `M3ProofRenderTest.kt`,

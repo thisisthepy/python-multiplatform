@@ -981,6 +981,28 @@ object PythonxAdapter {
             return '|'.join(parts)
 
 
+        def _accepted_arguments(value, arg_types):
+            '''How many of a slot's arguments [value] takes; a `TypeError` where it cannot take them.'''
+            wanted = _positional_capacity(value, len(arg_types))
+            if wanted is None:
+                raise TypeError(
+                    'this slot invokes its callable with ' + str(len(arg_types)) + ' argument(s) (' +
+                    ', '.join(_simple_name(t) for t in arg_types) + '), which ' +
+                    getattr(value, '__name__', repr(value)) + ' does not accept'
+                )
+            return wanted
+
+
+        def _make_property_function(value, slot):
+            '''[value] as a `FunctionN` that owns it (SPEC B-5d); answers a handle the caller releases.'''
+            jvm_arity, _composable, arg_types, _return_type = slot
+            body = _callable_thunk(value, False, arg_types, _accepted_arguments(value, arg_types))
+            return _boundary()['invoke'](
+                _resolve('${PythonCallables.NEW_PROPERTY_FUNCTION}'),
+                (body, jvm_arity, ','.join(_arg_tag(t) for t in arg_types)),
+            )
+
+
         def _make_function(value, slot):
             '''Hands [value] to Kotlin as a `FunctionN`, and returns the handle of the wrapper.
 
@@ -1007,13 +1029,7 @@ object PythonxAdapter {
                 found = _boundary()['invoke'](_resolve('${PythonCallables.FIND_FUNCTION}'), (key,))
                 if found:
                     return found
-            wanted = _positional_capacity(value, len(arg_types))
-            if wanted is None:
-                raise TypeError(
-                    'this slot invokes its callable with ' + str(len(arg_types)) + ' argument(s) (' +
-                    ', '.join(_simple_name(t) for t in arg_types) + '), which ' +
-                    getattr(value, '__name__', repr(value)) + ' does not accept'
-                )
+            wanted = _accepted_arguments(value, arg_types)
             body = _callable_thunk(value, composable, arg_types, wanted)
             return _boundary()['invoke'](
                 _resolve('${PythonCallables.NEW_FUNCTION}'),
@@ -1530,6 +1546,19 @@ object PythonxAdapter {
             name = decl.kotlin_name[:-1] if decl.kotlin_name.endswith('=') else decl.kotlin_name
             tag = decl.param_tags[0] if decl.param_tags else 'OBJECT'
             type_name = decl.param_type_names[0] if decl.param_type_names else None
+            slot = None
+            if tag == 'OBJECT' and type_name and _is_python_callable(value):
+                slot = _function_slot(type_name.partition(_SAM_SEPARATOR)[2] or type_name)
+            if slot is not None and not slot[1] and slot[3] == 'kotlin.Unit':
+                # A callable kept in a property outlives the statement that put it there, and a scope
+                # says nothing about how long (SPEC B-5d): the Kotlin function owns it. Its handle is
+                # needed for the assignment alone.
+                coerced = _make_property_function(value, slot)
+                try:
+                    _boundary()['invoke'](decl.bound_handle(), (_receiver_handle(receiver, name), coerced))
+                finally:
+                    _boundary()['release'](coerced)
+                return
             try:
                 coerced = _coerce(value, tag, type_name, decl, 0, True)
             except _Mismatch as mismatch:
@@ -1931,6 +1960,11 @@ object PythonxAdapter {
                     # `FunctionN` back out for Python to pass in again, so a handle is not the answer
                     # here and saying so would send the caller looking for one.
                     return _refuse(strict, 'expected a callable of ' + _simple_name(type_name))
+                if type_name is not None and type_name.startswith(_FUNCTION_PREFIX) and '<' in type_name \
+                        and _is_python_callable(value):
+                    # A function type of a declaration KSP bound (`kotlin.Function0<kotlin.Unit>`): its
+                    # generated body makes the callable a Kotlin function that owns it (SPEC B-5d).
+                    return value
                 if isinstance(value, _ProxyMeta):
                     # A proxy CLASS written where a value goes (`Card(modifier=Modifier)`): the class
                     # stands for its registered empty value, exactly `Cls.empty()` (issue #308). A type

@@ -195,7 +195,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
 
     private fun topLevelFunctionEntry(function: KSFunctionDeclaration): CallableEntryModel {
         val qualifiedName = function.qualifiedName!!.asString()
-        val paramShapes = function.parameters.map { it.type.toShape(allowTopLevelSuspendFunction = true) }
+        val paramShapes = function.parameters.map { it.type.resolve().toWritableShape(allowTopLevelSuspendFunction = true) }
         val returnShape = function.returnType?.toShape() ?: TypeShape("kotlin.Unit", false)
         val argExprs = paramShapes.mapIndexed { i, shape -> castExpression(shape, "args[$i]") }
         val callExpr = "$qualifiedName(${argExprs.joinToString(", ")})"
@@ -409,7 +409,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
     }
 
     private fun constructorEntry(classQualifiedName: String, ctor: KSFunctionDeclaration): CallableEntryModel {
-        val paramShapes = ctor.parameters.map { it.type.toShape(allowTopLevelSuspendFunction = true) }
+        val paramShapes = ctor.parameters.map { it.type.resolve().toWritableShape(allowTopLevelSuspendFunction = true) }
         val argExprs = paramShapes.mapIndexed { i, shape -> castExpression(shape, "args[$i]") }
         return CallableEntryModel(
             name = "$classQualifiedName.<init>",
@@ -438,7 +438,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
         function: KSFunctionDeclaration,
     ): CallableEntryModel {
         val paramShapes = function.parameters.map {
-            it.type.toShape(allowTopLevelSuspendFunction = true, typeParameters = classTypeParams)
+            it.type.resolve().toWritableShape(allowTopLevelSuspendFunction = true, typeParameters = classTypeParams)
         }
         val returnShape = function.returnType?.toShape(typeParameters = classTypeParams) ?: TypeShape("kotlin.Unit", false)
         // args[0] is the receiver; declared parameters start at args[1].
@@ -474,7 +474,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
         callPrefix: String,
         function: KSFunctionDeclaration,
     ): CallableEntryModel {
-        val paramShapes = function.parameters.map { it.type.toShape(allowTopLevelSuspendFunction = true) }
+        val paramShapes = function.parameters.map { it.type.resolve().toWritableShape(allowTopLevelSuspendFunction = true) }
         val returnShape = function.returnType?.toShape() ?: TypeShape("kotlin.Unit", false)
         val argExprs = paramShapes.mapIndexed { i, shape -> castExpression(shape, "args[$i]") }
         val callExpr = "$callPrefix.${function.simpleName.asString()}(${argExprs.joinToString(", ")})"
@@ -501,6 +501,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
         property: KSPropertyDeclaration,
     ): List<CallableEntryModel> {
         val propShape = property.type.toShape(typeParameters = classTypeParams)
+        val newShape = property.type.resolve().toWritableShape(typeParameters = classTypeParams)
         val propTag = tagFor(propShape)
         val propName = property.simpleName.asString()
         val readReceiver = "(args[0] as $readReceiverType)"
@@ -521,7 +522,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
             paramTags = listOf(propTag),
             returnTag = Tag.UNIT,
             kind = "SETTER",
-            lambdaBody = "{ args -> $writeReceiver.$propName = ${castExpression(propShape, "args[1]")} }",
+            lambdaBody = "{ args -> $writeReceiver.$propName = ${castExpression(newShape, "args[1]")} }",
             // KSP synthesises a setter node even for a `var` with no written accessor body, and
             // its parameter's name is "value" in that case -- but a caller who wrote `set(newValue)
             // { ... }` gets to keep that name here rather than a hardcoded "value" that would be
@@ -540,6 +541,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
         property: KSPropertyDeclaration,
     ): List<CallableEntryModel> {
         val propShape = property.type.toShape()
+        val newShape = property.type.resolve().toWritableShape()
         val propTag = tagFor(propShape)
         val propName = property.simpleName.asString()
         val getter = CallableEntryModel(
@@ -558,7 +560,7 @@ class FragmentScanner(private val excludePackages: List<String>, private val log
             paramTags = listOf(propTag),
             returnTag = Tag.UNIT,
             kind = "STATIC_SETTER",
-            lambdaBody = "{ args -> $callPrefix.$propName = ${castExpression(propShape, "args[0]")} }",
+            lambdaBody = "{ args -> $callPrefix.$propName = ${castExpression(newShape, "args[0]")} }",
             paramNames = listOf(property.setter?.parameter?.name?.asString() ?: "value"),
             paramTypeNames = listOf(propShape.rendered),
         )
