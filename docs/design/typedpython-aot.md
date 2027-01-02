@@ -119,7 +119,8 @@ start early. Tier names are for this note only.
   hooks), any `__init__` whose body is in the subset, instance methods. Fields are typed and stored
   unboxed (section 6).
 - `C | None` fields and locals, `is None`, `is` between instances of classes.
-- Not accepted: `id()`, the default identity `hash()`, `weakref`, `__dict__`, `getattr` / `setattr`
+- `weakref.ref` of an instance of a class of the program (6.3.5, #735).
+- Not accepted: `id()`, the default identity `hash()`, the rest of `weakref`, `__dict__`, `getattr` / `setattr`
   with a non-constant name, class attributes assigned after the class body, `is` between ints, floats
   or strings (its result depends on CPython's caching).
 - **Inheritance** (#443; in 1.0 by the leader's decision of 2026-12-23, the form is an agent proposal, not
@@ -2934,8 +2935,8 @@ zero divisor raises ZeroDivisionError as before.
 In CPython a program can observe an object's layout or lifetime only through: `id()`, the identity
 `hash()`, `is` on values CPython caches, `sys.getsizeof`, `__dict__` / `__slots__` reflection, `gc`,
 `weakref`, `__del__`, and running out of memory. Section 4 excludes all of them except `__del__` on
-acyclic classes and memory exhaustion. So in an accepted program **nothing can observe where an object
-lives, how large it is, or when it is freed**, with those two exceptions, and the compiler is free to
+acyclic classes, `weakref.ref` (6.3.5) and memory exhaustion. So in an accepted program **nothing can observe where an object
+lives, how large it is, or when it is freed**, with those three exceptions, and the compiler is free to
 choose.
 
 ### 6.2 Layout
@@ -3567,7 +3568,32 @@ above, and `__del__` runs inside the downcall, on the calling thread. An error i
 (Android) gets nothing, the same as `print` today (open decision 9 asks whether to add a hook). `sys.exit` stays refused.
 An exported signature that mentions a class in `DelSet` is `aot/library-type` for now.
 
-**What this design does not cover.** `weakref`, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
+#### 6.3.5 Weak references (#735)
+
+The way to keep a reference back without closing a cycle, which an AOT program needs once it has no cycle collector by default
+(the owner's decision, #735). The form is Python's own; what follows is an agent proposal, agreed by the leader 2027-01-02.
+
+- **Accepted:** `import weakref` or `from weakref import ref`; `weakref.ref[C]` in annotations, also with `| None`, in lists, parameters and
+  returns; `weakref.ref(x)`; `r()`, which is `C | None`; `is` between references.
+- **Refused** (`aot/weakref`): a callback, `proxy`, `finalize` and the weak containers; `==` between references; an `x` whose class the source
+  does not say; a library (`aot-lib`), for now.
+- **Form.** `typedpython/aotweak.py` rewrites the source before any other pass: `weakref.ref[C]` is the hidden class `_tpw_C`, whose two
+  bodies the emitter writes. An object of `C` has one more word, the pointer to its weak reference, and that one points back; neither is
+  counted, and whichever goes first empties the other's. So there is one reference object for an object, as in CPython. A class nobody
+  refers to weakly has no such word, and a program without `weakref` generates the C it did.
+- **When it dies.** `r()` shows the moment an object dies. So the classes referenced weakly, and those that hold one, are in DelSet
+  (6.3.4): never virtual, never in a region, counted exactly. The order of a class's fields at its release matters only where a `__del__` can be reached,
+  so the rule about `__init__` holds only there. The reference is emptied after `__del__` and before the fields are
+  released, as CPython does: a part's `__del__` finds its dying owner gone.
+- **Resurrection.** A `__del__` that can read a weak reference to its own class is `aot/del-resurrect`.
+- **With the collector.** A class that may form a cycle and is referenced weakly, or holds such a class, is `aot/weak-cycle`: when a cycle is
+  collected is not CPython's moment.
+- **Threads.** An object referenced weakly is not shared between threads (`aot/thread-share`), for now: reading the reference while
+  another thread drops the last count needs a step of its own.
+
+Tests: `test_aot_weakref.py`.
+
+**What this design does not cover.** `weakref` with threads and in libraries, `gc`, `atexit`, `sys.getrefcount` (not provided); `__del__` with
 inheritance; objects shared between threads (T1); cyclic classes with `__del__` (PEP 442 finalization order); a `with`
 statement (refused by S3).
 
