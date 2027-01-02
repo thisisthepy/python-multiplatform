@@ -199,10 +199,12 @@ def linking(entry: Path) -> Iterator[Linked | None]:
         raise AotError([linked.original(f) for f in e.findings]) from None
 
 
-def generate(entry: Path, *, strict_int: bool = False, target: str | None = None) -> str:
+def generate(entry: Path, *, strict_int: bool = False, target: str | None = None,
+             libraries: list[str] | None = None) -> str:
     """The C text for the program whose entry module is `entry`; raises AotError. `strict_int`: an int
     operation that is not proved inside 64 bits is the finding `aot/int-unproven` (no big integers). `target`
-    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`)."""
+    (tier T1a): a target name; a `wasm` target has no thread primitive and refuses `threading` (`aot/thread-platform`).
+    `libraries`: the names of the native libraries the program calls are appended to it (`aot/externs.py`)."""
     from typedpython.aot import program as program_mod
 
     with linking(entry) as linked:
@@ -212,6 +214,8 @@ def generate(entry: Path, *, strict_int: bool = False, target: str | None = None
         c_text, findings = _lower(program, strict_int=strict_int)
         if findings or c_text is None:
             raise AotError(findings)
+        if libraries is not None:
+            libraries += sorted({f.library for f in program.foreign.functions})
         return c_text
 
 
@@ -271,18 +275,22 @@ def explain_alloc(entry: Path, *, strict_int: bool = False) -> str:
 
 
 def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: bool = False,
-          defines: tuple[str, ...] = (), target: str | None = None) -> Path:
+          defines: tuple[str, ...] = (), target: str | None = None, link_libs: list[str] | None = None,
+          link_folders: list[Path] | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
     path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
-    (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default."""
-    from typedpython.aot import cc
+    (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default. `link_libs`, `link_folders`: the static
+    libraries and objects of `--link-lib`, and the folders of `-L`; raises `externs.LinkError` when they do not fit the program."""
+    from typedpython.aot import cc, externs
 
-    c_text = generate(entry, strict_int=strict_int, target=target)
+    libraries: list[str] = []
+    c_text = generate(entry, strict_int=strict_int, target=target, libraries=libraries)
+    inputs = externs.link_inputs(libraries, link_libs or [], link_folders or [])
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
         emit_c.write_text(c_text, encoding="utf-8")
-    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines))
+    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs))
 
 
 @dataclass(frozen=True)

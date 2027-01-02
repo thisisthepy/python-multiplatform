@@ -73,6 +73,11 @@ def main(argv: list[str]) -> int:
     aot_build.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_build.add_argument("--strict-int", action="store_true",
                            help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    aot_build.add_argument("--link-lib", action="append", default=[], metavar="FILE_OR_NAME",
+                           help="a static library or object file with the functions of `typedpython.extern`, or a library's name, "
+                                "looked for in the folders of -L (repeatable)")
+    aot_build.add_argument("-L", dest="link_folders", action="append", default=[], type=Path, metavar="FOLDER",
+                           help="a folder to look for the names of --link-lib in (repeatable)")
     aot_lib = commands.add_parser(
         "aot-lib", help="compile a single-module program to a C-ABI shared library with a header and a JSON "
                         "description, with no CPython (SPEC N-17, #455)")
@@ -104,7 +109,7 @@ def main(argv: list[str]) -> int:
         return _aot_lib(args.module, [n.strip() for n in args.export.split(",") if n.strip()], args.prefix,
                         args.output, args.emit_c, args.strict_int)
     if args.command == "aot-build":
-        return _aot_build(args.entry, args.output, args.emit_c, args.strict_int)
+        return _aot_build(args.entry, args.output, args.emit_c, args.strict_int, args.link_lib, args.link_folders)
     if args.command == "aot-check":
         return _aot_check(args.entry, args.strict_int, args.json)
     if args.command == "emit-c":
@@ -204,17 +209,22 @@ def _aot_explain_alloc(entry: Path, strict_int: bool) -> int:
     return EXIT_CLEAN
 
 
-def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False) -> int:
+def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False,
+               link_libs: list[str] | None = None, link_folders: list[Path] | None = None) -> int:
     """SPEC N-17 / #448: exit 0 when the executable was built; 1 with one line per finding on standard error
     (`path:line: error rule: message`) when the program is outside what the mode compiles exactly; 2 when
     the build itself could not run (no such file, no C compiler, the compiler failed)."""
     from typedpython import aot, cbuild
+    from typedpython.aot.externs import LinkError
 
     if not entry.is_file():
         print(f"typedpython: {entry} is not a file", file=sys.stderr)
         return EXIT_FAILURE
     try:
-        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int)
+        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int, link_libs=link_libs, link_folders=link_folders)
+    except LinkError as e:
+        print(f"typedpython: error {e}", file=sys.stderr)
+        return EXIT_ERRORS
     except aot.AotError as e:
         for f in e.findings:
             print(aot.format_finding(f), file=sys.stderr)
