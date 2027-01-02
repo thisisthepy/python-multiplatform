@@ -94,8 +94,18 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
     spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
                              "integers (needs one spec id)")
+    spec_parser.add_argument("--compiled", nargs="?", const="aot", choices=["aot", "module"], default=None,
+                             help="also run each spec that holds in CPython on compiled code and report a difference "
+                                  "as a defect of the compiler (aot, the default: a standalone program; module: the "
+                                  "default mode's extension module)")
+    spec_parser.add_argument("--compiler", type=Path, default=None,
+                             help="with --compiled: the source directory (holding typedpython/) of another "
+                                  "compiler, for replaying a defect of an older commit")
     args = parser.parse_args(argv)
     if args.command == "spec":
+        if args.compiled:
+            from typedpython import spec_compiled
+            return spec_compiled.cli_run(args)
         from typedpython.spec import cli
         return cli.run(args)
 

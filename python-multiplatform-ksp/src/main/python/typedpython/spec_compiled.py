@@ -31,6 +31,8 @@ import types
 import typing
 from pathlib import Path
 
+from typedpython.spec import collect
+
 SKIP = "_SpecSkip"
 
 
@@ -743,3 +745,66 @@ def run_compiled(spec: typing.Any, mode: str = "aot", *, seed: int | None = None
     finally:
         if harness is None:
             h.close()
+
+
+# ---- `typedpython spec --compiled` ---------------------------------------------------------------------------------
+
+_LABELS = {STATUS_DIFFERS: "COMPILER DIFFERS", STATUS_NOT_COMPILED: "not compiled"}
+
+
+def cli_run(args: typing.Any) -> int:
+    """`typedpython spec ... --compiled [aot|module] [--compiler DIR]`: each spec runs in CPython first, as without the
+    option; one that holds there (or only ends in `sys.exit`) then runs compiled. Exit 1 when a spec is violated or a compiler differs."""
+    import random
+
+    from typedpython.spec import SpecError, cli, run_spec
+
+    paths = [t for t in args.targets if Path(t).exists()]
+    ids = [t for t in args.targets if not Path(t).exists()]
+    try:
+        found = collect(paths or ["."])
+    except SpecError as e:
+        print(f"typedpython: {e}", file=sys.stderr)
+        return cli.USAGE
+    unknown = [i for i in ids if i not in {s.id for s in found}]
+    if unknown:
+        print(f"typedpython: no spec with id {', '.join(unknown)} (and no such file)", file=sys.stderr)
+        return cli.USAGE
+    if ids:
+        found = [s for s in found if s.id in ids]
+    replay = None
+    if args.value is not None:
+        try:
+            replay = [int(x) for x in args.value.split(",") if x.strip()]
+        except ValueError:
+            print("typedpython: --value takes a comma separated list of integers", file=sys.stderr)
+            return cli.USAGE
+        if len(found) != 1:
+            print("typedpython: --value needs exactly one spec id", file=sys.stderr)
+            return cli.USAGE
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    counts: dict[str, int] = {}
+    width = max((len(s.id) for s in found), default=0)
+    for s in found:
+        r = run_spec(s, seed=seed, count=args.count, timeout=args.timeout, replay=replay) if replay is None else None
+        exits = r is not None and r.status == "violated" and (r.error or "").startswith("SystemExit")   # not a failure here
+        if r is None or r.status == "tested" or exits:
+            r = run_compiled(s, args.compiled, seed=seed, count=args.count, timeout=args.timeout, replay=replay,
+                             compiler=args.compiler)
+            head = f"  {s.id:<{width}}  {_LABELS.get(r.status, cli._LABELS.get(r.status, r.status)):<16} {s.sentence}"
+            pad = " " * (width + 4)
+            lines = [head]
+            if r.status == STATUS_DIFFERS:
+                lines += [f"{pad}{n} = {v}" for n, v in r.arguments.items()]
+                lines += [f"{pad}{r.error}", f"{pad}{r.detail}", f"{pad}seed: {r.seed}",
+                          f"{pad}replay: {replay_command(s, args.compiled, r.choices, args.compiler)}"]
+            else:
+                lines.append(f"{pad}{r.detail}" + (f"; seed {r.seed}" if r.status == "tested" else ""))
+            print("\n".join(lines), flush=True)
+        else:
+            print("\n".join(cli.format_result(s, r, width)), flush=True)
+        counts[r.status] = counts.get(r.status, 0) + 1
+    labels = {**cli._LABELS, **_LABELS}
+    print(f"  {len(found)} spec{'' if len(found) == 1 else 's'}: "
+          + ", ".join(f"{n} {labels.get(k, k)}" for k, n in counts.items()) + f"; seed {seed}")
+    return 1 if any(counts.get(k) for k in ("violated", "timeout", "error", STATUS_DIFFERS)) else 0

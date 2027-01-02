@@ -2208,6 +2208,20 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     resolve. Tests: `test_aot_tier_s1b.py`, `test_rebinding.py`. Moved to S2 (in 1.0): `str | None` (needs the
     front end's `is not None` narrowing) and the Windows console output (WriteConsoleW).
 
+- **N-18, compiled half** `@spec` against the compiler (#736, `docs/design/spec-framework.md` sections 4, 5;
+  agent proposal, not owner-confirmed). `typedpython spec --compiled [aot|module] [--compiler DIR]` runs each spec
+  that holds in CPython again on compiled code, on the values `run_spec` draws for the same seed, and a
+  different outcome (normal end, skipped by `assume`, failed `assert`, exception type and message, the argument
+  `sys.exit` gives to C `exit()`) is the status `compiler-differs`, shrunk by the package's shrinker, with a
+  replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
+  input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
+  `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
+  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  pass; a `@dataclass` is lowered to a plain class with `__init__` and `__eq__`. Module
+  `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
+  (bug 9 and the `sys.exit` bugs 1, 2 with the compilers before their fixes; bug 3 needs CPython 3.15.2, which
+  raises on a NaN timeout, so the test models it).
+
 ---
 
 ## Outside intent, needs a decision
