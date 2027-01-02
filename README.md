@@ -50,7 +50,8 @@ It is CPython itself, not a re-implementation, so C extensions keep working.
 
 ## 🚀 Quick start
 
-The libraries are on Maven Central since 1 January 2027, so `mavenCentral()` is the only repository they need:
+The libraries and the Gradle plugins are on Maven Central since 1 January 2027. `mavenCentral()` is the only repository
+they need, for the plugins too; an Android target also needs `google()`:
 
 | Coordinates | What |
 |---|---|
@@ -58,6 +59,29 @@ The libraries are on Maven Central since 1 January 2027, so `mavenCentral()` is 
 | `org.thisisthepy:python-multiplatform-compose:3.15.0-1` | Compose from Python (Android, desktop, Kotlin/Native desktop) |
 | plugin `org.thisisthepy.python.multiplatform.bindings`, `3.15.0-1` | generates the bindings Python sees |
 | plugin `org.thisisthepy.python.multiplatform`, `1.0.1` | packs your Python code and its packages into the app ([toolchain](https://github.com/thisisthepy/toolchain)) |
+
+```kotlin
+// settings.gradle.kts
+pluginManagement { repositories { mavenCentral(); google() } }                  // google(): Android only
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
+
+// build.gradle.kts
+plugins {
+    kotlin("multiplatform") version "2.4.20"
+    id("org.thisisthepy.python.multiplatform.bindings") version "3.15.0-1"
+}
+kotlin {
+    jvm("desktop")
+    sourceSets.commonMain.dependencies { implementation("org.thisisthepy:python-multiplatform:3.15.0-1") }
+}
+```
+
+Checked in an empty project with Kotlin 2.4.20 (the version the libraries are built with), Gradle 9.5.0, AGP 9.2.0 and JDK 21.
+
+- **Android** needs `compileSdk` 37.1 in the app and in the shared module:
+  `compileSdk { version = release(37) { minorApiLevel = 1 } }`. With 37 the build stops at `checkDebugAarMetadata`.
+- The plugin `org.thisisthepy.python.multiplatform` needs [`uv`](https://docs.astral.sh/uv/) on the `PATH`, and it
+  type-checks your own Python before it packs it: a function without annotations stops the build.
 
 To run the sample app, build from source:
 
