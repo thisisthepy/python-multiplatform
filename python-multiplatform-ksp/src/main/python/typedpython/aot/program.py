@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
-from typedpython.aot import externs, fields as field_check
+from typedpython import aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
 
@@ -86,7 +86,7 @@ class Program:
     main: ast.If | None = None
     consts: dict[str, int | float | bool | str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
-    foreign: externs.Externs = field(default_factory=externs.Externs)     # the functions of native libraries
+    foreign: aotextern.Externs = field(default_factory=aotextern.Externs)     # the functions of native libraries
     realtime: dict[str, int] = field(default_factory=dict)   # #587: the `@realtime` functions and their lines
     threads: dict[str, object] = field(default_factory=dict)  # tier T1a: bind function name -> aotthreads.Site
     uses_threading: bool = False                             # tier T1a: the program imports `threading`
@@ -997,7 +997,7 @@ class _Checker:
                 if why is not None:
                     self.rep.error(c, "aot/keyword", f.attr, why)
                     return
-        if isinstance(f, ast.Name) and f.id == externs.CALL:            # written by externs.take
+        if isinstance(f, ast.Name) and f.id == aotextern.CALL:            # written by aotextern.take
             return
         if isinstance(f, ast.Name) and f.id == aotwith.TYPE_CHECK:     # tier S3e: written by aotwith.desugar
             for a in c.args:
@@ -1541,7 +1541,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         source, marked = _without_realtime(source, tree)
         if marked or "typedpython" in source:
             tree = ast.parse(source, filename=str(entry))
-        before, (source, foreign) = source, externs.take(source, tree, rep.error)     # functions of a native library
+        before, (source, foreign) = source, aotextern.take(source, tree, rep.error)     # functions of a native library
         if source != before:
             tree = ast.parse(source, filename=str(entry))
         if foreign.functions and library:

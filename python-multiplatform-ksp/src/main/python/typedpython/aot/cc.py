@@ -62,7 +62,7 @@ def compile_executable(c_text: str, out: Path, keep: Path | None = None,
                        defines: tuple[str, ...] = (), inputs: tuple[str, ...] = ()) -> Path:
     """Compile `c_text` to the executable `out` and return its path. `defines` (PR-O2c): preprocessor symbols
     (`NAME` or `NAME=value`) the runtime reads, such as the cycle collector's `TPA_GC_STRESS`, `TPA_GC_STATS` and
-    `TPA_GC_THRESHOLD=n` (tests); none by default. `inputs`: static libraries and objects to link (`aot/externs.py`)."""
+    `TPA_GC_THRESHOLD=n` (tests); none by default. `inputs`: static libraries and objects to link (`aotextern.py`)."""
     out = Path(out)
     if sys.platform == "win32" and out.suffix.lower() != ".exe":
         out = out.with_name(out.name + ".exe")

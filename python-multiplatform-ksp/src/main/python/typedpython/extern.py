@@ -8,7 +8,7 @@ an agent proposal, not owner-confirmed).
     def add(a: int, b: int) -> int: ...
 
 In CPython the first call loads the shared library with `ctypes`; `typedpython aot-build` compiles the same text to a direct
-C call of a static library (`aot/externs.py`). The parameters and the result are `int` (int64_t), `float` (double) or
+C call of a static library (`aotextern.py`). The parameters and the result are `int` (int64_t), `float` (double) or
 `bool` (uint8_t). The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
 """

@@ -254,7 +254,7 @@ def needs_int_runtime(text: str) -> bool:
 
 
 def _extern_call(f: ir.Function) -> ir.ExternCall | None:
-    """The call of a native library that is all `f` does (aot/externs.py), or None."""
+    """The call of a native library that is all `f` does (aotextern.py), or None."""
     only = f.body[0] if len(f.body) == 1 else None
     return only.value if isinstance(only, ir.Return) and isinstance(only.value, ir.ExternCall) else None
 
@@ -4219,7 +4219,7 @@ class _Fn:
         return self.fallible_int(f"tpa_int_parse_literal({lit}, {n}U, @)")
 
     def ev_ExternCall(self, e: ir.ExternCall) -> str:
-        """The C call (aot/externs.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
+        """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
         args = []
         for a in e.args:
             v = self.ev(a)

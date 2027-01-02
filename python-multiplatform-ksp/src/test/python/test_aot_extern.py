@@ -9,9 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import aot, cbuild, extern
+from typedpython import aot, aotextern, cbuild, extern
 from typedpython.__main__ import main
-from typedpython.aot import externs
 
 MAIN_PY = Path(extern.__file__).parents[1]
 
@@ -198,6 +197,20 @@ def test_what_is_refused(tmp_path, text, rule):
     assert (HEAD + text).splitlines()[line - 1].strip()         # a line of the user's file, not a blank one
 
 
+def test_the_check_says_what_a_build_says(tmp_path, capsys):
+    """In a process of its own as well: `aot-check` imports the modules in another order than `aot-build`."""
+    good = write(tmp_path, PROGRAM)
+    run = subprocess.run([sys.executable, "-m", "typedpython", "aot-check", str(good)], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": str(MAIN_PY)})
+    assert "error" not in run.stdout + run.stderr and run.returncode == 0, run.stdout + run.stderr
+    write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n', "native.py")
+    two = write(tmp_path, 'from native import f\n\nif __name__ == "__main__":\n    print(f(1))\n', "two.py")
+    assert main(["aot-check", str(two)]) == 0, capsys.readouterr().out
+    bad = write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: str) -> int: ...\n' + END, "bad.py")
+    assert main(["aot-check", str(bad)]) == 1
+    assert "bad.py:6: error aot/extern-type" in capsys.readouterr().out
+
+
 def test_threads_need_a_library_that_allows_them(tmp_path):
     text = ('import threading\n' + HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n\n\ndef work() -> None:\n    print(f(1))\n\n\n'
             'if __name__ == "__main__":\n    t = threading.Thread(target=work)\n    t.start()\n    t.join()\n')
@@ -264,4 +277,4 @@ def test_one_thread_at_a_time(built, monkeypatch):
 
 def test_link_inputs_by_object(tmp_path):
     (tmp_path / "x.o").touch()
-    assert externs.link_inputs(["any"], [str(tmp_path / "x.o")], []) == [str((tmp_path / "x.o").resolve())]
+    assert aotextern.link_inputs(["any"], [str(tmp_path / "x.o")], []) == [str((tmp_path / "x.o").resolve())]

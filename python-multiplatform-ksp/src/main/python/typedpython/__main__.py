@@ -215,7 +215,7 @@ def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool 
     (`path:line: error rule: message`) when the program is outside what the mode compiles exactly; 2 when
     the build itself could not run (no such file, no C compiler, the compiler failed)."""
     from typedpython import aot, cbuild
-    from typedpython.aot.externs import LinkError
+    from typedpython.aotextern import LinkError
 
     if not entry.is_file():
         print(f"typedpython: {entry} is not a file", file=sys.stderr)
