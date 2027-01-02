@@ -2281,12 +2281,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
       not as a product, then edge and random values are mixed.
     - Shrinking (`shrink.py`): works on the choices, never on the value: delete spans, zero spans, lower a choice (0, small
       values, bisection); accepted when it fails with the same exception type at the same line in the spec or below it;
-      at most 1500 reruns.
+      at most 1500 reruns. Equal choices are also lowered together, so that two equal letters become `'aa'` (#775).
     - `run_spec(spec, seed=, count=200, timeout=10.0, replay=)` gives a `Result(id, status, tries, seed, arguments, error,
       choices, detail)`; status is `tested`, `violated`, `unwritten`, `no-value` (assume never held, with the number tried;
       at most 10 tries per wanted value), `timeout` or `error`. The spec runs in a child process that the parent kills when
       a value gives no answer for `timeout` seconds; the value is known to the parent. The child runs without `-O` whatever the
-      parent does, so `assert` always works; `sys.exit` in the body is a violation; values are drawn afresh for each run, so
+      parent does, so `assert` always works; `sys.exit` in the body is a violation; where `assume` leaves out most values, three runs of
+      four change only a part of values that it let through (#775), and a run that still tries fewer than asked says so; values are drawn afresh for each run, so
       a spec that mutates its argument reports the original; the child's `PYTHONHASHSEED` is 0 unless set.
     - `collect(paths)`: files named `spec_*.py` or `*_spec.py` in directories and any file named explicitly; an error for
       two equal ids or none.
@@ -2296,7 +2297,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     - pytest: `-p typedpython.spec.pytest_plugin`; one spec is one item (also in `test_*.py`); a violation, timeout, error
       and `no-value` fail (the last differs from the command line, which exits 0 for it); unwritten ones are a separate
       category in the summary.
-  - **Not done:** numbers, fingerprints and stored results (stages 2 to 5).
+  - **Not done:** numbers and proofs (stages 3 to 5); stage 2 is the next item.
   - Tests: `test_spec_values.py`, `test_spec_run.py` (17 shrink cases, design bugs 1 to 3 for 20 seeds, traps 1 and 2),
     `test_spec_pytest.py`.
 - **N-18, compiled half** `@spec` against the compiler (#736, `docs/design/spec-framework.md` sections 4, 5;
@@ -2307,12 +2308,57 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
   input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
   `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
-  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  because the mode compiles no `assert`, on it. The program is built together with the modules beside the spec's file that it imports (#775). What a mode cannot compile is `not-compiled: <reason>`, never a
   pass; a `@dataclass` is lowered to a plain class with `__init__`, `__eq__` and its own methods (one with a base class,
   `__post_init__` or an option but `eq` is not compiled). Module
   `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
   (bug 9 and the `sys.exit` bugs 1, 2 with the compilers before their fixes; bug 3 needs CPython 3.15.2, which
   raises on a NaN timeout, so the test models it).
+- **N-18, stage 2** `@spec` kept results and the list of requirements (#736, `docs/design/spec-framework.md` sections 5, 6, 7,
+  10, 12; agent proposal, not owner-confirmed; the design decisions are the maintainer's brief of 2027-01-02). Modules
+  `typedpython/spec/kept.py` (fingerprint, results file) and `typedpython/spec/registry.py` (`specs.toml`), standard library only.
+  - **Kept results.** `typedpython spec` does not run a spec again when it passed before and nothing in its fingerprint
+    changed. Only a pass is kept: `tested`, and the pass of `--compiled` as an entry of its own (per mode). A violation,
+    timeout, error and `no-value` always run again, and take back an earlier pass with the same fingerprint. The unit is the source file: the fingerprint holds, each item by name
+    (so a run can say what changed): the spec's qualname; the content hash of its file and of every project file it reaches
+    (newlines normalised, so a checkout with CRLF is the same); Python's version, implementation, GIL or free-threaded build,
+    platform and machine; `PYTHONOPTIMIZE` and the hash seed the child uses; the content of `typedpython/spec/*.py`; for
+    `--compiled` also the mode, the content of every `.py` and `.h` of the `typedpython` package, the C compiler's version
+    text and its flags.
+  - **Reach and the reasons to run always.** What a spec reaches is found twice: statically (the import statements, also in
+    functions, followed through project files) and in the child at the end of the run (the files of `sys.modules`); a
+    project file only the run shows makes the spec "always runs" with that reason. A spec also always runs, with the reason
+    named, when a reached project file imports a module that is neither a project file nor on the list of deterministic
+    standard modules (`kept.ALLOWED`), or uses `exec`, `eval`, `compile`, `__import__`, `open`, `input`, `id`, `globals`, `vars`, `__builtins__`, or
+    `getattr`/`setattr` with a name that is no literal; or when the child's audit hook (installed before the spec's file is
+    imported) sees a file opened that is not a Python source or bytecode file, a socket, a subprocess or a dlopen. Every
+    third-party package therefore runs always. In doubt, run.
+  - **No old bytecode.** The spec's file and the project's modules are compiled from their source in every run (`spec/source.py`),
+    and no `__pycache__` is written for them: CPython takes the bytecode of a file that was edited within the same second to
+    a text of the same length, and a pass of the old code would be kept for the new text. The standard library and installed
+    packages keep theirs.
+  - **Python 3.13.** `typedpython spec` and `--compiled` with a program of its own (AOT) run on it; the mode that compiles an
+    extension module needs CPython 3.14, as the package itself asks, and says so (`not compiled`).
+  - **When a kept pass answers.** Only when its asked count is at least the count asked now and no seed was given (`--seed` and
+    `--value` run); the line says `kept` with the seed and count, the summary says how many were kept; `--rerun` ignores kept
+    results and writes new ones. The results are in `.typedpython-spec/results.json` in the root, beside a `.gitignore` of
+    `*` the tool writes; the file is replaced atomically; a file that cannot be read or has another format number counts as
+    empty, with no error. An entry records the git commit of the pass, when git is there; a violated spec then shows
+    `last held: <commit>, changed since: <items>`. The pytest plugin uses kept results only with `--spec-kept`.
+  - **The root** is the nearest parent folder of the first given path that holds `specs.toml`, else the nearest with `.git`,
+    else the folder itself.
+  - **The list of requirements, `specs.toml`.** Without the file nothing of this is checked and a plain run creates nothing but
+    the results folder. `typedpython spec --update` writes it: one table per id, sorted, with `sentence`, `state` (`draft`,
+    `agreed`, `withdrawn`), `why`, `file` and `text` (a hash of the sentence and of the function's tokens, without
+    comments, the `@spec` decorator and so its `why`); fields it does not know are kept; an id that left the code stays. The
+    tool never writes `agreed`; a changed sentence or text puts the state back to `draft` and says the promise may have
+    become weaker and that this is not checked yet. With the file present a plain run reports as errors (exit 1): an id in
+    the code that is not in the list; a changed sentence or text; an id of the list gone from the code that is neither
+    `withdrawn` nor has `successor = "ID"` of an id in the list; `agreed` with an empty `why`; a withdrawn id used again. An id
+    is "gone" only when its `file` was among the files looked at or no longer exists, so a run on some paths is no error.
+    `--against REF` reads `specs.toml` of that git revision and reports every id that is not in the present file.
+  - Tests: `test_spec_kept.py` (each item of the fingerprint and each reason to run always changes or triggers and the spec
+    runs again; a kept result does not start the child), `test_spec_registry.py`.
 
 ---
 
