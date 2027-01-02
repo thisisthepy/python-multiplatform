@@ -1,4 +1,5 @@
-"""`python -m typedpython check [--mode checked|compiled] [--format text|json] PATHS...`
+"""`python -m typedpython spec [PATHS] [ID ...] [--seed N] [--count N] [--timeout S] [--value CHOICES]` (SPEC N-18, #736)
+`python -m typedpython check [--mode checked|compiled] [--format text|json] PATHS...`
 `python -m typedpython emit-c PATHS... --root DIR [--cache DIR] --manifest FILE`
 `python -m typedpython aot-build ENTRY.py -o EXECUTABLE [--emit-c FILE.c] [--strict-int]` (SPEC N-17, #448: exit 1 on a finding)
 `python -m typedpython aot-lib MODULE.py --export f,g --prefix P -o DIR [--emit-c FILE.c] [--strict-int]` (#455: a C-ABI library)
@@ -86,7 +87,17 @@ def main(argv: list[str]) -> int:
     aot_lib.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_lib.add_argument("--strict-int", action="store_true",
                          help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    spec_parser = commands.add_parser("spec", help="run the @spec requirements (SPEC N-18, #736)")
+    spec_parser.add_argument("targets", nargs="*", help="files or directories, and spec ids (default: the current directory)")
+    spec_parser.add_argument("--seed", type=int, default=None, help="the random seed (default: a new one, always printed)")
+    spec_parser.add_argument("--count", type=int, default=200, help="values to try for each spec (default 200)")
+    spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
+    spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
+                             "integers (needs one spec id)")
     args = parser.parse_args(argv)
+    if args.command == "spec":
+        from typedpython.spec import cli
+        return cli.run(args)
 
     if args.command in ("aot-lib", "aot-build") and args.output is None and not args.explain_lists \
             and not getattr(args, "explain_alloc", False) and not getattr(args, "report", False):
