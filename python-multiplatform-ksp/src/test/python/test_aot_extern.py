@@ -139,6 +139,16 @@ API int64_t counter_sum(void *p, const int64_t *xs, int64_t n, void *q) {
 API int32_t counter_set(void *p, int64_t at) { if (at < 0) return fail("ValueError", "negative"); ((counter *)p)->at = at; return 0; }
 API void counter_reset(void *p) { ((counter *)p)->at = 0; }
 API void counter_free(void *p) { counters -= 1; given_back += 1; memset(p, 0x55, sizeof(counter)); free(p); }
+/* counts the calls that found another one inside */
+static volatile int64_t inside, clashes;
+API int64_t alone(int64_t rounds) {
+    if (inside != 0) clashes += 1;
+    inside = 1;
+    for (volatile int64_t i = 0; i < rounds; i++) { if (inside != 1) clashes += 1; }
+    inside = 0;
+    return rounds;
+}
+API int64_t clashed(void) { return clashes; }
 API int64_t counters_now(void) { return counters * 1000 + given_back; }
 """
 
@@ -713,17 +723,95 @@ def test_the_check_says_what_a_build_says(tmp_path, capsys):
     assert "bad.py:6: error aot/extern-type" in capsys.readouterr().out
 
 
-def test_threads_need_a_library_that_allows_them(tmp_path):
-    text = ('import threading\n' + HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n\n\ndef work() -> None:\n    print(f(1))\n\n\n'
-            'if __name__ == "__main__":\n    t = threading.Thread(target=work)\n    t.start()\n    t.join()\n')
-    with pytest.raises(aot.AotError) as e:
-        aot.generate(write(tmp_path, text))
-    assert {f.rule for f in e.value.findings} == {"aot/extern-thread"}
-    text = text.replace('library("m")', 'library("m", thread_safe=True)')
-    aot.generate(write(tmp_path, text))
-    with pytest.raises(aot.AotError) as e:
-        aot.generate(write(tmp_path, text.replace("a: int", "a: list[int]").replace("f(1)", "f([1])")))
-    assert {f.rule for f in e.value.findings} == {"aot/extern-thread"}
+THREADS = '''"""threads, a library that one of them at a time may call, and a list that one of them makes longer"""
+import threading
+
+from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.handle(release="counter_free")
+class Counter: ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(step: int) -> Counter: ...
+
+
+@lib.function("counter_next")
+def following(c: Counter) -> int: ...
+
+
+@lib.function("alone")
+def alone(rounds: int) -> int: ...
+
+
+@lib.function("clashed")
+def clashed() -> int: ...
+
+
+@lib.function("total")
+def total(xs: list[int]) -> int: ...
+
+
+@lib.function("counters_now")
+def now() -> int: ...
+
+
+def longer(xs: list[int], n: int) -> None:
+    for i in range(n):
+        xs.append(0)
+
+
+def work(xs: list[int], n: int) -> None:
+    for i in range(n):
+        alone(2000)
+        if total(xs) != 6:
+            print("the list was read while it changed")
+        c = counter(2)
+        following(c)
+        if following(c) != 4:
+            print("another thread's counter")
+        try:
+            c = counter(-1)
+        except ValueError as e:
+            if str(e) != "a negative step":
+                print("another error", e)
+
+
+def main() -> None:
+    xs = [1, 2, 3]
+    a = threading.Thread(target=work, args=(xs, 150))
+    b = threading.Thread(target=work, args=(xs, 150))
+    c = threading.Thread(target=longer, args=(xs, 3000))
+    a.start()
+    b.start()
+    c.start()
+    work(xs, 150)
+    a.join()
+    b.join()
+    c.join()
+    print(len(xs), clashed(), now())
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def test_threads(tmp_path, built):
+    program = write(tmp_path, THREADS)
+    want = cpython(program, built)
+    assert want.stdout == "3003 0 450\n", want.stderr
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    for _ in range(5):
+        got = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
+    c = aot.generate(program)
+    assert c.count("static tpa_lock *tpnl_") == 1
+    c = aot.generate(write(tmp_path, THREADS.replace('("mathlib")', '("mathlib", thread_safe=True)'), "safe.py"))
+    assert "tpnl_" not in c
 
 
 def test_a_library_cannot_call_one_yet(tmp_path):

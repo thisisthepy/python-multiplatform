@@ -2,7 +2,7 @@
 proposal, not owner-confirmed). `typedpython/extern.py` is what the same text does in CPython.
 
 `take(source, tree)` reads the declarations and gives back the source with the import, the `extern.library(...)` line and the
-decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", "its free", "its last_error", "the classes", "the kinds", its parameters)`, which the front
+decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", "its free", "its last_error", "the classes", "the kinds", "the library, unless it is thread safe", its parameters)`, which the front
 end lowers to `ir.ExternCall`. Every line keeps its number. So an extern function is a compiled function like any other,
 and only its one statement is foreign: a call of it, its arguments and its result are what they are for every function.
 
@@ -48,7 +48,6 @@ class Externs:
     functions: list[Extern] = field(default_factory=list)
     libraries: dict[str, int] = field(default_factory=dict)         # name -> the line that declares it
     serialised: dict[str, int] = field(default_factory=dict)        # those without `thread_safe=True`
-    lists: list[Extern] = field(default_factory=list)               # those that take a list
     handles: dict[str, str] = field(default_factory=dict)           # the class of a handle -> its library
 
 
@@ -112,7 +111,8 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
                     elif len(s.decorator_list) != 1 or s.bases or s.keywords or not _empty(s.body):
                         error(s.lineno, "aot/extern-handle", s.name, handle_message(s.name))
                     else:
-                        _stub(s, f"{HANDLE}({release!r})", lines)
+                        library = names[d.func.value.id]
+                        _stub(s, f"{HANDLE}({release!r}, {library if library in found.serialised else ''!r})", lines)
                     found.handles[s.name] = names[d.func.value.id]
                     for one in s.decorator_list:
                         blank(one)
@@ -207,12 +207,11 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
             break
     for one in s.decorator_list:
         blank(one)
-    call = f"return {CALL}({', '.join([repr(symbol or s.name), repr(free), repr(last), repr(' '.join(raises)), repr(kinds if kinds.strip('-') else ''), *(a.arg for a in args.args)])})"
+    call = f"return {CALL}({', '.join([repr(symbol or s.name), repr(free), repr(last), repr(' '.join(raises)), repr(kinds if kinds.strip('-') else ''),
+                       repr(library if library in found.serialised else ''), *(a.arg for a in args.args)])})"
     _stub(s, call, lines)
     if symbol is not None:
         found.functions.append(Extern(s.name, symbol, library, s.lineno))
-        if any(a.annotation is not None and ast.unparse(a.annotation).strip("'\"") in LISTS for a in args.args):
-            found.lists.append(found.functions[-1])
 
 
 _HANDLE = '''
@@ -245,7 +244,7 @@ class {name}:
 
 
 def {inner}{name}(pointer: int) -> int:
-    return {call}({release!r}, "", "", "", "hv", pointer)
+    return {call}({release!r}, "", "", "", "hv", {lock!r}, pointer)
 '''
 
 
@@ -259,11 +258,11 @@ def _call(s: ast.stmt) -> ast.Call | None:
     return c if isinstance(kinds, ast.Constant) and kinds.value else None
 
 
-def _release(s: ast.stmt) -> str | None:
-    """The C function that takes back the handle whose class `s` is, as `take` left it."""
+def _release(s: ast.stmt) -> list[str] | None:
+    """The C function that takes back the handle whose class `s` is, and the library to lock, as `take` left them."""
     last = s.body[-1] if isinstance(s, ast.ClassDef) else None
     c = last.value if isinstance(last, ast.Expr) else None
-    return c.args[0].value if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == HANDLE else None    # type: ignore[attr-defined]
+    return [a.value for a in c.args] if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == HANDLE else None    # type: ignore[attr-defined]
 
 
 def lower(tree: ast.Module) -> list[tuple[int, str, str, str]]:
@@ -284,7 +283,7 @@ def lower(tree: ast.Module) -> list[tuple[int, str, str, str]]:
         call = _call(s)
         if isinstance(s, ast.ClassDef) and s.name in handles:
             text = _HANDLE.format(name=s.name, closed=closed_message(link.shown(s.name, qualified=False)), inner=INNER, call=CALL,
-                                  release=handles[s.name])
+                                  release=handles[s.name][0], lock=handles[s.name][1])
             body += _at(ast.parse(text).body, s.lineno)
         elif call is not None and isinstance(s, ast.FunctionDef):
             kinds = call.args[4].value                              # type: ignore[attr-defined]

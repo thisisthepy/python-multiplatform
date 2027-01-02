@@ -2953,13 +2953,13 @@ class _Lowerer:
         return self.take() + [ir.Assign(name, e)]
 
     def extern_call(self, node: ast.Call) -> ir.Expr:
-        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", "the kinds", its
-        parameters)`, as aotextern.take writes it."""
-        symbol, free, last, raises, kinds = (str(a.value) for a in node.args[:5] if isinstance(a, ast.Constant))
-        given = node.args[5:]
+        """`__tp_extern("symbol", "its free, or nothing", "its last_error, or nothing", "the classes", "the kinds", "the library, when
+        one thread at a time may call it", its parameters)`, as aotextern.take writes it."""
+        symbol, free, last, raises, kinds, lock = (str(a.value) for a in node.args[:6] if isinstance(a, ast.Constant))
+        given = node.args[6:]
         args = tuple(ir.Local(self.arrays[a.id], a.id) if isinstance(a, ast.Name) and a.id in self.arrays else self.value(a)
                      for a in given)
-        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()), kinds)
+        return ir.ExternCall(self.sig.returns, self.fn.name, symbol, args, free or None, last or None, tuple(raises.split()), kinds, lock)
 
     def array_expr(self, node: ast.expr, want: Type, what: str) -> ir.Expr:
         """The IR of the list `node` of type `want` (AOT mode): `Local` of a list name, `NewArray`,

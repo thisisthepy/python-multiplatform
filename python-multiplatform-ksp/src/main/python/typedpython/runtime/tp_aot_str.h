@@ -3294,6 +3294,18 @@ static TPA_UNUSED int tpa_extern_raise(int kind, const char *which, const char *
     return -1;
 }
 
+/* The `n` elements of 8 bytes of a list of numbers, in such a block; `len` is their number, not their bytes. */
+static TPA_UNUSED int tpa_extern_copy(const void *d, int64_t n, tpa_str **out)
+{
+    if (tpa_str__alloc(n, 8, out)) {
+        return -1;
+    }
+    if (n > 0) {
+        memcpy(TPA_STR_DATA(*out), d, 8 * (size_t)n);
+    }
+    return 0;
+}
+
 /* The int64 elements of a big-capable list, in a block that is released like any str; `before` and `after` are the
  * message of an element that does not fit, around its index. */
 static TPA_UNUSED int tpa_extern_ints(const tpa_int_list *l, const char *before, const char *after, tpa_str **out)

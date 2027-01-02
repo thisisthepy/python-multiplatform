@@ -2067,8 +2067,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     class with `...` as its body under `@lib.handle(release="symbol")` stands for an object of the library, `void *` in C: functions of that
     library take and give it, and `void symbol(void *)` gets the pointer once, when the last reference goes or at the end of a `with`. A use
     after that is a `ValueError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
-    (`void` in C). Not yet: `aot-lib`, a program with threads unless
-    the library is declared `thread_safe=True`, and a list argument in any program with threads. Test: `test_aot_extern.py`.
+    (`void` in C). In a program with threads
+    one thread at a time calls a library, its `free`, `release` and `last_error` included, unless it is declared with
+    `thread_safe=True`; and a list argument is copied under the lock of the list. Not yet: `aot-lib`. Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,
   `sys`, `time`, `threading`, `queue`, `abc`, `collections.abc` (for annotations), `typedpython` (`realtime`, `extern`) and the program's own modules.

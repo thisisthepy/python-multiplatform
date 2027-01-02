@@ -342,6 +342,7 @@ class _Gen:
         self.shared_classes = escape_mod.shared_classes(self.escape)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)
+        self.extern_locks: dict[str, str] = {}  # a native library that one thread at a time may call -> the name of its lock
         self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
@@ -4322,17 +4323,19 @@ class _Fn:
         """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
         args: list[str] = []
         shown = link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)
-        gives = e.kinds[-1:]
         for i, a in enumerate(e.args):
             v = self.ev(a)
             if a.type not in _EXTERN_SCALAR:
                 if a.type in (Type.STR, Type.BYTES):
                     b = self.pstr(f"tpa_str_encode({v}, @)") if a.type is Type.STR else v
                     args += [f"(const char *)TPA_STR_DATA({b})", f"({b})->len"]
-                elif self.kind(a.name) == "int":                                            # type: ignore[attr-defined]
+                elif self.kind(a.name) == "int" or self.g.threaded:                         # type: ignore[attr-defined]
+                    # a copy; with threads of any list, for another one could move the elements while the library reads
                     before, after = (_c_string(m)[0] for m in element_message(shown, a.name))   # type: ignore[attr-defined]
-                    b = self.pstr(f"tpa_extern_ints({v}, {before}, {after}, @)")
-                    args += [f"(const int64_t *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
+                    with self.lguard(a.name):                                               # type: ignore[attr-defined]
+                        b = self.pstr(f"tpa_extern_ints({v}, {before}, {after}, @)" if self.kind(a.name) == "int"   # type: ignore[attr-defined]
+                                      else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
                 else:
                     args += [f"({v})->d", f"({v})->len"]
                 continue
@@ -4342,6 +4345,28 @@ class _Fn:
                 self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
                 v = n
             args.append(f"(void *)(intptr_t)({v})" if e.kinds[i:i + 1] == "h" else f"(uint8_t)({v})" if a.type is Type.BOOL else v)
+        with self.extern_turn(e.lock):
+            return self.extern_run(e, args, shown)
+
+    @contextlib.contextmanager
+    def extern_turn(self, library: str):
+        """The block runs while no other thread calls `library`. The lock is an RLock: an exception that the error of the
+        library replaces may hold the last reference to a handle, whose release is a call too."""
+        if not library or not self.g.threaded:
+            yield
+            return
+        lock = self.g.extern_locks.setdefault(library, f"tpnl_{len(self.g.extern_locks)}")
+        self.emit(f"tpa_lock_acquire({lock}, 1);")
+        self.held.append(f"tpa_lock_release({lock});")
+        try:
+            yield
+        finally:
+            self.held.pop()
+            self.emit(f"tpa_lock_release({lock});")
+
+    def extern_run(self, e: ir.ExternCall, args: list[str], shown: str) -> str:
+        """The call with its C arguments; the value is a name that holds the result."""
+        gives = e.kinds[-1:]
         if e.free is not None:
             return self.extern_memory(e, args, _c_string(result_message(shown))[0])
         t = self.tmp(CTYPE[e.type])
@@ -6835,7 +6860,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
-    if set(g.native.values()) - {aotweak.NATIVE}:
+    if set(g.native.values()) - {aotweak.NATIVE} or g.extern_locks:
         out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
@@ -6844,6 +6869,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     if foreign:
         out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
                 "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+    out += [f"static tpa_lock *{lock};" for lock in g.extern_locks.values()]
     out += prototypes
     out.append("")
     out += class_ctors
@@ -6890,6 +6916,8 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         # exception is reported first, as CPython does before `threading._shutdown`; daemons are not waited for, and when
         # one ever started the exit does not collect cycles (it may hold objects)
         out.append("    int status = 0;")
+        for lock in g.extern_locks.values():
+            out += [f"    if (({lock} = tpa_lock_new(1)) == NULL) {{", "        abort();", "    }"]
         if gc:
             out.append("    tpa_thread_exit_hook = tpa_gc_exit;            /* a worker collects the cycles it made */")
         out += [f"    rc = tpf_{mangle(MAIN)}();",
