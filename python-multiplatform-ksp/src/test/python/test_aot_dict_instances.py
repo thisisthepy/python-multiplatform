@@ -46,10 +46,10 @@ def _run_aot(exe: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run([str(exe), *args], capture_output=True, text=True, env=env)
 
 
-def _same(tmp_path: Path, src: str, args: list[str] | None = None, name: str = "prog.py") -> str:
+def _same(tmp_path: Path, src: str, args: list[str] | None = None, name: str = "prog.py", allow: tuple[str, ...] = ()) -> str:
     """The program built without CPython prints what CPython prints; returns that text."""
     p = _write(tmp_path, src, name)
-    exe = aot.build(p, tmp_path / (p.stem + "_bin"))
+    exe = aot.build(p, tmp_path / (p.stem + "_bin"), allow_collector=allow)
     cp = subprocess.run([sys.executable, str(p), *(args or [])], capture_output=True, text=True)
     r = _run_aot(exe, args or [])
     assert cp.returncode == 0, cp.stderr
@@ -103,9 +103,10 @@ def test_every_operation_prints_what_cpython_prints(tmp_path: Path):
 
 def test_the_lru_cache_benchmark_builds_and_prints_what_cpython_prints(tmp_path: Path):
     """The second object-heavy benchmark of decision D9: a dict[int, Node] and a doubly linked list of Node."""
-    assert _same(tmp_path, LRU.read_text(encoding="utf-8"), ["20000"], name="lru_cache.py").count(" ") == 4
+    assert _same(tmp_path, LRU.read_text(encoding="utf-8"), ["20000"], name="lru_cache.py", allow=("lru_cache",)).count(" ") == 4
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("stress", [False, True])
 def test_cycles_through_a_dict_are_collected(tmp_path: Path, stress: bool):
     """A ring of Node owned only by a dict, and `Cache -> dict -> Node -> Cache` through the dict field `table`:
@@ -119,6 +120,7 @@ def test_cycles_through_a_dict_are_collected(tmp_path: Path, stress: bool):
         assert freed > exit_freed                                  # collected while the program ran, not only at exit
 
 
+@pytest.mark.collector
 def test_a_dict_of_a_cyclic_capable_class_is_tracked_and_of_an_acyclic_one_is_not(tmp_path: Path):
     c = aot.generate(_write(tmp_path, CYCLES))
     assert "tpa_dict_new_obj_gc(" in c and "TPA_GC_DICT_OF(p->f_table)" in c

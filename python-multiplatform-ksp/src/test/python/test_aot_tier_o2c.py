@@ -131,6 +131,7 @@ def link(a: MutNode, b: MutNode) -> None:
 """
 
 
+@pytest.mark.collector
 def test_two_object_cycle_collected(tmp_path: Path):
     src = MUT + """
 
@@ -186,6 +187,7 @@ if __name__ == "__main__":
     assert remaining == 0
 
 
+@pytest.mark.collector
 def test_cycle_reachable_from_live_references_kept(tmp_path: Path):
     src = MUT + """
 
@@ -255,6 +257,7 @@ if __name__ == "__main__":
     assert freed + exit_freed == 3 * 2 * 300 + 2 + 2
 
 
+@pytest.mark.collector
 def test_cycle_owning_lists_big_ints_and_acyclic_objects_is_freed(tmp_path: Path):
     src = """
 import sys
@@ -335,6 +338,7 @@ if __name__ == "__main__":
     assert remaining == 0
 
 
+@pytest.mark.collector
 def test_cycle_held_through_an_untracked_object_owned_by_garbage_is_collected(tmp_path: Path):
     """Post-merge review of #503, finding 1. `U` is acyclic and holds a `B`, so it is untracked and its
     reference to `b1` is a root in the pass that frees the `A` cycle (traverse visits no edge through `U`).
@@ -415,6 +419,7 @@ if __name__ == "__main__":
         assert remaining == 0, (args, stress)
 
 
+@pytest.mark.collector
 def test_sys_exit_collects_the_cycles_alive(tmp_path: Path):
     """Post-merge review of #503, note 2. `sys.exit` ended the program through `exit()` before `main`'s exit
     collection, so a cycle alive at that point was never freed (CPython collects at shutdown on that path too; in
@@ -462,6 +467,7 @@ if __name__ == "__main__":
         assert remaining == 0
 
 
+@pytest.mark.collector
 def test_long_garbage_chain_through_a_non_tail_field_is_cleared_without_deep_recursion(tmp_path: Path):
     """Post-merge review of #503, note 3. `Ring` has two self-typed fields; the generated release loops over the
     tail field `r` only. A garbage ring linked through `l` was cleared by releasing `l`, which freed the next node
@@ -513,6 +519,7 @@ if __name__ == "__main__":
     assert remaining == 0
 
 
+@pytest.mark.collector
 def test_region_and_virtual_objects_holding_a_cycle(tmp_path: Path):
     src = MUT + """
 
@@ -667,6 +674,10 @@ if __name__ == "__main__":
     assert aot_res.returncode == cp.returncode == 0
     assert aot_res.stdout == cp.stdout
 
+
+@pytest.mark.collector
+def test_an_acyclic_class_beside_a_cyclic_one_is_not_tracked(tmp_path: Path):
+    """`MutNode` closes a real cycle here (`link` both ways), so the program needs the collector; `Payload` has no part in it."""
     mixed = MUT + """
 
 class Payload:
@@ -737,6 +748,7 @@ if __name__ == "__main__":
     assert not any(r == "aot/cycle-possible" for r, _ in rules)
 
 
+@pytest.mark.collector
 def test_elision_off_for_every_field_of_a_cyclic_class(tmp_path: Path):
     src = """
 import sys

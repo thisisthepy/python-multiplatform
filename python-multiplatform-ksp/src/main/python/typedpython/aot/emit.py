@@ -347,6 +347,11 @@ class _Gen:
         self.exit_text = any(f.name.endswith("." + EXIT_WITH) for f in module.functions)
         self.del_slot_cache: dict[str, list[str] | None] = {}
 
+    def del_dict(self, kinds: ir.DictKinds | None) -> str | None:
+        """#735: the class of the values of a dict whose releases have to be exact, None for any other dict."""
+        c = ir.dict_vcls(kinds) if kinds is not None else None
+        return c if c in self.del_set else None
+
     def del_class(self, cls: str | None) -> bool:
         return cls is not None and cls in self.del_set
 
@@ -1372,6 +1377,12 @@ class _Fin:
         return f"tp_fdone{self.n}"
 
 
+# What a temporary or a name of exact release may hold besides an instance: a list (`[]` + class) or a dict (`{}` + class) of them
+_WHOLE_DICT = (ir.DictHasValue, ir.DictHasItem, ir.DictView, ir.DictViewStr, ir.DictItems, ir.DictCompare, ir.DictStr, ir.DictCopy,
+               ir.DictSetDefault)
+_HELD = {"[]": ("tpa_obj_list *", "tpa_obj_list_release"), "{}": ("tpa_dict *", "tpa_dict_release")}
+
+
 class _Fn:
     def __init__(self, g: _Gen, f: ir.Function) -> None:
         self.g = g
@@ -1422,6 +1433,8 @@ class _Fn:
         self.dictiter_slots: list[str] = []      # ... and `tpa_dict_iter` loop iterators, ended there
         self.dtup_slots: list[str] = []          # ... and `tpa_dtup *` tuple keys, released there
         self.dslots: list[tuple[str, str]] = []  # PR-D1a: (cls, slot) of the DelSet temporaries the current statement holds
+        self.stored_once = self.hidden_stores()
+        self.carried: list[str] = []             # #735: the slots of `stored_once` names of the current source statement
         self.hidden_pending: list[str] = []      # PR-D1c: hidden list names bound in the current source statement
         # PR-D1b: the handlers (and `finally` blocks passing an exception) being emitted, innermost last: (the keep record
         # variable, the saved handled-exception variable); the depth of that stack at each enclosing catch label / scope
@@ -1784,7 +1797,10 @@ class _Fn:
     @staticmethod
     def drel(key: str) -> str:
         """The release function of what a `dslots` entry holds: an instance of the class `key`, or a list (`[]` + class)."""
-        return "tpa_obj_list_release" if key.startswith("[]") else f"tpa_cls_{mangle(key)}_release"
+        return _HELD[key[:2]][1] if key[:2] in _HELD else f"tpa_cls_{mangle(key)}_release"
+
+    def dslot_type(self, key: str) -> str:
+        return _HELD[key[:2]][0] if key[:2] in _HELD else self.g.cls_ptr(key)
 
     def list_cls(self, e: ir.Expr) -> str | None:
         """The element class of the list `e` (an OBJ_LIST expression), when the front end says."""
@@ -1867,6 +1883,16 @@ class _Fn:
         retained into a fresh slot, a field read, a constructor and a call already left their reference in a slot."""
         if isinstance(e, ir.Const) and e.value is None:
             return "NULL"
+        if e.type is Type.DICT:                     # #735: a dict of such instances
+            found = self.dict_of(e, "the dict bound") if not isinstance(e, ir.DictDisplay) else (self.ev(e), e.kinds)
+            if found is None:
+                return "NULL"
+            if isinstance(e, ir.Local):
+                t = self.dslot()
+                self.emit(f"tpa_dict_set(&{t}, {found[0]});")
+                self.dslots.append(("{}" + (self.g.del_dict(found[1]) or ""), t))
+                return t
+            return found[0]
         lc = self.dlist(e)
         if lc is not None:                          # PR-D1c: a list of instances of a class in DelSet
             if isinstance(e, ir.Local):
@@ -1891,7 +1917,7 @@ class _Fn:
             t = self.oslot(cls)
             self.emit(f"{t} = {self.ev(e)}; tpa_cls_{mangle(cls)}_retain({t});")
             return t
-        if isinstance(e, (ir.FieldGet, ir.New, ir.Call, ir.ObjListIndex, ir.ListPop)):
+        if isinstance(e, (ir.FieldGet, ir.New, ir.Call, ir.ObjListIndex, ir.ListPop, ir.DictGet, ir.DictPop)):
             v = self.ev(e)
             if not any(x[1] == v for x in self.dslots):
                 self.bad("aot/del-shape", "instance", "a field read of a class with a finalizer is not held by a counted slot")
@@ -1907,7 +1933,7 @@ class _Fn:
             return "NULL"
         key = next(c for c, n in self.dslots if n == slot)
         self.dslots = [x for x in self.dslots if x[1] != slot]
-        t = self.tmp("tpa_obj_list *" if key.startswith("[]") else self.g.cls_ptr(key), "NULL")
+        t = self.tmp(self.dslot_type(key), "NULL")
         self.emit(f"{t} = {slot}; {slot} = NULL;")
         return t
 
@@ -2187,7 +2213,16 @@ class _Fn:
             self.bad("aot/type", what, f"{what} is not a dict of known key and value types")
             return None
         self.g.uses_str = self.g.uses_dict = True
+        if self.g.del_dict(kinds) is not None and not isinstance(e, (ir.Local, ir.FieldGet)):
+            self.bad("aot/del-container-op", "dict", f"{what} is a dict of a class whose instances are referenced weakly, made by an "
+                     "expression: only a name, a field or a display `{{...}}` bound to one is supported")
+            return None
         return self.ev(e), kinds
+
+    def pop_dict(self, e: ir.Expr, slot: str) -> None:
+        """#735: a field's dict that was read for one use is given up after it, as CPython pops it."""
+        if any(x[1] == slot for x in self.dslots):
+            self.emit(f"tpa_dict_release({self.take(slot)});")
 
     def word(self, c: str) -> str:
         """`c` read now into a word temporary (a later operand may change what it reads)."""
@@ -2246,7 +2281,9 @@ class _Fn:
         """`dict_out` under the lock of the dict `e` (C `d`) when another thread may reach it (tier T1c)."""
         lk = self.lk_dict(e, d)
         if lk is None:
-            return self.dict_out(t, call, fallible, cls)
+            out = self.dict_out(t, call, fallible, cls)
+            self.pop_dict(e, d)
+            return out
         with self.guard(lk):
             return self.dict_out(t, call, fallible, cls)
 
@@ -2290,7 +2327,7 @@ class _Fn:
         first (DICT_UPDATE). So a later loop that changes the dict sees CPython's layout."""
         kk = "TPA_DK_TUP" if isinstance(kinds[0], tuple) else DICT_KK[kinds[0]]
         vcls = ir.dict_vcls(kinds)
-        if vcls is not None and vcls in self.g.del_set:
+        if vcls is not None and vcls in self.g.cls_analysis.final_set:
             self.bad("aot/del-container-op", "dict", f"a dict of `{vcls}`, a class with a finalizer (or one that holds "
                      "one): only a list of instances releases in a measured order (D1c)")
             return
@@ -2445,6 +2482,8 @@ class _Fn:
             words.append((kw, kb, self.value_word(v, vt)))
         t = self.dslot()
         self.dict_new(e.kinds, words, t)
+        if (c := self.g.del_dict(e.kinds)) is not None:
+            self.dslots.append(("{}" + c, t))
         return t
 
     def ev_DictGet(self, e: ir.DictGet) -> str:
@@ -2470,6 +2509,7 @@ class _Fn:
         t = self.tmp("int")
         with self.guard(self.lk_dict(e.dict, d)):            # tier T1c
             self.emit(f"{t} = {'!' if e.negate else ''}tpa_dict_contains({d}, {kw});")
+        self.pop_dict(e.dict, d)
         return t
 
     def ev_DictLen(self, e: ir.DictLen) -> str:
@@ -2479,6 +2519,7 @@ class _Fn:
         t = self.tmp("int64_t")
         with self.guard(self.lk_dict(e.dict, found[0])):     # tier T1c: under the lock (a plain read would race)
             self.emit(f"{t} = tpa_dict_len({found[0]});")   # read in evaluation order (the dict can change)
+        self.pop_dict(e.dict, found[0])
         return t
 
     def ev_DictPop(self, e: ir.DictPop) -> str:
@@ -2652,6 +2693,12 @@ class _Fn:
         self.emit(f"tpa_dict_iter_end(&{it});")
         with self.guard(self.lk_dict(s.value, d)):      # tier T1c: the size it starts from is read under the lock
             self.emit(f"tpa_dict_iter_start(&{it}, {d});")
+        exact = self.g.del_dict((kt, vt)) is not None
+        if exact:
+            self.pop_dict(s.value, d)
+            if any(isinstance(n, ir.Try) for st in self.f.body for n in rep_mod.walk(st)):
+                self.bad("aot/del-container-op", "loop", "a loop over a dict of a class whose instances are referenced weakly, in a "
+                         "function with a `try`: move the loop to a function of its own")
         kw, kb, vw, st = self.tmp("tpa_dw"), self.tmp("int"), self.tmp("tpa_dw"), self.tmp("int")
         outs = (f"&{kw}" if s.key_var is not None else "NULL", f"&{kb}",
                 f"&{vw}" if s.value_var is not None else "NULL")
@@ -2681,6 +2728,8 @@ class _Fn:
         self.stmts(s.body)
         self.depth -= 1
         self.emit("}")
+        if exact:
+            self.emit(f"tpa_dict_iter_end(&{it});")         # (a `break` leaves it open)
 
     # -- tier S2b: lists of dicts, a tpa_obj_list whose items are `tpa_dict *` (tpa_dict__vret / __vrel)
 
@@ -3301,8 +3350,14 @@ class _Fn:
         m = getattr(self, "ev_" + type(e).__name__, None)
         if m is None:
             return self.node_error(e)
+        if self.g.del_set and isinstance(e, _WHOLE_DICT) and any(
+                x is not None and self.g.del_dict(self.dict_kinds(x)) is not None
+                for x in (getattr(e, n, None) for n in ("dict", "value", "left", "right"))
+                if isinstance(x, ir.Expr) and x.type is Type.DICT):
+            return self.bad("aot/del-container-op", "dict", f"`{type(e).__name__}` of a dict of a class whose instances are referenced "
+                            "weakly is not supported: loop over it instead")
         if self.g.del_set and e.type is Type.OBJ and not isinstance(
-                e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop)):
+                e, (ir.Local, ir.FieldGet, ir.New, ir.Call, ir.Const, ir.ExcObj, ir.ObjListIndex, ir.ListPop, ir.DictGet, ir.DictPop)):
             return self.bad("aot/del-shape", type(e).__name__, "an instance expression of this shape is outside what the exact "
                             "release rules of a class with a finalizer cover")
         if self.tgroups:
@@ -3462,6 +3517,8 @@ class _Fn:
         if fd.type is Type.DICT:
             t = self.dslot()                               # tier S2b: held as a list field is, for the same reason
             self.emit(f"{lk}tpa_dict_set(&{t}, {obj}->f_{mf});{ul}")
+            if (c := self.g.del_dict(fd.kinds)) is not None:
+                self.dslots.append(("{}" + c, t))
             return t
         if fd.type in (Type.DICT_LIST, *ir.LIST_LISTS):
             t = self.olslot()                              # tier S2b: a list of dicts, held as a list field is
@@ -3835,7 +3892,22 @@ class _Fn:
                                  " (the divisor may be -1, and INT64_MIN // -1 is 2**63)")
         return self.bad("aot/operator", sym, f"the int operator `{sym}` is outside the first AOT step")
 
+    def log_of_int(self, func: str, n: ir.Expr) -> str:
+        """`math.log(n)` of an int: CPython answers it also where the int is too large for a float, and has another message."""
+        v = self.ev(n)
+        if n.type is Type.I64 and self.rep(n) == TAGGED:
+            x, e2 = self.tmp("double"), self.tmp("int64_t")
+            self.emit(f"if (tpa_int_log_arg({v}, &{x}, &{e2})) {self.fail()}")
+            t = self.fallible("double", f"tpa_math_{func}({x}, @)")
+            self.emit(f"if ({e2} != 0) {{ double l_ = 0; (void)tpa_math_{func}(2.0, &l_); {t} = fma(l_, (double){e2}, {t}); }}")
+            return t
+        self.emit(f"if (({v}) <= 0) {{ tpa_raise(TPA_ValueError, TPA_MATH_MSG_POSITIVE_INT); {self.fail()} }}")
+        return self.fallible("double", f"tpa_math_{func}((double)({v}), @)")
+
     def ev_MathCall(self, e: ir.MathCall) -> str:
+        if e.func in (ir.MathFunc.LOG, ir.MathFunc.LOG2, ir.MathFunc.LOG10) and isinstance(e.args[0], ir.ToFloat) \
+                and not e.args[0].explicit and e.args[0].operand.type in (Type.I64, Type.BOOL):
+            return self.log_of_int(e.func.value, e.args[0].operand)
         args = self.float_args(e.args)
         if any(a.type is not Type.F64 for a in e.args):
             return self.bad("aot/type", e.func.value, "a math function takes floats")
@@ -4547,9 +4619,10 @@ class _Fn:
         names = [(p.name, ("[]" + p.cls) if p.type is Type.OBJ_LIST else p.cls) for p in f.params
                  if self.g.del_owned_param(f, p)]
         names += [(n, f.local_classes[n][0]) for n in f.locals if n in f.local_classes
-                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n)]
+                  and f.local_classes[n][0] in self.g.del_set and not self.is_virtual(n) and n not in self.stored_once]
         names += [(n, "[]" + f.list_classes[n]) for n in f.locals if f.locals[n] is Type.OBJ_LIST
                   and f.list_classes.get(n) in self.g.del_set and not self.hidden_list(n)]
+        names += [(n, "{}" + c) for n in f.locals if (c := self.g.del_dict(f.dict_kinds.get(n))) is not None]
         return names
 
     def st_ExcBind(self, s: ir.ExcBind) -> None:
@@ -4644,6 +4717,27 @@ class _Fn:
                 for n in self.hidden_pending:      # PR-D1c: the source statement is over: a list the front end held in a hidden
                     self.emit(f"tpa_obj_list_release(v_{mangle(n)}); v_{mangle(n)} = NULL;")      # name goes where CPython pops it
                 self.hidden_pending = []
+            if self.carried and (i + 1 >= len(ss) or ss[i + 1].stmt != s.stmt):
+                for t in self.carried:
+                    if any(x[1] == t for x in self.dslots):
+                        self.emit(f"{self.drel(next(c for c, n in self.dslots if n == t))}({t}); {t} = NULL;")
+                self.dslots = [x for x in self.dslots if x[1] not in self.carried]
+                self.carried = []
+
+    def hidden_stores(self) -> set[str]:
+        """#735: the hidden names whose one use is the value of `d[k] = C(...)`: CPython has the instance on its stack from before
+        the dict and the key are evaluated to the store, so it is held by a temporary for those statements, and by no name."""
+        if not self.g.del_set:
+            return set()
+        uses: dict[str, int] = {}
+        stores: dict[str, int] = {}
+        for st in self.f.body:
+            for n in rep_mod.walk(st):
+                if isinstance(n, ir.Local) and n.name.startswith("_tp"):
+                    uses[n.name] = uses.get(n.name, 0) + 1
+                elif isinstance(n, ir.DictStore) and isinstance(n.value, ir.Local):
+                    stores[n.value.name] = stores.get(n.value.name, 0) + 1
+        return {n for n, k in stores.items() if uses.get(n) == k and self.f.local_classes.get(n, (None,))[0] in self.g.del_set}
 
     def hidden_list(self, name: str) -> bool:
         """PR-D1c: a list of a class in DelSet that the front end holds in a hidden name (`_tpN`, a field read it needs twice):
@@ -4697,7 +4791,10 @@ class _Fn:
                          "condition or loop header")
                 del self.dslots[mark:]
             else:
+                kept = [x for x in self.dslots[mark:] if x[1] in self.carried]
+                self.dslots[mark:] = [x for x in self.dslots[mark:] if x[1] not in self.carried]
                 self.flush_dslots(mark)                  # PR-D1a: an unused result is released right after its statement
+                self.dslots += kept
 
     def scalar_statement(self, s: ir.Stmt) -> bool:
         """`s` is one simple statement whose value is a number, a bool or nothing: an assignment to such a name, or an
@@ -4820,6 +4917,9 @@ class _Fn:
                 return
             self.emit(f"tpa_obj_list_set(&v_{mangle(s.target)}, {self.ev(s.value)});")
             return
+        if want is Type.DICT and s.value.type in (Type.DICT, Type.NONE, Type.OBJ) and self.g.del_dict(self.f.dict_kinds.get(s.target)) is not None:
+            self.assign_moved(s, "tpa_dict *", "tpa_dict_release")
+            return
         if want is Type.DICT:                           # tier S2b: a dict, shared by the name
             if s.value.type is not Type.DICT:
                 self.bad("aot/type", s.target, f"`{s.target}` is a dict but is assigned a {s.value.type.value}")
@@ -4940,17 +5040,20 @@ class _Fn:
     def assign_del_list(self, s: ir.Assign) -> None:
         """PR-D1c: `l = value` (or `del l`) for a list of instances of a class in DelSet: as `assign_del`, the new list is
         held first, then it moves into the name and the old list is released, its items from the highest index down."""
+        self.assign_moved(s, "tpa_obj_list *", "tpa_obj_list_release")
+        if not self.found and self.hidden_list(s.target) and s.target not in self.hidden_pending:
+            self.hidden_pending.append(s.target)
+
+    def assign_moved(self, s: ir.Assign, ptr: str, release: str) -> None:
         slot = self.own_obj(s.value)
         if self.found:
             return
-        old = self.tmp("tpa_obj_list *", "NULL")
+        old = self.tmp(ptr, "NULL")
         self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
         if slot != "NULL":
             self.emit(f"{slot} = NULL;")
             self.dslots = [x for x in self.dslots if x[1] != slot]
-        self.emit(f"tpa_obj_list_release({old});")
-        if self.hidden_list(s.target) and s.target not in self.hidden_pending:
-            self.hidden_pending.append(s.target)
+        self.emit(f"{release}({old});")
 
     def assign_del(self, s: ir.Assign) -> None:
         """`x = value` for a name of a DelSet class: the new value is held first, then it moves into the name and the old
@@ -4959,6 +5062,11 @@ class _Fn:
         mc = mangle(cls)
         slot = self.own_obj(s.value)
         if self.found:
+            return
+        if s.target in self.stored_once:
+            self.emit(f"v_{mangle(s.target)} = {slot};")           # (borrowed: the slot gives it up after the store)
+            if slot != "NULL":
+                self.carried.append(slot)
             return
         old = self.tmp(self.g.cls_ptr(cls), "NULL")
         self.emit(f"{old} = v_{mangle(s.target)}; v_{mangle(s.target)} = {slot};")
@@ -5111,18 +5219,20 @@ class _Fn:
                 self.dslots = [x for x in self.dslots if x[1] != slot]
             self.emit(f"tpa_cls_{mangle(fd.cls)}_release({old});")
             return
-        if fd.type is Type.OBJ_LIST and fd.cls in self.g.del_set:
+        exact = self.g.del_dict(fd.kinds) is not None if fd.type is Type.DICT else fd.cls in self.g.del_set
+        if exact and fd.type in (Type.OBJ_LIST, Type.DICT):
             # PR-D1c: the list moves into the field, the old list is released after the store (its items highest first)
+            ptr, rel = _HELD["{}" if fd.type is Type.DICT else "[]"]
             slot = self.own_obj(s.value)
             obj = self.ev(s.obj)
             if self.found:
                 return
-            old = self.tmp("tpa_obj_list *", "NULL")
+            old = self.tmp(ptr, "NULL")
             self.emit(f"{old} = {obj}->f_{mangle(s.field)}; {obj}->f_{mangle(s.field)} = {slot};")
             if slot != "NULL":
                 self.emit(f"{slot} = NULL;")
                 self.dslots = [x for x in self.dslots if x[1] != slot]
-            self.emit(f"tpa_obj_list_release({old});")
+            self.emit(f"{rel}({old});")
             return
         if isinstance(s.obj, ir.Local) and self.is_virtual(s.obj.name):
             lval = self.vfield(s.obj.name, s.field)
@@ -6302,6 +6412,10 @@ class _Fn:
                     self.bad("aot/with-del", c, f"the `as` value of class `{c}` (which has or holds an object with "
                              "`__del__`) held for a target that is not a name would be released at the end of the function, "
                              "not at its store as in CPython")
+            for kinds in [f.return_kinds, *(p.kinds for p in f.params if isinstance(p, ir.Param) and p.type is Type.DICT)]:
+                if (c := self.g.del_dict(kinds)) is not None:
+                    self.bad("aot/del-container-op", "dict", f"a dict of `{c}`, whose instances are referenced weakly, as a parameter or a "
+                             "result: hand over the object that holds it")
         for name, t in f.locals.items():
             if t in (Type.STR, *STR_LISTS, Type.STR_OPT, Type.BYTES):
                 self.g.uses_str = True
@@ -6374,7 +6488,8 @@ class _Fn:
                 continue
             if t is Type.DICT:
                 decls.append(f"    tpa_dict *v_{mangle(name)} TPA_UNUSED = NULL;")
-                releases.append(f"    tpa_dict_release(v_{mangle(name)});")
+                if self.g.del_dict(f.dict_kinds.get(name)) is None:                 # (#735: else it goes in slot order)
+                    releases.append(f"    tpa_dict_release(v_{mangle(name)});")
                 continue
             if t in (Type.DICT_LIST, *ir.LIST_LISTS):
                 decls.append(f"    tpa_obj_list *v_{mangle(name)} TPA_UNUSED = NULL;")
@@ -6551,7 +6666,7 @@ class _Fn:
         else:
             failing.append("        tpa_fgroup *tp_fg = tpa_fgroup_new();")
         for n, c in names:
-            rv = "tpa_obj_list_release_v" if c.startswith("[]") else f"tpa_cls_{mangle(c)}_release_v"
+            rv = self.drel(c) + "_v"
             failing.append(f"        if (v_{mangle(n)} != NULL) {{ tpa_fgroup_add(tp_fg, v_{mangle(n)}, {rv}); "
                            f"v_{mangle(n)} = NULL; }}")
         failing.append("        tpa_keep_frame(tp_fg);")

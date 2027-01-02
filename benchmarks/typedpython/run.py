@@ -654,6 +654,8 @@ AOT_BENCHMARKS: dict[str, tuple[str, str, str | None]] = {
     # form cycles; the Rust column is the index arena (rust/src/bin/lru_cache_rc.rs is the reference-counted shape)
     "lru-cache": ("lru_cache.py", "lru_cache", "200000"),
 }
+# An AOT program has no cycle collector unless a module is allowed one (#735)
+AOT_FLAGS: dict[str, tuple[str, ...]] = {"lru_cache.py": ("--allow-collector", "lru_cache")}
 AOT_SHARED_RUNNER_NOTE = "Recorded on a shared runner; compare ratios, not absolute times."
 
 
@@ -879,7 +881,8 @@ def aot_measure(args: argparse.Namespace) -> int:
     for name, (py, _, _) in AOT_BENCHMARKS.items():
         out_exe = aot_dir / name
         run_checked(
-            [args.typedpython_python, "-m", "typedpython", "aot-build", str(ROOT / "py" / py), "-o", str(out_exe)],
+            [args.typedpython_python, "-m", "typedpython", "aot-build", str(ROOT / "py" / py), "-o", str(out_exe),
+             *AOT_FLAGS.get(py, ())],
             env=tp_env,
         )
         aot_exes[name] = out_exe

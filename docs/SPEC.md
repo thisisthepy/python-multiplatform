@@ -97,8 +97,9 @@ fail, then implement.
   registers `stagePythonHome`, which downloads the matching CPython, verifies it against the release
   `SHA256SUMS`, caches it machine-wide and sets `PYTHONHOME` on `run`/`test`. A user-set `PYTHONHOME`
   is never overridden; `pythonBindings { stagePythonHome.set(false) }` disables it.
-  `Status: partial`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); no end-to-end test
-  of the task.
+  `Status: implemented`, decisions are unit-tested (`GP/PythonHomeStagingTest.kt`); end to end,
+  `python-multiplatform-gradle-plugin/fixtures/artifact/.../StagedPythonHomeTest.kt` asserts that the interpreter runs on the
+  staged free-threaded prefix (`desktop.yml` runs it).
 - **L-5** Android: `PythonBootstrap.initialize(context)` unpacks the stdlib shipped in the APK assets
   to app-private storage once (a stamp written last decides re-unpacking, including after APK
   upgrades). The files every ABI shares are in `assets/python-common/lib/python<X.Y>/` once, the others in
@@ -1423,8 +1424,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `Provider<Directory>` carrying the extraction task (`cpythonIncludeDirectories` extension; see
   `docs/platforms/python-version-acquisition.md` §7). The default flavour of every accessor is the one
   the library embeds for that target (`CPythonIncludeLayout.embeddedFlavour`: free-threaded on every
-  target; agent proposal, not confirmed). Android and iOS have no GIL layout. `Status: partial` (only the
-  embedded flavour is extracted),
+  target; agent proposal, not confirmed). Only the embedded flavour is extracted: Android and iOS have no GIL layout, and
+  the headers of the GIL build on the desktop are not a goal. `Status: implemented`,
   `GP/CPythonIncludeDirectoriesTest.kt`.
 - **T-4** `python-multiplatform` publishes the CPython version it embeds: extension `pythonMultiplatform`,
   Gradle attributes `org.thisisthepy.python.version` / `org.thisisthepy.python.free-threaded` on every
@@ -2086,7 +2087,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - **Measurement.** Binary size, baseline and peak RSS, CPU time and thread scaling, each beside the best
     safe Rust and beside the default mode, on the N-12c benchmarks.
   - **Tier K PR5 (#476)** (agent proposal, not confirmed): adds integer bitwise and shift operators
-    (`&`, `|`, `^`, `<<`, `>>`, `~`, and augmented forms), power (`**`, `**=`) on `int` and `float`,
+    (`&`, `|`, `^`, `<<`, `>>`, `~`, and augmented forms), power (`**`, `**=`) on `int` and `float`
+    (two differences from CPython, each a `ValueError`: a negative `float` to a fraction, which is a `complex` there, and an `int`
+    to a negative `int`, which is a `float` there),
     `int(x)` for float/int/bool/string literals, `bool(x)` for scalars and lists, `sys.exit([code])`
     (refused in `aot-lib` as `aot/library-exit`) and `sys.maxsize`, the remaining `math` functions and
     constants (`floor`, `ceil`, `trunc`, `pow`, `log2`, `log10`, `asin`, `acos`, `atan`, `sinh`, `cosh`,
@@ -2134,9 +2137,22 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     Not in this step: region specialisations of callees (R3 with `make__reg` / `check__reg`), so
     `benchmarks/typedpython/py/binary_trees.py` stays heap-rc (`[region: R1: escapes via return]`), and
     the cycle collector (step 3).
+  - **No cycle collector by default (#735)** (decisions of the owner, INTENT 4; on 2027-01-02: "1번 기본적으로는 비허용 flag해서 사용자
+    코드도 느슨하게 가능하도록 허용 가능."): an AOT program contains no cycle collector, and a
+    class that can form a reference cycle is the error `aot/cycle-possible`. Whether it can is decided over the whole program: a store that
+    cannot close a cycle (a fresh object, an object apart from the one it is stored in, a weak reference) is accepted, by the rules of design
+    6.3.6; what cannot be shown is refused. The error names the class, the fields that can close the cycle, the function and line of the first
+    store that was not shown, and the ways out (`weakref.ref`, or storing an object made there). Reference counting stays and is no error.
+    **Where cycles are wanted, or the code cannot be changed**, `--allow-collector <module>` (`aot-check`, `aot-build`, `aot-lib`; repeatable; `allow_collector=` in
+    `typedpython.aot`) names a module of the program, the entry module included, whose classes may form cycles. The program then has the collector of PR-O2c below, and the
+    build prints which modules brought it in. It is the module that declares the field that
+    counts: a field a user's class adds to a class of an allowed module is the user's. A named module that forms no cycle brings nothing in. A cycle through a class of a module that is
+    not named stays an error, and says which of the fields are the user's. A name that is no module of the program is the error
+    `aot/allow-collector`.
+    Tests: `test_aot_no_collector.py`, `test_aot_acyclic_stores.py`.
   - **Tier O PR-O2c (step 3, the cycle collector at a safepoint)** (agent proposal, not owner-confirmed;
     design 6.3.2 item 3, leader decision D2 for a small collector): a class that PR-O1 refused with
-    `aot/cycle-possible` now compiles. The shared analysis of `aot/classes.py` marks as *cyclic-capable*
+    `aot/cycle-possible` compiles when its module is allowed the collector (#735, above). The shared analysis of `aot/classes.py` marks as *cyclic-capable*
     every class of a strongly connected component of the type graph that has a cycle and a field between two of its
     classes that is not immutable-after-init (the whole component, so that every class on a possible cycle is
     tracked). Another field, such as a name, may change: it closes no cycle (#735, `test_aot_cycle_fields.py`).
@@ -2225,6 +2241,58 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     (both modes); an inferred class comes back module-qualified (`prog.Node`), which the AOT front end did not
     resolve. Tests: `test_aot_tier_s1b.py`, `test_rebinding.py`. Moved to S2 (in 1.0): `str | None` (needs the
     front end's `is not None` narrowing) and the Windows console output (WriteConsoleW).
+
+- **N-18** TypedPython `@spec`: a requirement that is also a test, stage 1, plain CPython half (#736; design
+  `docs/design/spec-framework.md` on branch `feat/736-spec-design`, 12 row 1). `Status: implemented`; the comparison with the compiled code is the
+  next item.
+  - **Owner decisions (2027-01-02):** `@spec` is part of TypedPython, not a separate package and not on PyPI; the command is
+    `typedpython spec`; the package `typedpython/spec/` imports nothing else of typedpython and nothing outside the standard
+    library; no Hypothesis, as a dependency or optional, and no code taken from it or another project (values and shrinking are
+    written here).
+  - **Implemented** (agent proposal, not confirmed, unless stated above):
+    - `from typedpython.spec import spec, assume`. `@spec("sentence", id="SORT-1", why="")` returns the function itself with
+      `__typedpython_spec__ = Spec(sentence, id, why, function, module, line, unwritten, path)`. `assume(c)` raises `Rejected`
+      (a BaseException). A body of only `...`, a docstring or `pass` is `unwritten`.
+    - Values (`values.py`): a value comes from a list of integer choices, 0 always the simplest (0, "", [], False, None, 0.0),
+      a list is "one more?" choices so deleting a span removes elements. Types: `int`, `float`, `bool`, `str`, `bytes`,
+      `list`, `dict`, `tuple` (fixed and `T, ...`), unions with `None`, dataclasses (nested). A missing or unsupported type
+      is an error naming the parameter. Edge values come first (ends of i32/i64 and one beyond, 2**64, nan, inf, -0.0,
+      "", "\0", non-BMP, no lone surrogate, empty/one/repeated elements); several parameters walk their edge lists together,
+      not as a product, then edge and random values are mixed.
+    - Shrinking (`shrink.py`): works on the choices, never on the value: delete spans, zero spans, lower a choice (0, small
+      values, bisection); accepted when it fails with the same exception type at the same line in the spec or below it;
+      at most 1500 reruns.
+    - `run_spec(spec, seed=, count=200, timeout=10.0, replay=)` gives a `Result(id, status, tries, seed, arguments, error,
+      choices, detail)`; status is `tested`, `violated`, `unwritten`, `no-value` (assume never held, with the number tried;
+      at most 10 tries per wanted value), `timeout` or `error`. The spec runs in a child process that the parent kills when
+      a value gives no answer for `timeout` seconds; the value is known to the parent. The child runs without `-O` whatever the
+      parent does, so `assert` always works; `sys.exit` in the body is a violation; values are drawn afresh for each run, so
+      a spec that mutates its argument reports the original; the child's `PYTHONHASHSEED` is 0 unless set.
+    - `collect(paths)`: files named `spec_*.py` or `*_spec.py` in directories and any file named explicitly; an error for
+      two equal ids or none.
+    - `typedpython spec [paths] [ID ...] [--seed N] [--count N] [--timeout S] [--value CHOICES]`: exit 0 when nothing is
+      violated, 1 for a violation, timeout or error, 2 for usage; a violation prints the values, the error, the seed and
+      the command that replays exactly that example.
+    - pytest: `-p typedpython.spec.pytest_plugin`; one spec is one item (also in `test_*.py`); a violation, timeout, error
+      and `no-value` fail (the last differs from the command line, which exits 0 for it); unwritten ones are a separate
+      category in the summary.
+  - **Not done:** numbers, fingerprints and stored results (stages 2 to 5).
+  - Tests: `test_spec_values.py`, `test_spec_run.py` (17 shrink cases, design bugs 1 to 3 for 20 seeds, traps 1 and 2),
+    `test_spec_pytest.py`.
+- **N-18, compiled half** `@spec` against the compiler (#736, `docs/design/spec-framework.md` sections 4, 5;
+  agent proposal, not owner-confirmed). `typedpython spec --compiled [aot|module] [--compiler DIR]` runs each spec
+  that holds in CPython again on compiled code, on the values `run_spec` draws for the same seed, and a
+  different outcome (normal end, skipped by `assume`, failed `assert`, exception type and message, the argument
+  `sys.exit` gives to C `exit()`) is the status `compiler-differs`, shrunk by the package's shrinker, with a
+  replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
+  input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
+  `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
+  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  pass; a `@dataclass` is lowered to a plain class with `__init__`, `__eq__` and its own methods (one with a base class,
+  `__post_init__` or an option but `eq` is not compiled). Module
+  `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
+  (bug 9 and the `sys.exit` bugs 1, 2 with the compilers before their fixes; bug 3 needs CPython 3.15.2, which
+  raises on a NaN timeout, so the test models it).
 
 ---
 

@@ -1023,6 +1023,38 @@ TPA_INLINE int tpa_int_to_f64(tpa_int a, double *out)
     return tpa_int__to_f64_slow(a, out);
 }
 
+/* The argument of math.log, log2 and log10 of an int (mathmodule.c loghelper, 3.15): an int that is not positive has a message of its
+ * own, and one too large for a float is taken as x * 2**e with x in [0.5, 1), whose log is fma(log(2), e, log(x)). `*e` is 0 otherwise. */
+static TPA_UNUSED int tpa_int_log_arg(tpa_int a, double *x, int64_t *e)
+{
+    tpa_int__view v;
+    uint64_t nb, top;
+    *e = 0;
+    tpa_int__load(a, &v);
+    if (v.n == 0 || v.neg) {
+        return tpa_raise(TPA_ValueError, TPA_MATH_MSG_POSITIVE_INT);
+    }
+    nb = tpa_int__mag_bitlen(v.d, v.n);
+    if (nb < 1024) {
+        return tpa_int_to_f64(a, x);
+    }
+    top = tpa_int__mag_shr_u64(v.d, v.n, nb - 62);         /* 62 bits, the last one set when anything below is: rounds as the whole */
+    if (tpa_int__mag_low_nonzero(v.d, v.n, nb - 62)) {
+        top |= 1u;
+    }
+    *x = ldexp((double)top, -62);
+    if (nb == 1024 && *x < 1.0) {                          /* below 2**1024 also after the rounding: a float holds it */
+        *x = ldexp(*x, 1024);
+        return 0;
+    }
+    *e = (int64_t)nb;
+    if (*x == 1.0) {
+        *x = 0.5;
+        *e += 1;
+    }
+    return 0;
+}
+
 /* a / b, the correctly rounded quotient for every input (CPython does not convert the operands to double
  * first). With A = |a| of eA bits and B = |b| of eB bits, s = 55 + eB - eA: Q = floor(A * 2**s / B) (or
  * floor(A / (B * 2**-s)) for a negative s) has 55 or 56 bits, and A * 2**s / B = (Q + f) / 2**s ... with

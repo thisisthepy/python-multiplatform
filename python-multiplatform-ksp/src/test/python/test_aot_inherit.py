@@ -609,6 +609,7 @@ def _library(files_dir: Path, exports: list[str]) -> list[str]:
     return []
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_a_program_prints_what_cpython_prints(tmp_path: Path, name: str):
     _compare(tmp_path, PROGRAMS[name].lstrip("\n"), [[]])

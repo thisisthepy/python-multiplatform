@@ -194,5 +194,6 @@ if __name__ == "__main__":
 """
 
 
+@pytest.mark.collector
 def test_what_assigns_every_field_runs_as_in_cpython(tmp_path: Path):
     _compare(tmp_path, ACCEPTED, [["12", "x"]])

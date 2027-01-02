@@ -51,7 +51,7 @@ def build(args: argparse.Namespace) -> int:
     for b in bins:
         shutil.copy2(run.TARGET / "release" / b, OUT / f"{b}-rust")
         run.run_checked([args.typedpython_python, "-m", "typedpython", "aot-build", str(ROOT / "py" / f"{b}.py"), "-o",
-                         str(OUT / f"{b}-aot")], env=env)
+                         str(OUT / f"{b}-aot"), *run.AOT_FLAGS.get(f"{b}.py", ())], env=env)
     (OUT / "meta.json").write_text(json.dumps({"commit": run.source_commit(),
                                                **run.collect_aot_metadata(args.typedpython_python)}, indent=2))
     print(f"built {len(bins)} programs in {OUT}")
