@@ -1036,6 +1036,7 @@ class Print(Stmt):
     # order, as CPython evaluates a call's arguments); None: a space and a newline. An argument may be STR.
     sep: Expr | None = None
     end: Expr | None = None
+    flush: bool = False     # `flush=True` (#775)
 
 
 # --- AOT-only nodes (SPEC N-17, #451; agent proposal, not owner-confirmed) -----------------------------

@@ -7,6 +7,7 @@ import fnmatch
 
 import pytest
 
+from typedpython.spec import kept
 from typedpython.spec.cli import replay_command
 from typedpython.spec.collect import PATTERNS
 from typedpython.spec.core import Spec
@@ -18,6 +19,11 @@ def pytest_addoption(parser):
     group.addoption("--spec-seed", type=int, default=None, help="seed for @spec values (default: new, always shown)")
     group.addoption("--spec-count", type=int, default=200, help="values tried for each @spec")
     group.addoption("--spec-timeout", type=float, default=10.0, help="seconds one value may run")
+    group.addoption("--spec-kept", action="store_true", default=False,
+                    help="do not run a spec again that passed and whose fingerprint is the same (results in .typedpython-spec)")
+
+
+_stores: dict = {}
 
 
 class SpecFailure(Exception):
@@ -34,8 +40,18 @@ class SpecItem(pytest.Item):
             self.user_properties.append(("typedpython_spec", "unwritten"))
             return
         cfg = self.config
-        r = run_spec(self.spec, seed=cfg.getoption("--spec-seed"), count=cfg.getoption("--spec-count"),
-                     timeout=cfg.getoption("--spec-timeout"))
+        seed, count = cfg.getoption("--spec-seed"), cfg.getoption("--spec-count")
+        store = plan = None
+        if cfg.getoption("--spec-kept"):
+            root = kept.find_root(self.spec.path)
+            store = _stores.setdefault(root, kept.Store(root))
+            plan = store.plan(self.spec)
+            if store.answer(plan, count, seed is not None) is not None:
+                self.user_properties.append(("typedpython_spec", "kept"))
+                return
+        r = run_spec(self.spec, seed=seed, count=count, timeout=cfg.getoption("--spec-timeout"))
+        if store is not None:
+            store.record(plan, r, count)
         if r.status == "tested":
             return
         lines = [f"{self.spec.id}: {self.spec.sentence}", ""]
@@ -85,6 +101,10 @@ def pytest_report_teststatus(report, config):
 
 
 def pytest_terminal_summary(terminalreporter):
+    n = sum(1 for reports in terminalreporter.stats.values() for r in reports
+            if getattr(r, "when", "") == "call" and ("typedpython_spec", "kept") in getattr(r, "user_properties", ()))
+    if n:
+        terminalreporter.write_line(f"typedpython spec: {n} spec{'' if n == 1 else 's'} kept, not run again")
     reports = terminalreporter.stats.get("unwritten", [])
     if reports:
         terminalreporter.section("unwritten specs")

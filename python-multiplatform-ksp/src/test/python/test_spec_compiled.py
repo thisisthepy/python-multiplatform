@@ -5,6 +5,7 @@ Each test builds one small program (the C compiler is the only cost), so the val
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -129,6 +130,9 @@ def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path, monkeypatch):
             assert n == n
     """)
     r = spec_compiled.run_compiled(found["doubles"], "module", seed=2, count=30)
+    if sys.version_info < (3, 14):                              # (the package asks for 3.14; the rest of @spec runs on 3.13)
+        assert r.status == spec_compiled.STATUS_NOT_COMPILED and "needs CPython 3.14 or newer" in r.detail, r.detail
+        return
     assert r.status == "tested", r.detail
     r = spec_compiled.run_compiled(found["bare"], "module", seed=2, count=3)
     assert r.status == spec_compiled.STATUS_NOT_COMPILED
@@ -170,6 +174,7 @@ def test_a_folder_with_a_loaded_module_is_deleted_by_the_next_run(tmp_path, monk
     assert not folder.exists() and other.exists()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="extension modules need CPython 3.14")
 def test_the_report_says_why_the_default_mode_did_not_compile(tmp_path):
     found = specs(tmp_path, """
         from typedpython.spec import spec

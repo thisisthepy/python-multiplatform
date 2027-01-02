@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython import argvlist, aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -774,10 +774,10 @@ class _Checker:
             if k.arg in ("sep", "end"):
                 if not (isinstance(k.value, ast.Constant) and k.value.value is None):
                     self.expr(k.value)
-            else:
+            elif not (k.arg == "flush" and isinstance(k.value, ast.Constant) and type(k.value.value) is bool):
                 self.rep.error(k.value, "aot/print-keyword", k.arg or "**",
                                f"print(..., {k.arg or '**'}=...) is outside the AOT mode "
-                               "(positional arguments, sep and end; no file or flush)")
+                               "(positional arguments, sep, end and a written `flush=True`; no file)")
         for a in call.args:
             if isinstance(a, ast.Starred):
                 self.rep.error(a, "aot/print-arg", "*", "a starred argument of print is outside the first AOT step")
@@ -1544,9 +1544,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         before, (source, foreign) = source, aotextern.take(source, tree, rep.error)     # functions of a native library
         if source != before:
             tree = ast.parse(source, filename=str(entry))
-        if library and (foreign.functions or foreign.beside):
+        if library and (foreign.functions or foreign.beside or foreign.data):
             line, name = ((foreign.functions[0].line, foreign.functions[0].function) if foreign.functions
-                          else (next(iter(foreign.beside.values())), "extern.beside"))
+                          else (next(iter((foreign.beside or foreign.data).values())), "extern.beside" if foreign.beside else "extern.data"))
             rep.error(line, "aot/extern-library", name, "a library (`aot-lib`) cannot call an extern function yet")
         if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
             before = source
@@ -1565,6 +1565,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
     dunders.normalise(tree)                     # #443: `__eq__(self, other: object)`
     stdin.desugar(tree)                         # #443: `for line in sys.stdin`
+    argvlist.desugar(tree)                      # #775: `sys.argv[1:]`
     optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)

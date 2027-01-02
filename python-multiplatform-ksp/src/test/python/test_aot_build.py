@@ -2564,7 +2564,7 @@ REJECTED = {
     "tuple return of the wrong shape": (
         "def f(x: float) -> tuple[float, int]:\n    return x, x\n", ("aot/front-end", 2, "f")),
     "sys attribute": ("import sys\ndef f() -> int:\n    return sys.version\n", ("aot/attribute", 3, "version")),
-    "sys argv slice": ("import sys\ndef f() -> int:\n    x = sys.argv[1:]\n    return 0\n", ("aot/front-end", 3, "f")),
+    "sys argv slice": ("import sys\ndef f() -> int:\n    x = sys.argv[1:2]\n    return 0\n", ("aot/front-end", 3, "f")),
     "int of an argument": ("import sys\ndef f() -> int:\n    return int(sys.argv[1])\n", ("aot/int-unproven", 3, "int")),
     "int of argument zero": ("import sys\ndef f() -> int:\n    return int(sys.argv[0])\n", ("aot/int-unproven", 3, "int")),
     "str identity": ("def f(s: str, t: str) -> bool:\n    return s is t\n", ("aot/front-end", 2, "f")),
