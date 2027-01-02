@@ -2133,6 +2133,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     every class of a strongly connected component of the type graph that has a cycle and a field between two of its
     classes that is not immutable-after-init (the whole component, so that every class on a possible cycle is
     tracked). Another field, such as a name, may change: it closes no cycle (#735, `test_aot_cycle_fields.py`).
+    A class whose every store is shown, over the whole program, to close no cycle is not one either (#735, the rules
+    and their argument in design 6.3.6, `aot/acyclic.py`, `test_aot_acyclic_stores.py`).
     A program with no cyclic-capable class generates the C it generated before (no `runtime/tp_aot_gc.h`,
     no header word, the same `main`). A cyclic-capable class's heap struct starts with the collector's
     header (`gc_prev`, `gc_next`, `gc_refs`, the class's traverse and clear functions) before `rc`; its

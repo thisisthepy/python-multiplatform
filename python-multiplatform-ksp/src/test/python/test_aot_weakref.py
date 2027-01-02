@@ -434,7 +434,7 @@ NODE = """
     ("r = weakref.proxy(Node(1))", "aot/weakref", "weakref.proxy"),
     ("r = weakref.ref(3)", "aot/weakref", "class of the program"),
     ("a = weakref.ref(Node(1))\n        b = a\n        print(a == b)", "aot/weakref", "`is`"),
-    ("a = Node(1)\n        b = Node(2)\n        a.to = b\n        r = weakref.ref(a)\n        print(r() is None)",
+    ("a = Node(1)\n        b = Node(2)\n        a.to = b\n        b.to = a\n        r = weakref.ref(a)\n        print(r() is None)",
      "aot/weak-cycle", "Node.to"),
 ])
 def test_what_is_refused_says_why(tmp_path: Path, body: str, rule: str, words: str):
