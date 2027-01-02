@@ -1,12 +1,12 @@
-"""Functions of a native library in the AOT mode (issue #443, docs/design/typedpython-aot-native-library.md, step 1; agent
+"""Functions of a native library in the AOT mode (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 and 2; agent
 proposal, not owner-confirmed). `typedpython/extern.py` is what the same text does in CPython.
 
 `take(source, tree)` reads the declarations and gives back the source with the import, the `extern.library(...)` line and the
-decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", its parameters)`, which the front
+decorator blanked, and the body `...` of each function replaced by `return __tp_extern("symbol", "the library's free", its parameters)`, which the front
 end lowers to `ir.ExternCall`. Every line keeps its number. So an extern function is a compiled function like any other,
 and only its one statement is foreign: a call of it, its arguments and its result are what they are for every function.
 
-The result is not trusted beyond its C type: an int is any int64.
+The result is not trusted beyond its C type: an int is any int64. A str, bytes or list is a copy of what the library made.
 """
 from __future__ import annotations
 
@@ -17,10 +17,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython.extern import type_message
+from typedpython.extern import free_name, type_message
 
 CALL = "__tp_extern"
-TYPES = ("int", "float", "bool")
+SCALARS = ("int", "float", "bool")
+LISTS = ("list[int]", "list[float]")
+TYPES = (*SCALARS, "str", "bytes", *LISTS)
 _SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _OWN = ("tpa_", "tpf_", "tp_", "tpx_")      # the program's own C names
 
@@ -38,6 +40,7 @@ class Externs:
     functions: list[Extern] = field(default_factory=list)
     libraries: dict[str, int] = field(default_factory=dict)         # name -> the line that declares it
     serialised: dict[str, int] = field(default_factory=dict)        # those without `thread_safe=True`
+    lists: list[Extern] = field(default_factory=list)               # those that take a list
 
 
 def _import(s: ast.stmt) -> bool:
@@ -117,6 +120,16 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
         if kind not in TYPES:
             error(s.lineno, "aot/extern-type", s.name, type_message(s.name, kind))
             symbol = None
+    result = ast.unparse(s.returns).strip("'\"") if s.returns is not None else ""
+    free = free_name(library) if result not in SCALARS else ""
+    if symbol is not None and free and not _SYMBOL.fullmatch(free):
+        error(s.lineno, "aot/extern-symbol", s.name, f"the library `{library}` must give back the memory of `{s.name}` with a C "
+              f"function `{free}`, which is not a C name")
+        symbol = None
+    if symbol is not None and symbol == free_name(library):
+        error(s.lineno, "aot/extern-symbol", s.name, f"`{symbol}` is the function that frees what the library `{library}` gives, "
+              "and is not declared")
+        symbol = None
     docstring = len(s.body) == 2 and isinstance(s.body[0], ast.Expr) and isinstance(s.body[0].value, ast.Constant) \
         and type(s.body[0].value.value) is str
     if not (isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis
@@ -130,12 +143,14 @@ def _function(s: ast.FunctionDef, d: ast.Call, library: str, lines: list[str], b
             break
     for one in s.decorator_list:
         blank(one)
-    call = f"return {CALL}({', '.join([repr(symbol or s.name), *(a.arg for a in args.args)])})"
+    call = f"return {CALL}({', '.join([repr(symbol or s.name), repr(free), *(a.arg for a in args.args)])})"
     if isinstance(stub, ast.Expr) and isinstance(stub.value, ast.Constant) and stub.value.value is Ellipsis:
         row = lines[stub.lineno - 1].encode()                       # (the columns of `ast` count bytes)
         lines[stub.lineno - 1] = (row[:stub.col_offset] + call.encode() + row[stub.end_col_offset:]).decode()
     if symbol is not None:
         found.functions.append(Extern(s.name, symbol, library, s.lineno))
+        if any(a.annotation is not None and ast.unparse(a.annotation).strip("'\"") in LISTS for a in args.args):
+            found.lists.append(found.functions[-1])
 
 
 # --- the link inputs of `aot-build` -------------------------------------------------------------------------------------

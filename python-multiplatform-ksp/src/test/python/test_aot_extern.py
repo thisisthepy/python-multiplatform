@@ -1,4 +1,4 @@
-"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, step 1): the same text runs in CPython
+"""Functions of a native library (issue #443, docs/design/typedpython-aot-native-library.md, steps 1 and 2): the same text runs in CPython
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ from typedpython.__main__ import main
 
 MAIN_PY = Path(extern.__file__).parents[1]
 
-LIBRARY = """
+LIBRARY = r"""
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #if defined(_WIN32)
 #define API __declspec(dllexport)
 #else
@@ -27,7 +29,128 @@ API int64_t least(void) { return INT64_MIN; }
 API double half(double x) { return x / 2; }
 API uint8_t flip(uint8_t x) { return x ? 0 : 4; }
 API int64_t next_number(int64_t step) { calls += step; return calls; }
+
+/* memory that goes out is counted, and comes back through mathlib_free */
+static int64_t out_now;
+static void *give(const void *p, int64_t bytes) {
+    void *m = malloc(bytes > 0 ? (size_t)bytes : 1);
+    if (bytes > 0) memcpy(m, p, (size_t)bytes);
+    out_now += 1;
+    return m;
+}
+API void mathlib_free(void *p) { out_now -= 1; free(p); }
+API int64_t lent(void) { return out_now; }
+API void twice(const char *s, int64_t n, char **out, int64_t *m) {
+    char *b = (char *)malloc((size_t)(2 * n + 1));
+    memcpy(b, s, (size_t)n);
+    memcpy(b + n, s, (size_t)n);
+    *out = (char *)give(b, 2 * n);
+    *m = 2 * n;
+    free(b);
+}
+API int64_t length(const char *s, int64_t n) { return s == NULL ? -1 : n; }
+API void wrong(int64_t what, char **out, int64_t *m) {
+    if (what == 0) { *out = (char *)give("a\xff" "b", 3); *m = 3; }
+    if (what == 1) { *out = NULL; *m = 5; }
+    if (what == 2) { *out = (char *)give("x", 1); *m = -1; }
+    if (what == 3) { *out = NULL; *m = 0; }
+}
+API int64_t total(const int64_t *p, int64_t n) {
+    uint64_t t = 0;
+    for (int64_t i = 0; i < n; i++) t += (uint64_t)p[i];
+    return (int64_t)t;
+}
+API void evens(int64_t n, int64_t **out, int64_t *m) {
+    int64_t *b = (int64_t *)malloc((size_t)(8 * n + 8));
+    for (int64_t i = 0; i < n; i++) b[i] = 2 * i;
+    if (n > 0) b[n - 1] = INT64_MAX;
+    *out = (int64_t *)give(b, 8 * n);
+    *m = n;
+    free(b);
+}
+API void scaled(const double *p, int64_t n, double by, double **out, int64_t *m) {
+    double *b = (double *)malloc((size_t)(8 * n + 8));
+    for (int64_t i = 0; i < n; i++) b[i] = p[i] * by;
+    *out = (double *)give(b, 8 * n);
+    *m = n;
+    free(b);
+}
 """
+
+MEMORY = r'''"""str, bytes and lists to and from a native library"""
+import sys
+from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.function("twice")
+def twice(s: str) -> str: ...
+
+
+@lib.function("length")
+def length(s: str) -> int: ...
+
+
+@lib.function("wrong")
+def wrong(what: int) -> str: ...
+
+
+@lib.function("total")
+def total(xs: list[int]) -> int: ...
+
+
+@lib.function("evens")
+def evens(n: int) -> list[int]: ...
+
+
+@lib.function("scaled")
+def scaled(xs: list[float], by: float) -> list[float]: ...
+
+
+@lib.function("lent")
+def lent() -> int: ...
+
+
+def grow(n: int) -> int:
+    xs = evens(n)
+    for i in range(4):
+        xs.append(2 ** 62 + i)
+    xs[0] = -7
+    print(xs)
+    first = xs[:n]
+    return total(first)
+
+
+if __name__ == "__main__":
+    print(twice("ab"), twice(""), len(twice("\u00e9\u6f22\U0001f600 \x00.")), repr(twice("\u00e9\u6f22\U0001f600\x00")))
+    print(length(""), length("\u00e9"), length("a\x00b"))
+    for what in range(4):
+        try:
+            print(repr(wrong(what)))
+        except UnicodeDecodeError as e:
+            print("decode:", e)
+        except RuntimeError as e:
+            print("broken:", e)
+    try:
+        print(twice(chr(0xD800)))
+    except UnicodeEncodeError as e:
+        print("encode:", e)
+    ys = evens(5)
+    none: list[int] = []
+    print(ys, max(ys), total(ys), total(none), evens(0))
+    print(ys[4] + 1, grow(3))
+    big = [1, 2, 3]
+    big[1] = 2 ** 70
+    try:
+        print(total(big))
+    except OverflowError as e:
+        print("refused:", e)
+    big[1] = 5
+    fs, no = [1.5, -2.0], [0.0] * 0
+    print(total(big), scaled(fs, 2.0), scaled(no, 1.0))
+    print(lent())
+'''
 
 PROGRAM = '''"""a program that calls a native library"""
 import sys
@@ -132,6 +255,32 @@ def test_the_same_text_prints_the_same(tmp_path, built):
     assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
 
 
+def test_strings_and_lists(tmp_path, built):
+    program = write(tmp_path, MEMORY)
+    want = cpython(program, built)
+    assert want.returncode == 0, want.stderr
+    lines = want.stdout.splitlines()
+    assert lines[0].startswith("abab  12 ") and lines[1] == "0 2 3"
+    assert lines[2] == "decode: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"
+    assert lines[3] == lines[4] == "broken: the library gave `wrong` a length or a pointer that is none" and lines[5] == "''"
+    assert "refused: element 1 of the list argument `xs` of `total` does not fit in 64 bits" in lines
+    assert lines[-1] == "0"                         # all memory of the library went back to it, after an error too
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    got = subprocess.run([str(exe)], capture_output=True)
+    assert (got.returncode, got.stdout.decode().replace("\r\n", "\n")) == (0, want.stdout), got.stderr
+
+
+def test_bytes(tmp_path, built):
+    program = write(tmp_path, MEMORY[:MEMORY.index("if __name__")].replace(
+        "def twice(s: str) -> str", "def twice_bytes(s: bytes) -> bytes") + 'if __name__ == "__main__":\n'
+        '    b = twice_bytes(bytes([0, 255, 10]))\n    print(b, len(b), twice_bytes(b""), lent())\n')
+    want = cpython(program, built)
+    assert want.stdout == "b'\\x00\\xff\\n\\x00\\xff\\n' 6 b'' 0\n", want.stderr
+    exe = aot.build(program, tmp_path / "prog", link_libs=given(built))
+    got = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
+
+
 def test_a_call_is_not_removed_or_moved(tmp_path, built):
     """`next_number` has an effect that the compiler cannot see; an unused result is a call all the same."""
     c = aot.generate(write(tmp_path, PROGRAM))
@@ -181,6 +330,8 @@ END = '\n\nif __name__ == "__main__":\n    print(1)\n'
     ('@lib.function("f")\ndef f(a: int = 1) -> int: ...\n', "aot/extern-stub"),
     ('@lib.function("f")\ndef f(a: dict[str, int]) -> int: ...\n', "aot/extern-type"),
     ('@lib.function("f")\ndef f(a: int) -> int | None: ...\n', "aot/extern-type"),
+    ('@lib.function("f")\ndef f(a: list[str]) -> int: ...\n', "aot/extern-type"),
+    ('@lib.function("m_free")\ndef f(a: int) -> int: ...\n', "aot/extern-symbol"),
     ('@lib.function("f")\ndef f(a) -> int: ...\n', "aot/extern-type"),
     ('NAME = "f"\n\n\n@lib.function(NAME)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
     ('@lib.function("f", fallible=True)\ndef f(a: int) -> int: ...\n', "aot/extern-dynamic"),
@@ -206,7 +357,7 @@ def test_the_check_says_what_a_build_says(tmp_path, capsys):
     write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n', "native.py")
     two = write(tmp_path, 'from native import f\n\nif __name__ == "__main__":\n    print(f(1))\n', "two.py")
     assert main(["aot-check", str(two)]) == 0, capsys.readouterr().out
-    bad = write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: str) -> int: ...\n' + END, "bad.py")
+    bad = write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: list[str]) -> int: ...\n' + END, "bad.py")
     assert main(["aot-check", str(bad)]) == 1
     assert "bad.py:6: error aot/extern-type" in capsys.readouterr().out
 
@@ -217,7 +368,11 @@ def test_threads_need_a_library_that_allows_them(tmp_path):
     with pytest.raises(aot.AotError) as e:
         aot.generate(write(tmp_path, text))
     assert {f.rule for f in e.value.findings} == {"aot/extern-thread"}
-    aot.generate(write(tmp_path, text.replace('library("m")', 'library("m", thread_safe=True)')))
+    text = text.replace('library("m")', 'library("m", thread_safe=True)')
+    aot.generate(write(tmp_path, text))
+    with pytest.raises(aot.AotError) as e:
+        aot.generate(write(tmp_path, text.replace("a: int", "a: list[int]").replace("f(1)", "f([1])")))
+    assert {f.rule for f in e.value.findings} == {"aot/extern-thread"}
 
 
 def test_a_library_cannot_call_one_yet(tmp_path):
@@ -231,7 +386,7 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
     lib = extern.library("mathlib")
 
     @lib.function("add")
-    def add(a: int, b: str) -> int: ...
+    def add(a: int, b: list[str]) -> int: ...
 
     @lib.function("nothing")
     def nothing() -> int: ...
@@ -239,8 +394,8 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
     @lib.function("add")
     def right(a: int, b: int) -> int: ...
 
-    with pytest.raises(TypeError, match="of type `str`"):
-        add(1, "2")
+    with pytest.raises(TypeError, match=r"of type `list\[str\]`"):
+        add(1, ["2"])
     with pytest.raises(ImportError, match="has no symbol 'nothing'"):
         nothing()
     for wrong in (lambda: right(1), lambda: right(1, 2, 3), lambda: right(1, c=2)):

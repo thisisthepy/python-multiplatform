@@ -466,7 +466,7 @@ class Representation:
                     self.union(target, (f.name, src), f.name, cur, f"{how} made from `{src}`")
                 else:
                     self.mark_big(target, f.name, cur, f"{how} made from `{src}`, which is not a list of this function")
-        elif not isinstance(value, (ir.NewArray, ir.ListDisplay)):
+        elif not isinstance(value, (ir.NewArray, ir.ListDisplay, ir.ExternCall)):
             self.mark_big(target, f.name, cur, f"{how} of an expression that is not understood")
 
     @staticmethod

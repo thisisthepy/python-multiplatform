@@ -8,8 +8,15 @@ an agent proposal, not owner-confirmed).
     def add(a: int, b: int) -> int: ...
 
 In CPython the first call loads the shared library with `ctypes`; `typedpython aot-build` compiles the same text to a direct
-C call of a static library (`aotextern.py`). The parameters and the result are `int` (int64_t), `float` (double) or
-`bool` (uint8_t). The library is looked for beside the file that declares the function, then in each folder of the
+C call of a static library (`aotextern.py`). The types and what the C function sees:
+
+    int, float, bool                int64_t, double, uint8_t; as a result too
+    str, bytes                      const char *p, int64_t n: n bytes (UTF-8 of a str), with no NUL after them
+    list[int], list[float]          const int64_t *p, int64_t n / const double *p, int64_t n
+    a result of these five          void, and two more parameters T **out, int64_t *n: memory of the library, which is copied
+                                    and given back with `void NAME_free(void *)` of the library NAME (not for NULL)
+
+An argument is read only, and for the length of the call. The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
 """
 from __future__ import annotations
@@ -23,16 +30,31 @@ import typing
 from collections.abc import Callable
 from pathlib import Path
 
-TYPES = (int, float, bool)
+SCALARS = (int, float, bool)
+TYPES = (*SCALARS, str, bytes, list[int], list[float])
 VARIABLE = "TYPEDPYTHON_EXTERN_PATH"
 
 
 def type_message(function: str, kind: str) -> str:
-    return f"`{function}` has a parameter or result of type `{kind}`; an extern function takes and returns int, float and bool"
+    return (f"`{function}` has a parameter or result of type `{kind}`; an extern function takes and returns int, float, bool, "
+            "str, bytes, list[int] and list[float]")
 
 
 def overflow_message(function: str, parameter: str) -> str:
     return f"the argument `{parameter}` of `{function}` does not fit in 64 bits"
+
+
+def element_message(function: str, parameter: str) -> tuple[str, str]:
+    """The message around the index of the element."""
+    return "element ", f" of the list argument `{parameter}` of `{function}` does not fit in 64 bits"
+
+
+def result_message(function: str) -> str:
+    return f"the library gave `{function}` a length or a pointer that is none"
+
+
+def free_name(library: str) -> str:
+    return f"{library}_free"
 
 
 def file_name(name: str) -> str:
@@ -78,33 +100,77 @@ def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typi
     name, code = declared.__name__, declared.__code__
     parameters = code.co_varnames[:code.co_argcount]
     native: typing.Any = None
-    kinds: list[type] = []
+    free: typing.Any = None
+    kinds: list[typing.Any] = []
 
     def prepare() -> typing.Any:
-        nonlocal native
+        nonlocal native, free
         import ctypes
 
         hints = typing.get_type_hints(declared)
         types = [hints.get(p) for p in (*parameters, "return")]
         for t in types:
             if t not in TYPES:
-                raise TypeError(type_message(name, getattr(t, "__name__", str(t))))
-        try:
-            found = lib._load(code.co_filename)[symbol]
-        except AttributeError:
-            raise ImportError(f"extern library '{lib.name}' has no symbol '{symbol}'") from None
-        c = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}
-        found.argtypes, found.restype = [c[t] for t in types[:-1]], c[types[-1]]
+                raise TypeError(type_message(name, t.__name__ if type(t) is type else str(t)))
+
+        def of(wanted: str) -> typing.Any:
+            try:
+                return loaded[wanted]
+            except AttributeError:
+                raise ImportError(f"extern library '{lib.name}' has no symbol '{wanted}'") from None
+
+        loaded = lib._load(code.co_filename)
+        found = of(symbol)
+        c: dict[typing.Any, typing.Any] = {int: ctypes.c_int64, float: ctypes.c_double, bool: ctypes.c_uint8}
+        found.argtypes = [a for t in types[:-1] for a in ((c[t],) if t in SCALARS else (ctypes.c_void_p, ctypes.c_int64))]
+        found.restype = c.get(types[-1])
+        if types[-1] not in SCALARS:
+            found.argtypes += [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int64)]
+            free = of(free_name(lib.name))
+            free.argtypes, free.restype = [ctypes.c_void_p], None
         kinds[:] = types
         native = found
         return found
 
-    def convert(value: typing.Any, kind: type, parameter: str) -> typing.Any:
+    def convert(value: typing.Any, kind: typing.Any, parameter: str) -> tuple[typing.Any, ...]:
+        """The C arguments of `value`."""
         if kind is float:
-            return float(value)
+            return (float(value),)
         if kind is int and not -2**63 <= value < 2**63:
             raise OverflowError(overflow_message(name, parameter))      # ctypes would cut it
-        return value
+        if kind in SCALARS:
+            return (value,)
+        import ctypes
+
+        if kind is str or kind is bytes:
+            data = value.encode() if kind is str else value
+            return ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p), len(data)
+        if kind == list[int]:
+            for i, x in enumerate(value):
+                if not -2**63 <= x < 2**63:
+                    raise OverflowError(str(i).join(element_message(name, parameter)))
+            items: typing.Any = (ctypes.c_int64 * len(value))(*value)
+        else:
+            items = (ctypes.c_double * len(value))(*value)
+        return ctypes.cast(items, ctypes.c_void_p), len(items)          # (the pointer keeps `items` alive)
+
+    def memory(run: typing.Any, given: list[typing.Any], kind: typing.Any) -> typing.Any:
+        """The call of a function whose result is memory of the library: a copy, and the memory goes back."""
+        import ctypes
+
+        p, n = ctypes.c_void_p(), ctypes.c_int64()
+        run(*given, ctypes.byref(p), ctypes.byref(n))
+        try:
+            if n.value < 0 or (not p.value and n.value):
+                raise RuntimeError(result_message(name))
+            if kind is str or kind is bytes:
+                data = ctypes.string_at(p.value, n.value) if n.value else b""
+                return data.decode() if kind is str else data
+            c = ctypes.c_int64 if kind == list[int] else ctypes.c_double
+            return list(ctypes.cast(p, ctypes.POINTER(c))[:n.value]) if n.value else []
+        finally:
+            if p.value:
+                free(p)
 
     @functools.wraps(declared)
     def call(*args: typing.Any, **named: typing.Any) -> typing.Any:
@@ -112,9 +178,9 @@ def _bind(lib: Library, symbol: str, declared: typing.Any) -> Callable[..., typi
             declared(*args, **named)            # a wrong call is the `TypeError` of any Python function
             args = (*args, *(named[p] for p in parameters[len(args):]))
         run = native or prepare()
-        given = [convert(v, k, p) for v, k, p in zip(args, kinds, parameters)]
+        given = [c for v, k, p in zip(args, kinds, parameters) for c in convert(v, k, p)]
         with lib._calls:
-            result = run(*given)
+            result = run(*given) if kinds[-1] in SCALARS else memory(run, given, kinds[-1])
         return bool(result) if kinds[-1] is bool else result
 
     return call

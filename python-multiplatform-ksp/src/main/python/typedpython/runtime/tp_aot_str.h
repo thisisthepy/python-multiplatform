@@ -3219,6 +3219,58 @@ static TPA_UNUSED int tpa_bytes_decode(tpa_str *b, tpa_str **out)
     return 0;
 }
 
+/* A native library (#443, aotextern.py). What it gives back is memory of its own, which the generated code frees with
+ * the library's `<name>_free` after these have copied it: so they never free it, and an error of theirs is raised after.
+ * `who` is the message for a length or a pointer that is none. */
+static TPA_UNUSED int tpa_extern_check(const void *p, int64_t n, const char *who)
+{
+    return n < 0 || (p == NULL && n > 0) ? tpa_raise(TPA_RuntimeError, who) : 0;
+}
+
+/* `n` bytes as a bytes, or (`text`) as the str they are the UTF-8 of. */
+static TPA_UNUSED int tpa_extern_bytes(const char *p, int64_t n, int text, const char *who, tpa_str **out)
+{
+    tpa_str *b = NULL;
+    int rc;
+    if (tpa_extern_check(p, n, who)) {
+        return -1;
+    }
+    if (n == 0) {
+        *out = &tpa_str__empty;
+        return 0;
+    }
+    if (tpa_str__alloc(n, 1, &b)) {
+        return -1;
+    }
+    memcpy(TPA_STR_DATA(b), p, (size_t)n);
+    if (!text) {
+        *out = b;
+        return 0;
+    }
+    rc = tpa_bytes_decode(b, out);
+    tpa_str_release(b);
+    return rc;
+}
+
+/* The int64 elements of a big-capable list, in a block that is released like any str; `before` and `after` are the
+ * message of an element that does not fit, around its index. */
+static TPA_UNUSED int tpa_extern_ints(const tpa_int_list *l, const char *before, const char *after, tpa_str **out)
+{
+    int64_t i, v;
+    char m[512];
+    if (tpa_str__alloc(l->len, 8, out)) {
+        return -1;
+    }
+    for (i = 0; i < l->len; i++) {
+        if (tpa_int_to_i64(l->d[i], &v) != 0) {
+            snprintf(m, sizeof m, "%s%lld%s", before, (long long)i, after);
+            return tpa_raise(TPA_OverflowError, m);
+        }
+        memcpy(TPA_STR_DATA(*out) + 8 * i, &v, 8);
+    }
+    return 0;
+}
+
 #if defined(TPA_LIBRARY)
 /* Library ABI version 5 (leader decision 2026-11-30, not owner-confirmed; the messages are agent proposals): a str
  * crosses the boundary as UTF-8 bytes and a length, strict in both directions, as CPython's utf-8 codec. An argument

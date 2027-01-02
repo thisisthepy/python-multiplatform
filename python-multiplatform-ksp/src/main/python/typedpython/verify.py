@@ -3007,19 +3007,21 @@ class _Checker:
         return dataclasses.replace(s, value=value, body=body), after
 
     def e_ExternCall(self, e: ExternCall, state: _State) -> ir.Expr:
-        params = tuple(p for p in self.fn.params)
+        params = tuple(self.fn.params)
         if not (len(self.fn.body) == 1 and type(self.fn.body[0]) is ir.Return and self.fn.body[0].value is e
                 and len(e.args) == len(params)
-                and all(type(a) is Local and type(p) is ir.Param and a.name == p.name for a, p in zip(e.args, params))):
+                and all(type(a) is Local and type(p) in (ir.Param, ir.ArrayParam) and a.name == p.name for a, p in zip(e.args, params))):
             self.error(UNKNOWN, "ExternCall is not the one statement of its function, with its parameters in order")
         if self.fn.pure:
             self.error(UNKNOWN, "ExternCall in a function that is marked pure")
-        args = tuple(self.expr(a, state) for a in e.args)
+        args = tuple(self.array_value(a, state) if a.type in ir.ARRAYS else self.expr(a, state) for a in e.args)
         for a in args:
-            if a.type not in (Type.I64, Type.F64, Type.BOOL):
+            if a.type not in ir.EXTERN_TYPES:
                 self.error(TYPE, f"argument of ExternCall is {a.type.value}")
-        if e.type not in (Type.I64, Type.F64, Type.BOOL):
-            self.error(TYPE, f"ExternCall gives {e.type.value}")
+        if e.type not in ir.EXTERN_TYPES or e.type is not self.fn.returns:
+            self.error(TYPE, f"ExternCall gives {getattr(e.type, 'value', e.type)}")
+        if (e.free is None) is not (e.type in (Type.I64, Type.F64, Type.BOOL)):
+            self.error(UNKNOWN, "ExternCall names a `free` exactly when its result is memory of the library")
         self.result(e, e.type)
         return dataclasses.replace(e, args=args)
 
@@ -3152,6 +3154,8 @@ class _Checker:
         element = _ELEMENT.get(e.type)
         if isinstance(e, ir.LIST_MAKERS):
             return self.list_make(e, state)
+        if type(e) is ExternCall:
+            return self.e_ExternCall(e, state)
         if type(e) is ListDisplay:
             if not (isinstance(e.elements, tuple) and e.elements):
                 self.error(STRUCTURE, "ListDisplay has no elements")
@@ -4104,7 +4108,7 @@ class _Checker:
                                  f"{getattr(returns, 'value', returns)}")
             return s, None
         if self.aot and returns in (Type.F64_ARRAY, Type.I64_ARRAY, Type.BOOL_ARRAY):
-            if type(s.value) in (NewArray, CopyArray, ListDisplay) or isinstance(s.value, ir.LIST_MAKERS):
+            if type(s.value) in (NewArray, CopyArray, ListDisplay, ExternCall) or isinstance(s.value, ir.LIST_MAKERS):
                 value = self.allocation(s.value, None, state)       # a fresh list, handed to the caller
             else:
                 value = self.array_value(s.value, state)             # a list name or a call that returns one

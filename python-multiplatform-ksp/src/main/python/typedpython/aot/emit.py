@@ -65,7 +65,7 @@ from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
-from typedpython.extern import overflow_message
+from typedpython.extern import element_message, overflow_message, result_message
 from typedpython.aotthreads import QUEUE_EXC_NAMES
 from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
@@ -259,11 +259,18 @@ def _extern_call(f: ir.Function) -> ir.ExternCall | None:
     return only.value if isinstance(only, ir.Return) and isinstance(only.value, ir.ExternCall) else None
 
 
+_EXTERN_SCALAR = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
+_EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t", Type.F64_ARRAY: "double"}
+
+
 def _extern_declaration(f: ir.Function) -> str:
-    c = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
     call = _extern_call(f)
     assert call is not None
-    return f"extern {c[call.type]} {call.symbol}({', '.join(c[a.type] for a in call.args) or 'void'});"
+    takes = [_EXTERN_SCALAR.get(a.type) or f"const {_EXTERN_MEMORY[a.type]} *, int64_t" for a in call.args]
+    if call.free is None:
+        return f"extern {_EXTERN_SCALAR[call.type]} {call.symbol}({', '.join(takes) or 'void'});"
+    return (f"extern void {call.symbol}({', '.join([*takes, f'{_EXTERN_MEMORY[call.type]} **, int64_t *'])});\n"
+            f"extern void {call.free}(void *);")
 
 
 class _Gen:
@@ -4220,18 +4227,58 @@ class _Fn:
 
     def ev_ExternCall(self, e: ir.ExternCall) -> str:
         """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
-        args = []
+        args: list[str] = []
+        shown = link.shown(e.function, qualified=False)
         for a in e.args:
             v = self.ev(a)
+            if a.type not in _EXTERN_SCALAR:
+                if a.type in (Type.STR, Type.BYTES):
+                    b = self.pstr(f"tpa_str_encode({v}, @)") if a.type is Type.STR else v
+                    args += [f"(const char *)TPA_STR_DATA({b})", f"({b})->len"]
+                elif self.kind(a.name) == "int":                                            # type: ignore[attr-defined]
+                    before, after = (_c_string(m)[0] for m in element_message(shown, a.name))   # type: ignore[attr-defined]
+                    b = self.pstr(f"tpa_extern_ints({v}, {before}, {after}, @)")
+                    args += [f"(const int64_t *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
+                else:
+                    args += [f"({v})->d", f"({v})->len"]
+                continue
             if a.type is Type.I64 and self.rep(a) == TAGGED:
                 n = self.tmp("int64_t")
-                message = _c_string(overflow_message(link.shown(e.function, qualified=False), a.name))[0]   # type: ignore[attr-defined]
+                message = _c_string(overflow_message(shown, a.name))[0]   # type: ignore[attr-defined]
                 self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
                 v = n
             args.append(f"(uint8_t)({v})" if a.type is Type.BOOL else v)
+        if e.free is not None:
+            return self.extern_memory(e, args, _c_string(result_message(shown))[0])
         call = f"{e.symbol}({', '.join(args)})"
         t = self.tmp(CTYPE[e.type])
         self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
+        return t
+
+    def extern_memory(self, e: ir.ExternCall, args: list[str], who: str) -> str:
+        """The call of a function whose result is memory of the library: it is copied and given back, then an error of the
+        copy is raised."""
+        self.g.uses_str = True                      # (the helpers are in tp_aot_str.h)
+        c = _EXTERN_MEMORY[e.type]
+        p, n, bad = self.tmp(f"{c} *", "NULL"), self.tmp("int64_t"), self.tmp("int")
+        kind = None if e.type in (Type.STR, Type.BYTES) else self.bind_kind
+        if kind is None and e.type in LIST:
+            return self.bad("aot/type", "list", "a list is made where no list name receives it")
+        t = self.pslot() if kind is None else self.list_tmp(kind)
+        self.emit(f"{n} = 0;")
+        self.emit(f"{e.symbol}({', '.join([*args, '&' + p, '&' + n])});")
+        if kind is None:
+            self.emit(f"{bad} = tpa_extern_bytes({p}, {n}, {int(e.type is Type.STR)}, {who}, &{t});")
+        else:
+            self.emit(f"{bad} = tpa_extern_check({p}, {n}, {who}) || {lfn(kind, 'alloc')}({n}, &{t});")
+            i = self.tmp("int64_t")
+            if kind == "int":
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {bad} = tpa_int_from_i64({p}[{i}], &{t}->d[{i}]); }}")
+                self.emit(f"if ({bad}) {{ tpa_int_list_release({t}); {t} = NULL; }}")
+            else:
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {t}->d[{i}] = {p}[{i}]; }}")
+        self.emit(f"if ({p} != NULL) {{ {e.free}({p}); }}")
+        self.emit(f"if ({bad}) {self.fail()}")
         return t
 
     def ev_TimeCall(self, e: ir.TimeCall) -> str:
@@ -6615,7 +6662,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    out += [_extern_declaration(f) for f in g.fns.values() if _extern_call(f) is not None]
+    out += dict.fromkeys(line for f in g.fns.values() if _extern_call(f) is not None for line in _extern_declaration(f).split("\n"))
     out += prototypes
     out.append("")
     out += class_ctors

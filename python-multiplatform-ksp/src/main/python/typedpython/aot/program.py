@@ -1580,6 +1580,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         for name, line in foreign.serialised.items():
             rep.error(line, "aot/extern-thread", name, f"a program that uses `threading` cannot call the library `{name}` yet, unless "
                       "it is declared with `thread_safe=True`")
+        for f in foreign.lists:                                # (another thread could move the elements meanwhile)
+            rep.error(f.line, "aot/extern-thread", f.function, f"a program that uses `threading` cannot give a list to `{f.function}` "
+                      "yet")
     program = Program(entry, entry.name, source, tree, foreign=foreign, realtime=marked, threads={s.bind: s for s in th.sites},
                       uses_threading=th.used)
 
