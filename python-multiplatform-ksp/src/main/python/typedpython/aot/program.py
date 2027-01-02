@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotthreads, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython import aotargs, aotexc, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -1540,6 +1540,9 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
             tree = ast.parse(source, filename=str(entry))
         if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
             before = source
+            source, weak = aotweak.rewrite(source)          # #735: `weakref.ref`
+            for line, name, message in weak:
+                rep.error(line, "aot/weakref", name, message)
             source, wrong = optionals.rewrite(source)
             for line, message in wrong:
                 rep.error(line, "aot/optional", "int | None", message)

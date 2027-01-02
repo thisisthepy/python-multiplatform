@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import ir, optionals, resume
+from typedpython import aotweak, ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -77,7 +77,7 @@ _QMON = frozenset({"_tp_mon_new", "_tp_enter", "_tp_leave", "_tp_wait", "_tp_wai
 LIST = {Type.F64_ARRAY: ("f64", "double", Type.F64), Type.I64_ARRAY: ("i64", "int64_t", Type.I64),
         Type.BOOL_ARRAY: ("i64", "int64_t", Type.BOOL)}     # (tier S2c: a list[bool] holds 0 and 1 in an i64 list)
 FAIL = "{ rc = -1; goto tp_cleanup; }"
-_NAT = ("lock", "thread", "event", "queue", "cond")      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
+_NAT = ("lock", "thread", "event", "queue", "cond", aotweak.NATIVE)      # tier T1a (T1c: event, T1d: queue): the native classes whose objects hold the
 #                                                 runtime's block (`nat`)
 STR_LISTS = (Type.STR_LIST, Type.STR_OPT_LIST, Type.BYTES_LIST)     # (#443 S2: list[bytes], kind-1 items)
 TUPLE_LISTS = (Type.I64_ARRAY, Type.F64_ARRAY, Type.BOOL_ARRAY, Type.STR_LIST)   # #443 S2: list elements of a returned tuple     # the `tpa_str_list` types: list[str] (S1b), list[str | None] (S2a)
@@ -351,6 +351,14 @@ class _Gen:
             if m in ("acquire", "try_acquire", "release", "locked", "_tp_acquire_t"):
                 n = "_tp_Lock." + m
                 lock = f"tpa_lock *l = {cond}->lk;"
+        if (made := aotweak.maker(n)) is not None:       # #735: the one weak reference of the object, made at the first call
+            w, x = f"tpa_cls_{mangle(aotweak.PREFIX + made)}", f"tpa_cls_{mangle(made)}"
+            return [sig, "{", "    int rc = 0;", f"    if (v_x->wk != NULL) {{ {w}_retain(v_x->wk); }}",
+                    f"    else if ((rc = {w}_new(&v_x->wk)) == 0) {{ v_x->wk->nat = v_x; }}",
+                    "    if (rc == 0) { *out = v_x->wk; }", f"    {x}_release(v_x);", "    return rc;", "}"]
+        if (of := aotweak.target(n.partition(".")[0])) is not None and n.endswith("._tp_get"):
+            x = f"tpa_cls_{mangle(of)}"
+            return [sig, "{", f"    *out = ({x} *)v_self->nat;", f"    {x}_retain(*out);", "    return 0;", "}"]
         if n == "_tp_Lock.__init__":
             body = [f"v_self->nat = tpa_lock_new({1 if rec else 0});",
                     'if (v_self->nat == NULL) { return tpa_raise(TPA_MemoryError, ""); }', "return 0;"]
@@ -475,6 +483,10 @@ class _Gen:
                                        f"an instance of the cyclic-capable class `{site.cls}` is shared between threads "
                                        f"({why}): the cycle collector belongs to one thread, so such an object cannot be "
                                        "handed to another (pass a plain acyclic value, or an id)", None))
+                elif site.cls in self.cls_analysis.weak_targets or aotweak.target(site.cls) is not None:
+                    out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.cls,
+                                       f"`{site.cls}` is used through weak references and shared between threads ({why}): an AOT "
+                                       "program reads a weak reference on one thread only", None))
                 elif f"{site.cls}.__del__" in self.fns:
                     out.append(Finding(self.program.rel, site.line, "error", None, "aot/thread-share", site.cls,
                                        f"an instance of `{site.cls}`, which defines `__del__`, is shared between threads "
@@ -749,6 +761,8 @@ class _Gen:
                 out.append("    void (*xdtor)(void *);")
             if decl.native in _NAT:                  # tier T1a: the runtime's lock or thread control block
                 out.append("    void *nat;")
+            if decl.name in self.cls_analysis.weak_targets:      # #735: its weak reference, not counted
+                out.append(f"    tpa_cls_{mangle(aotweak.PREFIX + decl.name)} *wk;")
             for fd in decl.field_decls:
                 ft = self.field_ctype(decl.name, fd)
                 sep = "" if ft.endswith("*") else " "
@@ -791,6 +805,8 @@ class _Gen:
                     out.append("    tpa_cond_free(p->nat);")
                 elif decl.native == "thread":
                     out.append("    tpa_thread_unref(p->nat);")
+                elif decl.native == aotweak.NATIVE:
+                    out.append(f"    if (p->nat != NULL) {{ ((tpa_cls_{mangle(aotweak.target(decl.name))} *)p->nat)->wk = NULL; }}")
                 for fd in decl.field_decls:
                     self._emit_field_release(out, "    ", decl.name, fd)
                 out.append("    free(p);")
@@ -1084,6 +1100,8 @@ class _Gen:
         mc = mangle(decl.name)
         order = self.cls_analysis.del_fields.get(decl.name, ())
         cases: list[list[str]] = []
+        if decl.name in self.cls_analysis.weak_targets:     # #735: after `__del__`, before the fields, as CPython clears them
+            cases.append(["if (p->wk != NULL) { p->wk->nat = NULL; p->wk = NULL; }", "return NULL;"])
         for fname in order:
             fd = self.cls_analysis.field_map[(decl.name, fname)]
             mf = mangle(fd.name)
@@ -6544,7 +6562,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
-    if g.native:
+    if set(g.native.values()) - {aotweak.NATIVE}:
         out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()

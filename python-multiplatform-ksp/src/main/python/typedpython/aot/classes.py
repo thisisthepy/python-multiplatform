@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from typedpython import ir
+from typedpython import aotweak, ir
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
@@ -200,6 +200,7 @@ class ClassAnalysis:
     cycle_reasons: dict[str, str] = field(default_factory=dict)           # why each of them may form a cycle
     del_set: frozenset[str] = field(default_factory=frozenset)            # PR-D1a: the del-reachable classes (6.3.4)
     del_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a class in `del_set`: its fields in `__init__` order
+    weak_targets: frozenset[str] = frozenset()                            # #735: referenced by a `weakref.ref`
     findings: list[Finding] = field(default_factory=list)
 
     def field_immutable(self, cls: str, fname: str) -> bool:
@@ -373,10 +374,11 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
         tail_field[cname] = last_self
 
     del_set, del_fields = _del_analysis(module, rel, lines, classes, field_map, edges, cyclic_classes,
-                                        funcs_by_name, findings)
+                                        funcs_by_name, findings, cycle_reasons)
 
     return ClassAnalysis(
         del_set=frozenset(del_set),
+        weak_targets=frozenset(t for c in classes if (t := aotweak.target(c)) is not None),
         del_fields=del_fields,
         classes=classes,
         field_map=field_map,
@@ -500,21 +502,29 @@ def _stmt_exprs(st: ir.Stmt):
 
 def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: dict[str, ir.ClassDecl],
                   field_map: dict[tuple[str, str], ir.FieldDecl], edges: dict[str, set[str]],
-                  cyclic: set[str], funcs_by_name: dict[str, ir.Function], findings: list[Finding]
-                  ) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+                  cyclic: set[str], funcs_by_name: dict[str, ir.Function], findings: list[Finding],
+                  reasons: dict[str, str]) -> tuple[set[str], dict[str, tuple[str, ...]]]:
     """DelSet: a class with `__del__` and every class that reaches one through a field (6.3.4). Every refusal of the
     design's subset that is about a class or a finalizer's body is reported here (the rest are the emitter's)."""
     roots = {c for c, d in classes.items() if d.has_del}
-    if not roots:
+    # #735: a weak reference shows when its object dies, as `__del__` does: the same exact counts
+    weak = {t for c in classes if (t := aotweak.target(c)) is not None}
+    if not roots and not weak:
         return set(), {}
-    del_set = set(roots)
-    changed = True
-    while changed:
-        changed = False
-        for c, outs in edges.items():
-            if c not in del_set and outs & del_set:
-                del_set.add(c)
-                changed = True
+
+    def holding(of: set[str]) -> set[str]:
+        out = set(of)
+        changed = True
+        while changed:
+            changed = False
+            for c, outs in edges.items():
+                if c not in out and outs & out:
+                    out.add(c)
+                    changed = True
+        return out
+
+    final = holding(roots)
+    del_set = holding(roots | weak)
 
     def report(line: int, rule: str, name: str, message: str) -> None:
         findings.append(Finding(rel, line, "error", None, rule, name, message, None))
@@ -539,7 +549,14 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
 
     for c in sorted(cyclic):
         hit = sorted((reachable(c) & del_set) - {c})
-        if hit or (c in del_set and not classes[c].has_del):
+        if c in del_set and not (final & (reachable(c) | {c})):
+            tgt = c if c in weak else next(h for h in hit if h in weak)
+            report(lines.get(c, 1), "aot/weak-cycle", c,
+                   f"class `{c}` may form a reference cycle ({reasons[c]}) and "
+                   + (f"is referenced weakly" if tgt == c else f"holds `{tgt}`, which is referenced weakly")
+                   + ": when the cycle collector runs is not CPython's moment, and the weak reference would show it. Make the "
+                   "field that leads back the weak one")
+        elif hit or (c in del_set and not classes[c].has_del):
             tgt = hit[0] if hit else c
             report(lines.get(c, 1), "aot/del-cycle-reach", c,
                    f"class `{c}` may form a reference cycle and holds `{tgt}`, which has a finalizer; the cycle collector "
@@ -558,11 +575,13 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
                            "measured order (D1c)")
         # field order: __init__ stores every field once, in straight line (trivial init), the order is the release order
         init_fn = funcs_by_name.get(f"{c}.__init__")
-        if init_fn is None:
+        if c not in final:
+            order: tuple[str, ...] = ()
+        elif init_fn is None:
             if decl.field_decls:
                 report(lines.get(c, 1), "aot/del-field-order", c,
                        f"class `{c}` has fields but no `__init__`: the order its fields are stored in is not defined")
-            order: tuple[str, ...] = ()
+            order = ()
         else:
             order_l = [st.field for st in init_fn.body if isinstance(st, ir.FieldSet)]
             if not decl.trivial_init or len(order_l) != len(decl.field_decls) or len(set(order_l)) != len(order_l) \
@@ -571,6 +590,8 @@ def _del_analysis(module: ir.Module, rel: str, lines: dict[str, int], classes: d
                        f"`{c}.__init__` must store every field exactly once, unconditionally, in straight-line "
                        "statements (a store of a parameter): the release order of the fields is that order")
             order = tuple(order_l)
+        if c not in final:              # no `__del__` is reached from here: nothing sees in which order the fields go
+            order = tuple(fd.name for fd in decl.field_decls)
         _DEL_FIELDS[c] = order
     for r in sorted(roots):
         fn = funcs_by_name.get(f"{r}.__del__")
@@ -593,6 +614,10 @@ def _check_finalizer(module: ir.Module, rel: str, cls: str, fn: ir.Function, fns
                f"`{cls}.__del__` lets `self` outlive the call (stored, returned, captured or passed to a function that "
                "keeps it): a resurrected object is outside the subset")
     for f in _reachable_calls(fns, fn):
+        if f.name == f"{aotweak.PREFIX}{cls}._tp_get":      # #735: it would give `self` itself, which could then be kept
+            report(fn.source_line, "aot/del-resurrect", f"{cls}.__del__",
+                   f"`{cls}.__del__` reads a weak reference to a `{cls}`, which may be to the object being finalised: an object that "
+                   "comes back is outside the subset")
         for st in _walk_stmts(f.body):
             if isinstance(st, ir.SysExit) or (isinstance(st, ir.Raise) and st.kind == "SystemExit"):
                 report(f.source_line, "aot/del-exit", f"{cls}.__del__",

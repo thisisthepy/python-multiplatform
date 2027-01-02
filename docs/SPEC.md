@@ -2035,7 +2035,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - *Containers:* `list`, `dict`, `set`, fixed tuples, `tuple[T, ...]`, dict views, slices, comprehensions, `sorted` with a
     key, `zip`, `enumerate`, `reversed`, and `d.get(k)` with and without a default (4.3.2).
   - *Classes:* fields, methods, defaults and keyword arguments, `C | None`, `__str__`, `__repr__`, `__eq__`, `__del__` where the
-    order of finalisation is proved, `with`, and single inheritance with overriding, `super()`, `isinstance` and abstract
+    order of finalisation is proved, `weakref.ref` (on one thread; design 6.3.5), `with`, and single inheritance with overriding, `super()`, `isinstance` and abstract
     methods (4.2). Objects are virtual, in a region, reference counted, or collected when their class can form a cycle.
   - *Exceptions:* `try` with `except`, `else` and `finally`, `raise ... from`, exception classes of the program, the last line of an
     uncaught error and the exit status as CPython's (4.3.3).
