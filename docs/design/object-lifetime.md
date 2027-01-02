@@ -147,7 +147,25 @@ No reflection, which is the whole reason the table exists. A reflection-based bi
 find this expensive; that is why mature ones (JPype and similar) document "do not create
 cycles" instead of solving it. We are not in that position.
 
-### Freeing them again: weak handles (#737, agent proposal, not confirmed)
+### Freeing them again: weak handles (#737, refused)
+
+> **Not to be built** (agent finding 2027-01-02). It stays here so that nobody designs it a second time. The cycle stays a
+> leak, and the README's advice stands: set the property to `None`.
+>
+> **Why.** CPython calls *all* finalisers of a set it finds unreachable before it looks at the set again. So in the first
+> round, while Kotlin may well hold `K`, it has already run the `__del__` of `P` and the callbacks of `weakref.finalize(P, ...)`.
+> A file is closed under an object in use, and nothing reports it. On 3.13 `P`'s plain weak references are cleared too (not on 3.15),
+> so a `WeakSet` of listeners forgets one that is in use. Keeping `P` alive afterwards does not take that back. Checked in plain
+> Python on 3.13.0 and 3.15.0rc1, with an island that survives through a finaliser.
+>
+> **The hole of step 4 has a second door.** While the entry is weak, Python may hold a plain weak reference to `P` and
+> reach `PK` through it, without reading `W.pointer`.
+>
+> **What follows for any later attempt.** CPython's collector must not be told that the island is unreachable as long as
+> Kotlin may hold `K`: it has no way to ask without acting. An idea, not worked out: search the objects that lead from `P` back
+> to `PK` ourselves after a collection, compare each one's reference count with the references found among them, and
+> leave alone whatever has a `__del__`, a weak reference or a count that is not explained. Free-threaded CPython does not
+> count every reference to a function, so a plain `def` or `lambda` as the callback could not be decided there.
 
 The missing fact is whether Kotlin holds `K` as well. Kotlin's own collector knows it, CPython's does not. So CPython
 only says "Python has no way to `PK` except through `K`", and Kotlin's collector decides the rest.
@@ -168,7 +186,7 @@ An entry of the handle table that belongs to a class with a generated traverse f
    Only classes with a traverse function pay for it.
 3. **The end.** If Kotlin does not hold `K`, its collector frees `K` and the wrapper `W` in `K`'s field. `W`'s cleaner gives
    back the reference to `P`; `P` and `PK` die by reference counting, and `tp_dealloc` releases the entry. If Kotlin does
-   hold `K`, nothing happens at all.
+   hold `K`, nothing happens at all. (Wrong: see the note above.)
 4. **The guard.** A weak entry must never leave Python with a proxy whose object is gone. Python can reach `PK` again only
    through something Kotlin reads out of a field of `K`, that is through `W`. So an entry that becomes suspect writes itself
    into each `W` its traverse function names, and `W.pointer` looks at that one field: when it is set, the entry becomes
