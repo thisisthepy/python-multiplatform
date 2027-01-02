@@ -269,6 +269,7 @@ def test_every_use_of_a_list_name_through_the_field(tmp_path: Path):
     assert "IndexError list index out of range" in out and out[-1] == "[] 0"
 
 
+@pytest.mark.collector
 def test_the_fields_list_is_shared_and_the_order_is_cpythons(tmp_path: Path):
     out = _same(tmp_path, SHARED, ["6"]).splitlines()
     assert out[:9] == ["val 1", "pick 1", "val 2", "val 3", "pick 0", "val 0", "pick 1", "val 4", "val 3"]
@@ -278,6 +279,7 @@ def test_the_fields_list_is_shared_and_the_order_is_cpythons(tmp_path: Path):
     assert "val 8" in out and out.index("val 8") < out.index("IndexError list index out of range")
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("stress", [False, True])
 def test_a_cyclic_pair_holding_lists_is_collected(tmp_path: Path, stress: bool):
     p = _write(tmp_path, SHARED)

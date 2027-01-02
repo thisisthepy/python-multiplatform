@@ -646,6 +646,7 @@ def test_daemon_thread_is_not_waited_for(tmp_path: Path):
     assert __import__("time").monotonic() - t0 < 10        # it did not wait the 30 seconds
 
 
+@pytest.mark.collector
 def test_daemon_false_and_a_cyclic_class_inside_a_worker(tmp_path: Path):
     """A cyclic-capable class used inside a thread: the thread collects its own cycles when it ends (no leak)."""
     threaded_diff(tmp_path, """
@@ -855,8 +856,38 @@ def test_refused_cyclic_class_crossing(tmp_path: Path):
 
 
         def main() -> None:
+            n = Node(1)
+            link(n, Node(2))
+            t = threading.Thread(target=f, args=(n,))
+            t.start()
+    """)
+
+
+def test_a_class_whose_cycle_is_never_closed_crosses(tmp_path: Path):
+    """The same class with no call of `link`: the only stores the program makes are of None (#735), so no cycle can exist."""
+    threaded_diff(tmp_path, """
+        class Node:
+            val: int
+            peer: "Node | None"
+
+            def __init__(self, val: int) -> None:
+                self.val = val
+                self.peer = None
+
+
+        def f(n: Node) -> None:
+            print(n.val, n.peer is None)
+
+
+        def link(a: Node, b: Node) -> None:
+            a.peer = b
+            b.peer = a
+
+
+        def main() -> None:
             t = threading.Thread(target=f, args=(Node(1),))
             t.start()
+            t.join()
     """)
 
 

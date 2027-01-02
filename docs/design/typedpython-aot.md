@@ -3632,7 +3632,8 @@ program in which one does names that store.
    hand over is its own, and rules 1 to 6 hold for it.
 
 **Where it gives up**, and the class counts as cyclic-capable as before: a `__del__` that stores references (it runs at any release), and an operation the
-module does not know. A library reads its exports with nothing known about the parameters. A function nothing calls is not read.
+module does not know. A library reads its exports with nothing known about the parameters. A function nothing calls is not read; the target of a thread and the action of a
+barrier are called by the runtime, and nothing is known about their parameters.
 
 **How much it refuses** (2027-01-02): of our tests 30 programs still count as cyclic-capable, and in 26 CPython does find a cycle. Two are refused for
 another reason as well, one connects two members of a pair after building it, and one only defines the function that would make the cycle. Of the 11

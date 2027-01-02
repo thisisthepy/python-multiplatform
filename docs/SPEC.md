@@ -2123,9 +2123,22 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     Not in this step: region specialisations of callees (R3 with `make__reg` / `check__reg`), so
     `benchmarks/typedpython/py/binary_trees.py` stays heap-rc (`[region: R1: escapes via return]`), and
     the cycle collector (step 3).
+  - **No cycle collector by default (#735)** (decisions of the owner, INTENT 4; on 2027-01-02: "1번 기본적으로는 비허용 flag해서 사용자
+    코드도 느슨하게 가능하도록 허용 가능."): an AOT program contains no cycle collector, and a
+    class that can form a reference cycle is the error `aot/cycle-possible`. Whether it can is decided over the whole program: a store that
+    cannot close a cycle (a fresh object, an object apart from the one it is stored in, a weak reference) is accepted, by the rules of design
+    6.3.6; what cannot be shown is refused. The error names the class, the fields that can close the cycle, the function and line of the first
+    store that was not shown, and the ways out (`weakref.ref`, or storing an object made there). Reference counting stays and is no error.
+    **Where cycles are wanted, or the code cannot be changed**, `--allow-collector <module>` (`aot-check`, `aot-build`, `aot-lib`; repeatable; `allow_collector=` in
+    `typedpython.aot`) names a module of the program, the entry module included, whose classes may form cycles. The program then has the collector of PR-O2c below, and the
+    build prints which modules brought it in. It is the module that declares the field that
+    counts: a field a user's class adds to a class of an allowed module is the user's. A named module that forms no cycle brings nothing in. A cycle through a class of a module that is
+    not named stays an error, and says which of the fields are the user's. A name that is no module of the program is the error
+    `aot/allow-collector`.
+    Tests: `test_aot_no_collector.py`, `test_aot_acyclic_stores.py`.
   - **Tier O PR-O2c (step 3, the cycle collector at a safepoint)** (agent proposal, not owner-confirmed;
     design 6.3.2 item 3, leader decision D2 for a small collector): a class that PR-O1 refused with
-    `aot/cycle-possible` now compiles. The shared analysis of `aot/classes.py` marks as *cyclic-capable*
+    `aot/cycle-possible` compiles when its module is allowed the collector (#735, above). The shared analysis of `aot/classes.py` marks as *cyclic-capable*
     every class of a strongly connected component of the type graph that has a cycle and a field between two of its
     classes that is not immutable-after-init (the whole component, so that every class on a possible cycle is
     tracked). Another field, such as a name, may change: it closes no cycle (#735, `test_aot_cycle_fields.py`).

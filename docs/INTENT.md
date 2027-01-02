@@ -86,6 +86,21 @@ CPython interpreter inside a Kotlin Multiplatform application so that:
    interpreted. A program accepted by the AOT mode must compute what CPython computes for it; the mode
    narrows which programs are accepted, never what an accepted program means.
 
+   **No garbage collector in an AOT program by default** (maintainer, #735):
+
+   > "GC를 기본적으로 안 쓰는 걸로 하고 컴파일 오류가 나는데 그게 우리 사용자가 작성한 코드 거가 아니라서 수정이 불가능한 경우에만 작은 GC를
+   > 허용하는 형태로 돌 수 있도록 끄는 설정을 도입하는 게 더 낫지 않아?"
+   >, *Would it not be better to use no GC by default, and when that gives a compile error in code our user did not write and so cannot
+   > change, only then have a setting that allows a small GC?*
+
+   On whether users may name their own modules too (2027-01-02):
+
+   > "1번 기본적으로는 비허용 flag해서 사용자 코드도 느슨하게 가능하도록 허용 가능."
+   >, *Not allowed by default; with a flag, user code may be allowed it as well, loosely.*
+
+   So a class that can form a reference cycle is a compile error in an AOT build, and a setting allows the small collector for the modules it
+   names, the user's own included. Reference counting stays. The default mode, which ships CPython, is not affected.
+
 5. **High-performance kernels are written in Python too** (TypedPython tier 2). The maintainer first
    asked to explore it ("GPU 관련 최적화까지도 별도 언어 없이 지원할 방안을 모색해보자") and on
    2026-10-04 made it a commitment ("GPU 커널 등 탐색을 약속으로 올려"), so that TypedPython can stand

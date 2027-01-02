@@ -426,4 +426,4 @@ class _Lists:
                 put(f"{pad.decode()}{name}: {types[name]} = {maker(name)}()", b.lineno)
             put(pad.decode() + text[b.lineno - 1][b.col_offset:].decode(), b.lineno)
             n = b.lineno + 1
-        return inherit.Shown("\n".join(out), [], where)
+        return inherit.Shown("\n".join(out), [], where, self.linked.modules, self.linked.declared)

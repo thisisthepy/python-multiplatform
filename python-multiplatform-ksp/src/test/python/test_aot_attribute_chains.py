@@ -493,6 +493,7 @@ def test_reads_through_items_values_fields_and_calls(tmp_path: Path):
     assert "IndexError list index out of range" in out and "KeyError 'nope'" in out
 
 
+@pytest.mark.collector
 def test_chains_of_fields_read_and_stored(tmp_path: Path):
     assert _same(tmp_path, CHAINS).splitlines() == ["1 2 3 3", "2", "20 1", "9 21"]
 
@@ -510,11 +511,13 @@ def test_the_value_is_evaluated_before_the_object_and_a_receiver_before_its_argu
     ]
 
 
+@pytest.mark.collector
 def test_list_dict_and_str_fields_through_a_chain(tmp_path: Path):
     out = _same(tmp_path, CONTAINERS, ["3"])
     assert out.splitlines()[0] == "2 uno 7"
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("stress", [False, True])
 def test_a_ring_built_through_chains_is_collected(tmp_path: Path, stress: bool):
     p = _write(tmp_path, CONTAINERS)
