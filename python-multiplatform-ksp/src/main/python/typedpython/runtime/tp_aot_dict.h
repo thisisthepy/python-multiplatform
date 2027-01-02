@@ -722,6 +722,8 @@ static TPA_UNUSED void tpa_dict_release(tpa_dict *d)
     }
 }
 
+static TPA_UNUSED void tpa_dict_release_v(void *p) { tpa_dict_release((tpa_dict *)p); }       /* #735: a frame group item */
+
 /* A float value's word and back (its bits). */
 static inline tpa_dw tpa_dict_f64(double x)
 {

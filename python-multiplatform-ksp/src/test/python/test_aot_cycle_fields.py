@@ -101,6 +101,7 @@ PAIR = """
 """
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("line, tracked", [("a.tag = 'd'", False), ("b.a = a", True)])
 def test_two_classes_are_tracked_when_one_field_between_them_changes(tmp_path: Path, monkeypatch, line: str, tracked: bool):
     found = _cyclic(_source(tmp_path, PAIR % line), monkeypatch)
@@ -108,6 +109,7 @@ def test_two_classes_are_tracked_when_one_field_between_them_changes(tmp_path: P
     assert all("field `B.a` is mutated outside `__init__` in `main`" in why for why in found.values())
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("kind, empty, put", [
     ('"list[Node]"', "[]", "a.to.append(b)"),
     ('"dict[int, Node]"', "{}", "a.to[1] = b"),
@@ -137,6 +139,7 @@ def test_a_container_of_the_own_class_can_close_a_cycle(tmp_path: Path, monkeypa
     assert found == {"Node": "field `Node.to` is a container, which can change after `__init__`"}
 
 
+@pytest.mark.collector
 def test_self_stored_in_init_is_a_cycle(tmp_path: Path, monkeypatch):
     found = _cyclic(_source(tmp_path, """
         class Ring:
