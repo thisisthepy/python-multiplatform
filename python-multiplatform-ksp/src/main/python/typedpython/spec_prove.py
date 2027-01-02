@@ -403,10 +403,6 @@ class Prover:
                     for k in (-1, 0, 1):
                         add(factors, ra - rb + k)
                         add({n: -f for n, f in factors.items()}, rb - ra + k)
-        for a, b, c, d in self.together(x, entry, ints):        # two names that go in step: a*x - b*y stays what it is
-            rest = entry.env[a] * d - entry.env[b] * c          # type: ignore[operator]
-            add({a: d, b: -c}, -rest)
-            add({a: -d, b: c}, rest)
         return list(out.values())
 
     def linear(self, e: ir.Expr, entry: State, changed: set[str]) -> tuple[dict[str, int], Lin] | None:
@@ -465,21 +461,36 @@ class Prover:
                         out.append((END if left.how == "break" else left, two))
         return back, out
 
-    def together(self, x: ir.While | ir.ForRange, entry: State, ints: list[str]) -> list[tuple[str, str, int, int]]:
-        """Pairs of names that change by the same whole numbers in every turn: (a, b, the change of a, that of b)."""
+    def steps(self, x: ir.While | ir.ForRange, entry: State, changed: set[str], span: tuple[Lin, Lin, int] | None) -> dict[str, int]:
+        """The names that change by the same whole number in every turn, and that number."""
         try:
-            at = self.head(entry, set(ints) | self.changed(x))
-            back, _ = self.ended_turns(x, at, self.span)
+            at = self.head(entry, changed)
+            back, _ = self.ended_turns(x, at, span)
         except Unknown:
-            return []
-        steps: dict[str, int] = {}
-        for n in ints:
-            by = {repr(d): d for s in back if isinstance(s.env.get(n), Lin) for d in [s.env[n] - at.env[n]]}   # type: ignore[operator]
-            one = next(iter(by.values()), None)
-            if len(by) == 1 and one is not None and not one.terms and one.const:
-                steps[n] = one.const
-        names = sorted(steps)
-        return [(a, b, steps[a], steps[b]) for i, a in enumerate(names) for b in names[i + 1:]]
+            return {}
+        out: dict[str, int] = {}
+        for n in sorted(changed & set(entry.env)):
+            by = {self.number(s.env[n] - at.env[n], s) for s in back}           # type: ignore[operator]
+            if len(by) == 1 and (one := by.pop()) is not None:
+                out[n] = one
+        return out
+
+    def number(self, a: Lin, s: State) -> int | None:
+        """The one number that `a` is in `s`, when the equalities among its facts say one."""
+        had = a
+        have = {(tuple(sorted(f.terms.items())), f.const) for f in s.facts}
+        equal = [f for f in s.facts if (tuple(sorted((-f).terms.items())), -f.const) in have]
+        while a.terms:
+            at = next(((i, n) for i, f in enumerate(equal) for n in f.terms if abs(f.terms[n]) == 1 and n in a.terms), None)
+            if at is None:
+                at = next(((i, n) for i, f in enumerate(equal) for n in f.terms if abs(f.terms[n]) == 1), None)
+            if at is None:
+                return None
+            f = equal.pop(at[0])
+            n = at[1]
+            a, *equal = [g - f * (g.terms.get(n, 0) * f.terms[n]) for g in (a, *equal)]
+        # (found by counting, so it is proved too)
+        return a.const if had == a or all(self.impossible((*s.facts, no)) for no in (had - a + 1, a - had + 1)) else None
 
     def changed(self, x: ir.While | ir.ForRange) -> set[str]:
         out = {x.var} if isinstance(x, ir.ForRange) else set()
@@ -490,14 +501,10 @@ class Prover:
                 out.add(n.var)
         return out
 
-    span: tuple[Lin, Lin, int] | None = None
-
     def turns(self, x: ir.While | ir.ForRange, entry: State, cond: ir.Expr | None, span: tuple[Lin, Lin, int] | None) -> Iterator[Way]:
         """A loop whose first turn is sure to begin."""
         changed = self.changed(x)
-        before, self.span = self.span, span
         candidates = self.templates(x, entry, changed)
-        self.span = before
 
         def at(t: tuple[dict[str, int], Lin], s: State) -> Lin:
             total = t[1]
@@ -512,11 +519,11 @@ class Prover:
         known = [n for n in changed if n in entry.env]
         candidates = [t for t in candidates if set(t[0]) <= set(known) and holds(t, entry)][:MOST_CANDIDATES]
         head = self.head(entry, changed)
-        turn: tuple[Lin, ...] = ()
-        if span is not None:                                    # the number of the turn: i == start + step * turn
-            k = self.fresh("turn")
-            d = head.env[x.var] - span[0] - k * span[2]         # type: ignore[union-attr, operator]
-            turn = (-k, d, -d)
+        k = self.fresh("turn")                                  # its number: a name with a fixed step is start + step * turn
+        turn: tuple[Lin, ...] = (-k,)
+        for n, step in self.steps(x, entry, changed, span).items():
+            d = head.env[n] - entry.env[n] - k * step           # type: ignore[operator]
+            turn = (*turn, d, -d)
         while True:
             start = State(head.env, (*head.facts, *turn, *(at(t, head) for t in candidates)))
             back, out = self.ended_turns(x, start, span)

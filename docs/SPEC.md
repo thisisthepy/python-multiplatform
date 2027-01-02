@@ -2327,6 +2327,22 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     `--against REF` reads `specs.toml` of that git revision and reports every id that is not in the present file.
   - Tests: `test_spec_kept.py` (each item of the fingerprint and each reason to run always changes or triggers and the spec
     runs again; a kept result does not start the child), `test_spec_registry.py`.
+- **N-18, stage 3, first half** `typedpython spec --prove` (#736, `docs/design/spec-framework.md` sections 3, 4, 5, 12; agent
+  proposal, not owner-confirmed). Modules `typedpython/spec_prove.py` and `typedpython/spec_linear.py`, standard library only.
+  - **Order.** Each spec runs in CPython, then compiled (`--compiled aot`), and only one that holds in both is looked at. One
+    that is not proved stays `tested only`, with the reason after "not proved:"; that is no failure and never the word "wrong".
+  - **`PROVED`**: for every value of the arguments no `assert` fails and no exception leaves the spec. **`PROVED, IF`**: the same
+    if the named loops end. Both say what is trusted: the step from Python to the IR, and the meaning the prover gives to its
+    nodes. Time, memory and the depth of calls are not part of it.
+  - **What it reads.** Parameters that are int (without limit) or bool; `+ - *`, `//` and `%`, `>>`, `<<` by a number,
+    `& (2**n - 1)`, comparisons, `and`, `or`, `not`, `if`, `while`, `for` over `range`, `break`, `continue`, `return`, `try`, and
+    calls that are not recursive. A product of two unknowns is any number. Anything else, more than 4,000 ways through the
+    code and more than 10 seconds end the attempt with "not proved".
+  - **Proofs.** A way through the code is left out only when its conditions cannot be true together: `refute` gives the reason as
+    sums of the conditions, and `check`, which only adds, multiplies and rounds, must accept it. After a loop only what every
+    turn keeps is used. A loop ends when a whole number that is never negative goes down in each turn.
+  - Not yet: lists, str, float, the extension-module mode, proofs kept between runs. Test: `test_spec_prove.py` (the three traps
+    of the design are not proved; of specs made by chance one that is proved must hold for every small value).
 
 ---
 

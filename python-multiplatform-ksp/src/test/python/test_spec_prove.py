@@ -84,6 +84,24 @@ def s(n: int) -> None:
         turns += 1
     assert -3 < k <= 0 and turns * 3 == n - k
 """,
+    "down by two": """
+def s(n: int) -> None:
+    assume(n >= 0 and n % 2 == 0)
+    while n != 0:
+        n -= 2
+    assert n == 0
+""",
+    "a loop in a loop": """
+def s(n: int) -> None:
+    assume(n >= 0)
+    count = 0
+    for i in range(n):
+        j = 0
+        while j < 4:
+            j += 1
+            count += 1
+    assert count == 4 * n
+""",
     "exceptions": """
 def s(a: int, b: int) -> None:
     try:

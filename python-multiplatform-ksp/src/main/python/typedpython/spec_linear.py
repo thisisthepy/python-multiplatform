@@ -91,10 +91,13 @@ def refute(constraints: Sequence[Lin]) -> list[Step] | None:
         if not names or len(rows) > MOST_ROWS:
             return None
         counts = {n: [0, 0] for n in names}
+        large: set[str] = set()                     # (with a factor other than 1: what whole numbers allow can get lost, so later)
         for key in rows:
             for n, k in key:
                 counts[n][k > 0] += 1
-        name = min(sorted(names), key=lambda n: counts[n][0] * counts[n][1] - sum(counts[n]))
+                if abs(k) > 1:
+                    large.add(n)
+        name = min(sorted(names), key=lambda n: (n in large, counts[n][0] * counts[n][1] - sum(counts[n])))
         old = list(rows.items())
         above = [(dict(key), c, at) for key, (c, at) in old if dict(key).get(name, 0) > 0]
         below = [(dict(key), c, at) for key, (c, at) in old if dict(key).get(name, 0) < 0]
