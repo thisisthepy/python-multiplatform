@@ -207,6 +207,20 @@ kind of holder, **owned by the field**:
 
 The app's own lambda stays out of reach. The guide should then say: take a function type, not a `PyObject`, for a callback.
 
+**What the guard costs**, measured 2027-01-02 on an Apple silicon Mac mini, CPython 3.15t: a class with a `pointer` like
+`PyObject`'s against the same class with the null check, each built twice. Nanoseconds, best of 40 loops of 2,000,000;
+on the JVM each class in a process of its own, on Kotlin/Native an optimised binary.
+
+| | read of `pointer` | read and `PyObject_IsTrue`, the cheapest downcall |
+|---|---|---|
+| JVM, no guard | 2.67, 2.67 | 4.46, 4.46 |
+| JVM, guard | 2.78, 2.79 | 4.78, 4.78 |
+| macosArm64, no guard | 7.20, 7.24 | 12.01, 12.03 |
+| macosArm64, guard | 8.30, 8.31 | 12.11, 12.12 |
+
+So the guard is visible above the noise of two equal classes everywhere: about 0.3 ns (7 %) on the cheapest call on the
+JVM and 0.1 ns (1 %) on Kotlin/Native. Every other call does more, and the 0.3 ns stays what it is.
+
 **To settle before the code**
 
 - The cost of the guard: one field and one null check in every read of `PyObject.pointer`, which every downcall makes. It is
