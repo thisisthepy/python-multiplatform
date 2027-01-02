@@ -1279,7 +1279,7 @@ _COL_READS = frozenset({"Len", "Index", "StrListLen", "StrListIndex", "ObjListLe
 # a second container lock
 _REGION_FORBIDDEN = re.compile(r"\btpf_\w+|\btpa_print\w*|\bfwrite\(|\bputs\(|\btpa_lock_acquire\(|\btpa_event_wait\(|"
                                r"\btpa_thread_join\(|\btpa_lock_obj2?\(|\btpa_hold_io2?\(|\btpa_s_\w+\(")
-_LOOPS = (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList, ir.ForDict, ir.ForDictList)
+_LOOPS = classes_mod.LOOPS
 
 # tier S3c: what a `try ... finally` was asked to do after its `finally` block, held in the statement's `pend` local
 PEND_EXC, PEND_RET, PEND_BREAK, PEND_CONTINUE = 1, 2, 3, 4
@@ -2065,7 +2065,9 @@ class _Fn:
                     return True
                 if isinstance(n, ir.Unpack) and name in n.targets:
                     return True
-                if isinstance(n, (ir.ForRange, ir.ForObjList, ir.ForStr, ir.ForObj)) and getattr(n, "var", None) == name:
+                if isinstance(n, (ir.ForRange, ir.ForObjList, ir.ForDictList, ir.ForStr, ir.ForObj)) and getattr(n, "var", None) == name:
+                    return True
+                if isinstance(n, (ir.ForDict, ir.DictPopItem)) and any(v == name for v, _ in ir.dict_bound(n)):
                     return True
         return False
 

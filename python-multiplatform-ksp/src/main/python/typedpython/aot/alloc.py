@@ -43,7 +43,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from typedpython import ir, optionals
-from typedpython.aot.classes import EXPR_CHILD_ATTRS, EXPR_CHILD_SEQS, ClassAnalysis, _walk_stmts
+from typedpython.aot.classes import EXPR_CHILD_ATTRS, EXPR_CHILD_SEQS, LOOPS, ClassAnalysis, _stmt_exprs, _walk_stmts
 from typedpython.aot.program import MAIN
 
 
@@ -297,7 +297,7 @@ def _find_escape_reason(fn: ir.Function, var_name: str, cls_name: str) -> str | 
             if res is not None:
                 return res
         elif isinstance(stmt, ir.Print):
-            for v in stmt.args:
+            for v in _stmt_exprs(stmt):
                 res = _check_expr(v)
                 if res is not None:
                     return res
@@ -396,8 +396,11 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
             elif isinstance(s, ir.ForObj):
                 for t in s.targets:
                     assign_counts[t] = assign_counts.get(t, 0) + 1
-            elif isinstance(s, (ir.ForStr, ir.ForObjList)):
+            elif isinstance(s, (ir.ForStr, ir.ForObjList, ir.ForDictList)):
                 assign_counts[s.var] = assign_counts.get(s.var, 0) + 1
+            elif isinstance(s, (ir.ForDict, ir.DictPopItem)):
+                for t, _ in ir.dict_bound(s):
+                    assign_counts[t] = assign_counts.get(t, 0) + 1
 
         for s in all_stmts:
             line = fn.source_line
@@ -462,16 +465,7 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
                     ))
             else:
                 # Any other statement: collect any temporary `ir.New` expressions
-                exprs: list[ir.Expr] = []
-                for attr in ("value", "obj", "index", "cond", "start", "stop", "step", "iter", "seconds", "code", "call"):
-                    e = getattr(s, attr, None)
-                    if isinstance(e, ir.Expr):
-                        exprs.append(e)
-                for attr in ("values", "args"):
-                    es = getattr(s, attr, None)
-                    if isinstance(es, tuple):
-                        exprs.extend(e for e in es if isinstance(e, ir.Expr))
-                for e in exprs:
+                for e in _stmt_exprs(s):
                     for sub in _walk_exprs_in_expr(e):
                         if isinstance(sub, ir.New):
                             plan.sites.append(AllocSite(
@@ -505,9 +499,6 @@ def analyze_alloc(module: ir.Module, class_analysis: ClassAnalysis,
 
 # --- PR-O2b: scope regions -------------------------------------------------------------------------
 
-_EXPR_ATTRS = ("value", "obj", "index", "cond", "start", "stop", "step", "iter", "seconds", "code", "call")
-_EXPRS_ATTRS = ("values", "args")
-
 
 def _has_list_field(ca: ClassAnalysis, cls: str) -> bool:
     """Tier S2a: `cls` has a list[C] field, or (tier S2b) a dict field: such an object is always a heap object, not
@@ -517,22 +508,8 @@ def _has_list_field(ca: ClassAnalysis, cls: str) -> bool:
                                     for fd in decl.field_decls)
 
 
-def _stmt_exprs(s: ir.Stmt) -> list[ir.Expr]:
-    """The expressions a statement itself evaluates (not those of the statements nested in it)."""
-    out: list[ir.Expr] = []
-    for attr in _EXPR_ATTRS:
-        e = getattr(s, attr, None)
-        if isinstance(e, ir.Expr):
-            out.append(e)
-    for attr in _EXPRS_ATTRS:
-        es = getattr(s, attr, None)
-        if isinstance(es, tuple):
-            out.extend(e for e in es if isinstance(e, ir.Expr))
-    return out
-
-
 def _is_loop(s: ir.Stmt) -> bool:
-    return isinstance(s, (ir.ForRange, ir.While, ir.ForObj, ir.ForStr, ir.ForObjList))
+    return isinstance(s, LOOPS)
 
 
 def _walk_scoped(stmts: tuple[ir.Stmt, ...], stack: tuple[ir.Stmt, ...] = ()):
