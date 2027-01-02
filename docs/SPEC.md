@@ -2075,7 +2075,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - **Measurement.** Binary size, baseline and peak RSS, CPU time and thread scaling, each beside the best
     safe Rust and beside the default mode, on the N-12c benchmarks.
   - **Tier K PR5 (#476)** (agent proposal, not confirmed): adds integer bitwise and shift operators
-    (`&`, `|`, `^`, `<<`, `>>`, `~`, and augmented forms), power (`**`, `**=`) on `int` and `float`,
+    (`&`, `|`, `^`, `<<`, `>>`, `~`, and augmented forms), power (`**`, `**=`) on `int` and `float`
+    (two differences from CPython, each a `ValueError`: a negative `float` to a fraction, which is a `complex` there, and an `int`
+    to a negative `int`, which is a `float` there),
     `int(x)` for float/int/bool/string literals, `bool(x)` for scalars and lists, `sys.exit([code])`
     (refused in `aot-lib` as `aot/library-exit`) and `sys.maxsize`, the remaining `math` functions and
     constants (`floor`, `ceil`, `trunc`, `pow`, `log2`, `log10`, `asin`, `acos`, `atan`, `sinh`, `cosh`,
