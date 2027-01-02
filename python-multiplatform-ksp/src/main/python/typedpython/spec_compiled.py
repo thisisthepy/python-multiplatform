@@ -23,12 +23,14 @@ import dataclasses
 import inspect
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import types
 import typing
+import weakref
 from pathlib import Path
 
 from typedpython.spec import collect
@@ -566,6 +568,27 @@ def _parse_aot(run: subprocess.CompletedProcess, codes: bool = False, text_mode:
     return ("exc", "crash", f"unreadable output {head!r}")
 
 
+_FOLDER, _LEFT = "spec-compiled-", "left-behind"
+
+
+def _remove(folder: Path) -> None:
+    """Deletes a folder of this module's. Windows deletes no module that is loaded, and Python unloads none, so there
+    the folder gets a mark and the next run deletes it (`_remove_left_behind`)."""
+    try:
+        for built in folder.rglob("*.pyd"):     # first, so that a folder in use stays whole
+            built.unlink()
+        shutil.rmtree(folder)
+    except OSError:
+        if folder.is_dir():
+            (folder / _LEFT).touch()
+
+
+def _remove_left_behind() -> None:
+    """The folders that earlier runs could not delete. One that a running process still uses stays as it is."""
+    for mark in Path(tempfile.gettempdir()).glob(f"{_FOLDER}*/{_LEFT}"):
+        _remove(mark.parent)
+
+
 # ---- the harness ---------------------------------------------------------------------------------------------------
 
 class Harness:
@@ -582,8 +605,9 @@ class Harness:
             _src(t)                                             # raises NotCompiled for a type with no encoding
         self._tmp = None
         if workdir is None:
-            self._tmp = tempfile.TemporaryDirectory(prefix="spec-compiled-")
-            workdir = Path(self._tmp.name)
+            _remove_left_behind()
+            workdir = Path(tempfile.mkdtemp(prefix=_FOLDER))
+            self._tmp = weakref.finalize(self, _remove, workdir)    # also when this function raises below
         self.work = Path(workdir)
         self.work.mkdir(parents=True, exist_ok=True)
         self.notes: list[str] = []
@@ -635,7 +659,7 @@ class Harness:
 
     def close(self) -> None:
         if self._tmp is not None:
-            self._tmp.cleanup()
+            self._tmp()
 
     def python(self, args: list) -> Outcome:
         own = lambda name: getattr(sys.modules[self.fn.__module__], name)           # noqa: E731

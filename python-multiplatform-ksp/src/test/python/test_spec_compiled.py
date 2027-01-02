@@ -146,6 +146,30 @@ def test_line_ends_of_windows_are_taken_off_and_a_return_of_the_program_stays():
     assert read(b"ok\r\r\n", True)[:2] == ("exc", "crash")          # the program itself printed "ok\r"
 
 
+def test_a_folder_with_a_loaded_module_is_deleted_by_the_next_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(spec_compiled.tempfile, "gettempdir", lambda: str(tmp_path))
+    folder = tmp_path / "spec-compiled-x"
+    (folder / "out").mkdir(parents=True)
+    loaded = folder / "out" / "specmod_f.pyd"
+    loaded.touch()
+    unlink = Path.unlink
+
+    def refuse(path, *args, **kwargs):      # what Windows says of a loaded module
+        if path == loaded:
+            raise PermissionError(13, "Access is denied", str(path))
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as windows:
+        windows.setattr(Path, "unlink", refuse)
+        spec_compiled._remove(folder)
+        spec_compiled._remove_left_behind()         # still in use: nothing is lost, nothing is raised
+        assert loaded.exists() and (folder / "left-behind").exists()
+    other = tmp_path / "spec-compiled-running"      # of a run that goes on: it has no mark
+    other.mkdir()
+    spec_compiled._remove_left_behind()
+    assert not folder.exists() and other.exists()
+
+
 def test_the_report_says_why_the_default_mode_did_not_compile(tmp_path):
     found = specs(tmp_path, """
         from typedpython.spec import spec
