@@ -14,6 +14,7 @@ owner-confirmed) as small-int / big-int values of runtime/tp_aot_int.h; `aot/rep
 from __future__ import annotations
 
 import ast
+import dataclasses
 import re
 import tempfile
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from typedpython import aotweak
 from typedpython.aotcheck import Finding
 
 if TYPE_CHECKING:
@@ -33,6 +35,8 @@ class AotError(Exception):
     `aotcheck.Finding` (path, line, rule, name, message)."""
 
     def __init__(self, findings: list[Finding]) -> None:
+        findings = [dataclasses.replace(f, message=aotweak.plain_words(f.message), name=f.name and aotweak.plain_words(f.name))
+                    for f in findings]
         unique = {(f.path, f.line, f.rule, f.name, f.message): f for f in findings}     # the same finding once
         self.findings = sorted(unique.values(), key=lambda f: (f.line, f.rule, f.name))
         super().__init__("\n".join(format_finding(f) for f in self.findings))
@@ -65,14 +69,14 @@ def _lower(program, library=None, strict_int: bool = False, explain: list | None
     `Representation.explain` is appended to it (the groups of `list[int]` names; nothing is generated). `library` (`aot.library`, #455) is None for a program
     with an entry: what `aot-build` has always done. For a library it names the functions to compile (the
     exports and what they reach) and the emitter of the library's C; the entry is then not expected."""
-    from typedpython import frontend, optionals, verify
+    from typedpython import aotweak, frontend, optionals, verify
     from typedpython.aot import emit as emit_mod
     from typedpython.aot.program import MAIN
 
     rel = program.rel
 
     def finding(line: int, rule: str, name: str, message: str, function: str | None) -> Finding:
-        message = optionals.plain_words(message)
+        message = aotweak.plain_words(optionals.plain_words(message))
         return Finding(rel, line, "error", None, rule, name, message, function)
 
     with tempfile.TemporaryDirectory(prefix="typedpython-aot-") as work:

@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotwith, comprehensions, frontend, ir, resume, verify
+from typedpython import aotargs, aotexc, aotweak, aotwith, comprehensions, frontend, ir, resume, verify
 
 PROVIDED_MODULES = frozenset({"math", "sys", "time"})
 _UNPLACED = ("a {} comprehension is compiled as the value of an assignment to a name or of a `return` (tier S2c); "
@@ -129,6 +129,7 @@ class _Module:
     tree: ast.Module | None
     error: str | None = None
     error_line: int = 1
+    weak: tuple[tuple[int, str, str], ...] = ()             # #735: (line, name, message) for a use of `weakref` that is refused
 
 
 def _imported_names(tree: ast.Module) -> list[str]:
@@ -159,7 +160,11 @@ def _load_program(entry: Path) -> list[_Module]:
         except SyntaxError as e:
             modules.append(_Module(path, rel, source, None, f"syntax error: {e.msg}", e.lineno or 1))
             continue
-        modules.append(_Module(path, rel, source, tree))
+        text, weak = aotweak.rewrite(source)                # #735: `weakref.ref`, as a build reads it
+        if text is not source:
+            source, tree = text, ast.parse(text, filename=str(path))
+            aotweak.mark(tree)
+        modules.append(_Module(path, rel, source, tree, weak=tuple(weak)))
         for name in _imported_names(tree):
             candidate = root / f"{name}.py"
             if "." not in name and name not in PROVIDED_MODULES and candidate.is_file():
@@ -976,7 +981,10 @@ def _missing_reason(name: str, owner: str | None, lowered: ir.Module, proved: ir
 
 
 def _joined(m: _Module, whole) -> _Module:
-    return _Module(m.path, m.rel, whole.source, ast.parse(whole.source))
+    text, _ = aotweak.rewrite(whole.source)
+    tree = ast.parse(text)
+    aotweak.mark(tree)
+    return _Module(m.path, m.rel, text, tree)
 
 
 def _joined_status(m: _Module, whole, strict_int: bool, report: Report) -> None:
@@ -1031,10 +1039,14 @@ def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> R
             whole = None
         else:
             found = [whole.original(f) for f in _Pass(_joined(m, whole), root, program_classes).run()]
+        found += [Finding(m.rel, line, "error", None, "aot/weakref", name, message, None) for line, name, message in m.weak]
         found = [dataclasses.replace(f, path=m.rel) for f in found]
         report.findings.extend(sorted(found, key=lambda f: (f.line, f.rule, f.name)))
         if whole is not None:
             joins[m.rel] = whole
     if front_end:
         _front_end(modules, strict_int, report, joins)
+    report.functions = [s for s in report.functions if not s.name.startswith(aotweak.PREFIX)]
+    report.findings = [dataclasses.replace(f, name=f.name and aotweak.plain_words(f.name), message=aotweak.plain_words(f.message))
+                       for f in report.findings if not (f.name or "").startswith(aotweak.PREFIX)]
     return report
