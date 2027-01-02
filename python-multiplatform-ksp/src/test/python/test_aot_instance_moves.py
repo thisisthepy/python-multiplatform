@@ -197,8 +197,9 @@ def test_a_returned_call_result_is_moved_and_a_returned_name_is_retained(tmp_pat
     pick = _function(c_source, "tpf_pick")                 # one moved return, a parameter and a local retained
     assert len(re.findall(r"\*out = (t\d+); \1 = NULL;", pick)) == 1
     assert pick.count("tpa_cls_Leaf_retain(") >= 2
-    head = _function(c_source, "tpf_Pair_x2e_head")        # return self.first: the read's own reference is handed over
-    assert head.count("tpa_cls_Leaf_retain(") == 1 and re.search(r"\*out = (t\d+); \1 = NULL;", head)
+    head = _function(c_source, "tpf_Pair_x2e_head")        # return self.first: one reference, for the caller. `first`
+    # is set in `__init__` only and `Pair` forms no cycle (#735), so the read itself takes none
+    assert head.count("tpa_cls_Leaf_retain(") == 1 and "release(" not in head
 
 
 def test_the_release_is_in_line_and_the_zero_path_is_a_function(tmp_path: Path) -> None:
