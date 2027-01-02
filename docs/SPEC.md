@@ -1379,7 +1379,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   (`...-freethreaded-install_only_stripped`), unpacks it under `<target>-freethreaded`, links desktop
   Kotlin/Native against `libpython3.15t`, and the Gradle plugin stages a free-threaded `PYTHONHOME` by
   default (`pythonBindings.pythonFreeThreaded` defaults to `true`). `Status: implemented` on macOS, Linux
-  and Windows (`ci.yml` run 52159109192, 2027-01-02's full run: `desktop.yml` "Desktop Tests (macos-latest)",
+  and Windows (`ci.yml` run 52159109192, 2026-12-27: `desktop.yml` "Desktop Tests (macos-latest)",
   "(ubuntu-latest)" and "(windows-latest)" ran `:python-multiplatform:desktopTest` on 3.15t green, and so did
   the Kotlin/Native desktop tests on Linux x86_64 and Windows x86_64; the first Linux and Windows runs had
   failed, #551, fixed by #552). `GP/PythonHomeStagingTest.kt`,
