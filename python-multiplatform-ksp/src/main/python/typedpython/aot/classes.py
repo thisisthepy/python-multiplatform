@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 
 from typedpython import aotweak, ir
+from typedpython.aot import acyclic
 from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
@@ -337,6 +338,8 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
     findings: list[Finding] = []
     cyclic_classes: set[str] = set()
     cycle_reasons: dict[str, str] = {}
+    shown: acyclic.Result | None = None             # #735: the stores of the whole program, read at the first group that needs it
+    groups = [set(comp) for comp in sccs if len(comp) > 1 or comp[0] in edges[comp[0]]]
     for comp in sccs:
         has_cycle = len(comp) > 1 or (len(comp) == 1 and comp[0] in edges[comp[0]])
         if not has_cycle:
@@ -350,6 +353,10 @@ def analyze_classes(module: ir.Module, rel: str, class_lines: dict[str, int] | N
                    for c in comp}
         culprits = [c for c in comp if closing[c]]
         if not culprits:
+            continue
+        if shown is None:
+            shown = acyclic.analyze(module, groups, edges)
+        if frozenset(members) in shown.shown:
             continue
         for cname in comp:
             culprit = cname if closing[cname] else culprits[0]
