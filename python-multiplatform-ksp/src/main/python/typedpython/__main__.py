@@ -74,6 +74,20 @@ def main(argv: list[str]) -> int:
     aot_build.add_argument("--emit-c", type=Path, default=None, help="also keep the generated C here")
     aot_build.add_argument("--strict-int", action="store_true",
                            help="an int operation not proved to stay inside 64 bits is a compile error (no big integers)")
+    aot_build.add_argument("--link-lib", action="append", default=[], metavar="FILE_OR_NAME",
+                           help="a static library or object file with the functions of `typedpython.extern`, or a library's name, "
+                                "looked for in the folders of -L (repeatable)")
+    aot_build.add_argument("-L", dest="link_folders", action="append", default=[], type=Path, metavar="FOLDER",
+                           help="a folder to look for the names of --link-lib in (repeatable)")
+    aot_build.add_argument("--system-lib", action="append", default=[], metavar="NAME",
+                           help="a library of the system that a --link-lib needs, such as pthread (repeatable)")
+    aot_build.add_argument("--framework", action="append", default=[], metavar="NAME",
+                           help="a framework of macOS that a --link-lib needs (repeatable)")
+    aot_build.add_argument("--beside", action="append", default=[], type=Path, metavar="FILE",
+                           help="a file to copy beside the executable, for `extern.beside` (repeatable)")
+    aot_build.add_argument("--inside", action="append", default=[], type=Path, metavar="FILE",
+                           help="a file to put into the executable, for `extern.data` (repeatable). All six can also stand in the file "
+                                "<entry>.link.toml beside the program")
     aot_lib = commands.add_parser(
         "aot-lib", help="compile a single-module program to a C-ABI shared library with a header and a JSON "
                         "description, with no CPython (SPEC N-17, #455)")
@@ -146,7 +160,8 @@ def main(argv: list[str]) -> int:
                         tuple(args.allow_collector))
     if args.command == "aot-build":
         return _aot_build(args.entry, args.output, args.emit_c, args.strict_int,
-                        tuple(args.allow_collector))
+                        tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework, args.beside,
+                        args.inside)
     if args.command == "aot-check":
         return _aot_check(args.entry, args.strict_int, args.json, tuple(args.allow_collector))
     if args.command == "emit-c":
@@ -247,18 +262,27 @@ def _aot_explain_alloc(entry: Path, strict_int: bool) -> int:
 
 
 def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False,
-               allow: tuple[str, ...] = ()) -> int:
+               allow: tuple[str, ...] = (), link_libs: list[str] | None = None,
+               link_folders: list[Path] | None = None, system_libs: list[str] | None = None,
+               frameworks: list[str] | None = None, beside: list[Path] | None = None,
+               inside: list[Path] | None = None) -> int:
     """SPEC N-17 / #448: exit 0 when the executable was built; 1 with one line per finding on standard error
     (`path:line: error rule: message`) when the program is outside what the mode compiles exactly; 2 when
     the build itself could not run (no such file, no C compiler, the compiler failed)."""
     from typedpython import aot, cbuild
+    from typedpython.aotlink import LinkError
 
     if not entry.is_file():
         print(f"typedpython: {entry} is not a file", file=sys.stderr)
         return EXIT_FAILURE
     collector: list[str] = []
     try:
-        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int, allow_collector=allow, collector=collector)
+        exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int, allow_collector=allow, collector=collector,
+                        link_libs=link_libs, link_folders=link_folders, system_libs=system_libs, frameworks=frameworks, beside=beside,
+                        inside=inside)
+    except LinkError as e:
+        print(f"typedpython: error {e}", file=sys.stderr)
+        return EXIT_ERRORS
     except aot.AotError as e:
         for f in e.findings:
             print(aot.format_finding(f), file=sys.stderr)

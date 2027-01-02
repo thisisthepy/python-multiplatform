@@ -53,7 +53,7 @@ import dataclasses
 import functools
 import re
 
-from typedpython import aotweak, ir, optionals, resume
+from typedpython import aotextern, aotweak, ir, optionals, resume
 from typedpython.aot import alloc as alloc_mod
 from typedpython.aot import classes as classes_mod
 from typedpython.aot import escape as escape_mod
@@ -65,6 +65,7 @@ from typedpython.aot.alloc import AllocPlan
 from typedpython.aot.program import MAIN, Program
 from typedpython.aot.rep import RAW, RETURNED, TAGGED
 from typedpython.aotcheck import Finding
+from typedpython.extern import element_message, overflow_message, result_message, silent_message
 from typedpython.aotthreads import QUEUE_EXC_NAMES
 from typedpython.aotwith import EXIT as EXIT_WITH, HIDDEN as HIDDEN_WITH
 from typedpython.ir import Type
@@ -252,6 +253,51 @@ def needs_int_runtime(text: str) -> bool:
     return _INT_USE.search(text) is not None
 
 
+def _extern_call(f: ir.Function) -> ir.ExternCall | None:
+    """The call of a native library that is all `f` does (aotextern.py), or None."""
+    only = f.body[0] if len(f.body) == 1 else None
+    return only.value if isinstance(only, ir.Return) and isinstance(only.value, ir.ExternCall) else None
+
+
+_EXTERN_SCALAR = {Type.I64: "int64_t", Type.F64: "double", Type.BOOL: "uint8_t"}
+_EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t", Type.F64_ARRAY: "double"}
+
+
+def _extern_declaration(f: ir.Function) -> list[str]:
+    call = _extern_call(f)
+    assert call is not None
+    if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
+        return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
+    if call.symbol.startswith("tpa_data_"):             # (`extern.data`)
+        return ['#include "tp_aot_data.h"', *(f"#define tpn_tpa_data_{f} tpa_data_{f}" for f in ("at", "size"))]
+    kinds = call.kinds or "-" * (len(call.args) + 1)
+    takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
+                                                           if a.type in _EXTERN_SCALAR
+                                                           else [f"const {_EXTERN_MEMORY[a.type]} *", "int64_t"])]
+    last = [] if call.last_error is None else [_foreign("int32_t", call.last_error, ["const char **", "const char **"])]
+    status = "int32_t" if last else "void"
+    if call.free is not None:
+        return [_foreign(status, call.symbol, [*takes, f"{_EXTERN_MEMORY[call.type]} **", "int64_t *"]),
+                _foreign("void", call.free, ["void *"]), *last]
+    if kinds[-1] == "v":
+        return [_foreign(status, call.symbol, takes), *last]
+    c = "void *" if kinds[-1] == "h" else _EXTERN_SCALAR[call.type]
+    return [_foreign(status, call.symbol, [*takes, f"{c} *"]), *last] if last else [_foreign(c, call.symbol, takes)]
+
+
+def _foreign(result: str, symbol: str, takes: list[str]) -> str:
+    """The declaration of the C function `symbol` as `tpn_<symbol>`: its own name may be one of the generated code (`rc`) or
+    one that a C header declares with other types (`abs`). MSVC cannot rename a symbol: a function of ours calls it there, and
+    a name of a header stays an error of the compiler."""
+    types = ", ".join(takes) or "void"
+    given = [f"a{i}" for i in range(len(takes))]
+    own = ", ".join(f"{t} {a}" for t, a in zip(takes, given)) or "void"
+    back = "" if result == "void" else "return "
+    return (f"#if defined(_MSC_VER) && !defined(__clang__)\nextern {result} {symbol}({types});\n"
+            f"static {result} tpn_{symbol}({own}) {{ {back}{symbol}({', '.join(given)}); }}\n"
+            f"#else\nextern {result} tpn_{symbol}({types}) __asm__(TPA_LABEL({symbol}));\n#endif")
+
+
 class _Gen:
     def __init__(self, module: ir.Module, program: Program, strict: bool = False,
                  alloc_plan: AllocPlan | None = None) -> None:
@@ -300,6 +346,7 @@ class _Gen:
         self.shared_classes = escape_mod.shared_classes(self.escape)
         self.alloc_plan = alloc_plan if alloc_plan is not None else alloc_mod.analyze_alloc(
             module, self.cls_analysis, self.shared_classes)
+        self.extern_locks: dict[str, str] = {}  # a native library that one thread at a time may call -> the name of its lock
         self.uses_shared = False                # tier T1b: some operation takes a stripe lock (the program defines TPA_SHARED)
         self.shared_ops: set[tuple[str, str]] = set()
         self.shared_raw: set[str] = set()       # the raw list kinds ("i64", "f64") some operation uses the locked helpers of
@@ -4276,6 +4323,128 @@ class _Fn:
         lit, n = _c_string(e.text)
         return self.fallible_int(f"tpa_int_parse_literal({lit}, {n}U, @)")
 
+    def ev_ExternCall(self, e: ir.ExternCall) -> str:
+        """The C call (aotextern.py). An int argument that is a big integer now is CPython's `OverflowError` of `extern`."""
+        args: list[str] = []
+        shown = link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)
+        for i, a in enumerate(e.args):
+            v = self.ev(a)
+            if a.type not in _EXTERN_SCALAR:
+                if a.type in (Type.STR, Type.BYTES):
+                    b = self.pstr(f"tpa_str_encode({v}, @)") if a.type is Type.STR else v
+                    args += [f"(const char *)TPA_STR_DATA({b})", f"({b})->len"]
+                elif self.kind(a.name) == "int" or self.g.threaded:                         # type: ignore[attr-defined]
+                    # a copy; with threads of any list, for another one could move the elements while the library reads
+                    before, after = (_c_string(m)[0] for m in element_message(shown, a.name))   # type: ignore[attr-defined]
+                    with self.lguard(a.name):                                               # type: ignore[attr-defined]
+                        b = self.pstr(f"tpa_extern_ints({v}, {before}, {after}, @)" if self.kind(a.name) == "int"   # type: ignore[attr-defined]
+                                      else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
+                else:
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)tpa_extern_place(({v})->d)", f"({v})->len"]
+                continue
+            if a.type is Type.I64 and self.rep(a) == TAGGED:
+                n = self.tmp("int64_t")
+                message = _c_string(overflow_message(shown, a.name))[0]   # type: ignore[attr-defined]
+                self.emit(f"if (tpa_int_to_i64({v}, &{n}) != 0) {{ tpa_raise(TPA_OverflowError, {message}); {self.fail()} }}")
+                v = n
+            args.append(f"(void *)(intptr_t)({v})" if e.kinds[i:i + 1] == "h" else f"(uint8_t)({v})" if a.type is Type.BOOL else v)
+        with self.extern_turn(e.lock):
+            return self.extern_run(e, args, shown)
+
+    @contextlib.contextmanager
+    def extern_turn(self, library: str):
+        """The block runs while no other thread calls `library`. The lock is an RLock: an exception that the error of the
+        library replaces may hold the last reference to a handle, whose release is a call too."""
+        if not library or not self.g.threaded:
+            yield
+            return
+        lock = self.g.extern_locks.setdefault(library, f"tpnl_{len(self.g.extern_locks)}")
+        self.emit(f"tpa_lock_acquire({lock}, 1);")
+        self.held.append(f"tpa_lock_release({lock});")
+        try:
+            yield
+        finally:
+            self.held.pop()
+            self.emit(f"tpa_lock_release({lock});")
+
+    def extern_run(self, e: ir.ExternCall, args: list[str], shown: str) -> str:
+        """The call with its C arguments; the value is a name that holds the result."""
+        gives = e.kinds[-1:]
+        if e.free is not None:
+            return self.extern_memory(e, args, _c_string(result_message(shown))[0])
+        t = self.tmp(CTYPE[e.type])
+        if gives == "v":
+            if e.last_error is not None:
+                self.extern_try(e, args)
+            else:
+                self.emit(f"tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"{t} = 0;")
+            return t
+        if gives == "h":
+            p = self.tmp("void *", "NULL")
+            if e.last_error is not None:
+                self.extern_try(e, [*args, f"&{p}"])
+            else:
+                self.emit(f"{p} = tpn_{e.symbol}({', '.join(args)});")
+            self.emit(f"if ({p} == NULL) {{ tpa_raise(TPA_RuntimeError, {_c_string(result_message(shown))[0]}); {self.fail()} }}")
+            self.emit(f"{t} = (int64_t)(intptr_t){p};")
+            return t
+        if e.last_error is not None:
+            got = self.tmp(_EXTERN_SCALAR[e.type], "0")
+            self.extern_try(e, [*args, f"&{got}"])
+            self.emit(f"{t} = {got} != 0;" if e.type is Type.BOOL else f"{t} = {got};")
+            return t
+        call = f"tpn_{e.symbol}({', '.join(args)})"
+        self.emit(f"{t} = {call} != 0;" if e.type is Type.BOOL else f"{t} = {call};")
+        return t
+
+    def extern_try(self, e: ir.ExternCall, args: list[str]) -> None:
+        """The call of a function that may fail; its error is raised before anything reads what it gave."""
+        self.g.uses_str = True                      # (the helper is in tp_aot_str.h)
+        silent = _c_string(silent_message(link.shown(e.function.removeprefix(aotextern.INNER), qualified=False)))[0]
+        which, message, known = self.tmp("const char *"), self.tmp("const char *"), self.tmp("int")
+        self.emit(f"if (tpn_{e.symbol}({', '.join(args)}) != 0) {{")
+        self.emit(f"{which} = {message} = NULL;")
+        self.emit(f"if (tpn_{e.last_error}(&{which}, &{message}) != 0) {{ {which} = NULL; }}")
+        self.emit(f"{known} = {which} == NULL ? 0")
+        for name in e.raises:
+            self.emit(f'    : strcmp({which}, "{name}") == 0 ? TPA_{name}')
+        self.emit("    : 0;")
+        self.emit(f"tpa_extern_raise({known}, {which}, {message}, {silent});")
+        self.emit(self.fail())
+        self.emit("}")
+
+    def extern_memory(self, e: ir.ExternCall, args: list[str], who: str) -> str:
+        """The call of a function whose result is memory of the library: it is copied and given back, then an error of the
+        copy is raised."""
+        self.g.uses_str = True                      # (the helpers are in tp_aot_str.h)
+        c = _EXTERN_MEMORY[e.type]
+        p, n, bad = self.tmp(f"{c} *", "NULL"), self.tmp("int64_t"), self.tmp("int")
+        kind = None if e.type in (Type.STR, Type.BYTES) else self.bind_kind
+        if kind is None and e.type in LIST:
+            return self.bad("aot/type", "list", "a list is made where no list name receives it")
+        t = self.pslot() if kind is None else self.list_tmp(kind)
+        self.emit(f"{n} = 0;")
+        args = [*args, "&" + p, "&" + n]
+        if e.last_error is not None:
+            self.extern_try(e, args)
+        else:
+            self.emit(f"tpn_{e.symbol}({', '.join(args)});")
+        if kind is None:
+            self.emit(f"{bad} = tpa_extern_bytes({p}, {n}, {int(e.type is Type.STR)}, {who}, &{t});")
+        else:
+            self.emit(f"{bad} = tpa_extern_check({p}, {n}, {who}) || {lfn(kind, 'alloc')}({n}, &{t});")
+            i = self.tmp("int64_t")
+            if kind == "int":
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {bad} = tpa_int_from_i64({p}[{i}], &{t}->d[{i}]); }}")
+                self.emit(f"if ({bad}) {{ tpa_int_list_release({t}); {t} = NULL; }}")
+            else:
+                self.emit(f"for ({i} = 0; !{bad} && {i} < {n}; {i}++) {{ {t}->d[{i}] = {p}[{i}]; }}")
+        self.emit(f"if ({p} != NULL) {{ tpn_{e.free}({p}); }}")
+        self.emit(f"if ({bad}) {self.fail()}")
+        return t
+
     def ev_TimeCall(self, e: ir.TimeCall) -> str:
         return f"tpa_time_{e.func.value}()"
 
@@ -5827,6 +5996,8 @@ class _Fn:
             self.emit("tpa_print_end();")
         else:
             self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if s.flush:
+            self.emit("fflush(stdout);")
         if self.g.threaded:
             self.emit("tpa_out_unlock();")
 
@@ -6695,11 +6866,17 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     gc = bool(g.cls_analysis.cyclic_classes)
     if gc:
         out.append('#include "tp_aot_gc.h"')      # PR-O2c: only a program with a cyclic-capable class links the collector
-    if set(g.native.values()) - {aotweak.NATIVE}:
+    if set(g.native.values()) - {aotweak.NATIVE} or g.extern_locks:
         out.append('#include "tp_aot_thread.h"')   # (only a program with a Thread or a Lock links it)
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
+    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
+    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
+    if foreign:
+        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+    out += [f"static tpa_lock *{lock};" for lock in g.extern_locks.values()]
     out += prototypes
     out.append("")
     out += class_ctors
@@ -6746,6 +6923,8 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
         # exception is reported first, as CPython does before `threading._shutdown`; daemons are not waited for, and when
         # one ever started the exit does not collect cycles (it may hold objects)
         out.append("    int status = 0;")
+        for lock in g.extern_locks.values():
+            out += [f"    if (({lock} = tpa_lock_new(1)) == NULL) {{", "        abort();", "    }"]
         if gc:
             out.append("    tpa_thread_exit_hook = tpa_gc_exit;            /* a worker collects the cycles it made */")
         out += [f"    rc = tpf_{mangle(MAIN)}();",

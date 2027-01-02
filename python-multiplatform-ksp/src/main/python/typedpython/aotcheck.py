@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotweak, aotwith, comprehensions, frontend, ir, resume, verify
+from typedpython import aotargs, aotexc, aotextern, aotweak, aotwith, comprehensions, frontend, ir, resume, verify
 
 PROVIDED_MODULES = frozenset({"math", "sys", "time"})
 _UNPLACED = ("a {} comprehension is compiled as the value of an assignment to a name or of a `return` (tier S2c); "
@@ -129,6 +129,7 @@ class _Module:
     tree: ast.Module | None
     error: str | None = None
     error_line: int = 1
+    foreign: tuple[tuple[int, str, str, str], ...] = ()     # (line, rule, name, message) for a refused declaration of `extern`
     weak: tuple[tuple[int, str, str], ...] = ()             # #735: (line, name, message) for a use of `weakref` that is refused
 
 
@@ -160,11 +161,15 @@ def _load_program(entry: Path) -> list[_Module]:
         except SyntaxError as e:
             modules.append(_Module(path, rel, source, None, f"syntax error: {e.msg}", e.lineno or 1))
             continue
+        foreign: list[tuple[int, str, str, str]] = []
+        text, _ = aotextern.take(source, tree, lambda *found: foreign.append(found))    # functions of a native library, as a build
+        if text != source:
+            source, tree = text, ast.parse(text, filename=str(path))
         text, weak = aotweak.rewrite(source)                # #735: `weakref.ref`, as a build reads it
         if text is not source:
             source, tree = text, ast.parse(text, filename=str(path))
             aotweak.mark(tree)
-        modules.append(_Module(path, rel, source, tree, weak=tuple(weak)))
+        modules.append(_Module(path, rel, source, tree, weak=tuple(weak), foreign=tuple(foreign)))
         for name in _imported_names(tree):
             candidate = root / f"{name}.py"
             if "." not in name and name not in PROVIDED_MODULES and candidate.is_file():
@@ -981,7 +986,8 @@ def _missing_reason(name: str, owner: str | None, lowered: ir.Module, proved: ir
 
 
 def _joined(m: _Module, whole) -> _Module:
-    text, _ = aotweak.rewrite(whole.source)
+    text, _ = aotextern.take(whole.source, ast.parse(whole.source), lambda *_: None)
+    text, _ = aotweak.rewrite(text)
     tree = ast.parse(text)
     aotweak.mark(tree)
     return _Module(m.path, m.rel, text, tree)
@@ -1050,6 +1056,7 @@ def check(entry: Path, strict_int: bool = False, *, front_end: bool = True, allo
         else:
             found = [whole.original(f) for f in _Pass(_joined(m, whole), root, program_classes).run()]
         found += [Finding(m.rel, line, "error", None, "aot/weakref", name, message, None) for line, name, message in m.weak]
+        found += [Finding(m.rel, line, "error", None, rule, name, message, None) for line, rule, name, message in m.foreign]
         found = [dataclasses.replace(f, path=m.rel) for f in found]
         report.findings.extend(sorted(found, key=lambda f: (f.line, f.rule, f.name)))
         if whole is not None:

@@ -365,6 +365,7 @@ import dataclasses
 from dataclasses import dataclass
 
 from . import aotexc, ir, loopelse, resume
+from .extern import RAISES
 from .ir import (
     And, ArrayParam, Assign, BinOp, BinOpKind, Box, Break, Call, CallObject, Compare, CompareKind,
     CompareObj, Const, Continue, CopyArray, ExprStmt, ForRange, Function, GetAttr, Global, If, Index, Len,
@@ -372,7 +373,7 @@ from .ir import (
     ToInt, Truth, Tuple, Type, Unbox, UnaryOp, UnaryOpKind, While,
 )
 from .ir import (
-    ArgvInt, ArgvLen, BoolToInt, Cond, FloatToInt, FormatField, FString, ListDisplay, Print,
+    ArgvInt, ArgvLen, BoolToInt, Cond, ExternCall, FloatToInt, FormatField, FString, ListDisplay, Print,
     ReturnTuple, StrToInt, SysExit, TimeCall, TimeFunc, TimeSleep, Unpack, Raise,
 )
 from .ir import ExcBind, ExcObj, Handler, Reraise, Try   # tier S3b, S3d
@@ -461,7 +462,7 @@ _AOT_STMTS = frozenset({Print, ReturnTuple, Unpack, TimeSleep, SysExit, Raise, F
                         ListDelete, ListSetSlice, ObjListStore, StrListStore, ForObjList,     # tier S2a
                         TupleLock,                                                            # tier T1c
                         *ir.DICT_STMTS})                                                      # tier S2b
-_AOT_EXPRS = frozenset({ListDisplay, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
+_AOT_EXPRS = frozenset({ListDisplay, ExternCall, ArgvInt, ArgvLen, FloatToInt, BoolToInt, StrToInt, TimeCall,
                         # tier S1 (PR-S1a): the STR nodes, and an f-string that is a str value
                         StrConcat, StrRepeat, StrCompare, StrContains, StrLen, StrIndex, StrSlice, StrOf, StrOrd,
                         StrChr, ArgvStr, StrParseInt, StrParseFloat, StrWrite, StdinRead, FString, ListRow, ListListDisplay, ListListSlice,
@@ -1363,8 +1364,8 @@ class _Checker:
         if cls is Index:
             # an element of a RAW list group is an int64; one of a big-capable group is any int (aot/rep.py "Lists of ints")
             return _FULL if self.sound.raw_element(self.fn.name, e.array) else _WIDE
-        if cls is ArgvLen:
-            return _FULL                    # argc is an int64
+        if cls is ArgvLen or cls is ExternCall:
+            return _FULL                    # argc, and what a native function returns, is an int64
         if cls is BoolToInt:
             return (0, 1)
         if cls is Call:
@@ -3006,6 +3007,30 @@ class _Checker:
             after = _meet(after, br)
         return dataclasses.replace(s, value=value, body=body), after
 
+    def e_ExternCall(self, e: ExternCall, state: _State) -> ir.Expr:
+        params = tuple(self.fn.params)
+        if not (len(self.fn.body) == 1 and type(self.fn.body[0]) is ir.Return and self.fn.body[0].value is e
+                and len(e.args) == len(params)
+                and all(type(a) is Local and type(p) in (ir.Param, ir.ArrayParam) and a.name == p.name for a, p in zip(e.args, params))):
+            self.error(UNKNOWN, "ExternCall is not the one statement of its function, with its parameters in order")
+        if self.fn.pure:
+            self.error(UNKNOWN, "ExternCall in a function that is marked pure")
+        args = tuple(self.array_value(a, state) if a.type in ir.ARRAYS else self.expr(a, state) for a in e.args)
+        for a in args:
+            if a.type not in ir.EXTERN_TYPES:
+                self.error(TYPE, f"argument of ExternCall is {a.type.value}")
+        if e.type not in ir.EXTERN_TYPES or e.type is not self.fn.returns:
+            self.error(TYPE, f"ExternCall gives {getattr(e.type, 'value', e.type)}")
+        if (e.free is None) is not (e.type in (Type.I64, Type.F64, Type.BOOL)):
+            self.error(UNKNOWN, "ExternCall names a `free` exactly when its result is memory of the library")
+        if not set(e.raises) <= set(RAISES) or (e.raises and e.last_error is None):
+            self.error(UNKNOWN, "ExternCall raises a class that a library cannot name, or has no `last_error`")
+        if e.kinds and (len(e.kinds) != len(args) + 1 or any(k not in "-h" + "v" * (i == len(args)) or (k != "-" and t is not Type.I64)
+                        for i, (k, t) in enumerate(zip(e.kinds, (*(a.type for a in args), e.type))))):
+            self.error(UNKNOWN, "ExternCall has kinds that do not fit its arguments and its result")
+        self.result(e, e.type)
+        return dataclasses.replace(e, args=args)
+
     def e_TimeCall(self, e: TimeCall, state: _State) -> ir.Expr:
         if type(e.func) is not TimeFunc:
             self.error(UNKNOWN, f"TimeCall func {e.func!r} is not a TimeFunc")
@@ -3135,6 +3160,8 @@ class _Checker:
         element = _ELEMENT.get(e.type)
         if isinstance(e, ir.LIST_MAKERS):
             return self.list_make(e, state)
+        if type(e) is ExternCall:
+            return self.e_ExternCall(e, state)
         if type(e) is ListDisplay:
             if not (isinstance(e.elements, tuple) and e.elements):
                 self.error(STRUCTURE, "ListDisplay has no elements")
@@ -4087,7 +4114,7 @@ class _Checker:
                                  f"{getattr(returns, 'value', returns)}")
             return s, None
         if self.aot and returns in (Type.F64_ARRAY, Type.I64_ARRAY, Type.BOOL_ARRAY):
-            if type(s.value) in (NewArray, CopyArray, ListDisplay) or isinstance(s.value, ir.LIST_MAKERS):
+            if type(s.value) in (NewArray, CopyArray, ListDisplay, ExternCall) or isinstance(s.value, ir.LIST_MAKERS):
                 value = self.allocation(s.value, None, state)       # a fresh list, handed to the caller
             else:
                 value = self.array_value(s.value, state)             # a list name or a call that returns one
