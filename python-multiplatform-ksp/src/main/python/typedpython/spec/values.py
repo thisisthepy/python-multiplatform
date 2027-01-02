@@ -22,12 +22,15 @@ class SpecTypeError(TypeError):
 class Choices:
     """Draws from `random.Random(seed)`, or replays `replay` (an exhausted list answers 0, the simplest). Records every
     answer in `chosen`. `run` and `edge_runs` steer `edge_pick`: the first `edge_runs` runs use edge values only, later
-    runs mix them in."""
+    runs mix them in. `near`: answers of an earlier run, most of which are given again."""
 
-    def __init__(self, seed: int | None = None, replay: list[int] | None = None, run: int = 0, edge_runs: int = 0):
+    def __init__(self, seed: int | str | None = None, replay: list[int] | None = None, run: int = 0, edge_runs: int = 0,
+                 near: list[int] | None = None):
         self.rng = random.Random(seed)
         self.replay = None if replay is None else list(replay)
         self.pos = 0
+        self.near = near or []
+        self.turned = self.rng.randrange(len(self.near)) if self.near else 0
         self.chosen: list[int] = []
         self.forced: list[int] = []
         self.run = run
@@ -40,6 +43,8 @@ class Choices:
         elif self.replay is not None:
             v = self.replay[self.pos] if self.pos < len(self.replay) else 0
             self.pos += 1
+        elif len(self.chosen) < len(self.near) and len(self.chosen) != self.turned and self.rng.randrange(4):
+            v = self.near[len(self.chosen)]
         elif skew:  # log-uniform: small and large magnitudes are about equally likely
             v = self.rng.randrange(1 << self.rng.randrange(n.bit_length() + 1))
         else:
@@ -55,7 +60,7 @@ class Choices:
     def edge_pick(self, options: list):
         """One of `options` to try first, or None. Several edge-eligible draws in one run take different positions in
         their lists (offset 3 per draw), so the runs walk along the lists together, not through their product."""
-        if self.forced or self.replay is not None:
+        if self.forced or self.replay is not None or self.near:
             return None
         k = self.edge_count
         self.edge_count += 1
@@ -69,6 +74,25 @@ class Choices:
 _MAX_BITS = 104  # magnitudes up to 2**104
 _INT_EDGES_VALUES = [0, 1, -1, 2, 255, 256, 2**31 - 1, 2**31, -2**31, -2**31 - 1, 2**32 - 1, 2**32, 2**63 - 1, 2**63,
                      -2**63, -2**63 - 1, 2**64 - 1, 2**64, -2**64, 10**30, -10**30, 1000, -2]
+
+
+class Draws:
+    """The values of one search, run after run: the same for the same seed and the same answers to `met`. Where `assume` leaves
+    out most of them, three runs of four change only a part of values that it let through before."""
+
+    def __init__(self, seed: int, edge_runs: int) -> None:
+        self.seed, self.edge_runs = seed, edge_runs
+        self.run = 0
+        self.good: list[list[int]] = []
+
+    def next(self) -> Choices:
+        run, good = self.run, self.good
+        self.run += 1
+        near = good[run % len(good)] if good and run > 4 * len(good) and run % 4 and run >= self.edge_runs else None
+        return Choices(seed=f"{self.seed}:{run}", run=run, edge_runs=self.edge_runs, near=near)
+
+    def met(self, ch: Choices) -> None:
+        self.good.append(list(ch.chosen))
 
 
 def _enc_int(v: int) -> list[int]:

@@ -3294,6 +3294,13 @@ static TPA_UNUSED int tpa_extern_raise(int kind, const char *which, const char *
     return -1;
 }
 
+/* The elements of a list for a library: a place also when the list has none yet, as CPython's `ctypes` gives one. */
+static TPA_UNUSED const void *tpa_extern_place(const void *d)
+{
+    static const int64_t none[1];
+    return d != NULL ? d : none;
+}
+
 /* The `n` elements of 8 bytes of a list of numbers, in such a block; `len` is their number, not their bytes. */
 static TPA_UNUSED int tpa_extern_copy(const void *d, int64_t n, tpa_str **out)
 {

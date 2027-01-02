@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from typedpython.spec.core import Spec
 
@@ -20,13 +20,14 @@ _LOAD_LIMIT = 60.0
 @dataclass(frozen=True)
 class Result:
     id: str
-    status: str  # tested, violated, unwritten, no-value, timeout, error
+    status: str  # tested, kept (an earlier pass, not run), violated, unwritten, no-value, timeout, error
     tries: int
     seed: int
     arguments: dict[str, str]
     error: str | None
     choices: list[int]
     detail: str
+    seen: dict | None = field(default=None, compare=False)  # what the child showed at the end: {"files": [...], "audit": [...]}
 
 
 def _kill(proc: subprocess.Popen) -> None:
@@ -46,8 +47,8 @@ def run_spec(spec: Spec, *, seed: int | None = None, count: int = 200, timeout: 
     if seed is None:
         seed = random.SystemRandom().randrange(2**32)
 
-    def result(status, tries=0, arguments=None, error=None, choices=None, detail=""):
-        return Result(spec.id, status, tries, seed, arguments or {}, error, choices or [], detail)
+    def result(status, tries=0, arguments=None, error=None, choices=None, detail="", seen=None):
+        return Result(spec.id, status, tries, seed, arguments or {}, error, choices or [], detail, seen)
 
     if spec.unwritten:
         return result("unwritten")
@@ -103,4 +104,5 @@ def run_spec(spec: Spec, *, seed: int | None = None, count: int = 200, timeout: 
                           f"the child ended with code {code} while shrinking, so this is not the smallest")
         return result("error", tries, current.get("a"), None, current.get("c"),
                       f"the child process ended with code {code} while trying this value")
-    return result(done["status"], done["tries"], done["arguments"], done["error"], done["choices"], done["detail"])
+    return result(done["status"], done["tries"], done["arguments"], done["error"], done["choices"], done["detail"],
+                  done.get("seen"))

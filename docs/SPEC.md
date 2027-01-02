@@ -2055,15 +2055,20 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with plain parameters without
     defaults. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and never a shared one; the executable calls it
     directly. What that library needs of the system is `--system-lib NAME` and, on macOS, `--framework NAME`. The file `<entry>.link.toml`
-    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib`, `framework` and `beside`, in the table
+    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib`, `framework`, `beside` and `inside`, in the table
     `[common]` and in tables of targets (`[macos]`, `[linux]`, `[windows]`, also with `-arm64` or `-x86_64`); the command line adds to it,
     and a path in it starts at its folder. An unknown table or key, and a file with tables of targets but none for this computer, are
     errors (`aot/link-file`, `aot/link-target`). `extern.beside("name")`, with a string literal that names a file without a folder,
     is the path of that file in the folder of the executable, and in CPython in the folder of the file that calls it. The path is without
     links; whether the file is there is not looked at. `aot-build --beside FILE`, or `beside` in the link file, copies a file there, and
-    leaves one that has the same size and time. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    leaves one that has the same size and time. `extern.data("name")` names a file in the same way and is an `extern.Data`, a type that only a
+    parameter of a declared function has; the C function gets `const void *, int64_t`, the bytes of the file, which are not copied. They are
+    mapped read only at the first use, a library must not write there, and stay until the program ends; a file that is not there is a `ValueError`. `aot-build --inside FILE`, or `inside` in
+    the link file, puts the file into the executable instead, and the same text finds it there
+    first; on Windows all of them together must be below 2 GB. A library may rely on an address that is a multiple of 4,096 on every platform, for a file that is mapped and for one
+    that is inside; on macOS and Linux one that is inside begins at a multiple of 16,384. A function that no linked library has is the error `aot/link-symbol` with its name. In CPython a declared function calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
-    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
+    after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count; the pointer of an empty one is not null. One C function is declared once. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
     `void <name>_free(void *)`, also when the copy raises. The same errors in both: `OverflowError` for an int argument or a list element
     outside 64 bits, `UnicodeEncodeError` and `UnicodeDecodeError`, `RuntimeError` for a negative length or a null pointer with a length. An
@@ -2073,10 +2078,12 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     else `RuntimeError("<class>: <message>")`. `raises` takes the built-in classes that an AOT program has, so not `OSError`. A
     class with `...` as its body under `@lib.handle(release="symbol")` stands for an object of the library, `void *` in C: functions of that
     library take and give it, and `void symbol(void *)` gets the pointer once, when the last reference goes or at the end of a `with`. A use
-    after that is a `ValueError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
+    after that is a `ValueError`, `copy` and `pickle` of one a `TypeError`, a null pointer as a result a `RuntimeError`; only the library makes one. A function may return `None`
     (`void` in C). In a program with threads
     one thread at a time calls a library, its `free`, `release` and `last_error` included, unless it is declared with
-    `thread_safe=True`; and a list argument is copied under the lock of the list. Not yet: `aot-lib`. Test: `test_aot_extern.py`.
+    `thread_safe=True`; and a list argument is copied under the lock of the list. A library of `aot-lib` calls them too, with the same options but without
+    `beside` and `inside`, and they are not visible from outside (on Windows, unless they are marked `dllexport`). Several threads may call such a library and it has no lock, so it takes only
+    libraries that are declared with `thread_safe=True` (`aot/extern-library`). Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,
   `sys`, `time`, `threading`, `queue`, `abc`, `collections.abc` (for annotations), `typedpython` (`realtime`, `extern`) and the program's own modules.
@@ -2220,7 +2227,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     (in place when the name owns the string and nothing else holds it), `*` by an int on either side,
     `== != < <= > >=` (code point order), `in` / `not in`, `len`, indexing, slicing with any bounds and step,
     `for ch in s`, truth value, the conditional expression, `min` / `max` of two strs, `str()` / `repr()`
-    of an int (any size), float, bool or str, `ord`, `chr`, `sys.argv[i]` (decoded as CPython decodes it),
+    of an int (any size), float, bool or str, `ord`, `chr`, `sys.argv[i]` (decoded as CPython decodes it), `sys.argv[n:]` with a whole number from 0 written there, and a loop or `in` over
+    `sys.argv` itself (#775), `print(..., flush=True)`,
     `int(s)`, f-strings anywhere with `{e}`, `{e!s}`, `{e!r}`, `{e=}` and `{e:.Nf}`, `print` of strs with
     `sep=` and `end=`, `sys.stdout.write` and `sys.stderr.write` (their value is the length). Output is
     CPython 3.15's UTF-8 mode: standard output encodes with surrogateescape (U+DC80..U+DCFF become their raw
@@ -2276,12 +2284,13 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
       not as a product, then edge and random values are mixed.
     - Shrinking (`shrink.py`): works on the choices, never on the value: delete spans, zero spans, lower a choice (0, small
       values, bisection); accepted when it fails with the same exception type at the same line in the spec or below it;
-      at most 1500 reruns.
+      at most 1500 reruns. Equal choices are also lowered together, so that two equal letters become `'aa'` (#775).
     - `run_spec(spec, seed=, count=200, timeout=10.0, replay=)` gives a `Result(id, status, tries, seed, arguments, error,
       choices, detail)`; status is `tested`, `violated`, `unwritten`, `no-value` (assume never held, with the number tried;
       at most 10 tries per wanted value), `timeout` or `error`. The spec runs in a child process that the parent kills when
       a value gives no answer for `timeout` seconds; the value is known to the parent. The child runs without `-O` whatever the
-      parent does, so `assert` always works; `sys.exit` in the body is a violation; values are drawn afresh for each run, so
+      parent does, so `assert` always works; `sys.exit` in the body is a violation; where `assume` leaves out most values, three runs of
+      four change only a part of values that it let through (#775), and a run that still tries fewer than asked says so; values are drawn afresh for each run, so
       a spec that mutates its argument reports the original; the child's `PYTHONHASHSEED` is 0 unless set.
     - `collect(paths)`: files named `spec_*.py` or `*_spec.py` in directories and any file named explicitly; an error for
       two equal ids or none.
@@ -2291,7 +2300,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     - pytest: `-p typedpython.spec.pytest_plugin`; one spec is one item (also in `test_*.py`); a violation, timeout, error
       and `no-value` fail (the last differs from the command line, which exits 0 for it); unwritten ones are a separate
       category in the summary.
-  - **Not done:** numbers, fingerprints and stored results (stages 2 to 5).
+  - **Not done:** numbers and proofs (stages 3 to 5); stage 2 is the next item.
   - Tests: `test_spec_values.py`, `test_spec_run.py` (17 shrink cases, design bugs 1 to 3 for 20 seeds, traps 1 and 2),
     `test_spec_pytest.py`.
 - **N-18, compiled half** `@spec` against the compiler (#736, `docs/design/spec-framework.md` sections 4, 5;
@@ -2302,12 +2311,57 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   replay command. `aot` builds one standalone program per spec, once, and feeds it the values on standard
   input; a compiler too old for that gets the values in `argv` and a return code instead (int, float, bool only).
   `module` builds what the spec calls as an extension module and runs the spec function, which stays Python
-  because the mode compiles no `assert`, on it. What a mode cannot compile is `not-compiled: <reason>`, never a
+  because the mode compiles no `assert`, on it. The program is built together with the modules beside the spec's file that it imports (#775). What a mode cannot compile is `not-compiled: <reason>`, never a
   pass; a `@dataclass` is lowered to a plain class with `__init__`, `__eq__` and its own methods (one with a base class,
   `__post_init__` or an option but `eq` is not compiled). Module
   `typedpython/spec_compiled.py`; `typedpython/spec/` imports none of it. Tests: `test_spec_compiled.py`
   (bug 9 and the `sys.exit` bugs 1, 2 with the compilers before their fixes; bug 3 needs CPython 3.15.2, which
   raises on a NaN timeout, so the test models it).
+- **N-18, stage 2** `@spec` kept results and the list of requirements (#736, `docs/design/spec-framework.md` sections 5, 6, 7,
+  10, 12; agent proposal, not owner-confirmed; the design decisions are the maintainer's brief of 2027-01-02). Modules
+  `typedpython/spec/kept.py` (fingerprint, results file) and `typedpython/spec/registry.py` (`specs.toml`), standard library only.
+  - **Kept results.** `typedpython spec` does not run a spec again when it passed before and nothing in its fingerprint
+    changed. Only a pass is kept: `tested`, and the pass of `--compiled` as an entry of its own (per mode). A violation,
+    timeout, error and `no-value` always run again, and take back an earlier pass with the same fingerprint. The unit is the source file: the fingerprint holds, each item by name
+    (so a run can say what changed): the spec's qualname; the content hash of its file and of every project file it reaches
+    (newlines normalised, so a checkout with CRLF is the same); Python's version, implementation, GIL or free-threaded build,
+    platform and machine; `PYTHONOPTIMIZE` and the hash seed the child uses; the content of `typedpython/spec/*.py`; for
+    `--compiled` also the mode, the content of every `.py` and `.h` of the `typedpython` package, the C compiler's version
+    text and its flags.
+  - **Reach and the reasons to run always.** What a spec reaches is found twice: statically (the import statements, also in
+    functions, followed through project files) and in the child at the end of the run (the files of `sys.modules`); a
+    project file only the run shows makes the spec "always runs" with that reason. A spec also always runs, with the reason
+    named, when a reached project file imports a module that is neither a project file nor on the list of deterministic
+    standard modules (`kept.ALLOWED`), or uses `exec`, `eval`, `compile`, `__import__`, `open`, `input`, `id`, `globals`, `vars`, `__builtins__`, or
+    `getattr`/`setattr` with a name that is no literal; or when the child's audit hook (installed before the spec's file is
+    imported) sees a file opened that is not a Python source or bytecode file, a socket, a subprocess or a dlopen. Every
+    third-party package therefore runs always. In doubt, run.
+  - **No old bytecode.** The spec's file and the project's modules are compiled from their source in every run (`spec/source.py`),
+    and no `__pycache__` is written for them: CPython takes the bytecode of a file that was edited within the same second to
+    a text of the same length, and a pass of the old code would be kept for the new text. The standard library and installed
+    packages keep theirs.
+  - **Python 3.13.** `typedpython spec` and `--compiled` with a program of its own (AOT) run on it; the mode that compiles an
+    extension module needs CPython 3.14, as the package itself asks, and says so (`not compiled`).
+  - **When a kept pass answers.** Only when its asked count is at least the count asked now and no seed was given (`--seed` and
+    `--value` run); the line says `kept` with the seed and count, the summary says how many were kept; `--rerun` ignores kept
+    results and writes new ones. The results are in `.typedpython-spec/results.json` in the root, beside a `.gitignore` of
+    `*` the tool writes; the file is replaced atomically; a file that cannot be read or has another format number counts as
+    empty, with no error. An entry records the git commit of the pass, when git is there; a violated spec then shows
+    `last held: <commit>, changed since: <items>`. The pytest plugin uses kept results only with `--spec-kept`.
+  - **The root** is the nearest parent folder of the first given path that holds `specs.toml`, else the nearest with `.git`,
+    else the folder itself.
+  - **The list of requirements, `specs.toml`.** Without the file nothing of this is checked and a plain run creates nothing but
+    the results folder. `typedpython spec --update` writes it: one table per id, sorted, with `sentence`, `state` (`draft`,
+    `agreed`, `withdrawn`), `why`, `file` and `text` (a hash of the sentence and of the function's tokens, without
+    comments, the `@spec` decorator and so its `why`); fields it does not know are kept; an id that left the code stays. The
+    tool never writes `agreed`; a changed sentence or text puts the state back to `draft` and says the promise may have
+    become weaker and that this is not checked yet. With the file present a plain run reports as errors (exit 1): an id in
+    the code that is not in the list; a changed sentence or text; an id of the list gone from the code that is neither
+    `withdrawn` nor has `successor = "ID"` of an id in the list; `agreed` with an empty `why`; a withdrawn id used again. An id
+    is "gone" only when its `file` was among the files looked at or no longer exists, so a run on some paths is no error.
+    `--against REF` reads `specs.toml` of that git revision and reports every id that is not in the present file.
+  - Tests: `test_spec_kept.py` (each item of the fingerprint and each reason to run always changes or triggers and the spec
+    runs again; a kept result does not start the child), `test_spec_registry.py`.
 
 ---
 

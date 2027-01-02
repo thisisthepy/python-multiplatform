@@ -2,7 +2,12 @@
 through `ctypes` and as an AOT executable, and both print the same. SPEC N-17."""
 from __future__ import annotations
 
+import concurrent.futures
+import copy
+import ctypes
 import os
+import pickle
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +16,7 @@ import pytest
 
 from typedpython import aot, aotlink, cbuild, extern
 from typedpython.__main__ import main
+from typedpython.aot import cc
 
 MAIN_PY = Path(extern.__file__).parents[1]
 
@@ -52,12 +58,16 @@ API void twice(const char *s, int64_t n, char **out, int64_t *m) {
     free(b);
 }
 API int64_t length(const char *s, int64_t n) { return s == NULL ? -1 : n; }
+API int64_t places(const int64_t *p, int64_t n, const double *q, int64_t m) { return p == NULL || q == NULL ? -1 : n + m; }
 API void wrong(int64_t what, char **out, int64_t *m) {
     if (what == 0) { *out = (char *)give("a\xff" "b", 3); *m = 3; }
     if (what == 1) { *out = NULL; *m = 5; }
     if (what == 2) { *out = (char *)give("x", 1); *m = -1; }
     if (what == 3) { *out = NULL; *m = 0; }
 }
+static const unsigned char *kept;
+API int64_t keep(const void *p, int64_t n, int64_t by) { kept = (const unsigned char *)p; return n * by + ((intptr_t)p % 4096 == 0); }
+API int64_t at(int64_t i) { return kept[i]; }
 API int64_t total(const int64_t *p, int64_t n) {
     uint64_t t = 0;
     for (int64_t i = 0; i < n; i++) t += (uint64_t)p[i];
@@ -535,6 +545,61 @@ def test_strings_and_lists(tmp_path, built):
     assert (got.returncode, got.stdout.decode().replace("\r\n", "\n")) == (0, want.stdout), got.stderr
 
 
+EMPTY = '''from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.function("places")
+def places(xs: list[int], ys: list[float]) -> int: ...
+
+
+@lib.function("evens")
+def evens(n: int) -> list[int]: ...
+
+
+@lib.function("scaled")
+def scaled(xs: list[float], by: float) -> list[float]: ...
+
+
+def main() -> None:
+    xs = [1, 2]
+    ys = [1.5]
+    print(places(xs, ys))
+    xs.clear()
+    del ys[0]
+    print(places(xs, ys))
+    big = [2 ** 70]
+    big.clear()
+    some = [1.5, 2.5]
+    part = some[1:1]
+    print(places(big, part))
+    made = evens(0)
+    scale = scaled(ys, 2.0)
+    print(places(made, scale))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def test_an_empty_list_has_a_place(tmp_path, built):
+    """A library that takes a null pointer for an error sees none, in both."""
+    program = write(tmp_path, EMPTY)
+    want = cpython(program, built)
+    assert (want.returncode, want.stdout.split()) == (0, ["3", "0", "0", "0"]), want.stderr
+    got = subprocess.run([str(aot.build(program, tmp_path / "prog", link_libs=given(built)))], capture_output=True, text=True)
+    assert (got.returncode, got.stdout) == (0, want.stdout), got.stderr
+
+
+def test_a_handle_that_outlives_the_program(tmp_path, built):
+    """In CPython a variable of the module may hold one until nothing can be imported any more."""
+    text = HANDLES[:HANDLES.index("def one() -> None:")] + "KEPT = counter(3)\nprint(now())\n"
+    got = cpython(write(tmp_path, text), built)
+    assert (got.returncode, got.stdout, got.stderr) == (0, "1000\n", "")
+
+
 def test_errors_of_the_library(tmp_path, built):
     program = write(tmp_path, ERRORS)
     want = cpython(program, built)
@@ -816,10 +881,102 @@ def test_threads(tmp_path, built):
     assert "tpnl_" not in c
 
 
-def test_a_library_cannot_call_one_yet(tmp_path):
-    with pytest.raises(aot.AotError) as e:
-        aot.generate_library(write(tmp_path, HEAD + '@lib.function("f")\ndef f(a: int) -> int: ...\n'), exports=["f"], prefix="p")
-    assert "aot/extern-library" in {f.rule for f in e.value.findings}
+INSIDE = """from typedpython import extern
+
+lib = extern.library("mathlib", thread_safe=True)
+
+
+@lib.handle(release="counter_free")
+class Counter: ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(step: int) -> Counter: ...
+
+
+@lib.function("counter_next")
+def following(c: Counter) -> int: ...
+
+
+@lib.function("add")
+def add(a: int, b: int) -> int: ...
+
+
+@lib.function("total")
+def total(xs: list[int]) -> int: ...
+
+
+@lib.function("twice")
+def twice(s: str) -> str: ...
+
+
+@lib.function("counters_now")
+def alive() -> int: ...
+
+
+def steps(step: int, n: int) -> int:
+    with counter(step) as c:
+        last = 0
+        for _ in range(n):
+            last = following(c)
+    return add(last, len(twice("ab")))
+
+
+def squares(n: int) -> int:
+    xs = [0] * n
+    for i in range(n):
+        xs[i] = i * i
+    return total(xs)
+
+
+def unused(n: int) -> int:
+    return n
+"""
+
+
+def test_a_library_that_calls_one(tmp_path, built, capsys):
+    """The functions of a native library inside a library of `aot-lib`, which many threads call at a time."""
+    program = write(tmp_path, INSIDE, "inside.py")
+    assert main(["aot-lib", str(program), "--export", "steps,squares,alive", "--prefix", "ins", "-o", str(tmp_path / "out"), "--link-lib", *given(built)]) == 0
+    made = ctypes.CDLL(capsys.readouterr().out.split("\n")[0])
+    functions = {name: getattr(made, f"ins_{name}") for name in ("steps", "squares", "alive")}
+
+    def call(name, *args):
+        out = ctypes.c_int64(-1)
+        status = functions[name](*map(ctypes.c_int64, args), ctypes.byref(out))
+        return out.value if status == 0 else status
+
+    def work(k):
+        return [(call("steps", k, n), call("squares", n)) for n in range(50)]
+
+    before = call("alive")
+    assert call("steps", 2, 3) == 10 and call("alive") == before + 1        # the counter was given back
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for k, got in enumerate(pool.map(work, range(8))):
+            assert got == [(k * n + 4, sum(i * i for i in range(n))) for n in range(50)]
+    assert call("steps", -1, 1) != 0
+    which, message = ctypes.c_char_p(), ctypes.c_char_p()
+    assert made.ins_last_error(ctypes.byref(which), ctypes.byref(message)) == 0
+    assert (which.value, message.value) == (b"ValueError", b"a negative step")
+    if sys.platform != "win32":                                 # those stay inside (this one marks them as exported for Windows)
+        assert not any(hasattr(made, inner) for inner in ("add", "mathlib_free", "counter_open"))
+
+
+def test_what_a_library_refuses_of_one(tmp_path, built, capsys):
+    def said(text, *more):
+        assert main(["aot-lib", str(write(tmp_path, text, "inside.py")), "--export", "squares", "--prefix", "ins", "-o",
+                     str(tmp_path / "out"), *more]) == 1
+        return capsys.readouterr().err
+
+    err = said(INSIDE.replace(", thread_safe=True", ""), "--link-lib", *given(built))
+    assert "aot/extern-library" in err and "thread_safe=True" in err
+    err = said(INSIDE.replace("[0] * n", '[len(extern.beside("w.bin"))] * n'), "--link-lib", *given(built))
+    assert "aot/extern-library" in err and "has none" in err
+    assert "has no link input" in said(INSIDE)
+    assert "`gone`, which the program calls" in said(INSIDE.replace('"total"', '"gone"'), "--link-lib", *given(built))
+    (tmp_path / "w.bin").write_bytes(b"x")
+    (tmp_path / "inside.link.toml").write_text('[common]\nbeside = ["w.bin"]\n')
+    assert "which only a program has" in said(INSIDE, "--link-lib", *given(built))
 
 
 def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
@@ -848,6 +1005,17 @@ def test_cpython_refuses_what_aot_refuses(tmp_path, built, monkeypatch):
         following(3)
     with pytest.raises(TypeError, match="must be a class without bases"):
         lib.handle(release="counter_free")(type("C", (), {"x": 1}))
+    with pytest.raises(TypeError, match="must be a class without bases"):
+        lib.handle(release="counter_free")(type("C", (), {"__slots__": ()}))
+
+    @lib.function("counter_open", fallible=True, raises=(ValueError,))
+    def opened(step: int) -> Counter: ...
+
+    opened.__wrapped__.__annotations__["return"] = Counter
+    one = opened(2)
+    for copied in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError, match="a `Counter` is not copied"):
+            copied(one)
     for declared in (lambda a, b=1: 0, lambda *, a: 0, lambda *a: 0, lambda **a: 0, lambda a, /: 0):
         with pytest.raises(TypeError, match="takes plain parameters without defaults"):
             lib.function("add")(declared)
@@ -989,8 +1157,9 @@ if __name__ == "__main__":
     print(sums(7), after(5))
 """)
     start = ["aot-build", str(program), "-o", str(tmp_path / "prog")]
-    assert main([*start, "--link-lib", str(tmp_path / "sums.o")]) == 2
-    assert "adler32" in capsys.readouterr().err
+    assert main([*start, "--link-lib", str(tmp_path / "sums.o")]) == 1
+    said = capsys.readouterr().err
+    assert "aot/link-symbol: a linked library needs " in said and "`adler32`" in said and "--framework" in said
     assert main([*start, "--link-lib", str(tmp_path / "sums.o"), "--system-lib", "z", "--framework", "CoreFoundation"]) == 0
     assert subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True).stdout == "524296 5\n"
     link_file(program, "[common]\nlink-lib = ['sums.o']\n[macos]\nsystem-lib = ['z']\nframework = ['CoreFoundation']\n")
@@ -1049,6 +1218,120 @@ def test_beside_in_two_modules_and_without_a_library(tmp_path):
     assert subprocess.run([str(exe)], capture_output=True, encoding="utf-8").stdout.strip() == f"{folder / 'a'} True {folder / 'b'}"
 
 
+DATA = """from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.handle(release="counter_free")
+class Counter: ...
+
+
+@lib.function("counter_open", fallible=True, raises=(ValueError,))
+def counter(start: int) -> Counter: ...
+
+
+@lib.function("keep")
+def keep(d: extern.Data, by: int) -> int: ...
+
+
+@lib.function("at")
+def at(i: int) -> int: ...
+
+
+class Model:
+    weights: extern.Data
+
+    def __init__(self, weights: extern.Data) -> None:
+        self.weights = weights
+
+    def size(self) -> int:
+        return keep(self.weights, 2)
+
+
+def weights() -> extern.Data:
+    return extern.data("weights é.bin")
+
+
+if __name__ == "__main__":
+    model = Model(weights())
+    print(model.size(), at(0), at(4095), at(4096), at(4999))
+    print(keep(by=10, d=extern.data("empty.bin")), extern.beside("x")[-1])
+    try:
+        d = extern.data("none.bin")
+        print(keep(d, 1))
+    except ValueError as e:
+        print(e)
+"""
+
+
+def test_the_bytes_of_a_file_of_the_program(tmp_path, built, capfd):
+    """Beside the program or inside the executable: the same text and the same bytes, and the library may keep the pointer."""
+    (tmp_path / "src").mkdir()
+    data = bytes(range(250)) * 20
+    (tmp_path / "src" / "weights é.bin").write_bytes(data)
+    (tmp_path / "src" / "empty.bin").write_bytes(b"")
+    program = write(tmp_path / "src", DATA)
+    files = [tmp_path / "src" / "weights é.bin", tmp_path / "src" / "empty.bin"]
+    lines = [f"10001 0 {data[4095]} {data[4096]} 249", "1 x", "there is no file `none.bin` beside the program"]
+    env = {**os.environ, extern.VARIABLE: str(built), "PYTHONPATH": str(MAIN_PY), "PYTHONUTF8": "1"}
+    run = subprocess.run([sys.executable, str(program)], capture_output=True, encoding="utf-8", env=env)
+    got = run.stdout.splitlines()
+    assert [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], run.stderr         # (an empty file lies anywhere)
+    for name, options in (("beside", {"beside": files}), ("inside", {"inside": files}), ("both", {"beside": files[:1], "inside": files[1:]})):
+        exe = aot.build(program, tmp_path / name / "prog", link_libs=given(built), **options)
+        assert sorted(f.name for f in exe.parent.iterdir()) == sorted([exe.name, *(f.name for f in options.get("beside", []))])
+        run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
+        got = run.stdout.splitlines()
+        assert run.returncode == 0 and [got[0], got[1][1:], got[2]] == [lines[0], lines[1][1:], lines[2]], (name, run.stdout, run.stderr)
+    exe.parent.joinpath("weights é.bin").unlink()
+    run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8")
+    assert run.returncode == 1 and run.stderr.splitlines()[-1] == "ValueError: there is no file `weights é.bin` beside the program"
+
+
+def test_msvc_writes_no_import_library_beside_the_program(tmp_path, monkeypatch):
+    """A linked object with `__declspec(dllexport)` makes the linker write prog.lib and prog.exp: into the folder of the objects."""
+    monkeypatch.setattr(cbuild, "_is_msvc", lambda: True)
+    monkeypatch.setattr(cbuild, "msvc_env", dict)
+    monkeypatch.setattr(cbuild, "_msvc_cl", lambda env: "cl")
+    cmd, _ = cc.command(tmp_path / "work" / "program.c", tmp_path / "out" / "prog.exe", tmp_path / "work", inputs=("m.lib",), system=("ws2_32.lib",))
+    at = cmd.index("/link")
+    assert cmd[at + 1:] == [f"/IMPLIB:{tmp_path / 'work' / 'program.lib'}"]
+    assert {"m.lib", "ws2_32.lib", f"/Fe{tmp_path / 'out' / 'prog.exe'}"} <= set(cmd[:at])
+
+
+def test_what_data_refuses(tmp_path, built, capsys):
+    start = "from typedpython import extern\n\nlib = extern.library('mathlib')\n\n\n@lib.function('keep')\n"
+    for text, rule in ((start + "def f() -> extern.Data: ...\n\n\nif __name__ == '__main__':\n    f()\n", "aot/extern-type"),
+                       (start + "def f(d: extern.Data) -> int: ...\n\n\nif __name__ == '__main__':\n    f(extern.Data())\n", "aot/extern-handle"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a')\n", "aot/extern-dynamic"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a/b')\n", "aot/extern-beside"),
+                       ("from typedpython import extern\n\nif __name__ == '__main__':\n    d = extern.data('a' + 'b')\n", "aot/extern-dynamic")):
+        with pytest.raises(aot.AotError) as e:
+            aot.build(write(tmp_path, text), tmp_path / "prog")
+        assert [f.rule for f in e.value.findings][:1] == [rule], e.value.findings
+    with pytest.raises(TypeError, match="comes only from `extern.data`"):
+        extern.Data()
+    with pytest.raises(ValueError, match="there is no file `none` beside the program"):
+        extern.data("none")
+    program = write(tmp_path, "if __name__ == '__main__':\n    print(1)\n")
+    (tmp_path / "a.bin").write_bytes(b"1")
+    assert main(["aot-build", str(program), "-o", str(tmp_path / "prog"), "--inside", str(tmp_path / "a.bin")]) == 1
+    assert "which alone reads a file of `--inside`" in capsys.readouterr().err
+
+
+def test_the_object_that_holds_a_file_for_msvc(tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"12345")
+    for machine, number in (("AMD64", 0x8664), ("ARM64", 0xAA64)):
+        made = Path(aotlink.inside_objects([tmp_path / "a.bin"], tmp_path, machine)[0]).read_bytes()
+        kind, sections, _, symbols, count = struct.unpack_from("<HHIII", made)
+        size, at = struct.unpack_from("<II", made, 20 + 16)
+        assert (kind, sections, count, made[at:at + size], symbols) == (number, 1, 1, b"12345\0", at + size)
+        flags = struct.unpack_from("<I", made, 20 + 36)[0]
+        assert 1 << ((flags >> 20 & 15) - 1) == 4096 and flags & 0x40000040 == 0x40000040       # link.exe refuses more: LNK1164
+        assert made[symbols:symbols + 8] == b"tpi_0\0\0\0" and struct.unpack_from("<I", made, symbols + 18) == (4,) and len(made) == symbols + 22
+
+
 @pytest.mark.parametrize(("name", "rule"), [("'a/b'", "aot/extern-beside"), ("'..'", "aot/extern-beside"), ("''", "aot/extern-beside"),
                                             ("'c:x'", "aot/extern-beside"), ("'a' + 'b'", "aot/extern-dynamic")])
 def test_what_beside_refuses(tmp_path, name, rule):
@@ -1076,6 +1359,42 @@ def test_the_files_that_are_put_beside(tmp_path, capsys):
     assert main(start) == 0 and there.read_bytes() == b"newer" and len(list(there.parent.iterdir())) == 2
     (tmp_path / "a.bin").write_bytes(b"x")
     capsys.readouterr()
-    for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files beside the program")):
+    for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files of the program")):
         assert main([*start, "--beside", str(wrong)]) == 1
         assert why in capsys.readouterr().err
+
+
+def test_a_function_that_no_library_has(tmp_path):
+    (tmp_path / "m.c").write_text("#include <stdint.h>\nvoid other_one(void);\nint64_t f(int64_t a) { other_one(); return a; }\n")
+    if cbuild._is_msvc():
+        env = cbuild.msvc_env()
+        subprocess.run([cbuild._msvc_cl(env), "/nologo", "/c", "m.c", "/Fom.o"], cwd=tmp_path, check=True, env=env, capture_output=True)
+    else:
+        subprocess.run(["cc", "-c", "m.c", "-o", "m.o"], cwd=tmp_path, check=True, capture_output=True)
+    program = write(tmp_path, """from typedpython import extern
+lib = extern.library("mm")
+
+
+@lib.function("f", fallible=True, raises=(ValueError,))
+def f(a: int) -> int: ...
+
+
+@lib.function("gone")
+def g(a: int) -> int: ...
+
+
+if __name__ == "__main__":
+    print(f(2), g(1))
+""")
+    with pytest.raises(aotlink.LinkError) as e:
+        aot.build(program, tmp_path / "prog", link_libs=[str(tmp_path / "m.o")])
+    said = str(e.value)
+    assert said.startswith("aot/link-symbol: no library that is linked has `gone`, `mm_last_error`, which the program calls")
+    assert "needs `other_one`" in said
+
+
+def test_what_the_linkers_say():
+    for text in ('Undefined symbols for architecture arm64:\n  "_gone", referenced from:\n', "p.c:(.text+0x1): undefined reference to `gone'\n",
+                 "ld.lld: error: undefined symbol: gone\n", "p.obj : error LNK2019: unresolved external symbol gone referenced in function main\n"):
+        assert "has `gone`, which" in str(aotlink.missing("x = gone(1);", text)), text
+    assert aotlink.missing("x", "clang: error: no input files") is None

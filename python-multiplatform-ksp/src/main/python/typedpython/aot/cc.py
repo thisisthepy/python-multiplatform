@@ -86,7 +86,9 @@ def command(c_file: Path, out: Path, obj_dir: Path | None = None,
         obj = (obj_dir or c_file.parent) / (c_file.stem + ".obj")
         flags = list(FLAGS) + (["-DTP_CHECK_PROVEN"] if sanitizing() else []) + extra   # (cl.exe has no -fsanitize here)
         cmd = ([cbuild._msvc_cl(env), "/nologo"] + cbuild._msvc_flags(flags)
-               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}"])
+               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}",
+                  # (a linked object may export functions, and the import library of those would lie beside the program)
+                  "/link", f"/IMPLIB:{obj.with_suffix('.lib')}"])
         return cmd, env
     cc = cbuild.compiler()
     if sanitizing():
@@ -106,12 +108,13 @@ def _uses_threads(c_file: Path) -> bool:
         return False
 
 
-def library_command(c_file: Path, out: Path, obj_dir: Path | None = None) -> tuple[list[str], dict[str, str] | None]:
+def library_command(c_file: Path, out: Path, obj_dir: Path | None = None, inputs: tuple[str, ...] = (),
+                    system: tuple[str, ...] = ()) -> tuple[list[str], dict[str, str] | None]:
     """The compiler command line (and environment) of a shared library (#455; agent proposal, not
     owner-confirmed): the executable's optimisation and floating-point flags, `-DTPA_LIBRARY` (atomic list
     counts, no program-argument state, the export macro), hidden visibility so only the exported symbols are
     visible, and `-shared -fPIC` (`-dynamiclib` with the install name `@rpath/<file name>` on macOS, `/LD`
-    on MSVC). `command` is not touched: the executable's line is what it was."""
+    on MSVC). `inputs` and `system`: as of `command`, which is not touched: the executable's line is what it was."""
     flags = list(FLAGS) + ["-DTPA_LIBRARY"]
     if cbuild._is_msvc():
         env = cbuild.msvc_env()
@@ -120,17 +123,18 @@ def library_command(c_file: Path, out: Path, obj_dir: Path | None = None) -> tup
         if sanitizing():
             flags.append("-DTP_CHECK_PROVEN")
         cmd = ([cbuild._msvc_cl(env), "/nologo"] + cbuild._msvc_flags(flags)
-               + [f"/I{RUNTIME_DIR}", "/LD", str(c_file), f"/Fo{obj}", f"/Fe{out}", "/link", f"/IMPLIB:{implib}"])
+               + [f"/I{RUNTIME_DIR}", "/LD", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}", "/link", f"/IMPLIB:{implib}"])
         return cmd, env
     cc = cbuild.compiler()
     if sanitizing():
         cc = _sanitized(cc)
     shared = ["-dynamiclib", "-install_name", f"@rpath/{Path(out).name}"] if sys.platform == "darwin" else ["-shared"]
     return (cc + flags + ["-fPIC", "-fvisibility=hidden"] + shared
-            + [f"-I{RUNTIME_DIR}", str(c_file), "-o", str(out), "-lm"]), None
+            + [f"-I{RUNTIME_DIR}", str(c_file), *inputs, "-o", str(out), *system, "-lm"]), None
 
 
-def compile_library(c_text: str, out_dir: Path, file_name: str, keep: Path | None = None) -> Path:
+def compile_library(c_text: str, out_dir: Path, file_name: str, keep: Path | None = None, inputs: tuple[str, ...] = (),
+                    system: tuple[str, ...] = ()) -> Path:
     """Compile `c_text` to the shared library `out_dir/file_name` and return its path. With MSVC the compiler
     writes the object, the import library and the export file beside the library, so the build runs in a
     scratch directory and only the library is copied to `out_dir`; with GCC and Clang there is nothing else."""
@@ -146,7 +150,7 @@ def compile_library(c_text: str, out_dir: Path, file_name: str, keep: Path | Non
             c_file.write_text(c_text, encoding="utf-8")
         msvc = cbuild._is_msvc()
         target = work_dir / file_name if msvc else out
-        cmd, env = library_command(c_file, target, work_dir)
+        cmd, env = library_command(c_file, target, work_dir, inputs, system)
         run = subprocess.run(cmd, capture_output=True, encoding="oem" if sys.platform == "win32" else None,
                              text=sys.platform != "win32", errors="replace", env=env)
         if run.returncode != 0 or not target.is_file():

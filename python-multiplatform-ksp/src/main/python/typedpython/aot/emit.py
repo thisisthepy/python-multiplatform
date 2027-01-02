@@ -268,6 +268,8 @@ def _extern_declaration(f: ir.Function) -> list[str]:
     assert call is not None
     if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
         return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
+    if call.symbol.startswith("tpa_data_"):             # (`extern.data`)
+        return ['#include "tp_aot_data.h"', *(f"#define tpn_tpa_data_{f} tpa_data_{f}" for f in ("at", "size"))]
     kinds = call.kinds or "-" * (len(call.args) + 1)
     takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
                                                            if a.type in _EXTERN_SCALAR
@@ -4339,7 +4341,7 @@ class _Fn:
                                       else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
                     args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
                 else:
-                    args += [f"({v})->d", f"({v})->len"]
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)tpa_extern_place(({v})->d)", f"({v})->len"]
                 continue
             if a.type is Type.I64 and self.rep(a) == TAGGED:
                 n = self.tmp("int64_t")
@@ -5994,6 +5996,8 @@ class _Fn:
             self.emit("tpa_print_end();")
         else:
             self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if s.flush:
+            self.emit("fflush(stdout);")
         if self.g.threaded:
             self.emit("tpa_out_unlock();")
 
@@ -6793,6 +6797,14 @@ def exc_names_defs(module: ir.Module, qualifier: str) -> list[str]:
             "#define TPA_EXC_USER_QUALS " + ", ".join(f'"{qual(i)}"' for i in ids)]
 
 
+def extern_declarations(g: _Gen) -> list[str]:
+    """The functions of native libraries that the functions of `g` call."""
+    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
+    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
+    return foreign and ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
+                        "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+
+
 def once(g: _Gen, f: ir.Function, text: list[str]) -> list[str]:
     """#443: the function that makes a module-level list (modlists.py) runs its body at the first call; later ones give the
     same list. With threads two first calls may both make one, and the one that stores it second drops its own."""
@@ -6867,11 +6879,7 @@ def emit(module: ir.Module, program: Program, *, strict_int: bool = False,
     out += ["", *FP_CONTRACT_PRAGMA, ""]
     out += g.emit_str_lits()
     out += class_decls
-    # (two functions may call one symbol; MSVC's form is a definition, which stands once)
-    foreign = list(dict.fromkeys(d for f in g.fns.values() if _extern_call(f) is not None for d in _extern_declaration(f)))
-    if foreign:
-        out += ["#define TPA_LABEL_(prefix, name) #prefix #name", "#define TPA_LABEL__(prefix, name) TPA_LABEL_(prefix, name)",
-                "#define TPA_LABEL(name) TPA_LABEL__(__USER_LABEL_PREFIX__, name)", *foreign]
+    out += extern_declarations(g)
     out += [f"static tpa_lock *{lock};" for lock in g.extern_locks.values()]
     out += prototypes
     out.append("")

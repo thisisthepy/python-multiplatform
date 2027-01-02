@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from typedpython.spec.core import Rejected
 from typedpython.spec.shrink import shrink
-from typedpython.spec.values import Choices, draw, parameters
+from typedpython.spec.values import Choices, Draws, draw, parameters
 
 EDGE_RUNS = 40
 MAX_REJECTED_PER_VALUE = 10
@@ -87,19 +87,21 @@ def explore(function: Callable, *, seed: int, count: int = 200, replay: list[int
         return Outcome("tested", 1, 1, list(ch.chosen), reprs, None, "the example does not fail")
 
     valid = run = 0
+    draws = Draws(seed, min(EDGE_RUNS, count))
     while valid < count and run < count * MAX_REJECTED_PER_VALUE:
-        ch = Choices(seed=f"{seed}:{run}", run=run, edge_runs=min(EDGE_RUNS, count))
+        ch = draws.next()
         run += 1
         kind, e, reprs = one(ch)
         if kind == "rejected":
             continue
         valid += 1
+        draws.met(ch)
         if kind == "fail":
             break
     else:
         if valid == 0:
             return Outcome("no-value", run, 0, detail=f"assume never held in {run} tries")
-        note = f"{valid} values tried" + (f", {run - valid} rejected by assume" if run > valid else "")
+        note = f"{valid} values tried" + (f" of the {count} asked for" if valid < count else "") + (f", {run - valid} rejected by assume" if run > valid else "")
         return Outcome("tested", run, valid, detail=note)
 
     want = signature(e, function)

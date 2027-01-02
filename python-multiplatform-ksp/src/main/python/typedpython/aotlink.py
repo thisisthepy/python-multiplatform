@@ -6,10 +6,13 @@ import os
 import platform
 import re
 import shutil
+import struct
 import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from typedpython import cbuild
 
 
 class LinkError(Exception):
@@ -32,6 +35,7 @@ class Inputs:
     system: list[str] = field(default_factory=list)         # --system-lib
     frameworks: list[str] = field(default_factory=list)     # --framework
     beside: list[Path] = field(default_factory=list)        # --beside
+    inside: list[Path] = field(default_factory=list)        # --inside
 
 
 def link_file(entry: Path) -> Path:
@@ -41,7 +45,8 @@ def link_file(entry: Path) -> Path:
 _ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
 _TABLES = ("common", "macos", "macos-arm64", "macos-x86_64", "linux", "linux-arm64", "linux-x86_64", "windows", "windows-arm64",
            "windows-x86_64")
-_KEYS = {"link-lib": "libs", "link-folder": "folders", "system-lib": "system", "framework": "frameworks", "beside": "beside"}
+_KEYS = {"link-lib": "libs", "link-folder": "folders", "system-lib": "system", "framework": "frameworks", "beside": "beside",
+         "inside": "inside"}
 
 
 def target() -> tuple[str, str]:
@@ -72,7 +77,7 @@ def read(path: Path) -> Inputs:
     for name in ("common", *here):
         for key, values in tables.get(name, {}).items():
             for one in values:
-                if key in ("link-folder", "beside"):
+                if key in ("link-folder", "beside", "inside"):
                     getattr(found, _KEYS[key]).append(path.parent / one)
                 elif key == "link-lib" and _is_path(one):
                     found.libs.append(str(path.parent / one))
@@ -130,15 +135,98 @@ def link_inputs(libraries: list[str], given: list[str], folders: list[Path]) -> 
     return [str(f) for f in files]
 
 
-def check_beside(files: list[Path], exe: Path) -> None:
-    """The files of `--beside` are there, and no two of them, nor the executable, have one name."""
+def gather(entry: Path, libraries: list[str], libs: list[str] | None, folders: list[Path] | None, system: list[str] | None,
+           frameworks: list[str] | None) -> tuple[list[str], list[str], Inputs]:
+    """What the command line and the link file beside `entry` give together: the files to link, the flags of the system's
+    libraries, and the link file itself."""
+    settings = link_file(entry)
+    file = read(settings) if settings.is_file() else Inputs()
+    return (link_inputs(libraries, [*(libs or []), *file.libs], [*(folders or []), *file.folders]),
+            system_flags([*(system or []), *file.system], [*(frameworks or []), *file.frameworks], cbuild._is_msvc()), file)
+
+
+def check_files(beside: list[Path], inside: list[Path], read: set[str], exe: Path) -> None:
+    """The files of `--beside` and `--inside` are there, no two of them, nor the executable, have one name, and the program reads
+    those inside (`read`: the names of its `extern.data`), for nothing else can."""
     names = [exe.name]
-    for one in files:
+    for one in (*beside, *inside):
+        option = "--beside" if one in beside else "--inside"
         if not one.is_file():
-            raise LinkError(f"aot/link-input: the file `{one}` of `--beside` does not exist")
+            raise LinkError(f"aot/link-input: the file `{one}` of `{option}` does not exist")
         if one.name in names:
-            raise LinkError(f"aot/link-input: two files beside the program have the name `{one.name}`")
+            raise LinkError(f"aot/link-input: two files of the program have the name `{one.name}`")
         names.append(one.name)
+    for one in inside:
+        if one.name not in read:
+            raise LinkError(f"aot/link-input: the program has no `extern.data({one.name!r})`, which alone reads a file of `--inside`")
+    if sys.platform == "win32" and sum(one.stat().st_size for one in inside) >= 2**31 - 2**24:
+        raise LinkError("aot/link-input: an executable of Windows holds less than 2 GB; put the files of `--inside` beside it (`--beside`)")
+
+
+_PAGE = 16384           # (the largest page of the systems: a file inside begins at one, as a mapped one does)
+_ASSEMBLER = {"darwin": ("__TPDATA,__inside", "_"), "win32": ('.tpi,"dr"', "")}
+
+
+def _quoted(path: Path) -> str:
+    """A path in a string of the assembler, in a string of C."""
+    text = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def inside_table(files: list[Path], msvc: bool) -> str:
+    """The C text that puts `files` into the executable: the assembler includes them, or an object holds them (`inside_objects`)."""
+    section, mark = _ASSEMBLER.get(sys.platform, ('.tpinside,"a"', ""))
+    out, rows = ["", "#include <stdint.h>"], []
+    for i, one in enumerate(files):
+        size = one.stat().st_size
+        out.append(f"extern const unsigned char tpi_{i}[];")
+        if not msvc:
+            out.append(f'__asm__(".section {section.replace(chr(34), chr(92) + chr(34))}\\n.globl {mark}tpi_{i}\\n.balign {_PAGE}\\n{mark}tpi_{i}:\\n"\n'
+                       f'        ".incbin \\"{_quoted(one)}\\"\\n.byte 0\\n.text\\n");')
+        name = "".join(f"\\{b:03o}" for b in one.name.encode())
+        rows.append(f'    {{"{name}", {len(one.name.encode())}, tpi_{i}, INT64_C({size}), NULL}},')
+    return "\n".join([*out, "static const struct tpa_data tpa_inside_files[] = {", *rows, "    {NULL, 0, NULL, 0, NULL}", "};",
+                      "static const struct tpa_data *tpa_data_inside(void) { return tpa_inside_files; }", ""])
+
+
+def inside_objects(files: list[Path], folder: Path, machine: str | None = None) -> list[str]:
+    """For MSVC, whose C includes no file: a COFF object for each, with one section that holds the file and the symbol `tpi_<i>`."""
+    made = []
+    for i, one in enumerate(files):
+        size, to = one.stat().st_size, folder / f"tpi_{i}.obj"
+        number = 0xAA64 if _ARCH.get((machine or platform.machine()).lower()) == "arm64" else 0x8664
+        end = 60 + size + 1
+        with open(one, "rb") as file, open(to, "wb") as f:
+            f.write(struct.pack("<HHIIIHH", number, 1, 0, end, 1, 0, 0))                # the header: one section, one symbol
+            f.write(struct.pack("<8sIIIIIIHHI", b".tpi", 0, 0, size + 1, 60, 0, 0, 0, 0, 0x40D00040))   # initialised, read, from 4,096: the
+            shutil.copyfileobj(file, f, 1 << 20)                                                   # most that link.exe takes without /ALIGN
+            f.write(b"\0")                                      # (an empty file has a place too)
+            f.write(struct.pack("<8sIhHBB", f"tpi_{i}".encode(), 0, 1, 0, 2, 0) + struct.pack("<I", 4))     # no long names
+        made.append(str(to))
+    return made
+
+
+_MISSING = re.compile(r'''^\s*"_?([^"]+)", referenced from|undefined reference to [`'](.+?)'|undefined symbol: (\S+)|unresolved external symbol (?:"__declspec\(dllimport\) )?(\S+)''', re.M)
+
+
+def missing(c_text: str, output: str) -> LinkError | None:
+    """What the linker did not find, from what it wrote, or None where that is not why it failed."""
+    names = sorted({next(filter(None, found)) for found in _MISSING.findall(output)})
+    if not names:
+        return None
+    calls = [n for n in names if re.search(rf"\b{re.escape(n)}\b", c_text)]
+    others = [n for n in names if n not in calls]
+    parts = []
+    if calls:
+        parts.append(f"no library that is linked has {', '.join(f'`{n}`' for n in calls)}, which the program calls")
+        if any(n.endswith("_last_error") for n in calls):
+            parts.append("a library with a `fallible` function has a NAME_last_error")
+        if any(n.endswith("_free") for n in calls):
+            parts.append("a library that gives a str, bytes or a list has a NAME_free")
+    if others:
+        parts.append(f"a linked library needs {', '.join(f'`{n}`' for n in others[:5])}{' and more' if len(others) > 5 else ''}: "
+                     "give the library that has it with `--link-lib`, `--system-lib` or, on macOS, `--framework`")
+    return LinkError("aot/link-symbol: " + "; ".join(parts))
 
 
 def put_beside(files: list[Path], exe: Path) -> None:
