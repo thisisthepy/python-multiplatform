@@ -427,7 +427,9 @@ def build_module(src, out_dir):
 _CHILD = _BUILD + '''
 import json, sys
 def _fail(e):
-    print("NOTCOMPILED\\t" + type(e).__name__ + ": " + (str(e).strip().splitlines() or [""])[0][:300]); sys.exit(3)
+    lines = str(e).strip().splitlines() or [""]
+    text = lines[0] + (" " + lines[1].strip() if lines[0].endswith(":") and lines[1:] else "")   # a heading and what it is about
+    print("NOTCOMPILED\\t" + type(e).__name__ + ": " + text[:600]); sys.exit(3)
 try:
     if sys.argv[1] == "aot":
         print(json.dumps(build_aot(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")))
@@ -448,6 +450,10 @@ def _first_line(e: BaseException) -> str:
 
 
 def _build(kind: str, src: Path, out: Path, compiler: Path | None, hook: str = "") -> typing.Any:
+    if compiler is None and kind == "module":
+        # In a process of its own that finds `typedpython` by PYTHONPATH: the type checker asks the interpreter where
+        # the imports of the source are, and does not see what this process put on `sys.path`.
+        compiler = Path(__file__).resolve().parents[1]
     if compiler is None:
         ns: dict[str, typing.Any] = {}
         exec(compile(_BUILD, "<spec-build>", "exec"), ns)

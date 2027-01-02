@@ -108,7 +108,8 @@ def test_what_cannot_be_compiled_is_not_compiled_and_never_a_pass(tmp_path):
         assert r.status == spec_compiled.STATUS_NOT_COMPILED and r.detail.startswith("not compiled: "), r
 
 
-def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path):
+def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)            # as on CI, and for who runs the command
     found = specs(tmp_path, """
         from typedpython.spec import spec
 
@@ -127,9 +128,25 @@ def test_default_mode_runs_the_spec_on_compiled_helpers(tmp_path):
         def bare(n: int) -> None:
             assert n == n
     """)
-    assert spec_compiled.run_compiled(found["doubles"], "module", seed=2, count=30).status == "tested"
+    r = spec_compiled.run_compiled(found["doubles"], "module", seed=2, count=30)
+    assert r.status == "tested", r.detail
     r = spec_compiled.run_compiled(found["bare"], "module", seed=2, count=3)
     assert r.status == spec_compiled.STATUS_NOT_COMPILED
+
+
+def test_the_report_says_why_the_default_mode_did_not_compile(tmp_path):
+    found = specs(tmp_path, """
+        from typedpython.spec import spec
+
+        def wrong(n: int) -> int:
+            return "no number"
+
+        @spec("calls a helper the type check refuses", id="M-3")
+        def refused(n: int) -> None:
+            assert wrong(n) == n
+    """)
+    r = spec_compiled.run_compiled(found["refused"], "module", seed=2, count=3)
+    assert r.status == spec_compiled.STATUS_NOT_COMPILED and "specmod_refused.py:" in r.detail, r.detail
 
 
 def test_a_dataclass_keeps_its_own_methods_or_is_not_compiled(tmp_path):
