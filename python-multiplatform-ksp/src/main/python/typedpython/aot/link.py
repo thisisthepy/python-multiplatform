@@ -251,6 +251,12 @@ class _Linker:
                     for n in ast.walk(t):
                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                             self.bind(m, n.id, ("own", n.id if m.entry else private(m.name, n.id)), s.lineno)
+            elif m.entry and isinstance(s, (ast.If, ast.For, ast.While, ast.With, ast.Try)):
+                # The block of the program itself: what its statements bind is a name of the module from this line on.
+                imported = {(a.asname or a.name).split(".")[0] for n in ast.walk(s) if isinstance(n, (ast.Import, ast.ImportFrom))
+                            for a in n.names}
+                for name in sorted(_bound(ast.Module([s], [])) - imported):
+                    self.bind(m, name, ("own", name), s.lineno)
 
     def bind(self, m: _Module, name: str, what: tuple[str, str], line: int) -> None:
         if name in m.table and "own" in (m.table[name][0], what[0]) and m.table[name] != what:

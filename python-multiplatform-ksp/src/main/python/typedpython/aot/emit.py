@@ -268,6 +268,8 @@ def _extern_declaration(f: ir.Function) -> list[str]:
     assert call is not None
     if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
         return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
+    if call.symbol.startswith("tpa_data_"):             # (`extern.data`)
+        return ['#include "tp_aot_data.h"', *(f"#define tpn_tpa_data_{f} tpa_data_{f}" for f in ("at", "size"))]
     kinds = call.kinds or "-" * (len(call.args) + 1)
     takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
                                                            if a.type in _EXTERN_SCALAR
@@ -4339,7 +4341,7 @@ class _Fn:
                                       else f"tpa_extern_copy(({v})->d, ({v})->len, @)")
                     args += [f"(const {_EXTERN_MEMORY[a.type]} *)(const void *)TPA_STR_DATA({b})", f"({b})->len"]
                 else:
-                    args += [f"({v})->d", f"({v})->len"]
+                    args += [f"(const {_EXTERN_MEMORY[a.type]} *)tpa_extern_place(({v})->d)", f"({v})->len"]
                 continue
             if a.type is Type.I64 and self.rep(a) == TAGGED:
                 n = self.tmp("int64_t")
@@ -5994,6 +5996,8 @@ class _Fn:
             self.emit("tpa_print_end();")
         else:
             self.emit(f"if (tpa_str_print({end})) {fail()}")
+        if s.flush:
+            self.emit("fflush(stdout);")
         if self.g.threaded:
             self.emit("tpa_out_unlock();")
 

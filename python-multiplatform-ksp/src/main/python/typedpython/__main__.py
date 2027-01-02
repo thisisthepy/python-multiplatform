@@ -84,7 +84,9 @@ def main(argv: list[str]) -> int:
     aot_build.add_argument("--framework", action="append", default=[], metavar="NAME",
                            help="a framework of macOS that a --link-lib needs (repeatable)")
     aot_build.add_argument("--beside", action="append", default=[], type=Path, metavar="FILE",
-                           help="a file to copy beside the executable, for `extern.beside` (repeatable). All five can also stand in the file "
+                           help="a file to copy beside the executable, for `extern.beside` (repeatable)")
+    aot_build.add_argument("--inside", action="append", default=[], type=Path, metavar="FILE",
+                           help="a file to put into the executable, for `extern.data` (repeatable). All six can also stand in the file "
                                 "<entry>.link.toml beside the program")
     aot_lib = commands.add_parser(
         "aot-lib", help="compile a single-module program to a C-ABI shared library with a header and a JSON "
@@ -110,6 +112,12 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--timeout", type=float, default=10.0, help="seconds one value may run (default 10)")
     spec_parser.add_argument("--value", default=None, help="run exactly this example, a comma separated list of "
                              "integers (needs one spec id)")
+    spec_parser.add_argument("--rerun", action="store_true",
+                             help="ignore the results kept from earlier passes (and keep the new ones)")
+    spec_parser.add_argument("--update", action="store_true",
+                             help="write specs.toml, the list of requirements, and run nothing")
+    spec_parser.add_argument("--against", metavar="REF", default=None,
+                             help="report every id that specs.toml of this git revision has and the present one has not")
     spec_parser.add_argument("--compiled", nargs="?", const="aot", choices=["aot", "module"], default=None,
                              help="also run each spec that holds in CPython on compiled code and report a difference "
                                   "as a defect of the compiler (aot, the default: a standalone program; module: the "
@@ -117,6 +125,10 @@ def main(argv: list[str]) -> int:
     spec_parser.add_argument("--compiler", type=Path, default=None,
                              help="with --compiled: the source directory (holding typedpython/) of another "
                                   "compiler, for replaying a defect of an older commit")
+    if argv[:1] == ["spec"] and "--compiled" in argv:       # the mode may be left out before a file: `--compiled spec_x.py`
+        after = argv.index("--compiled") + 1
+        if after < len(argv) and argv[after] not in ("aot", "module") and not argv[after].startswith("-"):
+            argv = [*argv[:after], "aot", *argv[after:]]
     args = parser.parse_args(argv)
     if args.command == "spec":
         if args.compiled:
@@ -143,7 +155,8 @@ def main(argv: list[str]) -> int:
                         tuple(args.allow_collector))
     if args.command == "aot-build":
         return _aot_build(args.entry, args.output, args.emit_c, args.strict_int,
-                        tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework, args.beside)
+                        tuple(args.allow_collector), args.link_lib, args.link_folders, args.system_lib, args.framework, args.beside,
+                        args.inside)
     if args.command == "aot-check":
         return _aot_check(args.entry, args.strict_int, args.json, tuple(args.allow_collector))
     if args.command == "emit-c":
@@ -246,7 +259,8 @@ def _aot_explain_alloc(entry: Path, strict_int: bool) -> int:
 def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool = False,
                allow: tuple[str, ...] = (), link_libs: list[str] | None = None,
                link_folders: list[Path] | None = None, system_libs: list[str] | None = None,
-               frameworks: list[str] | None = None, beside: list[Path] | None = None) -> int:
+               frameworks: list[str] | None = None, beside: list[Path] | None = None,
+               inside: list[Path] | None = None) -> int:
     """SPEC N-17 / #448: exit 0 when the executable was built; 1 with one line per finding on standard error
     (`path:line: error rule: message`) when the program is outside what the mode compiles exactly; 2 when
     the build itself could not run (no such file, no C compiler, the compiler failed)."""
@@ -259,7 +273,8 @@ def _aot_build(entry: Path, output: Path, emit_c: Path | None, strict_int: bool 
     collector: list[str] = []
     try:
         exe = aot.build(entry, output, emit_c=emit_c, strict_int=strict_int, allow_collector=allow, collector=collector,
-                        link_libs=link_libs, link_folders=link_folders, system_libs=system_libs, frameworks=frameworks, beside=beside)
+                        link_libs=link_libs, link_folders=link_folders, system_libs=system_libs, frameworks=frameworks, beside=beside,
+                        inside=inside)
     except LinkError as e:
         print(f"typedpython: error {e}", file=sys.stderr)
         return EXIT_ERRORS

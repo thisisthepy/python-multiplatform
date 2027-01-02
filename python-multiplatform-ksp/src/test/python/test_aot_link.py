@@ -232,6 +232,44 @@ def test_classes_of_imported_modules(tmp_path: Path):
     _compare(tmp_path, CLASS_ENTRY + MAIN, [[], ["x"], ["abc"]])
 
 
+BLOCK = """import errors
+import tree as t
+from errors import NotFound
+
+
+def twice(n: int) -> int:
+    i = n                           # a local, not the name of the block
+    return i * 2
+
+
+if __name__ == "__main__":
+    with errors.Guard() as guard:
+        print(guard.n)
+    for i in range(3):
+        print(i, twice(i), t.C(i).get())
+    total = 0
+    while total < 2:
+        step = 1
+        total += step
+    a, b = total, total + 1
+    print(a, b, [k * b for k in range(2)])
+    try:
+        errors.find("x")
+    except NotFound as e:
+        print(e, e.key)
+"""
+
+
+def test_the_names_the_entry_block_binds_are_names_of_the_module(tmp_path: Path):
+    _files(tmp_path, CLASSES)
+    _compare(tmp_path, BLOCK, [[]])
+
+
+def test_a_name_of_the_entry_block_is_not_one_of_an_import(tmp_path: Path):
+    out = _refused(tmp_path, {"prog": 'import a\n\nif __name__ == "__main__":\n    for a in range(2):\n        print(a)\n', "a": "K = 1\n"})
+    assert any(x.startswith("prog.py:3:") and "bound twice" in x for x in out), out
+
+
 def test_no_private_spelling_is_in_a_string_of_the_generated_c(tmp_path: Path):
     for files, entry in ((CLASSES, CLASS_ENTRY), (PROGRAM, ENTRY)):
         c = aot.generate(_files(tmp_path, {**files, "prog": entry + MAIN}))
