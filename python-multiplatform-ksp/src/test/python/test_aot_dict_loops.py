@@ -25,6 +25,7 @@ def _same(tmp_path: Path, src: str) -> str:
     return c
 
 
+@pytest.mark.collector
 def test_a_field_changed_only_in_a_loop_over_a_dict_is_a_changing_field(tmp_path: Path):
     assert "tpa_gc_track" in _same(tmp_path, """
 class P:

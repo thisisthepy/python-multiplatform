@@ -2006,7 +2006,10 @@ class _FnGen:
             raise CGenError(f"{self.f.name}: math.{e.func.value} arguments")
         args = [self.ev(a) for a in e.args]
         t = self.tmp("double")
-        self.check(f"tp_math_{e.func.value}({', '.join(args)}, &{t})")
+        a = e.args[0]
+        of_int = "_of_int" if e.func is ir.MathFunc.LOG and isinstance(a, ir.ToFloat) and not a.explicit \
+            and a.operand.type in (Type.I64, Type.INT) else ""
+        self.check(f"tp_math_{e.func.value}{of_int}({', '.join(args)}, &{t})")
         return t
 
     def ev_Call(self, e: ir.Call) -> str | None:

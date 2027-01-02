@@ -470,6 +470,22 @@ def test_the_command_line(tmp_path, built, capsys):
         assert why in capsys.readouterr().err
 
 
+def test_a_library_and_the_collector_in_one_build(tmp_path, built, capsys):
+    """`--link-lib` and `--allow-collector` together: two rings of two objects each round, and a call of the library."""
+    text = ('from typedpython import extern\n\nlib = extern.library("mathlib")\n\n\n@lib.function("add")\n'
+            'def add(a: int, b: int) -> int: ...\n\n\nclass Node:\n    __slots__ = ("v", "next")\n    v: int\n    next: "Node | None"\n\n'
+            '    def __init__(self, v: int) -> None:\n        self.v = v\n        self.next = None\n\n\n'
+            'def ring(v: int) -> int:\n    a = Node(v)\n    b = Node(add(v, 1))\n    a.next = b\n    b.next = a\n    return add(a.v, b.v)\n\n\n'
+            'if __name__ == "__main__":\n    t = 0\n    for i in range(2000):\n        t = add(t, ring(i))\n    print(t)\n')
+    program, out = write(tmp_path, text), tmp_path / "prog"
+    start = ["aot-build", str(program), "-o", str(out), "--link-lib", given(built)[0]]
+    assert main(start) == 1 and "aot/cycle-possible" in capsys.readouterr().err
+    assert main([*start, "--allow-collector", "prog"]) == 0, capsys.readouterr().err
+    want = cpython(program, built)
+    assert want.stdout == "4000000\n", want.stderr
+    assert subprocess.run([str(out)], capture_output=True, text=True).stdout == want.stdout
+
+
 HEAD = 'from typedpython import extern\nlib = extern.library("m")\n\n\n'
 END = '\n\nif __name__ == "__main__":\n    print(1)\n'
 

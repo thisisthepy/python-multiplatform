@@ -209,10 +209,10 @@ def stats(xs: list[float]) -> dict[str, float]:
     return {"n": len(s), "mean_us": statistics.fmean(s) * 1e6, "p99.9_us": p999 * 1e6, "max_us": s[-1] * 1e6}
 
 
-def run_aot(src: str, work: Path, name: str, *args: int) -> list[list[float]]:
+def run_aot(src: str, work: Path, name: str, *args: int, collector: bool = False) -> list[list[float]]:
     entry = work / f"{name}.py"
     entry.write_text(textwrap.dedent(src))
-    exe = aot.build(entry, work / name)
+    exe = aot.build(entry, work / name, allow_collector=(name,) if collector else ())
     out = subprocess.run([str(exe), *map(str, args)], check=True, capture_output=True, text=True).stdout.split("\n")
     rows = [[float(x) for x in line.split()] for line in out if line.strip()][:-1]     # the last line is the checksum
     return rows
@@ -258,7 +258,8 @@ def main() -> None:
         cases["control-aot"] = {"wake_lateness": stats([r[0] for r in rows]), "step": stats([r[1] for r in rows])}
         rows = control_default(work, ticks)
         cases["control-default"] = {"wake_lateness": stats([r[0] for r in rows]), "step": stats([r[1] for r in rows])}
-        cases["gc-pause"] = {str(live): stats([r[0] for r in run_aot(GC_PAUSE, work, f"gc{live}", live, max(ticks, 4 * live))])
+        cases["gc-pause"] = {str(live): stats([r[0] for r in run_aot(GC_PAUSE, work, f"gc{live}", live, max(ticks, 4 * live),
+                                                                  collector=True)])
                              for live in lives}
         cases["free-spike"] = {str(n): stats([r[0] for r in run_aot(FREE_SPIKE, work, f"free{n}", n, 20)])
                                for n in chains}
