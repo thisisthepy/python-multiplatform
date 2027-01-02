@@ -1,6 +1,7 @@
 # TypedPython AOT: calling a native library (#443, for torchnative #710)
 
-Status: design note, agent proposal, not confirmed by the owner. No code is written. It is the "AOT lacks to call a native
+Status: design note, agent proposal, not confirmed by the owner. Steps 1 to 6 are written as draft
+pull requests (#761, #763, #766, #767, #768, #770, #771); section 10 says where they differ from this note. It is the "AOT lacks to call a native
 library" part of torchnative `docs/design/native-program.md` sections 3, 4, 9 and 10 (branch `docs/710-native-program`),
 answered for TypedPython. Rules it must stay inside: INTENT 1.4 (the source is valid Python and runs unchanged on CPython;
 compiling is the deployment step), SPEC N-17 (AOT accepts a narrower program, and what it computes equals CPython's;
@@ -237,3 +238,18 @@ Steps, each one to three days, each ending with merged green tests:
 3. `beside()` means the directory of the source in CPython and of the executable in AOT, with `aot-build --beside` bringing the
    files across. Recommended: yes. Alternative: the same path rule in both (the directory the process starts in), which is
    simple and breaks when the program is started from another directory.
+
+## 10. Where the code differs from this note
+
+What `docs/SPEC.md` N-17 says holds; the sections above keep the reasoning.
+
+- `raises` takes twelve built-in classes of AOT (`extern.RAISES`). `OSError` is not one of them, since AOT has no such class; a
+  library's own class becomes `RuntimeError("CLASS: MESSAGE")`.
+- A missing `_last_error` has no message of its own: it is the linker's error in AOT and an `ImportError` in CPython.
+- There is no `--link-object` (`--link-lib` takes an object file too) and no `--link-arg`. What a library needs of the system is
+  named: `--system-lib NAME` and `--framework NAME`. So no linker flag is passed through.
+- The link file has the keys `link-lib`, `link-folder`, `system-lib`, `framework` and `beside`, and tables for a system (`[linux]`) as
+  well as for a system with a processor (`[linux-arm64]`, which the note calls `linux-aarch64`).
+- `extern.beside` takes one file name without a folder. `--beside` leaves a file that is there with the same size and time.
+- A type checker does not see `with` on a handle class, whose body is `...`.
+- `aot-lib` refuses extern functions for now.
