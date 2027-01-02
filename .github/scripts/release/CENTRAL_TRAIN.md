@@ -1,7 +1,9 @@
-# The Maven Central uploads of January and February 2027
+# The Maven Central uploads of 2027
 
-Two trains (owner, 2026-12-26). In January packpack, toolchain and python-multiplatform go to Maven Central. The Compose forks
-follow in February; until then whoever needs them publishes them to `mavenLocal`. They must never use up the monthly limit of
+Two trains (owner, 2026-12-26). In January packpack, toolchain and python-multiplatform went to Maven Central. The Compose forks
+follow once everything else is finished; until then whoever needs a new version of them publishes it to `mavenLocal` (owner,
+2027-01-02: "컴포즈 올리는건 모든게 다 완성된 이후에 할거니까 그 사이에는 그냥 메이븐 로컬로 써."). The script makes no tag for them
+while its `COMPOSE_DAY` is not set. They must never use up the monthly limit of
 the other three. `central_train.py` in this directory does the steps. It needs `gh`, logged in as an account that may write to
 the repositories, and `curl`.
 
@@ -10,8 +12,8 @@ the repositories, and `curl`.
 | January | `packpack` | pypackpack | 1.0.1 | `packpack-v1.0.1` | `main` | 20 | 1.1 |
 | January | `toolchain` | toolchain | 1.0.1 | `v1.0.1` | `main` | 24 | 0.6 |
 | January | `pmp` | python-multiplatform | 3.15.0-1 | `v3.15.0-1` | `main` | 524 | 59.3 |
-| February | `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 10,396 | 290 |
-| February | `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 88 | 5.4 |
+| Compose | `core` | compose-multiplatform-core-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 10,396 | 290 |
+| Compose | `plugin` | compose-multiplatform-extended | 1.13.0-ext.1 | `v1.13.0-ext.1` | `extended` | 88 | 5.4 |
 
 Files and sizes were counted in the bundles of the dry runs; for the first three, without the checksums Central does not
 require. `pmp` is the bundle of run 52048880782 on cb6e447f, the first without `libpython` in the desktop jar (#733; it was
@@ -29,7 +31,7 @@ table: 568 files, 61.0 MB and 3 releases. `core` cannot: it needs a raised limit
 that a limit reached by a larger one leaves them published. A project cannot use toolchain before `pmp` is there too. The
 Compose plugin names the core libraries.
 
-**python-multiplatform does not wait for February.** Its Compose module names the runtime, runtime-saveable and ui of
+**python-multiplatform does not wait for the forks.** Its Compose module names the runtime, runtime-saveable and ui of
 `1.13.0-rc01-ext.2`. They and everything of ours they lead to, 105 coordinates, are on Central (checked on 2026-12-26).
 
 ## Before January
@@ -43,7 +45,7 @@ Compose plugin names the core libraries.
 - [ ] `python3 test_central_train.py` passes, and `central_train.py run <step>` prints no `BLOCKED` line but the date's, and
       for `toolchain` the step it waits for.
 
-## Before February
+## Before the Compose train
 
 - [ ] The monthly limit is raised for `org.thisisthepy`.
 - [ ] core-extended: `ci/fork-train-25-base-1.13.0` merged into `extended` with one pull request and a merge commit. It holds
