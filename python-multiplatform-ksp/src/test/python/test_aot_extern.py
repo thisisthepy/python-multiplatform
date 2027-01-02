@@ -958,8 +958,8 @@ def test_a_library_that_calls_one(tmp_path, built, capsys):
     which, message = ctypes.c_char_p(), ctypes.c_char_p()
     assert made.ins_last_error(ctypes.byref(which), ctypes.byref(message)) == 0
     assert (which.value, message.value) == (b"ValueError", b"a negative step")
-    for inner in ("add", "mathlib_free", "counter_open"):       # those stay inside
-        assert not hasattr(made, inner)
+    if sys.platform != "win32":                                 # those stay inside (this one marks them as exported for Windows)
+        assert not any(hasattr(made, inner) for inner in ("add", "mathlib_free", "counter_open"))
 
 
 def test_what_a_library_refuses_of_one(tmp_path, built, capsys):

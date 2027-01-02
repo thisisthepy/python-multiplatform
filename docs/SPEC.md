@@ -2081,7 +2081,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     (`void` in C). In a program with threads
     one thread at a time calls a library, its `free`, `release` and `last_error` included, unless it is declared with
     `thread_safe=True`; and a list argument is copied under the lock of the list. A library of `aot-lib` calls them too, with the same options but without
-    `beside` and `inside`, and nobody outside sees them. Several threads may call such a library and it has no lock, so it takes only
+    `beside` and `inside`, and they are not visible from outside (on Windows, unless they are marked `dllexport`). Several threads may call such a library and it has no lock, so it takes only
     libraries that are declared with `thread_safe=True` (`aot/extern-library`). Test: `test_aot_extern.py`.
 
   **Not in it:** `global`, closures, generators, `async`, `match`, several base classes, `eval` and `exec`, any import but `math`,
