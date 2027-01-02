@@ -1,5 +1,6 @@
 package fixture.app
 
+import fixture.library.ClickTarget
 import fixture.library.RefHolder
 import python.multiplatform.ffi.Python3
 import python.multiplatform.ffi.upcall.PythonProxySource
@@ -12,6 +13,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -166,6 +168,48 @@ class RefHolderCycleCollectionTest {
         )
         assertEquals("True", callback().toString())
         held.primary = null
+    }
+
+    /**
+     * The same button with a callback of a Kotlin function type, as UI code declares it. No traverse function names
+     * such a field, so the collector never cleared it: this holds with `KotlinFieldCycles` switched on as well.
+     */
+    @Test
+    fun aCallbackOfAKotlinFunctionTypeKeepsItsClosureEitherWay() {
+        assertFalse(ClassLookup.require("fixture.library.ClickTarget").hasTraverse)
+        for (visible in listOf(true, false)) {
+            fieldsVisible(visible)
+            try {
+                settledBaseline()
+                Python3.exec(
+                    """
+                    from fixture.library import ClickTarget
+                    clicks = []
+                    def _make():
+                        button = ClickTarget()
+                        def clicked():
+                            clicks.append(button is not None)
+                        button.clickedBy(clicked)
+                        return button
+                    _rh = _make()
+                    """.trimIndent(),
+                )
+                val held = HandleTable.resolveRaw(Python3.eval("_rh._pm_handle").toString().toLong()) as ClickTarget
+
+                Python3.exec("_rh = None\nimport gc\ngc.collect()")
+
+                held.onClick()
+                assertEquals("[True]", Python3.eval("clicks").toString(), "fields visible: $visible")
+            } finally {
+                fieldsVisible(false)
+            }
+        }
+    }
+
+    /** `KotlinFieldCycles.visible`, which is internal to another module. */
+    private fun fieldsVisible(on: Boolean) {
+        val switch = Class.forName("python.multiplatform.ffi.KotlinFieldCycles")
+        switch.getMethod("setVisible", Boolean::class.java).invoke(switch.getField("INSTANCE").get(null), on)
     }
 
     /** Negative control: no cycle, so refcounting alone -- not tp_traverse -- must release it. */
