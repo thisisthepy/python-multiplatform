@@ -59,24 +59,25 @@ def _sanitized(cmd: list[str]) -> list[str]:
 
 
 def compile_executable(c_text: str, out: Path, keep: Path | None = None,
-                       defines: tuple[str, ...] = (), inputs: tuple[str, ...] = ()) -> Path:
+                       defines: tuple[str, ...] = (), inputs: tuple[str, ...] = (), system: tuple[str, ...] = ()) -> Path:
     """Compile `c_text` to the executable `out` and return its path. `defines` (PR-O2c): preprocessor symbols
     (`NAME` or `NAME=value`) the runtime reads, such as the cycle collector's `TPA_GC_STRESS`, `TPA_GC_STATS` and
-    `TPA_GC_THRESHOLD=n` (tests); none by default. `inputs`: static libraries and objects to link (`aotextern.py`)."""
+    `TPA_GC_THRESHOLD=n` (tests); none by default. `inputs`: static libraries and objects to link, `system`:
+    the flags of the system's libraries after them (`aotlink.py`)."""
     out = Path(out)
     if sys.platform == "win32" and out.suffix.lower() != ".exe":
         out = out.with_name(out.name + ".exe")
     out.parent.mkdir(parents=True, exist_ok=True)
     if keep is not None:
-        return _compile(Path(keep), out, defines=defines, inputs=inputs)
+        return _compile(Path(keep), out, defines=defines, inputs=inputs, system=system)
     with tempfile.TemporaryDirectory(prefix="typedpython-aot-cc-") as work:
         c_file = Path(work) / "program.c"
         c_file.write_text(c_text, encoding="utf-8")
-        return _compile(c_file, out, obj_dir=Path(work), defines=defines, inputs=inputs)
+        return _compile(c_file, out, obj_dir=Path(work), defines=defines, inputs=inputs, system=system)
 
 
 def command(c_file: Path, out: Path, obj_dir: Path | None = None,
-            defines: tuple[str, ...] = (), inputs: tuple[str, ...] = ()) -> tuple[list[str], dict[str, str] | None]:
+            defines: tuple[str, ...] = (), inputs: tuple[str, ...] = (), system: tuple[str, ...] = ()) -> tuple[list[str], dict[str, str] | None]:
     """The compiler command line (and the environment to run it in). `defines`: as `compile_executable`
     (`-D` flags, which the MSVC translation turns into `/D`)."""
     extra = [f"-D{d}" for d in defines]
@@ -85,14 +86,14 @@ def command(c_file: Path, out: Path, obj_dir: Path | None = None,
         obj = (obj_dir or c_file.parent) / (c_file.stem + ".obj")
         flags = list(FLAGS) + (["-DTP_CHECK_PROVEN"] if sanitizing() else []) + extra   # (cl.exe has no -fsanitize here)
         cmd = ([cbuild._msvc_cl(env), "/nologo"] + cbuild._msvc_flags(flags)
-               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, f"/Fo{obj}", f"/Fe{out}"])
+               + [f"/I{RUNTIME_DIR}", str(c_file), *inputs, *system, f"/Fo{obj}", f"/Fe{out}"])
         return cmd, env
     cc = cbuild.compiler()
     if sanitizing():
         cc = _sanitized(cc)
     elif thread_sanitizing():
         cc = [*cc, *[f for f in TSAN_FLAGS if f not in cc]]
-    link = ["-lm"]
+    link = [*system, "-lm"]
     if sys.platform.startswith("linux") and _uses_threads(c_file):
         link.append("-pthread")                 # tier T1a: older glibc keeps pthread_create in libpthread
     return (cc + list(FLAGS) + extra + [f"-I{RUNTIME_DIR}", str(c_file), *inputs, "-o", str(out), *link]), None
@@ -159,8 +160,8 @@ def compile_library(c_text: str, out_dir: Path, file_name: str, keep: Path | Non
 
 
 def _compile(c_file: Path, out: Path, obj_dir: Path | None = None, defines: tuple[str, ...] = (),
-             inputs: tuple[str, ...] = ()) -> Path:
-    cmd, env = command(c_file, out, obj_dir, defines=defines, inputs=inputs)
+             inputs: tuple[str, ...] = (), system: tuple[str, ...] = ()) -> Path:
+    cmd, env = command(c_file, out, obj_dir, defines=defines, inputs=inputs, system=system)
     # cl.exe writes in the console code page (cbuild.build does the same)
     run = subprocess.run(cmd, capture_output=True, encoding="oem" if sys.platform == "win32" else None,
                          text=sys.platform != "win32", errors="replace", env=env)

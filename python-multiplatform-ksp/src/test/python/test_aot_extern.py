@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from typedpython import aot, aotextern, cbuild, extern
+from typedpython import aot, aotlink, cbuild, extern
 from typedpython.__main__ import main
 
 MAIN_PY = Path(extern.__file__).parents[1]
@@ -892,4 +892,104 @@ def test_one_thread_at_a_time(built, monkeypatch):
 
 def test_link_inputs_by_object(tmp_path):
     (tmp_path / "x.o").touch()
-    assert aotextern.link_inputs(["any"], [str(tmp_path / "x.o")], []) == [str((tmp_path / "x.o").resolve())]
+    assert aotlink.link_inputs(["any"], [str(tmp_path / "x.o")], []) == [str((tmp_path / "x.o").resolve())]
+
+
+def link_file(program, text):
+    path = program.with_suffix(".link.toml")
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_the_link_file_beside_the_program(tmp_path, built, capsys, monkeypatch):
+    """The library is named in a file, by a path that starts at the file; another folder to start in changes nothing."""
+    (tmp_path / "project").mkdir()
+    program = write(tmp_path / "project", PROGRAM)
+    where = os.path.relpath(Path(given(built)[0]), program.parent).replace("\\", "/")
+    link_file(program, f"[common]\nlink-lib = ['{where}']\n")
+    monkeypatch.chdir(tmp_path)
+    assert main(["aot-build", str(program), "-o", str(tmp_path / "prog")]) == 0
+    exe = capsys.readouterr().out.strip().splitlines()[-1]
+    assert subprocess.run([exe], capture_output=True).returncode == 0
+
+
+def test_the_tables_of_a_link_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(aotlink, "target", lambda: ("linux", "linux-arm64"))
+    path = link_file(tmp_path / "app.py", """
+        [common]
+        link-lib = ["libs/liba.a", "b"]
+        link-folder = ["out"]
+        [linux]
+        system-lib = ["pthread"]
+        [linux-arm64]
+        system-lib = ["dl"]
+        [linux-x86_64]
+        system-lib = ["no"]
+        [macos]
+        framework = ["Metal"]
+        """)
+    assert aotlink.read(path) == aotlink.Inputs([str(tmp_path / "libs/liba.a"), "b"], [tmp_path / "out"], ["pthread", "dl"], [])
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    ("[common\n", "aot/link-file: "),
+    ("[linux-riscv]\n", "`linux-riscv` is none of the tables common, macos"),
+    ("link-lib = ['a']\n", "`link-lib` is none of the tables"),
+    ("[common]\nlibs = ['a']\n", "[common] has the key `libs`, which is none of link-lib, link-folder"),
+    ("[common]\nlink-lib = 'a'\n", "`link-lib` of [common] must be a list of strings"),
+    ("[common]\n[windows]\n[macos-x86_64]\n", "aot/link-target: "),
+])
+def test_a_link_file_that_does_not_fit(tmp_path, monkeypatch, capsys, text, why):
+    monkeypatch.setattr(aotlink, "target", lambda: ("linux", "linux-arm64"))
+    program = write(tmp_path, PROGRAM)
+    link_file(program, text)
+    assert main(["aot-build", str(program), "-o", str(tmp_path / "prog")]) == 1
+    assert why in capsys.readouterr().err
+
+
+def test_the_flags_of_the_system_libraries(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert aotlink.system_flags(["z", "c++", "z"], ["Metal"], False) == ["-lz", "-lc++", "-framework", "Metal"]
+    assert aotlink.system_flags(["ws2_32", "ntdll.lib"], [], True) == ["ws2_32.lib", "ntdll.lib"]
+    for wrong in ("-Wl,-x", "a b", "../z", ""):
+        with pytest.raises(aotlink.LinkError, match="is not the name of a library"):
+            aotlink.system_flags([wrong], [], False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(aotlink.LinkError, match="is for macOS only"):
+        aotlink.system_flags([], ["Metal"], False)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a library and a framework that every macOS has")
+def test_a_library_that_needs_the_system(tmp_path, capsys):
+    c = tmp_path / "sums.c"
+    c.write_text("""#include <stdint.h>
+#include <zlib.h>
+#include <CoreFoundation/CoreFoundation.h>
+int64_t sums(int64_t n) { return (int64_t)adler32(1, (const Bytef *)&n, 1); }
+int64_t after(int64_t n) { return CFAbsoluteTimeGetCurrent() > 0 ? n : 0; }
+""", encoding="utf-8")
+    cc = cbuild.compiler()
+    subprocess.run([*cc, "-c", str(c), "-o", str(tmp_path / "sums.o")], check=True)
+    program = write(tmp_path, """from typedpython import extern
+
+lib = extern.library("sums")
+
+
+@lib.function("sums")
+def sums(n: int) -> int: ...
+
+
+@lib.function("after")
+def after(n: int) -> int: ...
+
+
+if __name__ == "__main__":
+    print(sums(7), after(5))
+""")
+    start = ["aot-build", str(program), "-o", str(tmp_path / "prog")]
+    assert main([*start, "--link-lib", str(tmp_path / "sums.o")]) == 2
+    assert "adler32" in capsys.readouterr().err
+    assert main([*start, "--link-lib", str(tmp_path / "sums.o"), "--system-lib", "z", "--framework", "CoreFoundation"]) == 0
+    assert subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True).stdout == "524296 5\n"
+    link_file(program, "[common]\nlink-lib = ['sums.o']\n[macos]\nsystem-lib = ['z']\nframework = ['CoreFoundation']\n")
+    assert main(start) == 0

@@ -2054,7 +2054,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   - *Native libraries* (agent proposal, the names are not confirmed; `docs/design/typedpython-aot-native-library.md`): `from typedpython import
     extern`, `lib = extern.library("name")` and `@lib.function("symbol")` on a function whose body is `...`, with plain parameters without
     defaults. `aot-build --link-lib FILE_OR_NAME [-L FOLDER]` links the static library and never a shared one; the executable calls it
-    directly. In CPython the same text calls the shared library through `ctypes` at the first call, from the folder of the source file or of
+    directly. What that library needs of the system is `--system-lib NAME` and, on macOS, `--framework NAME`. The file `<entry>.link.toml`
+    beside the program can hold the same, as lists of strings under `link-lib`, `link-folder`, `system-lib` and `framework`, in the table
+    `[common]` and in tables of targets (`[macos]`, `[linux]`, `[windows]`, also with `-arm64` or `-x86_64`); the command line adds to it,
+    and a path in it starts at its folder. An unknown table or key, and a file with tables of targets but none for this computer, are
+    errors (`aot/link-file`, `aot/link-target`). In CPython the same text calls the shared library through `ctypes` at the first call, from the folder of the source file or of
     `TYPEDPYTHON_EXTERN_PATH`. Types: `int` (int64), `float`, `bool`; `str` and `bytes` as `const char *, int64_t` (UTF-8 of a str, no NUL
     after it); `list[int]` and `list[float]` as `const int64_t *` or `const double *` and the count. A result of these last four is
     memory of the library through two more parameters, `T **out, int64_t *n`: it is copied and given back with the library's
