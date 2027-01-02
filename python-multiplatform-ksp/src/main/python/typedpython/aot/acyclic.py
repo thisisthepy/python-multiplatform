@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 from typedpython import aotweak, ir
 from typedpython.aot.rep import children, walk
+from typedpython.aotcheck import Finding
 from typedpython.ir import Type
 
 _CONTAINERS = (Type.OBJ_LIST, Type.DICT, Type.DICT_LIST)
@@ -168,7 +169,8 @@ class _Fn:
 @dataclass
 class Result:
     shown: set[frozenset[str]] = field(default_factory=set)                         # the groups without a cycle
-    why: dict[frozenset[str], tuple[str, str, int]] = field(default_factory=dict)   # group -> (what, function, line) of a store not shown
+    # group -> (what is stored to, function, the number of the statement, the function's line) of the first store not shown
+    why: dict[frozenset[str], tuple[str, str, int | None, int]] = field(default_factory=dict)
     unknown: str | None = None
 
 
@@ -203,7 +205,7 @@ class _Analysis:
                     grew = True
         self.of_interest = of_interest
         self.fns = {f.name: _Fn(f) for f in module.functions}
-        self.why: dict[frozenset[str], tuple[str, str, int]] = {}
+        self.why: dict[frozenset[str], tuple[str, str, int | None, int]] = {}
         self.todo: list[str] = []
         self.has_try = any(isinstance(n, ir.Try) for f in module.functions for s in f.body for n in walk(s))
         self.native = {c.name for c in module.classes if c.native and c.native != aotweak.NATIVE}
@@ -216,11 +218,14 @@ class _Analysis:
         for c in self.classes.values():
             if c.has_del and self.fns[f"{c.name}.__del__"].stores:
                 raise Unknown(f"`{c.name}.__del__` stores references")
+        # what the runtime calls: the target of a thread (from the `run` of its arguments), the action of a barrier
+        targets = {n.function for name, f in self.fns.items() if name.partition(".")[0] in self.native
+                   for s in f.fn.body for n in walk(s) if isinstance(n, ir.Call) and n.function.partition(".")[0] not in self.native}
         for name, f in self.fns.items():
             if name.partition(".")[0] in self.native:
                 continue                            # (its body is the runtime's)
             if MAIN not in self.fns or name == MAIN or name.rpartition(".")[2].startswith("__") and not name.endswith(".__init__") \
-                    or self.threads and (not f.callers or name.endswith(".run")):
+                    or name in targets:
                 self._enter_worst(f)                # the start of a program, an export, or a method Python calls by itself
         self._settle()
         self.why = {}
@@ -325,9 +330,51 @@ class _Analysis:
             if f.fn.name not in self.todo:
                 self.todo.append(f.fn.name)
 
-    def not_shown(self, groups: list[frozenset[str]], what: str, fn: ir.Function) -> None:
+    def not_shown(self, groups: list[frozenset[str]], what: str, fn: ir.Function, at: int | None) -> None:
         for g in groups:
-            self.why.setdefault(g, (what, fn.name, fn.source_line))
+            self.why.setdefault(g, (what, fn.name, at, fn.source_line))
+
+
+def refusals(analysis, program, allowed: set[str], entry: str, declared: dict[tuple[str, str], str]) -> tuple[list[Finding], set[str]]:
+    """#735, the owner's decision: an AOT program has no cycle collector, so a class that can form a cycle is an error, unless every field
+    that can close the cycle is declared in a module of `allowed`. Fields and not classes: a hierarchy is one class here, and `declared` says
+    which class of it a field is from. Returns the errors, and the modules that bring the collector in."""
+    from typedpython import resume
+    from typedpython.aot.link import owner
+
+    found: list[Finding] = []
+    used: set[str] = set()
+    bodies = program.bodies()
+    for group, (what, fn, at, line) in analysis.cycles.items():
+        fields = [(declared.get((c, fd.name), c), fd.name, _held(fd)) for c in sorted(group) for fd in analysis.classes[c].field_decls
+                  if _held(fd) in group]
+        mods = {c: owner(c) or entry for c, _, _ in fields}
+        if set(mods.values()) <= allowed:
+            used |= set(mods.values())
+            continue
+        own = [x for x in fields if mods[x[0]] not in allowed]
+        if fn in bodies and at is not None:
+            stmts = resume.statements(bodies[fn])
+            if 0 <= at < len(stmts):
+                line = stmts[at].lineno
+        c, _, name = what.strip("`").partition(".")
+        if (c, name) in declared:
+            what = f"`{declared[c, name]}.{name}`"
+        where = f"in `{'__main__' if fn == MAIN else fn}`, line {line}, {what} is given an object that may already lead back to it" if fn else what
+        others = "" if len(own) == len(fields) else f" (of these {_list(own)} {'is' if len(own) == 1 else 'are'} yours to change)"
+        cls, back, to = own[-1]
+        found.append(Finding(program.rel, line, "error", None, "aot/cycle-possible", cls,
+                             f"`{cls}` can form a reference cycle through {_list(fields)}{others}: {where}. An AOT program has no cycle "
+                             f"collector, so such objects would never be freed. Make the reference that leads back a weak one (for example "
+                             f"`{cls}.{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older. "
+                             f"Or allow the small cycle collector: `--allow-collector {mods[cls]}`",
+                             "__main__" if fn == MAIN else fn or None))
+    return found, used
+
+
+def _list(fields: list[tuple[str, str, str]]) -> str:
+    names = [f"`{c}.{f}`" for c, f, _ in fields]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def _classes_in(kinds: object):
@@ -343,6 +390,7 @@ class _Reader:
 
     def __init__(self, a: _Analysis, f: _Fn, final: bool = False) -> None:
         self.a, self.f, self.fn, self.final = a, f, f.fn, final
+        self.at: int | None = None                  # the source statement being read
         self.exit: State | None = None
         self.broken: State | None = None
         self.caught: set[str] = set()
@@ -390,7 +438,7 @@ class _Reader:
         if a in st.weak:
             raise Unknown("a store into a weak reference")
         if not st.apart(b, a) and self.final:
-            self.a.not_shown(groups, what, self.fn)
+            self.a.not_shown(groups, what, self.fn, self.at)
         for p in self.params:
             o = st.env.get(p)
             if o is not None and not st.apart(b, o):
@@ -723,6 +771,8 @@ class _Reader:
         for s in body:
             if self.st is None:
                 return
+            if s.stmt is not None:
+                self.at = s.stmt
             self.stmt(s)
             self.sweep()
 

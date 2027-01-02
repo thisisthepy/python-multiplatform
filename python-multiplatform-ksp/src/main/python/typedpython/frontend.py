@@ -6626,7 +6626,7 @@ class _Lowerer:
                     # #220: float(np.float64) / float(np.int64) is a plain float
                     return ir.ToFloat(Type.F64, arg, explicit=True)
                 if arg.type == Type.I64:
-                    return ir.ToFloat(Type.F64, arg)
+                    return ir.ToFloat(Type.F64, arg, explicit=True)     # (converted here, not where the operation around it runs)
                 if arg.type == Type.F64:
                     return arg  # float(x) of an exact float is x itself
                 if self.info.aot and arg.type is Type.STR:

@@ -1987,12 +1987,13 @@ def explain_library(module: Path, *, exports: list[str], prefix: str, strict_int
 
 
 def generate_library(module: Path, *, exports: list[str], prefix: str,
-                     strict_int: bool = False) -> tuple[str, str, dict]:
+                     strict_int: bool = False, allow_collector: tuple[str, ...] = (),
+                     collector: list[str] | None = None) -> tuple[str, str, dict]:
     """See the module docstring. Raises `AotError` with every finding. `strict_int`: an int operation that is not
     proved inside 64 bits is the finding `aot/int-unproven`, as before #462."""
     with linking(module) as linked:
         program, plan = _prepare(module, exports, prefix, strict_int, linked)
-        c_text, found = _lower(program, plan, strict_int)
+        c_text, found = _lower(program, plan, strict_int, allow_collector=allow_collector, linked=linked, collector=collector)
         if found or c_text is None or plan.result is None:
             raise AotError(found)
         if linked is not None:
@@ -2002,12 +2003,14 @@ def generate_library(module: Path, *, exports: list[str], prefix: str,
 
 
 def build_library(module: Path, out_dir: Path, *, exports: list[str], prefix: str,
-                  emit_c: Path | None = None, strict_int: bool = False) -> LibraryFiles:
+                  emit_c: Path | None = None, strict_int: bool = False, allow_collector: tuple[str, ...] = (),
+                  collector: list[str] | None = None) -> LibraryFiles:
     """See the module docstring. Writes `lib<prefix>.so` (platform name, `library_file_name`), `<prefix>.h` and
     `<prefix>.json` into `out_dir` and returns their paths; `emit_c` keeps the generated C there too."""
     from typedpython.aot import cc
 
-    c_text, header, description = generate_library(module, exports=exports, prefix=prefix, strict_int=strict_int)
+    c_text, header, description = generate_library(module, exports=exports, prefix=prefix, strict_int=strict_int,
+                                                   allow_collector=allow_collector, collector=collector)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if emit_c is not None:
