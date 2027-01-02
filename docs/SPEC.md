@@ -25,7 +25,7 @@ fail, then implement.
 
 | Platform | Kotlin target(s) | Downcall mechanism | Upcall entry | Test path |
 |---|---|---|---|---|
-| Desktop JVM (macOS; Linux/Windows wired, unverified) | `jvm("desktop")` | Panama FFM, `invokeExact` | FFM upcall stub | `desktopTest → jvmTest → commonTest` |
+| Desktop JVM (macOS, Linux, Windows) | `jvm("desktop")` | Panama FFM, `invokeExact` | FFM upcall stub | `desktopTest → jvmTest → commonTest` |
 | Desktop native (macOS Arm64, Linux x86_64, Windows x86_64) | `macosArm64`, `linuxX64`, `mingwX64` | cinterop | `@CName` symbol | `{macosArm64Test, linuxX64Test, mingwX64Test} → desktopNativeTest → nativeTest → commonTest` |
 | Android (ART) | `androidTarget` | JNI via `RegisterNatives` | JNI upcall | `androidDeviceTest → jvmTest → commonTest` (device) |
 | iOS | `iosArm64`, `iosSimulatorArm64`, `iosX64` | cinterop | `@CName` symbol | `iosSimulatorArm64Test → nativeTest → commonTest` |
@@ -43,10 +43,11 @@ fail, then implement.
   `python315t.dll` is found beside the executable or on `PATH`, and the prefix is resolved as on the other
   desktop native targets (L-9c), with the Windows stdlib layout `Lib/` (L-3). `mingwX64Main` and `mingwX64Test`
   depend on `desktopNativeMain` / `desktopNativeTest`; `mingwX64Test` runs on a Windows host with `PYTHONHOME`
-  set to the prefix and the prefix on `PATH`. `Status: draft`, `PM/desktopNativeTest/.../DesktopNativeFreeThreadedBuildTest.kt`
-  (on `mingwX64Test`).
+  set to the prefix and the prefix on `PATH`. `Status: implemented`, `PM/desktopNativeTest/.../DesktopNativeFreeThreadedBuildTest.kt`
+  (on `mingwX64Test`; `ci.yml` run 52159109192, job "Desktop Kotlin/Native Tests (Windows x86_64)").
 - **P-2** Linux and Windows desktop: the build downloads and links the right CPython archive.
-  `Status: partial`, the suite has never been observed running on either.
+  `Status: implemented`, `desktop.yml` runs `:python-multiplatform:desktopTest` on `ubuntu-latest` and `windows-latest`
+  and the Kotlin/Native suites on `linuxX64` and `mingwX64` (`ci.yml` run 52159109192, all four jobs green).
 - **P-3** The interpreter is not vendored: Gradle downloads, verifies and extracts CPython per
   platform; the version is set in `gradle.properties`. `Status: implemented` (build logic;
   `GP/PythonHomeStagingTest.kt` covers the naming, URL, checksum and stamp decisions).
@@ -179,7 +180,9 @@ fail, then implement.
   and the MSVC runtime) beside the executable, where Windows looks, and `Lib/` and `DLLs/` into
   `python-multiplatform-home`; `mingwX64Test` also gets the staged prefix on `PATH`.
   The library's own klib carries no libpython link option; a consumer that does not apply the plugin links it
-  itself. `Status: draft` (#191), `GP/DesktopNativeConsumerWiringTest.kt`.
+  itself. `Status: implemented` (#191), `GP/DesktopNativeConsumerWiringTest.kt`, and the fixture
+  `python-multiplatform-gradle-plugin/fixtures/desktop-native-consumer/` (`ProbeTest`) on `macosArm64Test`, `linuxX64Test` and `mingwX64Test`
+  (`ci.yml` run 52159109192, `desktop.yml`).
 - **L-10** Desktop: the library uses no JDK module beyond `java.base`, so it runs on a `jlink`ed
   runtime such as the one Compose Desktop's `createDistributable` bundles (issue #77). In particular
   native memory is reached through `java.lang.foreign`, never `sun.misc.Unsafe` (module
@@ -398,7 +401,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     otherwise the built-in class its Kotlin class mirrors (`PyTypeError` raises `TypeError`, O-3a), with
     `errMsg` as the message and its Kotlin `cause`, if any, on `__cause__`; a plain `PyException` with no
     `type` falls through to the next rule (#524; agent proposal, not confirmed by the owner).
-    `Status: draft`, `PM/commonTest/.../upcall/KotlinRaisedPyExceptionTest.kt`.
+    `Status: implemented`, `PM/commonTest/.../upcall/KotlinRaisedPyExceptionTest.kt`.
   - any other Kotlin `Throwable` maps to `RuntimeError(message)` with `__cause__` set to a `BaseException`
     representing the original Kotlin throwable (`str()` of it is `"<KotlinSimpleClassName>: <message>"`,
     recursively chaining Kotlin `cause` onto `__cause__`, or restoring a nested `PyException` cause's live
@@ -464,7 +467,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     of the wrong runtime type may surface as `ClassCastException` at the Kotlin consumption site.
     Still declined: generic constructors, `reified` type parameters, F-bounded or mutually recursive
     upper bounds (`T : Comparable<T>`), multiple upper bounds, and unbindable upper bounds.
-    `Status: draft`.
+    `Status: implemented` on desktop, `python-multiplatform-ksp/fixtures/app/.../GeneratedDeclarationKindsTest.kt`
+    (`genericClassMembersAreExposedWhileGenericConstructorsAndTopLevelGenericsStayHidden`),
+    `GP/artifact/MemberFunctionBindingTest.kt` and `GP/artifact/KlibScannerTest.kt` (the walkers).
   **A companion object is a value** (#322): the public companion object of a public class is the value
   `Owner.Companion` (`Owner.<CompanionName>` for a named companion), read as an attribute of the owner's
   proxy class or of its module. When the companion lists the owner as a direct supertype in its Kotlin
@@ -802,7 +807,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
 - **U-6** Upcalls work in a GraalVM native image (desktop). `Status: implemented` with manual
   verification, procedure and record in `docs/platforms/graal-native-image-verification.md`
   (`:sample:nativeCompile`, Liberica NIK), guarded automatically by `ReachabilityMetadataTest.kt` (C-2).
-  Not automated as a test of the image itself.
+  The notebook scenarios also run in a native image in CI (N-5).
 - **U-7** A Kotlin extension function is a method on its receiver's proxy, so chains compose
   (`Modifier.padding(16).size(24)`). `Status: partial`, asserted against a hand-written,
   Compose-shaped table (`PM/commonTest/.../pythonx/PythonxAdapterTest.kt`
@@ -1124,7 +1129,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   one-shot). Not provided: a plain Kotlin
   `object` (such as `kotlin.coroutines.EmptyCoroutineContext`) as a value; only companions are values
   (U-4), so a caller passes a `Job` or a dispatcher where a `CoroutineContext` is needed.
-  `Status: draft` (until its CI run) on desktop (walker), `GP/artifact/SamParameterBindingTest.kt`
+  `Status: implemented` on desktop (walker), `GP/artifact/SamParameterBindingTest.kt`
   (`aJdkClassParameterSpelledThroughATypealiasIsBound`, `aJavaxClassParameterStaysDeclined`),
   `python-multiplatform-gradle-plugin/fixtures/artifact/.../WalkedArtifactCoroutinesTest.kt`.
 - **B-5c** (#164 item 5, a callback posted from outside any scope) A Python callable crossing into a
@@ -1150,7 +1155,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   18:30)", item 2): "Item 5 lifetime: (b) approved (leader decision): a one-shot RunOnce wrapper for
   Runnable / () -> Unit slots that cross outside a PythonCallableScope, releasing its body after the
   first invocation; record the rule in SPEC with this line as the source."
-  `Status: draft` (until its CI run), `PM/desktopTest/.../pythonx/PythonRunOnceTest.kt`,
+  `Status: implemented` on desktop, `PM/desktopTest/.../pythonx/PythonRunOnceTest.kt`,
   `python-multiplatform-gradle-plugin/fixtures/artifact/.../WalkedArtifactCoroutinesTest.kt`
   (`aCallablePostedWithNoScopeOpenRunsOnceAndReleasesEverything`,
   `aCallableThatRaisesOnTheWorkerLeavesTheDispatcherWorking`),
@@ -1184,7 +1189,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `java.awt.event.InputMethodEvent` (attributed text, committed-character count) into `commitText` /
   `setComposingText`. A Hangul sequence (ㅎ, 하, 한 composing, 한 committed) leaves the Kotlin `TextFieldState`
   Python created with each composing text and its range, then `한` with no composition, and Python reads `한`.
-  The offscreen half (the calls below the AWT layer) is `notebook-e2e`'s `InputMethodScene`. `Status: draft`,
+  The offscreen half (the calls below the AWT layer) is `notebook-e2e`'s `InputMethodScene`. `Status: implemented`,
   `python-multiplatform-compose/fixtures/compose/.../window/RealWindowInputMethodTest.kt`, run by `desktopWindowTest`
   (a display is required).
 - **B-8** A host draws a Python-declared application root with
@@ -1219,7 +1224,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   for a value class bound as its primitive, `Callable[...]` for a function type, `| None` for a nullable;
   an extension function is also a callable attribute of its receiver's class; an overload set is
   `@overload`ed under its base name in table-key order; a required parameter after a defaulted one is
-  keyword-only like `inspect.signature`. It emits nothing under `pythonx` and converts no namespace. `Status: partial` - `GP/stubs/PyiRenderingTest.kt`,
+  keyword-only like `inspect.signature`. It emits nothing under `pythonx` and converts no namespace. `Status: implemented` on desktop - `GP/stubs/PyiRenderingTest.kt`,
   `GP/stubs/TypedStubTest.kt`, `GP/stubs/KotlinNamesOnlyStubTest.kt`,
   `python-multiplatform-gradle-plugin/fixtures/artifact/.../WalkedArtifactStubTest.kt`, `.../StubSignatureAgreesWithRuntimeTest.kt`,
   `GP/stubs/CompanionFactoryStubTest.kt` (#78: a name that is both a function and a Kotlin-named
@@ -1248,10 +1253,10 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   is dropped, so the order is a valid Python MRO (#71, `GP/stubs/SupertypeStubTest.kt`, and the
   `Column`/`Row` `SpaceBetween` lines of `.github/scripts/stubs/consumer.py`).
 - **B-8** CI generates the stubs over the Compose version the build resolves and publishes them
-  (`.github/workflows/stubs.yml`): workflow artifact `kotlin-stubs` on every push to `develop`, with a
+  (`.github/workflows/stubs.yml`): workflow artifact `kotlin-stubs` on every `ci.yml` run, with a
   README naming the Compose version and the commit, and `kotlin-stubs.zip` on every `v*` tag's release.
-  `Status: partial`, the workflow could not be run where it was written; its YAML parses and its
-  assemble step was executed locally.
+  `Status: implemented`, the workflow ran green in `ci.yml` run 52159109192 (jobs "Generate stubs" and "Generate stubs
+  (macOS, case-insensitive)", mypy over the Compose stubs) and on the tag `v3.15.0-1` (run 53104433405, which attached `kotlin-stubs.zip`).
 - **B-9** When a configuration named `typedpythonStubs` exists (toolchain's plugin creates it), every
   stubs task's output directory is added to it, with the task dependency travelling with the files, in
   either plugin application order. Without that configuration nothing happens and none is created.
@@ -1373,12 +1378,11 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
 - **T-2** The desktop build acquires python-build-standalone's free-threaded asset
   (`...-freethreaded-install_only_stripped`), unpacks it under `<target>-freethreaded`, links desktop
   Kotlin/Native against `libpython3.15t`, and the Gradle plugin stages a free-threaded `PYTHONHOME` by
-  default (`pythonBindings.pythonFreeThreaded` defaults to `true`). `Status: implemented` on macOS
-  (`ci.yml` batch run 45973628546, 2026-11-27: `desktop.yml` "Desktop Tests (macos-latest)" ran
-  `:python-multiplatform:desktopTest` on 3.15t green, and the Kotlin/Native desktop tests on Linux x86_64
-  and Windows x86_64 were green); `partial` for the desktop JVM on Linux and Windows, whose first runs in
-  the same batch failed (Linux: 782 tests, 2 failed, the `libpython3.15t.so` stub of #551; Windows: stopped
-  at configuration), tracked by #551 (P-2, N-4). `GP/PythonHomeStagingTest.kt`,
+  default (`pythonBindings.pythonFreeThreaded` defaults to `true`). `Status: implemented` on macOS, Linux
+  and Windows (`ci.yml` run 52159109192, 2026-12-27: `desktop.yml` "Desktop Tests (macos-latest)",
+  "(ubuntu-latest)" and "(windows-latest)" ran `:python-multiplatform:desktopTest` on 3.15t green, and so did
+  the Kotlin/Native desktop tests on Linux x86_64 and Windows x86_64; the first Linux and Windows runs had
+  failed, #551, fixed by #552). `GP/PythonHomeStagingTest.kt`,
   `PM/desktopTest/.../FreeThreadedGCGateTest.kt`, `PM/desktopTest/.../DesktopFreeThreadedBuildTest.kt`.
   `Py_LIMITED_API` is not defined, so `abi3t` is not a blocker.
   The library's Android and iOS builds (#328 step 2) acquire the project's own free-threaded archives
@@ -1471,9 +1475,10 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   memory, other limits, an import section that does not parse) fails with a message saying the rewrite may
   no longer be needed. Applied in two places: the library's own `wasmJsNodeTest` / `wasmJsBrowserTest`
   staging, and a consumer's `wasmJs*Webpack` through the Gradle plugin. Removing it, once Kotlin has an
-  option, is deleting `WasmSharedMemoryImport` and its two calls. `Status: draft` (unit tests on
-  hand-assembled modules, `GP/WasmSharedMemoryImportTest.kt`; no runtime with a shared memory is staged yet,
-  so the rewrite has not run on a real Kotlin link: that is #175 step 2).
+  option, is deleting `WasmSharedMemoryImport` and its two calls. `Status: implemented` (unit tests on
+  hand-assembled modules, `GP/WasmSharedMemoryImportTest.kt`; and the rewrite and its check run on every real
+  Kotlin link against the pthreads runtime `wasm.yml` builds, `ci.yml` run 52159109192, job "WasmJS Node +
+  browser tests (CPython 3.15t built here)").
 - **T-8** (#175) A browser page that is not cross-origin isolated fails at start-up with an explanation,
   when the staged runtime has a shared memory. Owner decision 2026-10-04 on #175: "The runtime checks
   crossOriginIsolated at start and fails with an explanation if it is false." A shared memory needs
@@ -1486,8 +1491,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   message names `crossOriginIsolated`, the two headers and their values, and the service-worker fallback
   for hosts that cannot set headers. Node is never checked (it has no such restriction), and a runtime
   without a shared memory (the GIL build) is never checked, so a page that works today keeps working.
-  `Status: draft` (`WasmCrossOriginIsolationTest` covers the decision and that `SHARED_MEMORY` matches the
-  staged runtime; no browser with a shared-memory runtime has run it yet). Generating the headers and the
+  `Status: implemented` on wasmJs (`WasmCrossOriginIsolationTest` covers the decision and that `SHARED_MEMORY`
+  matches the staged runtime; the browser suite ran on a cross-origin isolated page with that runtime, `ci.yml` run
+  52159109192; a page that is not isolated is decided by the same function, not loaded in a real browser). Generating the headers and the
   service-worker fallback is toolchain's part of the same decision.
 
 ## 8. Measurement
@@ -1508,8 +1514,9 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `artTest`; see T-1, T-2 and ROADMAP §9). `Status: partial`.
 - **N-2** Compose through Python on Android, iOS and wasm. `Status: planned`.
 - **N-3** Binding Kotlin/Native klib declarations at run time (B-2). `Status: planned`.
-- **N-4** Linux and Windows desktop runs in CI (P-2). `Status: planned`.
-- **N-5** Native-image upcall verification as an automated test (U-6). `Status: planned`.
+- **N-4** Linux and Windows desktop runs in CI (P-2). `Status: implemented`, `desktop.yml` (`ci.yml` run 52159109192).
+- **N-5** Native-image upcall verification as an automated test (U-6). `Status: implemented` on macOS, `notebookE2eNativeRun`
+  (20 of 20 scenarios in a native image, `desktop.yml` job "Notebook E2E in a native image (macOS)", `ci.yml` run 52159109192).
 - **N-6** Compose state created and written from Python through the binder:
   `androidx.compose.runtime.mutableStateOf(x)` callable, and `.value` of the returned `MutableState`
   readable and writable on its proxy. Implemented by #38 (B-1, U-10); B-8's test now writes its root
@@ -1721,7 +1728,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
   `gc.callbacks` of *unrelated* cyclic garbage run. The language reference leaves this to the
   implementation ("An implementation is allowed to postpone garbage collection or omit it
   altogether", Data model §3.1), and CPython itself changed it in 3.14 (incremental GC). Everything
-  else above stays exact. `Status: N-12a implemented (below); the rest planned (design)`.
+  else above stays exact. `Status: N-12a, N-12b's first step and N-12c's steps 1, 2 and 3 implemented (below); the rest planned (design)`.
   **N-12a (first step, #143): function-local virtual objects by scalar replacement.** In a `pure` function
   whose every node is one of Const, Local, scalar BinOp/UnaryOp/Compare/And/Or, ToFloat, ToInt, Box,
   Unbox, MathCall, Len, Index, NewArray, CopyArray, Is, IsExact, CheckExact, FieldGet, New (so no call,
@@ -1786,7 +1793,7 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     allocation failure equals the interpreter. Results equal the interpreter for every depth.
   **N-12c (#440): compile-time placement inside proven regions.** `Status: step 1 implemented: scope-bump
   regions (agent proposal, not owner-confirmed; design: docs/design/typedpython-regions.md section 11;
-  tests: test_regions_scope.py); destination-passing returns and compact layout planned, not implemented`
+  tests: test_regions_scope.py); steps 2 (destination-passing returns, test_regions_dest.py) and 3 (compact layout, test_regions_compact.py) implemented too`
   (maintainer, 2026-11-16: "스펙으로만 넣어놔줘", after reviewing the Goose language, which has no heap
   and places dynamic data on compiler-managed stacks). Goose's restrictions (no closures, no dynamic
   dispatch, no shared memory between threads, nested lifetimes only) cannot be imposed on Python, so these
