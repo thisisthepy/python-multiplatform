@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import argvlist, aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -502,6 +502,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         loopelse.desugar(tree)                  # #443: `else` on a loop
         dunders.normalise(tree)                 # #443: `__eq__(self, other: object)`
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
+        argvlist.desugar(tree)                      # #775: `sys.argv[1:]`
         optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotextern.lower(tree)                   # handles of a native library (the program check reports refusals)
@@ -2689,6 +2690,19 @@ class _Lowerer:
         return isinstance(node, ast.Name) and self.is_list_name(node.id) and self.list_type(node.id) is Type.OBJ_LIST
 
     def print_stmt(self, call: ast.Call) -> list[ir.Stmt]:
+        """`print` with `flush=True` or `flush=False` (#775), the rest as `print_parts` does it."""
+        flush = next((k for k in call.keywords if k.arg == "flush"), None)
+        if flush is None:
+            return self.print_parts(call)
+        if not (isinstance(flush.value, ast.Constant) and type(flush.value.value) is bool):
+            raise Skip(flush.value.lineno, "print's `flush` is `True` or `False`, written there, in an AOT program")
+        rest = ast.copy_location(ast.Call(call.func, call.args, [k for k in call.keywords if k is not flush]), call)
+        out = self.print_parts(rest)
+        last = out[-1]
+        assert isinstance(last, ir.Print)
+        return [*out[:-1], dataclasses.replace(last, flush=True)] if flush.value.value else out
+
+    def print_parts(self, call: ast.Call) -> list[ir.Stmt]:
         """AOT mode: `print(a, b, ..., sep=..., end=...)` as `ir.Print`. The arguments are lowered in order, then
         `sep` and `end` in source order; each argument is an int, float, bool or str value (tier S1), `sep` and `end`
         a str or None. Not an effect: nothing here changes how the function's ints are typed."""
@@ -2725,7 +2739,7 @@ class _Lowerer:
         for k in call.keywords:
             if k.arg not in ("sep", "end"):
                 raise Skip(k.value.lineno, f"print(..., {k.arg or '**'}=...) is not supported in an AOT "
-                                           "program (positional arguments, `sep` and `end`)")
+                                           "program (positional arguments, `sep`, `end` and `flush`)")
             if k.arg in extra:
                 raise Skip(k.value.lineno, f"print() is given `{k.arg}` twice")
             if isinstance(k.value, ast.Constant) and k.value.value is None:
@@ -3194,8 +3208,8 @@ class _Lowerer:
         line = node.lineno
         if self.is_sys_argv(node.value):
             if isinstance(node.slice, ast.Slice):
-                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (a list of "
-                                 "str arrives with tier S1b)")
+                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (only "
+                                 "`sys.argv[n:]` with a whole number from 0 written there)")
             return ir.ArgvStr(Type.STR, self.str_int(self.value(node.slice), node.slice, "the index"))
         value = self.sub(node.value)
         if value.type is Type.DICT and getattr(node, "tp_indexed", False):     # tier S2c: of zip(), reversed()

@@ -14,6 +14,7 @@ C call of a static library (`aotextern.py`). The types and what the C function s
     str, bytes                      const char *p, int64_t n: n bytes (UTF-8 of a str), with no NUL after them
     list[int], list[float]          const int64_t *p, int64_t n / const double *p, int64_t n
     a handle (see below)            void *; as a result too
+    extern.Data (see below)         const void *p, int64_t n; as a parameter only
     None, as a result only          void
     a result of str, bytes or list  void, and two more parameters T **out, int64_t *n: memory of the library, which is copied
                                     and given back with `void NAME_free(void *)` of the library NAME (not for NULL)
@@ -42,6 +43,16 @@ The path of a file that lies beside the program, such as the weights of a model,
 In CPython that is the folder of the file that calls it, in an executable of `aot-build` the folder of the executable
 (`--beside FILE` copies a file there). It is a path to give to a library; whether the file is there is not looked at.
 
+A library that reads memory instead of a path gets the bytes of such a file, which are not copied:
+
+    @lib.function("open_it")
+    def open_it(model: extern.Data) -> Thing: ...
+
+    thing = open_it(extern.data("model.gguf"))
+
+The file is mapped, read only, and stays until the program ends, so the library may keep the pointer. `aot-build --inside FILE` puts the
+file into the executable itself, and the same text finds it there.
+
 An argument is read only, and for the length of the call. The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
 """
@@ -65,7 +76,7 @@ VARIABLE = "TYPEDPYTHON_EXTERN_PATH"
 
 def type_message(function: str, kind: str) -> str:
     return (f"`{function}` has a parameter or result of type `{kind}`; an extern function takes and returns int, float, bool, "
-            "str, bytes, list[int], list[float] and a handle of its library, and may return None")
+            "str, bytes, list[int], list[float] and a handle of its library, takes an `extern.Data`, and may return None")
 
 
 def plain_message(function: str) -> str:
@@ -79,6 +90,13 @@ def overflow_message(function: str, parameter: str) -> str:
 def element_message(function: str, parameter: str) -> tuple[str, str]:
     """The message around the index of the element."""
     return "element ", f" of the list argument `{parameter}` of `{function}` does not fit in 64 bits"
+
+
+def no_data_message(name: str) -> str:
+    return f"there is no file `{name}` beside the program"
+
+
+DATA_MADE = "an `extern.Data` comes only from `extern.data`"
 
 
 def closed_message(handle: str) -> str:
@@ -204,6 +222,42 @@ def beside(name: str) -> str:
     return str(Path(sys._getframe(1).f_globals["__file__"]).resolve().parent / name)
 
 
+class Data:
+    """The bytes of a file of the program, for a function of a native library. Only `data` makes one."""
+
+    __slots__ = ("_at", "_size")
+
+    def __init__(self, *args: typing.Any, **named: typing.Any) -> None:
+        raise TypeError(DATA_MADE)
+
+
+_mapped: dict[Path, tuple[typing.Any, int, int]] = {}       # what is mapped stays: a library may keep the pointer
+_mapping = threading.Lock()
+
+
+def data(name: str) -> Data:
+    """The bytes of the file `name` in the folder of the file that calls this."""
+    if not is_beside(name):
+        raise ValueError(beside_message(name))
+    path = Path(sys._getframe(1).f_globals["__file__"]).resolve().parent / name
+    with _mapping:
+        if path not in _mapped:
+            import ctypes
+            import mmap
+
+            try:
+                with open(path, "rb") as f:
+                    size = os.fstat(f.fileno()).st_size
+                    held: typing.Any = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) if size else bytearray(1)
+            except OSError:
+                raise ValueError(no_data_message(name)) from None
+            _mapped[path] = (held, ctypes.addressof(ctypes.c_char.from_buffer(held)), size)
+        _, at, size = _mapped[path]
+    made = object.__new__(Data)
+    made._at, made._size = at, size
+    return made
+
+
 def library(name: str, *, thread_safe: bool = False) -> Library:
     return Library(name, thread_safe=thread_safe)
 
@@ -233,7 +287,8 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
         hints = typing.get_type_hints(declared)
         types = [hints.get(p) for p in (*parameters, "return")]
         for i, t in enumerate(types):
-            if t not in TYPES and not of_library(t) and not (t is type(None) and i == len(parameters)):
+            if t not in TYPES and not of_library(t) and not (t is type(None) and i == len(parameters)) \
+                    and not (t is Data and i < len(parameters)):
                 raise TypeError(type_message(name, t.__name__ if type(t) is type else str(t)))
 
         def of(wanted: str) -> typing.Any:
@@ -271,6 +326,8 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
             return (value,)
         import ctypes
 
+        if kind is Data:
+            return ctypes.c_void_p(value._at), value._size
         if kind not in TYPES:
             return (ctypes.c_void_p(value.pointer),)
 
@@ -339,7 +396,7 @@ def _bind(lib: Library, symbol: str, declared: typing.Any, fallible: bool, raise
             if k not in TYPES:
                 if not isinstance(v, k):
                     raise TypeError(f"`{name}` takes a `{k.__name__}`, not {type(v).__name__}")
-                if "pointer" not in v.__dict__:
+                if k is not Data and "pointer" not in v.__dict__:
                     raise ValueError(closed_message(k.__name__))
         given = [c for v, k, p in zip(args, kinds, parameters) for c in convert(v, k, p)]
         kind = kinds[-1]
