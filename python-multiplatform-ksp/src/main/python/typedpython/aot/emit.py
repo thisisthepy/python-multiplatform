@@ -266,6 +266,8 @@ _EXTERN_MEMORY = {Type.STR: "char", Type.BYTES: "char", Type.I64_ARRAY: "int64_t
 def _extern_declaration(f: ir.Function) -> list[str]:
     call = _extern_call(f)
     assert call is not None
+    if call.symbol == "tpa_beside":                     # (`extern.beside`: a function of the runtime)
+        return ['#include "tp_aot_beside.h"', "#define tpn_tpa_beside tpa_beside", "#define tpn_tpa_beside_free tpa_beside_free"]
     kinds = call.kinds or "-" * (len(call.args) + 1)
     takes = [t for a, k in zip(call.args, kinds) for t in (["void *"] if k == "h" else [_EXTERN_SCALAR[a.type]]
                                                            if a.type in _EXTERN_SCALAR

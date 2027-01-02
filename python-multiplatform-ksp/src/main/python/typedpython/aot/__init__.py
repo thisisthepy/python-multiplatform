@@ -311,12 +311,13 @@ def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: boo
           defines: tuple[str, ...] = (), target: str | None = None, allow_collector: tuple[str, ...] = (),
           collector: list[str] | None = None, link_libs: list[str] | None = None,
           link_folders: list[Path] | None = None, system_libs: list[str] | None = None,
-          frameworks: list[str] | None = None) -> Path:
+          frameworks: list[str] | None = None, beside: list[Path] | None = None) -> Path:
     """Compile `entry` to the executable `out` (on Windows `.exe` is added when missing); returns its
     path. `emit_c` also keeps the generated C there. `defines` (PR-O2c): preprocessor symbols for the runtime
     (`TPA_GC_STRESS`, `TPA_GC_STATS`, `TPA_GC_THRESHOLD=n`: the cycle collector's test switches); none by default.
     `allow_collector` and `collector`: see `generate`. `link_libs`, `link_folders`: the static
-    libraries and objects of `--link-lib`, and the folders of `-L`; `system_libs`, `frameworks`: what those need of the system. The
+    libraries and objects of `--link-lib`, and the folders of `-L`; `system_libs`,
+    `frameworks`: what those need of the system; `beside`: files to copy beside the executable. The
     link file beside `entry` gives more of each (`aotlink.py`). Raises `aotlink.LinkError` when they do not fit the program."""
     from typedpython import aotlink, cbuild
     from typedpython.aot import cc
@@ -324,16 +325,20 @@ def build(entry: Path, out: Path, *, emit_c: Path | None = None, strict_int: boo
     libraries: list[str] = []
     c_text = generate(entry, strict_int=strict_int, target=target, allow_collector=allow_collector, collector=collector,
                       libraries=libraries)
-    beside = aotlink.link_file(entry)
-    file = aotlink.read(beside) if beside.is_file() else aotlink.Inputs()
+    settings = aotlink.link_file(entry)
+    file = aotlink.read(settings) if settings.is_file() else aotlink.Inputs()
+    files = list(dict.fromkeys(p.resolve() for p in (*(beside or []), *file.beside)))
+    aotlink.check_beside(files, Path(out))
     inputs = aotlink.link_inputs(libraries, [*(link_libs or []), *file.libs], [*(link_folders or []), *file.folders])
     system = aotlink.system_flags([*(system_libs or []), *file.system], [*(frameworks or []), *file.frameworks], cbuild._is_msvc())
     if emit_c is not None:
         emit_c = Path(emit_c)
         emit_c.parent.mkdir(parents=True, exist_ok=True)
         emit_c.write_text(c_text, encoding="utf-8")
-    return cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs),
+    exe = cc.compile_executable(c_text, Path(out), keep=emit_c, defines=tuple(defines), inputs=tuple(inputs),
                                  system=tuple(system))
+    aotlink.put_beside(files, exe)
+    return exe
 
 
 @dataclass(frozen=True)

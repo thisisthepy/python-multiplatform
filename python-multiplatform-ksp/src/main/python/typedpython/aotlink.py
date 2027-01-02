@@ -2,8 +2,10 @@
 proposal, not owner-confirmed): the options of the command line and the file `<entry>.link.toml` beside the program. SPEC N-17."""
 from __future__ import annotations
 
+import os
 import platform
 import re
+import shutil
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -29,6 +31,7 @@ class Inputs:
     folders: list[Path] = field(default_factory=list)       # -L
     system: list[str] = field(default_factory=list)         # --system-lib
     frameworks: list[str] = field(default_factory=list)     # --framework
+    beside: list[Path] = field(default_factory=list)        # --beside
 
 
 def link_file(entry: Path) -> Path:
@@ -38,7 +41,7 @@ def link_file(entry: Path) -> Path:
 _ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
 _TABLES = ("common", "macos", "macos-arm64", "macos-x86_64", "linux", "linux-arm64", "linux-x86_64", "windows", "windows-arm64",
            "windows-x86_64")
-_KEYS = {"link-lib": "libs", "link-folder": "folders", "system-lib": "system", "framework": "frameworks"}
+_KEYS = {"link-lib": "libs", "link-folder": "folders", "system-lib": "system", "framework": "frameworks", "beside": "beside"}
 
 
 def target() -> tuple[str, str]:
@@ -69,8 +72,8 @@ def read(path: Path) -> Inputs:
     for name in ("common", *here):
         for key, values in tables.get(name, {}).items():
             for one in values:
-                if key == "link-folder":
-                    found.folders.append(path.parent / one)
+                if key in ("link-folder", "beside"):
+                    getattr(found, _KEYS[key]).append(path.parent / one)
                 elif key == "link-lib" and _is_path(one):
                     found.libs.append(str(path.parent / one))
                 else:
@@ -125,3 +128,30 @@ def link_inputs(libraries: list[str], given: list[str], folders: list[Path]) -> 
             raise LinkError(f"aot/extern-library: the library `{name}` has no link input (`--link-lib {static_name(name)}`, or "
                             f"`--link-lib {name} -L FOLDER`, or `link-lib` in the link file beside the program)")
     return [str(f) for f in files]
+
+
+def check_beside(files: list[Path], exe: Path) -> None:
+    """The files of `--beside` are there, and no two of them, nor the executable, have one name."""
+    names = [exe.name]
+    for one in files:
+        if not one.is_file():
+            raise LinkError(f"aot/link-input: the file `{one}` of `--beside` does not exist")
+        if one.name in names:
+            raise LinkError(f"aot/link-input: two files beside the program have the name `{one.name}`")
+        names.append(one.name)
+
+
+def put_beside(files: list[Path], exe: Path) -> None:
+    """Copies the files into the folder of `exe`. One that is there already, with the same size and time, is left: weights are large."""
+    for one in files:
+        to = exe.parent / one.name
+        if to.exists():
+            a, b = one.stat(), to.stat()
+            if os.path.samestat(a, b) or (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns):
+                continue
+        part = to.with_name(to.name + ".part")          # (a program that has the old file mapped keeps it)
+        try:
+            shutil.copy2(one, part)
+            os.replace(part, to)
+        finally:
+            part.unlink(missing_ok=True)

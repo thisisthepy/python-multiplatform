@@ -18,11 +18,12 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from typedpython.extern import (closed_message, free_name, handle_message, last_error_name, made_message, plain_message, raises_message,
+from typedpython.extern import (beside_message, closed_message, free_name, handle_message, is_beside, last_error_name, made_message, plain_message, raises_message,
                                 type_message)
 
 CALL = "__tp_extern"
 HANDLE = "__tp_handle"
+BESIDE = "_tp_ext_beside"    # `extern.beside`
 INNER = "_tp_ext_"          # the function of ints beside a function with handles
 SCALARS = ("int", "float", "bool")
 LISTS = ("list[int]", "list[float]")
@@ -45,6 +46,7 @@ class Extern:
 class Externs:
     functions: list[Extern] = field(default_factory=list)
     libraries: dict[str, int] = field(default_factory=dict)         # name -> the line that declares it
+    beside: dict[str, int] = field(default_factory=dict)            # the files of `extern.beside` -> the line
     serialised: dict[str, int] = field(default_factory=dict)        # those without `thread_safe=True`
     handles: dict[str, str] = field(default_factory=dict)           # the class of a handle -> its library
 
@@ -71,6 +73,20 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
         return source, found
     lines = source.split("\n")
     names: dict[str, str] = {}              # the variable -> the library
+    first = 0                               # the line of the import
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "beside"
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "extern"]
+    for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset), reverse=True):       # (from the right: a column stays good)
+        name = None if c.keywords else _literal(c)
+        if name is None:
+            error(c.lineno, "aot/extern-dynamic", "extern.beside", "the name of the file must be a string literal")
+        elif not is_beside(name):
+            error(c.lineno, "aot/extern-beside", "extern.beside", beside_message(name))
+        else:
+            found.beside.setdefault(name, c.lineno)
+        row, f = lines[c.lineno - 1].encode(), c.func
+        if f.end_lineno == c.lineno:
+            lines[c.lineno - 1] = (row[:f.col_offset] + BESIDE.encode() + row[f.end_col_offset:]).decode()
 
     def blank(s: ast.AST) -> None:
         for i in range(s.lineno - 1, s.end_lineno):        # type: ignore[attr-defined]
@@ -79,6 +95,7 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
     for s in tree.body:
         if _import(s):
             blank(s)
+            first = first or s.lineno
         elif (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
               and isinstance(s.value, ast.Call) and ast.unparse(s.value.func) == "extern.library"):
             name, safe = _literal(s.value), False
@@ -122,6 +139,8 @@ def take(source: str, tree: ast.Module, error: Callable[[int, str, str, str], No
                         and isinstance(d.func.value, ast.Name) and d.func.value.id in names):
                     _function(s, d, names[d.func.value.id], lines, blank, found, error)
                     break
+    if calls:
+        lines[first - 1] = f'def {BESIDE}(name: str) -> str: return {CALL}("tpa_beside", "tpa_beside_free", "", "", "", "", name)'
     return "\n".join(lines), found
 
 

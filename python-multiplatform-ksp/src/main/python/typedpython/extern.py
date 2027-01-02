@@ -35,6 +35,13 @@ An object of the library is a handle, a class without a body of its own:
 `void thing_free(void *)` gets the pointer once: when the last reference to the object goes, or at the end of `with`. After
 that a use of the object is a `ValueError`.
 
+The path of a file that lies beside the program, such as the weights of a model, is
+
+    path = extern.beside("model.gguf")
+
+In CPython that is the folder of the file that calls it, in an executable of `aot-build` the folder of the executable
+(`--beside FILE` copies a file there). It is a path to give to a library; whether the file is there is not looked at.
+
 An argument is read only, and for the length of the call. The library is looked for beside the file that declares the function, then in each folder of the
 environment variable TYPEDPYTHON_EXTERN_PATH. Nothing is loaded before the first call, so an import never fails for it.
 """
@@ -180,6 +187,21 @@ def _handle[C](lib: Library, release: str, declared: type[C]) -> type[C]:
     kind.__init__, kind.__del__, kind.__exit__, kind.__enter__ = made, back, back, lambda self: self
     kind.__typedpython_library__ = lib.name
     return declared
+
+
+def beside_message(name: str) -> str:
+    return f"`{name}` is not the name of a file beside the program: one name, without a folder"
+
+
+def is_beside(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and not any(c in name for c in "/\\:\0")
+
+
+def beside(name: str) -> str:
+    """The path of the file `name` in the folder of the file that calls this."""
+    if not is_beside(name):
+        raise ValueError(beside_message(name))
+    return str(Path(sys._getframe(1).f_globals["__file__"]).resolve().parent / name)
 
 
 def library(name: str, *, thread_safe: bool = False) -> Library:

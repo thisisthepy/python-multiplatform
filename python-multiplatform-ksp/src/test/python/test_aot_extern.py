@@ -993,3 +993,87 @@ if __name__ == "__main__":
     assert subprocess.run([str(tmp_path / "prog")], capture_output=True, text=True).stdout == "524296 5\n"
     link_file(program, "[common]\nlink-lib = ['sums.o']\n[macos]\nsystem-lib = ['z']\nframework = ['CoreFoundation']\n")
     assert main(start) == 0
+
+
+BESIDE = """from typedpython import extern
+
+lib = extern.library("mathlib")
+
+
+@lib.function("length")
+def length(text: str) -> int: ...
+
+
+def weights() -> str:
+    return extern.beside("weights é.bin")
+
+
+if __name__ == "__main__":
+    both = [weights(), extern.beside("b.bin")]
+    print(weights())
+    print(both[1], length(both[0]) == len(both[0].encode()))
+"""
+
+
+def test_a_file_beside_the_program(tmp_path, built):
+    """In CPython the folder of the source, in AOT that of the executable, also through a link and from another folder."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "weights é.bin").write_bytes(b"1234")
+    program = write(tmp_path / "src", BESIDE)
+    exe = aot.build(program, tmp_path / "out" / "prog", link_libs=given(built), beside=[tmp_path / "weights é.bin"])
+    assert (exe.parent / "weights é.bin").read_bytes() == b"1234"
+    env = {**os.environ, extern.VARIABLE: str(built), "PYTHONPATH": str(MAIN_PY), "PYTHONUTF8": "1"}
+
+    def lines(folder):
+        folder = folder.resolve()
+        return [str(folder / "weights é.bin"), f"{folder / 'b.bin'} True"]
+
+    run = subprocess.run([sys.executable, str(program)], capture_output=True, encoding="utf-8", env=env, cwd=tmp_path)
+    assert run.stdout.splitlines() == lines(tmp_path / "src"), run.stderr
+    run = subprocess.run([str(exe)], capture_output=True, encoding="utf-8", cwd=tmp_path)
+    assert (run.returncode, run.stdout.splitlines()) == (0, lines(tmp_path / "out")), run.stderr
+    if sys.platform != "win32":
+        (tmp_path / "elsewhere").symlink_to(exe)
+        run = subprocess.run([str(tmp_path / "elsewhere")], capture_output=True, encoding="utf-8")
+        assert run.stdout.splitlines() == lines(tmp_path / "out")
+
+
+def test_beside_in_two_modules_and_without_a_library(tmp_path):
+    write(tmp_path, "from typedpython import extern\n\n\ndef where() -> str:\n    return extern.beside('a')\n", "helper.py")
+    program = write(tmp_path, "from typedpython import extern\n\nimport helper\n\n\nif __name__ == '__main__':\n"
+                              "    print(helper.where(), extern.beside('a') == helper.where(), extern.beside('b'))\n")
+    exe = aot.build(program, tmp_path / "prog")
+    folder = tmp_path.resolve()
+    assert subprocess.run([str(exe)], capture_output=True, encoding="utf-8").stdout.strip() == f"{folder / 'a'} True {folder / 'b'}"
+
+
+@pytest.mark.parametrize(("name", "rule"), [("'a/b'", "aot/extern-beside"), ("'..'", "aot/extern-beside"), ("''", "aot/extern-beside"),
+                                            ("'c:x'", "aot/extern-beside"), ("'a' + 'b'", "aot/extern-dynamic")])
+def test_what_beside_refuses(tmp_path, name, rule):
+    program = write(tmp_path, f"from typedpython import extern\n\nif __name__ == '__main__':\n    print(extern.beside({name}))\n")
+    with pytest.raises(aot.AotError) as e:
+        aot.build(program, tmp_path / "prog")
+    assert [f.rule for f in e.value.findings] == [rule]
+    if rule == "aot/extern-beside":
+        with pytest.raises(ValueError, match="is not the name of a file beside the program"):
+            extern.beside(eval(name))
+
+
+def test_the_files_that_are_put_beside(tmp_path, capsys):
+    program = write(tmp_path, "if __name__ == '__main__':\n    print(1)\n")
+    (tmp_path / "data").mkdir()
+    a = tmp_path / "data" / "a.bin"
+    a.write_bytes(b"old")
+    link_file(program, "[common]\nbeside = ['data/a.bin']\n")
+    start = ["aot-build", str(program), "-o", str(tmp_path / "out" / "prog")]
+    assert main(start) == 0
+    there = tmp_path / "out" / "a.bin"
+    first = there.stat()
+    assert main(start) == 0 and there.stat().st_ino == first.st_ino and there.stat().st_ctime_ns == first.st_ctime_ns   # not copied again
+    a.write_bytes(b"newer")
+    assert main(start) == 0 and there.read_bytes() == b"newer" and len(list(there.parent.iterdir())) == 2
+    (tmp_path / "a.bin").write_bytes(b"x")
+    capsys.readouterr()
+    for wrong, why in ((tmp_path / "no.bin", "does not exist"), (tmp_path / "a.bin", "two files beside the program")):
+        assert main([*start, "--beside", str(wrong)]) == 1
+        assert why in capsys.readouterr().err

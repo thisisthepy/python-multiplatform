@@ -1544,9 +1544,10 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
         before, (source, foreign) = source, aotextern.take(source, tree, rep.error)     # functions of a native library
         if source != before:
             tree = ast.parse(source, filename=str(entry))
-        if foreign.functions and library:
-            rep.error(foreign.functions[0].line, "aot/extern-library", foreign.functions[0].function,
-                      "a library (`aot-lib`) cannot call an extern function yet")
+        if library and (foreign.functions or foreign.beside):
+            line, name = ((foreign.functions[0].line, foreign.functions[0].function) if foreign.functions
+                          else (next(iter(foreign.beside.values())), "extern.beside"))
+            rep.error(line, "aot/extern-library", name, "a library (`aot-lib`) cannot call an extern function yet")
         if not library:                         # #443: `int | None` (a library's C ABI has no such type: aot/type)
             before = source
             source, weak = aotweak.rewrite(source)          # #735: `weakref.ref`
