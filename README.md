@@ -78,6 +78,9 @@ kotlin {
 
 Checked in an empty project with Kotlin 2.4.20 (the version the libraries are built with), Gradle 9.5.0, AGP 9.2.0 and JDK 21.
 
+- When Python calls Kotlin in a Kotlin Multiplatform **app**, add `pythonBindings { role.set("app") }`. The module counts as
+  a library otherwise, and `FunctionTable` is not generated. The guide's
+  [Get started](https://thisisthepy.github.io/python-multiplatform/getting-started.html) has the whole example.
 - **Android** needs `compileSdk` 37.1 in the app and in the shared module:
   `compileSdk { version = release(37) { minorApiLevel = 1 } }`. With 37 the build stops at `checkDebugAarMetadata`.
 - The plugin `org.thisisthepy.python.multiplatform` needs [`uv`](https://docs.astral.sh/uv/) on the `PATH`, and it

@@ -78,6 +78,9 @@ kotlin {
 
 빈 프로젝트에서 Kotlin 2.4.20 (라이브러리를 빌드한 버전), Gradle 9.5.0, AGP 9.2.0, JDK 21 로 확인했다.
 
+- Kotlin Multiplatform **앱**에서 Python 이 Kotlin 을 부르려면 `pythonBindings { role.set("app") }` 를 더한다. 없으면 모듈을
+  라이브러리로 보고 `FunctionTable` 을 만들지 않는다. 전체 예제는
+  [시작하기](https://thisisthepy.github.io/python-multiplatform/getting-started.html)에 있다.
 - **Android** 는 앱과 공유 모듈 모두 `compileSdk` 37.1 이 필요하다:
   `compileSdk { version = release(37) { minorApiLevel = 1 } }`. 37 이면 `checkDebugAarMetadata` 에서 빌드가 멈춘다.
 - 플러그인 `org.thisisthepy.python.multiplatform` 은 `PATH` 에 [`uv`](https://docs.astral.sh/uv/) 가 있어야 하고, Python 코드를
