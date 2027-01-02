@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from typedpython import aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
+from typedpython import argvlist, aotargs, aotexc, aotextern, aotthreads, aotweak, aotwith, dunders, frontend, loopelse, optionals, stdin
 from typedpython.aot import fields as field_check
 from typedpython.aot.link import Linked
 from typedpython.aotcheck import Finding, finalizer_classes, makes_finalizable
@@ -1565,6 +1565,7 @@ def analyze(entry: Path, *, library: bool = False, target: str | None = None, li
     loopelse.desugar(tree)                      # #443: `else` on a loop is an `if` after it
     dunders.normalise(tree)                     # #443: `__eq__(self, other: object)`
     stdin.desugar(tree)                         # #443: `for line in sys.stdin`
+    argvlist.desugar(tree)                      # #775: `sys.argv[1:]`
     optionals.branches(tree)                   # #443: `x = v if c else None` is an `if`
     for line, rule, name, message in aotargs.desugar(tree):     # #443: defaults and keyword arguments, before every pass
         rep.error(line, rule, name, message)

@@ -115,7 +115,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from typedpython import aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
+from typedpython import argvlist, aotargs, aotexc, aotextern, aotthreads, aotwith, comprehensions, dunders, gate, ir, loopelse, optionals, loops, pyrefly, ranges, rebinding, resume, stdin, taint, tuples, vartuples
 from typedpython.ir import Type
 
 I64_MIN, I64_MAX = -2**63, 2**63 - 1
@@ -502,6 +502,7 @@ def lower(path: Path, *, aot: bool = False, tuple_shared=None) -> ir.Module:
         loopelse.desugar(tree)                  # #443: `else` on a loop
         dunders.normalise(tree)                 # #443: `__eq__(self, other: object)`
         stdin.desugar(tree)                     # #443: `for line in sys.stdin`
+        argvlist.desugar(tree)                      # #775: `sys.argv[1:]`
         optionals.branches(tree)               # #443: `x = v if c else None` is an `if`
         aotargs.desugar(tree)                   # #443: defaults and keyword arguments (the program check reports refusals)
         aotextern.lower(tree)                   # handles of a native library (the program check reports refusals)
@@ -3194,8 +3195,8 @@ class _Lowerer:
         line = node.lineno
         if self.is_sys_argv(node.value):
             if isinstance(node.slice, ast.Slice):
-                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (a list of "
-                                 "str arrives with tier S1b)")
+                raise Skip(line, f"the slice `{_src(node)}` of `sys.argv` is not supported in an AOT program (only "
+                                 "`sys.argv[n:]` with a whole number from 0 written there)")
             return ir.ArgvStr(Type.STR, self.str_int(self.value(node.slice), node.slice, "the index"))
         value = self.sub(node.value)
         if value.type is Type.DICT and getattr(node, "tp_indexed", False):     # tier S2c: of zip(), reversed()
