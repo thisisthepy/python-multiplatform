@@ -899,6 +899,18 @@ TP__DEF_MATH1(tan, tan(x), 0, TP_MATH_MSG_FINITE)
 TP__DEF_MATH1(fabs, fabs(x), 0, NULL)
 #undef TP__DEF_MATH1
 
+/* math.log of an int (converted to x): since 3.14 an int that is not positive has a message of its own (mathmodule.c loghelper) */
+static inline int tp_math_log_of_int(double x, double *out)
+{
+#if PY_VERSION_HEX >= 0x030E0000
+    if (x <= 0.0) {
+        PyErr_SetString(PyExc_ValueError, "expected a positive input");
+        return -1;
+    }
+#endif
+    return tp_math_log(x, out);
+}
+
 /* mathmodule.c m_atan2: the special values are defined here, the rest is libm */
 static inline double tp__m_atan2(double y, double x)
 {

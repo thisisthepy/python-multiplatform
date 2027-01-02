@@ -205,6 +205,7 @@ class _Joined:
         self.text = [x.encode() for x in _lines(linked.source)]
         self.called: set[tuple[str, str]] = set()               # (class, method) called by that class's name or `super()`
         self.skipped: set[tuple[str, str]] = set()              # methods no object runs (`unrun`)
+        self.declared: dict[tuple[str, str], str] = {}          # (root, field) -> the class that declares it
         self.tested: set[str] = set()                           # roots with an `isinstance` of something else than a name
         self.edits: list[tuple[int, int, int, str]] = []        # (line, start, end (bytes), text)
         self.parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
@@ -512,7 +513,7 @@ class _Joined:
             if c.base is None:
                 self.whole(c, put)
             n = (c.node.end_lineno or n) + 1
-        joined = Shown("\n".join(out), [], where)
+        joined = Shown("\n".join(out), [], where, self.linked.modules, self.declared)
         self.unset(joined)
         return joined
 
@@ -527,6 +528,7 @@ class _Joined:
                     f, t = s.target.id, ast.unparse(s.annotation).strip("'\"")
                     if f not in types:
                         types[f] = (t, c)
+                        self.declared[root.name, f] = c.name
                         put(f"    {f}: {ast.unparse(s.annotation)}", s.lineno)
                     elif types[f][0] != t:
                         raise Refused(s.lineno, c.name, f"the field `{f}` is `{t}` in `{c.name}` and `{types[f][0]}` in "

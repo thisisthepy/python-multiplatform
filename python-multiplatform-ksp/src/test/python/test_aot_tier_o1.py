@@ -247,6 +247,7 @@ def _tracked(tmp_path: Path, src: str, cls: str, expect_stdout: str) -> None:
     assert aot_res.stdout == cp.stdout == expect_stdout
 
 
+@pytest.mark.collector
 def test_mutable_self_ref_class_is_tracked_by_the_collector(tmp_path: Path):
     """Was `test_cycle_possible_mutable_self_ref_rejected` (aot/cycle-possible) until PR-O2c."""
     _tracked(tmp_path, """
@@ -276,6 +277,7 @@ def test_mutable_self_ref_class_is_tracked_by_the_collector(tmp_path: Path):
     """, "MutNode", "True True\n")
 
 
+@pytest.mark.collector
 def test_init_self_escape_class_is_tracked_by_the_collector(tmp_path: Path):
     """Was `test_cycle_possible_init_self_escape_rejected` until PR-O2c: `self.nxt = self` in `__init__` makes
     the class not immutable-after-init; the one-object cycle is the collector's."""
@@ -383,6 +385,7 @@ def test_adversarial_init_mutating_other_instance_retains_local(tmp_path: Path):
     assert aot_res.stdout == cp.stdout
 
 
+@pytest.mark.collector
 def test_init_mutating_other_instance_class_is_tracked_by_the_collector(tmp_path: Path):
     """Reproducer 2 (acyclicity bypass): Node.__init__ mutating prev.nxt on another Node makes the class not
     immutable-after-init. Rejected with aot/cycle-possible until PR-O2c; now tracked by the collector."""

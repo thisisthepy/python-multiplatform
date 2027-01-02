@@ -1013,7 +1013,17 @@ def _joined_status(m: _Module, whole, strict_int: bool, report: Report) -> None:
 
 # --- entry points --------------------------------------------------------------------------------
 
-def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> Report:
+def _cycles(entry: Path, strict_int: bool, allow: tuple[str, ...], report: Report) -> None:
+    """#735: the classes that can form a reference cycle, which only the whole program can tell."""
+    from typedpython import aot
+
+    try:
+        aot.generate(entry, strict_int=strict_int, allow_collector=allow)
+    except aot.AotError as e:
+        report.findings += [f for f in e.findings if f.rule in ("aot/cycle-possible", "aot/weak-cycle", "aot/allow-collector")]
+
+
+def check(entry: Path, strict_int: bool = False, *, front_end: bool = True, allow_collector: tuple[str, ...] = ()) -> Report:
     """Check the program whose entry module is `entry`. `front_end=False` runs only the AST pass
     (no Pyrefly, no function statuses); the default runs both sources."""
     from typedpython.aot import inherit
@@ -1046,6 +1056,8 @@ def check(entry: Path, strict_int: bool = False, *, front_end: bool = True) -> R
             joins[m.rel] = whole
     if front_end:
         _front_end(modules, strict_int, report, joins)
+        if program_classes and not any(f.kind == "error" for f in report.findings):
+            _cycles(entry, strict_int, allow_collector, report)
     report.functions = [s for s in report.functions if not s.name.startswith(aotweak.PREFIX)]
     report.findings = [dataclasses.replace(f, name=f.name and aotweak.plain_words(f.name), message=aotweak.plain_words(f.message))
                        for f in report.findings if not (f.name or "").startswith(aotweak.PREFIX)]

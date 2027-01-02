@@ -44,6 +44,20 @@ def write(tmp_path):
     return _write
 
 
+@pytest.fixture(autouse=True)
+def _collector_allowed(request, monkeypatch):
+    """`@pytest.mark.collector`: a test of the cycle collector itself, whose program makes cycles in its own module (#735: by default
+    that is an error, and only modules named for it may)."""
+    if request.node.get_closest_marker("collector") is not None:
+        from typedpython import aot
+
+        monkeypatch.setattr(aot, "_allowed", lambda allow, modules: set(modules))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "collector: the program of this test may have the cycle collector")
+
+
 def rules(diagnostics):
     return sorted({d.rule for d in diagnostics})
 
