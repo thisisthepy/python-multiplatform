@@ -101,11 +101,13 @@ def test_every_operation_prints_what_cpython_prints(tmp_path: Path):
     assert "KeyError 'missing'" in out and "RuntimeError dictionary changed size during iteration" in out
 
 
+@pytest.mark.collector
 def test_the_lru_cache_benchmark_builds_and_prints_what_cpython_prints(tmp_path: Path):
     """The second object-heavy benchmark of decision D9: a dict[int, Node] and a doubly linked list of Node."""
     assert _same(tmp_path, LRU.read_text(encoding="utf-8"), ["20000"], name="lru_cache.py").count(" ") == 4
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("stress", [False, True])
 def test_cycles_through_a_dict_are_collected(tmp_path: Path, stress: bool):
     """A ring of Node owned only by a dict, and `Cache -> dict -> Node -> Cache` through the dict field `table`:
@@ -119,6 +121,7 @@ def test_cycles_through_a_dict_are_collected(tmp_path: Path, stress: bool):
         assert freed > exit_freed                                  # collected while the program ran, not only at exit
 
 
+@pytest.mark.collector
 def test_a_dict_of_a_cyclic_capable_class_is_tracked_and_of_an_acyclic_one_is_not(tmp_path: Path):
     c = aot.generate(_write(tmp_path, CYCLES))
     assert "tpa_dict_new_obj_gc(" in c and "TPA_GC_DICT_OF(p->f_table)" in c

@@ -646,6 +646,7 @@ def test_daemon_thread_is_not_waited_for(tmp_path: Path):
     assert __import__("time").monotonic() - t0 < 10        # it did not wait the 30 seconds
 
 
+@pytest.mark.collector
 def test_daemon_false_and_a_cyclic_class_inside_a_worker(tmp_path: Path):
     """A cyclic-capable class used inside a thread: the thread collects its own cycles when it ends (no leak)."""
     threaded_diff(tmp_path, """

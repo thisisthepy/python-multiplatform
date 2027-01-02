@@ -395,6 +395,7 @@ def test_a_program_that_closes_no_cycle_has_no_collector(tmp_path: Path, name: s
     assert (got.returncode, got.stdout, got.stderr) == (0, want, "")
 
 
+@pytest.mark.collector
 @pytest.mark.parametrize("name", [n for n, (shown, _) in PROGRAMS.items() if not shown])
 def test_a_program_that_may_close_a_cycle_is_not_shown(tmp_path: Path, name: str, monkeypatch):
     shown, text = _verdict(tmp_path, PROGRAMS[name][1], monkeypatch)

@@ -2123,7 +2123,8 @@ All in `PM/commonTest`, so they run wherever the interpreter loads.
     store that was not shown, and the ways out (`weakref.ref`, or storing an object made there). Reference counting stays and is no error.
     **For code the user cannot change**, `--allow-collector <module>` (`aot-check`, `aot-build`, `aot-lib`; repeatable; `allow_collector=` in
     `typedpython.aot`) names a module of the program whose classes may form cycles. The program then has the collector of PR-O2c below, and the
-    build prints which modules brought it in. A named module that forms no cycle brings nothing in. A cycle through a class of a module that is
+    build prints which modules brought it in. It is the module that declares the field that
+    counts: a field a user's class adds to a class of an allowed module is the user's. A named module that forms no cycle brings nothing in. A cycle through a class of a module that is
     not named stays an error, and says which of the fields are the user's. A name that is no module of the program is the error
     `aot/allow-collector`. The program's own module cannot be named (agent proposal, not confirmed: the owner is asked).
     Tests: `test_aot_no_collector.py`, `test_aot_acyclic_stores.py`.

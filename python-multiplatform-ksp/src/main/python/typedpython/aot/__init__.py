@@ -190,13 +190,14 @@ def _collector(proved, program, library, allow: tuple[str, ...], linked: Linked 
     from typedpython.aot import acyclic, classes
 
     entry = program.path.stem
-    modules = {entry} | ({Path(name).stem for name, _ in linked.lines} if linked is not None else set())
+    modules = {entry, *(linked.modules if linked is not None else ())}
     unknown = [Finding(program.rel, 1, "error", None, "aot/allow-collector", m, f"`{m}` is allowed the cycle collector and is no module of "
                        f"this program ({', '.join(sorted(modules))})", None) for m in allow if m not in modules]
     if library is not None:
         proved = dataclasses.replace(proved, functions=tuple(f for f in proved.functions if f.name in library.reachable))
     analysis = classes.analyze_classes(proved, program.rel, {c.name: c.lineno for c in program.classes})
-    found, mods = acyclic.refusals(analysis, program, _allowed(allow, modules), entry)
+    found, mods = acyclic.refusals(analysis, program, _allowed(allow, modules), entry,
+                                   linked.declared if linked is not None else {})
     if used is not None:
         used += sorted(mods)
     return unknown + found

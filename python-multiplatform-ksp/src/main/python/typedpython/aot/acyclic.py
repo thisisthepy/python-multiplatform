@@ -218,11 +218,14 @@ class _Analysis:
         for c in self.classes.values():
             if c.has_del and self.fns[f"{c.name}.__del__"].stores:
                 raise Unknown(f"`{c.name}.__del__` stores references")
+        # what the runtime calls: the target of a thread (from the `run` of its arguments), the action of a barrier
+        targets = {n.function for name, f in self.fns.items() if name.partition(".")[0] in self.native
+                   for s in f.fn.body for n in walk(s) if isinstance(n, ir.Call) and n.function.partition(".")[0] not in self.native}
         for name, f in self.fns.items():
             if name.partition(".")[0] in self.native:
                 continue                            # (its body is the runtime's)
             if MAIN not in self.fns or name == MAIN or name.rpartition(".")[2].startswith("__") and not name.endswith(".__init__") \
-                    or self.threads and (not f.callers or name.endswith(".run")):
+                    or name in targets:
                 self._enter_worst(f)                # the start of a program, an export, or a method Python calls by itself
         self._settle()
         self.why = {}
@@ -332,9 +335,10 @@ class _Analysis:
             self.why.setdefault(g, (what, fn.name, at, fn.source_line))
 
 
-def refusals(analysis, program, allowed: set[str], entry: str) -> tuple[list[Finding], set[str]]:
-    """#735, the owner's decision: an AOT program has no cycle collector, so a class that can form a cycle is an error, unless every class of its
-    group is in a module of `allowed`. Returns the errors, and the modules that bring the collector in."""
+def refusals(analysis, program, allowed: set[str], entry: str, declared: dict[tuple[str, str], str]) -> tuple[list[Finding], set[str]]:
+    """#735, the owner's decision: an AOT program has no cycle collector, so a class that can form a cycle is an error, unless every field
+    that can close the cycle is declared in a module of `allowed`. Fields and not classes: a hierarchy is one class here, and `declared` says
+    which class of it a field is from. Returns the errors, and the modules that bring the collector in."""
     from typedpython import resume
     from typedpython.aot.link import owner
 
@@ -342,32 +346,33 @@ def refusals(analysis, program, allowed: set[str], entry: str) -> tuple[list[Fin
     used: set[str] = set()
     bodies = program.bodies()
     for group, (what, fn, at, line) in analysis.cycles.items():
-        mods = {c: owner(c) or entry for c in group}
+        fields = [(declared.get((c, fd.name), c), fd.name, _held(fd)) for c in sorted(group) for fd in analysis.classes[c].field_decls
+                  if _held(fd) in group]
+        mods = {c: owner(c) or entry for c, _, _ in fields}
         if set(mods.values()) <= allowed:
             used |= set(mods.values())
             continue
-        mine = {c for c in group if mods[c] not in allowed}
-        fields = [f"{c}.{fd.name}" for c in sorted(group) for fd in analysis.classes[c].field_decls if _held(fd) in group]
-        own = [x for x in fields if x.partition(".")[0] in mine]
+        own = [x for x in fields if mods[x[0]] not in allowed]
         if fn in bodies and at is not None:
             stmts = resume.statements(bodies[fn])
             if 0 <= at < len(stmts):
                 line = stmts[at].lineno
-        cls = min(mine)
+        c, _, name = what.strip("`").partition(".")
+        if (c, name) in declared:
+            what = f"`{declared[c, name]}.{name}`"
         where = f"in `{'__main__' if fn == MAIN else fn}`, line {line}, {what} is given an object that may already lead back to it" if fn else what
         others = "" if len(own) == len(fields) else f" (of these {_list(own)} {'is' if len(own) == 1 else 'are'} yours to change)"
-        back = own[-1] if own else fields[-1]
-        to = _held(analysis.field_map[tuple(back.split("."))])      # type: ignore[index]
+        cls, back, to = own[-1]
         found.append(Finding(program.rel, line, "error", None, "aot/cycle-possible", cls,
                              f"`{cls}` can form a reference cycle through {_list(fields)}{others}: {where}. An AOT program has no cycle "
                              f"collector, so such objects would never be freed. Make the reference that leads back a weak one (for example "
-                             f"`{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older",
+                             f"`{cls}.{back}: \"weakref.ref[{to}] | None\"`), or store an object that is made there and refers to nothing older",
                              "__main__" if fn == MAIN else fn or None))
     return found, used
 
 
-def _list(names: list[str]) -> str:
-    names = [f"`{n}`" for n in names]
+def _list(fields: list[tuple[str, str, str]]) -> str:
+    names = [f"`{c}.{f}`" for c, f, _ in fields]
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 

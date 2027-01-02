@@ -84,6 +84,8 @@ class Linked:
     source: str
     findings: list[Finding]
     lines: list[tuple[str, int]] = field(default_factory=list)       # joined line - 1 -> (file name, line)
+    modules: tuple[str, ...] = ()                                    # the names of the modules, when there are several
+    declared: dict[tuple[str, str], str] = field(default_factory=dict)   # (joined hierarchy, field) -> the class that declares it
 
     def locate(self, line: int) -> tuple[str, int]:
         return self.lines[min(max(line, 1), len(self.lines)) - 1] if self.lines else ("", line)
@@ -534,4 +536,4 @@ def link(entry: Path) -> Linked | None:
         own = _text(m)
         text += own
         where += [(m.path.name, i + 1) for i in range(len(own))]
-    return Linked("\n".join(text), [], where)
+    return Linked("\n".join(text), [], where, tuple(m.name for m in modules))

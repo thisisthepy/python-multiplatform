@@ -22,6 +22,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from typedpython import aot
 from typedpython.aot import cc as cc_mod
 
@@ -176,6 +178,7 @@ def _function(c_source: str, name: str) -> str:
     return c_source[start:c_source.index("\n}\n", start)]
 
 
+@pytest.mark.collector
 def test_program_prints_what_cpython_prints(tmp_path: Path) -> None:
     p = _write(tmp_path, PROGRAM)
     exe = aot.build(p, tmp_path / "prog_bin")
@@ -188,6 +191,7 @@ def test_program_prints_what_cpython_prints(tmp_path: Path) -> None:
             assert r.stdout == "2980 780 7 322001 4\n"
 
 
+@pytest.mark.collector
 def test_a_returned_call_result_is_moved_and_a_returned_name_is_retained(tmp_path: Path) -> None:
     c_source = aot.generate(_write(tmp_path, PROGRAM))
     leaf = _function(c_source, "tpf_leaf")                 # return Leaf(n)
@@ -202,6 +206,7 @@ def test_a_returned_call_result_is_moved_and_a_returned_name_is_retained(tmp_pat
     assert head.count("tpa_cls_Leaf_retain(") == 1 and "release(" not in head
 
 
+@pytest.mark.collector
 def test_the_release_is_in_line_and_the_zero_path_is_a_function(tmp_path: Path) -> None:
     c_source = aot.generate(_write(tmp_path, PROGRAM))
     for cls in ("Leaf", "Pair", "Ring"):

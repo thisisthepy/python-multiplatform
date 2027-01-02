@@ -32,7 +32,8 @@ def main() -> None:
         a = lib.Node(i)
         b = lib.Node(2)
         lib.tie(a, b)
-    print(a.v + b.v)
+        if i == 2999:
+            print(a.v + b.v)
 
 
 if __name__ == "__main__":
@@ -40,22 +41,31 @@ if __name__ == "__main__":
 '''
 OWN = LIB + APP.split("import lib\n", 1)[1].replace("lib.", "")
 SPAN_LIB = '''class Base:
+    other: "Base | None"
+
     def __init__(self) -> None:
-        self.other: "Base | None" = None
+        self.other = None
 '''
 TREE = '''class Tree:
+    v: int
+    kids: list["Tree"]
+
     def __init__(self, v: int) -> None:
         self.v = v
-        self.kids: list["Tree"] = []
+        self.kids = []
 
     def add(self, kid: "Tree") -> None:
         self.kids.append(kid)
 
 
-if __name__ == "__main__":
+def main() -> None:
     t = Tree(1)
     t.add(Tree(2))
     print(len(t.kids))
+
+
+if __name__ == "__main__":
+    main()
 '''
 
 
@@ -128,17 +138,23 @@ def test_a_cycle_through_the_users_class_names_the_users_field(tmp_path: Path):
 
 
 class Mine(Base):
+    link: Base | None
+
     def __init__(self) -> None:
         super().__init__()
-        self.link: Base | None = None
+        self.link = None
 
 
-if __name__ == "__main__":
+def main() -> None:
     a = Mine()
     b = Mine()
     a.link = b
     b.link = a
     print(a.link is b)
+
+
+if __name__ == "__main__":
+    main()
 '''
     (f,) = _errors(_files(tmp_path, app=app, lib=SPAN_LIB), allow_collector=("lib",))
     assert f.rule == "aot/cycle-possible"
@@ -150,3 +166,53 @@ def test_aot_check_reports_it(tmp_path: Path):
     entry = _files(tmp_path, app=APP, lib=LIB)
     assert [f.rule for f in aotcheck.check(entry).findings if f.kind == "error"] == ["aot/cycle-possible"]
     assert not [f for f in aotcheck.check(entry, allow_collector=("lib",)).findings if f.kind == "error"]
+
+
+THREADED = """import threading
+
+
+class N:
+    a: "N | None"
+
+    def __init__(self) -> None:
+        self.a = None
+
+
+def unused(p: N, q: N) -> None:
+    p.a = q
+
+
+def tie() -> None:
+    x = N()
+    y = N()
+    x.a = y
+    y.a = x
+
+
+def own(n: int) -> None:
+    for i in range(n):
+        x = N()
+        x.a = N()
+
+
+def main() -> None:
+    %s
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+@pytest.mark.parametrize("body", [
+    "t = threading.Thread(target=tie)\n    t.start()\n    t.join()",
+    "b = threading.Barrier(1, action=tie)\n    b.wait()",
+])
+def test_what_only_the_runtime_calls_is_read(tmp_path: Path, body: str):
+    (f,) = _errors(_files(tmp_path, app=THREADED % body))
+    assert (f.rule, f.function) == ("aot/cycle-possible", "tie")
+
+
+def test_a_function_nothing_calls_refuses_nothing_in_a_program_with_threads(tmp_path: Path):
+    entry = _files(tmp_path, app=THREADED % "t = threading.Thread(target=own, args=(3,))\n    t.start()\n    t.join()")
+    assert "tpa_gc" not in aot.generate(entry)
